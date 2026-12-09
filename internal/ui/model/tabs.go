@@ -260,7 +260,7 @@ func tabLabels(ids []string, titles map[string]string, active, width int) []stri
 		}
 		labels = append(labels, label)
 	}
-	if overflow > 0 {
+	if overflow > 0 && width >= 20 {
 		labels = append(labels, fmt.Sprintf("+%d", overflow))
 	}
 	return labels
