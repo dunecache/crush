@@ -78,6 +78,10 @@ type KeyMap struct {
 		OpenChildren      key.Binding
 		NavHistoryBack    key.Binding
 		NavHistoryForward key.Binding
+		TabNext           key.Binding
+		TabPrev           key.Binding
+		TabClose          key.Binding
+		TabReopen         key.Binding
 		ScrollLeft        key.Binding
 		ScrollRight       key.Binding
 		FocusSidebar      key.Binding
@@ -364,6 +368,22 @@ func DefaultKeyMap() KeyMap {
 		key.WithKeys("ctrl+alt+right"),
 		key.WithHelp("ctrl+alt+→", "forward"),
 	)
+	km.Chat.TabNext = key.NewBinding(
+		key.WithKeys("ctrl+tab", "alt+down"),
+		key.WithHelp("ctrl+tab", "next tab"),
+	)
+	km.Chat.TabPrev = key.NewBinding(
+		key.WithKeys("ctrl+shift+tab", "alt+up"),
+		key.WithHelp("ctrl+shift+tab", "previous tab"),
+	)
+	km.Chat.TabClose = key.NewBinding(
+		key.WithKeys("ctrl+w"),
+		key.WithHelp("ctrl+w", "close tab"),
+	)
+	km.Chat.TabReopen = key.NewBinding(
+		key.WithKeys("ctrl+shift+t"),
+		key.WithHelp("ctrl+shift+t", "reopen tab"),
+	)
 	km.Chat.ScrollLeft = key.NewBinding(
 		key.WithKeys("shift+left", "H"),
 		key.WithHelp("shift+←/H", "scroll left"),
@@ -457,6 +477,14 @@ func actionBinding(km *KeyMap, action string) *key.Binding {
 		return &km.Chat.NavHistoryBack
 	case "session_forward":
 		return &km.Chat.NavHistoryForward
+	case "session_tab_next":
+		return &km.Chat.TabNext
+	case "session_tab_prev":
+		return &km.Chat.TabPrev
+	case "session_tab_close":
+		return &km.Chat.TabClose
+	case "session_tab_reopen":
+		return &km.Chat.TabReopen
 	case "focus_sidebar":
 		return &km.Chat.FocusSidebar
 	case "focus_chat":
