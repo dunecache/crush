@@ -55,3 +55,21 @@ func TestBreadcrumbTruncatesLongTitlesWithoutWrapping(t *testing.T) {
 	require.NotContains(t, got, "\n")
 	require.LessOrEqual(t, ansi.StringWidth(got), 50)
 }
+
+// A deep chain too wide for the pane keeps its tail: the current
+// session stays visible instead of being cut off on the right.
+func TestBreadcrumbDeepChainKeepsTailWhenNarrow(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI()
+	m.allSessions = append(m.allSessions,
+		session.Session{ID: "deep1", Title: "ANeedlesslyLongMiddleTitle", ParentSessionID: "a", CreatedAt: navBase + 9},
+		session.Session{ID: "deep2", Title: "Deep", ParentSessionID: "deep1", CreatedAt: navBase + 10},
+	)
+	m.session = &session.Session{ID: "deep2", Title: "Deep", ParentSessionID: "deep1"}
+
+	got := ansi.Strip(m.renderBreadcrumb(44))
+	require.NotContains(t, got, "\n")
+	require.LessOrEqual(t, ansi.StringWidth(got), 44)
+	require.Contains(t, got, "Deep")
+	require.Contains(t, got, "…")
+}
