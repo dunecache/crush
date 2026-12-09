@@ -193,9 +193,43 @@ func TestDepthMatchesVisiblePathLength(t *testing.T) {
 		{ID: "a", ParentSessionID: "h", CreatedAt: testEpoch + 3},
 		{ID: "b", ParentSessionID: "p", CreatedAt: testEpoch + 4},
 	})
-	for _, id := range []string{"p", "title-p", "h", "a", "b"} {
+	// Depth counts visible strict ancestors, so it agrees with Path for
+	// every visible node. Hidden nodes share their visible parent's depth
+	// and are asserted by TestDepthCountsVisibleAncestorsOnly.
+	for _, id := range []string{"p", "h", "a", "b"} {
 		require.Equal(t, len(f.Path(id))-1, f.ByID[id].Depth, "depth of %s must match its visible path", id)
 	}
+}
+
+func TestDepthCountsVisibleAncestorsOnly(t *testing.T) {
+	t.Parallel()
+	f := Build([]session.Session{
+		{ID: "p", CreatedAt: testEpoch},
+		{ID: "title-p", ParentSessionID: "p", CreatedAt: testEpoch + 1},
+		{ID: "h", ParentSessionID: "title-p", CreatedAt: testEpoch + 2},
+		{ID: "a", ParentSessionID: "h", CreatedAt: testEpoch + 3},
+	})
+	// A hidden node shares its visible parent's depth rather than adding one.
+	require.Equal(t, 0, f.ByID["p"].Depth)
+	require.Equal(t, 1, f.ByID["title-p"].Depth)
+	require.Equal(t, 1, f.ByID["h"].Depth)
+	require.Equal(t, 2, f.ByID["a"].Depth)
+
+	// A hidden session can itself be a root: an orphan whose parent was
+	// deleted, or the lowest ID in a cycle. Its visible children then have
+	// no visible ancestors at all, so they start at depth 0.
+	f = Build([]session.Session{
+		{ID: "title-root", CreatedAt: testEpoch},
+		{ID: "h", ParentSessionID: "title-root", CreatedAt: testEpoch + 1},
+		{ID: "a", ParentSessionID: "h", CreatedAt: testEpoch + 2},
+	})
+	require.Len(t, f.Roots, 1)
+	require.Equal(t, "title-root", f.Roots[0].ID)
+	require.Equal(t, 0, f.ByID["title-root"].Depth)
+	require.Equal(t, 0, f.ByID["h"].Depth)
+	require.Equal(t, 1, f.ByID["a"].Depth)
+	require.Equal(t, []string{"h"}, f.Path("h"))
+	require.Equal(t, []string{"h", "a"}, f.Path("a"))
 }
 
 func TestAncestorSkipsHiddenAndRoots(t *testing.T) {
