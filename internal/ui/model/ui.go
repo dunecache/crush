@@ -5843,6 +5843,9 @@ type uiLayout struct {
 	// picker is the subagent family picker rows carved from the bottom of
 	// main while the picker is open.
 	picker uv.Rectangle
+
+	// tabs is the one-row session tab strip carved from the top of main.
+	tabs uv.Rectangle
 }
 
 func (m *UI) openEditor(value string) tea.Cmd {
