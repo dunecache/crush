@@ -4817,6 +4817,9 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			m.chat.Draw(scr, layout.main)
 		}
 		if !partial {
+			if layout.tabs.Dy() > 0 {
+				uv.NewStyledString(m.renderSessionTabs(layout.tabs.Dx())).Draw(scr, layout.tabs)
+			}
 			if layout.breadcrumb.Dy() > 0 {
 				uv.NewStyledString(m.renderBreadcrumb(layout.breadcrumb.Dx())).Draw(scr, layout.breadcrumb)
 			}
