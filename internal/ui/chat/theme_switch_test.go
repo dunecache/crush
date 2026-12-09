@@ -38,7 +38,9 @@ func sgrColor(color string) string {
 func TestClearItemCache_ReachesNestedTools(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"agent", "agentic_fetch"} {
+	// Only agentic_fetch renders nested tools now: a subagent row is one
+	// line and its detail lives in the child session it navigates to.
+	for _, name := range []string{"agentic_fetch"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			sty := styles.CharmtonePantera()
@@ -47,18 +49,9 @@ func TestClearItemCache_ReachesNestedTools(t *testing.T) {
 			childCall := message.ToolCall{ID: "child", Name: "glob", Input: `{"pattern":"*.go"}`, Finished: true}
 			child := NewToolMessageItem(&sty, "msg", childCall, &message.ToolResult{ToolCallID: "child", Content: "main.go"}, false, "")
 
-			var parent MessageItem
-			switch name {
-			case "agent":
-				p := NewAgentToolMessageItem(&sty, parentCall, parentResult, false)
-				p.SetNestedTools([]ToolMessageItem{child})
-				p.ToggleExpanded()
-				parent = p
-			default:
-				p := NewAgenticFetchToolMessageItem(&sty, parentCall, parentResult, false)
-				p.SetNestedTools([]ToolMessageItem{child})
-				parent = p
-			}
+			p := NewAgenticFetchToolMessageItem(&sty, parentCall, parentResult, false)
+			p.SetNestedTools([]ToolMessageItem{child})
+			parent := MessageItem(p)
 
 			// Rendering the parent caches the child's render too.
 			require.NotContains(t, parent.Render(80), sgrColor("#ff0404")+"\"*.go\"")

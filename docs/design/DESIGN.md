@@ -1172,18 +1172,25 @@ still gate the rest of the tree:
 
 Implemented in the current tree:
 
-- **Minimalist subagent row.** `AgentToolMessageItem` collapses to a single
-  header line: `Delegating…` while pending, then the status icon, `Subagent`,
-  the dispatch label, and the model. Nested tool calls are hidden until the
-  row is expanded.
+- **One-line subagent row.** `AgentToolMessageItem` renders a single line
+  (name in its identity hue, latest action or final summary, model) and
+  carries no nested tools and no body: detail lives in the child session
+  the row navigates to. The earlier nested-tool expansion and peek pane
+  were removed on 2026-12-09 in favor of OpenCode-style child-session
+  navigation (see the plan in the status board).
 - **Unified dispatch and report surface.** A `SubAgentReport` is folded into
   its dispatch item with `AgentToolMessageItem.SetReport`; reports match by
   `report.SessionID` first, then by label. `SubAgentReportItem` is kept only
   for orphan reports that have no matching dispatch.
-- **Expansion.** `space` expands a row to show the prompt, the nested tool
-  trace, and the report output.
 - **Navigation.** `enter` or a single click on a subagent row loads the child
-  session through the `Chat.Open` binding.
+  session through `navigateToSession`, recording it in the navigation
+  stack. From there `alt+up` returns to the parent, `alt+left`/`alt+right`
+  move between siblings, `ctrl+down` toggles the subagent family picker,
+  and `esc` on an empty composer returns to the parent. A breadcrumb row
+  names the way back, and visited sessions collect into a tab strip
+  (`ctrl+tab`/`ctrl+shift+tab`/`ctrl+w`/`ctrl+shift+t`/`ctrl+1..9`).
+  The family itself is derived by the pure `internal/ui/sessionnav`
+  package from `ParentSessionID`; hidden title sessions never appear.
 - **Report data.** Reports carry status, child session ID, duration,
   input/output/cached token counts, cost, and an error string. Status maps
   `finished` → success, `failed` → error, and `stopped`/`interrupted` →
@@ -1200,8 +1207,8 @@ Deferred:
 - **Permission attribution.** A permission request does not yet name the
   waiting child in the transcript or sidebar.
 
-Still design-only: grouped activity rows, the peek pane, the drilled-in
-breadcrumb, the delegation budget summary, and the delegation map command.
+Still design-only: grouped activity rows, the delegation budget summary,
+and the delegation map command.
 
 ---
 
@@ -1385,8 +1392,8 @@ In addition to section 4's delegation work, the current tree implements:
 Known gaps against this design, all scheduled above:
 
 - Chips and inline image previews, per-step token table, per-tool panels,
-  grouped activity rows, peek pane, drilled-in breadcrumb, delegation budget
-  summary and map command (parity checklist P1 items / later).
+  grouped activity rows, delegation budget summary and map command
+  (parity checklist P1 items / later).
 
 ## 9. Document index
 

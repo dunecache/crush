@@ -14,7 +14,7 @@ func TestActionsCoverRebindableBindings(t *testing.T) {
 		"sessions", "tab", "toggle_yolo", "shift_tab", "new_session",
 		"add_attachment", "cancel", "background", "details",
 		"toggle_pills", "toggle_sidebar", "copy", "expand", "open",
-		"peek", "focus_sidebar", "focus_chat", "editor_send",
+		"focus_sidebar", "focus_chat", "editor_send",
 		"editor_open_editor", "editor_newline", "editor_add_image",
 		"editor_paste_image", "editor_paste_text", "editor_mention",
 		"editor_commands", "editor_attachment_delete", "editor_escape",

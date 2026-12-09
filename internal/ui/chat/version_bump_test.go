@@ -200,49 +200,6 @@ func TestAssistantMessageItem_AdvanceBumpsVersion(t *testing.T) {
 	require.Equal(t, before, item.Version(), "Advance must not bump Version() on a non-spinning item")
 }
 
-// TestAgentToolMessageItem_NestedToolMutatorsBumpVersion covers B1:
-// the nested-tool mutators on AgentToolMessageItem must bump
-// Version() so the list cache invalidates its entry when a
-// nested tool is added or the slice changes. SetNestedTools always
-// bumps unconditionally — the live update path in
-// internal/ui/model/ui.go mutates existing children in place and
-// then re-passes the same slice, so a pointer-equality dedupe would
-// hide observable child-render changes. AddNestedTool also always
-// observably mutates state and always bumps.
-func TestAgentToolMessageItem_NestedToolMutatorsBumpVersion(t *testing.T) {
-	t.Parallel()
-
-	sty := styles.CharmtonePantera()
-	parent := message.ToolCall{ID: "agent-parent", Name: "agent", Input: `{}`, Finished: false}
-	item := NewAgentToolMessageItem(&sty, parent, nil, false)
-
-	mkChild := func(id string) ToolMessageItem {
-		tc := message.ToolCall{ID: id, Name: "shell", Input: `{}`, Finished: false}
-		return NewToolMessageItem(&sty, "msg", tc, nil, false, "")
-	}
-
-	// AddNestedTool always bumps.
-	requireBump(t, "AddNestedTool", item, func() {
-		item.AddNestedTool(mkChild("c1"))
-	})
-
-	// SetNestedTools always bumps, even with a pointer-equal slice.
-	current := append([]ToolMessageItem(nil), item.NestedTools()...)
-	requireBump(t, "SetNestedTools[pointer-equal]", item, func() {
-		item.SetNestedTools(current)
-	})
-
-	// SetNestedTools with a different slice (extra element) bumps.
-	requireBump(t, "SetNestedTools[different]", item, func() {
-		item.SetNestedTools(append(current, mkChild("c2")))
-	})
-
-	// SetNestedTools to an empty slice from a non-empty state bumps.
-	requireBump(t, "SetNestedTools[empty]", item, func() {
-		item.SetNestedTools(nil)
-	})
-}
-
 // TestAgenticFetchToolMessageItem_NestedToolMutatorsBumpVersion is
 // the agentic-fetch counterpart to the agent-tool nested mutator
 // bump test above.
@@ -274,41 +231,6 @@ func TestAgenticFetchToolMessageItem_NestedToolMutatorsBumpVersion(t *testing.T)
 	requireBump(t, "SetNestedTools[empty]", item, func() {
 		item.SetNestedTools(nil)
 	})
-}
-
-// TestAgentToolMessageItem_NestedChildInPlaceMutationBumpsParent is
-// the T5 regression test: it mirrors the live update flow at
-// internal/ui/model/ui.go:1242-1281 where nested tool calls are
-// updated in place (SetToolCall / SetResult on the same child
-// pointers) and then the same slice is handed back to the parent
-// via SetNestedTools. The parent must still bump its version so
-// the list cache invalidates the parent's pre-rendered string and
-// the freshly-rendered child output becomes visible.
-func TestAgentToolMessageItem_NestedChildInPlaceMutationBumpsParent(t *testing.T) {
-	t.Parallel()
-
-	sty := styles.CharmtonePantera()
-	parent := message.ToolCall{ID: "agent-parent", Name: "agent", Input: `{}`, Finished: false}
-	item := NewAgentToolMessageItem(&sty, parent, nil, false)
-
-	childTC := message.ToolCall{ID: "c1", Name: "shell", Input: `{}`, Finished: false}
-	child := NewToolMessageItem(&sty, "msg", childTC, nil, false, "")
-	item.AddNestedTool(child)
-
-	v0 := item.Version()
-	childVersionBefore := child.(versionedItem).Version()
-
-	// In-place mutate the existing child, exactly like the live
-	// flow in ui.go:1271-1278 does.
-	child.SetResult(&message.ToolResult{ToolCallID: "c1", Content: "ok"})
-	require.Greaterf(t, child.(versionedItem).Version(), childVersionBefore,
-		"child SetResult must bump child version")
-
-	// Hand the same slice back to the parent (pointers unchanged).
-	same := item.NestedTools()
-	item.SetNestedTools(same)
-	require.Greaterf(t, item.Version(), v0,
-		"parent SetNestedTools must bump even when child pointers are unchanged (in-place child mutation invalidates parent's pre-rendered output)")
 }
 
 // TestAgenticFetchToolMessageItem_NestedChildInPlaceMutationBumpsParent
@@ -385,10 +307,9 @@ func TestBaseToolMessageItem_AdvanceBumpsVersion(t *testing.T) {
 }
 
 // TestAgentToolMessageItem_AdvanceBumpsVersion is the spinner
-// regression test for agent tools. One clock frame must advance the
-// parent and every spinning nested tool and bump the parent, because
-// the list only checks the parent's version — nested tools are not
-// list entries of their own. A parent with a result must not bump.
+// regression test for agent tools: one clock frame must advance the
+// row's own spinner and bump its version, because the list only
+// checks the item's version. A parent with a result must not bump.
 func TestAgentToolMessageItem_AdvanceBumpsVersion(t *testing.T) {
 	t.Parallel()
 
@@ -396,26 +317,14 @@ func TestAgentToolMessageItem_AdvanceBumpsVersion(t *testing.T) {
 	parentTC := message.ToolCall{ID: "agent-parent", Name: "agent", Input: `{}`, Finished: false}
 	parent := NewAgentToolMessageItem(&sty, parentTC, nil, false)
 
-	childTC := message.ToolCall{ID: "agent-child", Name: "shell", Input: `{}`, Finished: false}
-	child := NewToolMessageItem(&sty, "msg", childTC, nil, false, "")
-	parent.AddNestedTool(child)
-	childV := child.(versionedItem)
-
-	requireBump(t, "Advance[spinning,parent]", parent, func() {
-		parent.Advance()
-	})
-	// The nested child must have advanced in the same frame.
-	requireBump(t, "Advance[spinning,nested]", childV, func() {
+	requireBump(t, "Advance[spinning]", parent, func() {
 		parent.Advance()
 	})
 
 	// Once the parent has a result, nothing bumps.
 	parent.SetResult(&message.ToolResult{ToolCallID: parentTC.ID, Content: "done"})
 	require.False(t, parent.Spinning())
-	requireNoBump(t, "Advance[finished,parent]", parent, func() {
-		parent.Advance()
-	})
-	requireNoBump(t, "Advance[finished,nested]", childV, func() {
+	requireNoBump(t, "Advance[finished]", parent, func() {
 		parent.Advance()
 	})
 }

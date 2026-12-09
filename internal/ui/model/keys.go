@@ -45,38 +45,47 @@ type KeyMap struct {
 	}
 
 	Chat struct {
-		NewSession     key.Binding
-		AddAttachment  key.Binding
-		Cancel         key.Binding
-		Background     key.Binding
-		Tab            key.Binding
-		Details        key.Binding
-		TogglePills    key.Binding
-		ToggleSidebar  key.Binding
-		PillLeft       key.Binding
-		PillRight      key.Binding
-		Down           key.Binding
-		Up             key.Binding
-		UpDown         key.Binding
-		DownOneItem    key.Binding
-		UpOneItem      key.Binding
-		UpDownOneItem  key.Binding
-		PageDown       key.Binding
-		PageUp         key.Binding
-		HalfPageDown   key.Binding
-		HalfPageUp     key.Binding
-		Home           key.Binding
-		End            key.Binding
-		EndFollow      key.Binding
-		Copy           key.Binding
-		ClearHighlight key.Binding
-		Expand         key.Binding
-		Open           key.Binding
-		Peek           key.Binding
-		ScrollLeft     key.Binding
-		ScrollRight    key.Binding
-		FocusSidebar   key.Binding
-		FocusChat      key.Binding
+		NewSession        key.Binding
+		AddAttachment     key.Binding
+		Cancel            key.Binding
+		Background        key.Binding
+		Tab               key.Binding
+		Details           key.Binding
+		TogglePills       key.Binding
+		ToggleSidebar     key.Binding
+		PillLeft          key.Binding
+		PillRight         key.Binding
+		Down              key.Binding
+		Up                key.Binding
+		UpDown            key.Binding
+		DownOneItem       key.Binding
+		UpOneItem         key.Binding
+		UpDownOneItem     key.Binding
+		PageDown          key.Binding
+		PageUp            key.Binding
+		HalfPageDown      key.Binding
+		HalfPageUp        key.Binding
+		Home              key.Binding
+		End               key.Binding
+		EndFollow         key.Binding
+		Copy              key.Binding
+		ClearHighlight    key.Binding
+		Expand            key.Binding
+		Open              key.Binding
+		ParentSession     key.Binding
+		PrevSibling       key.Binding
+		NextSibling       key.Binding
+		OpenChildren      key.Binding
+		NavHistoryBack    key.Binding
+		NavHistoryForward key.Binding
+		TabNext           key.Binding
+		TabPrev           key.Binding
+		TabClose          key.Binding
+		TabReopen         key.Binding
+		ScrollLeft        key.Binding
+		ScrollRight       key.Binding
+		FocusSidebar      key.Binding
+		FocusChat         key.Binding
 	}
 
 	Initialize struct {
@@ -335,9 +344,45 @@ func DefaultKeyMap() KeyMap {
 		key.WithKeys("enter"),
 		key.WithHelp("enter", "open subagent"),
 	)
-	km.Chat.Peek = key.NewBinding(
-		key.WithKeys("alt+p"),
-		key.WithHelp("alt+p", "peek subagent"),
+	km.Chat.ParentSession = key.NewBinding(
+		key.WithKeys("alt+up"),
+		key.WithHelp("alt+↑", "parent session"),
+	)
+	km.Chat.PrevSibling = key.NewBinding(
+		key.WithKeys("alt+left"),
+		key.WithHelp("alt+←", "previous subagent"),
+	)
+	km.Chat.NextSibling = key.NewBinding(
+		key.WithKeys("alt+right"),
+		key.WithHelp("alt+→", "next subagent"),
+	)
+	km.Chat.OpenChildren = key.NewBinding(
+		key.WithKeys("ctrl+down"),
+		key.WithHelp("ctrl+↓", "subagents"),
+	)
+	km.Chat.NavHistoryBack = key.NewBinding(
+		key.WithKeys("ctrl+alt+left"),
+		key.WithHelp("ctrl+alt+←", "back"),
+	)
+	km.Chat.NavHistoryForward = key.NewBinding(
+		key.WithKeys("ctrl+alt+right"),
+		key.WithHelp("ctrl+alt+→", "forward"),
+	)
+	km.Chat.TabNext = key.NewBinding(
+		key.WithKeys("ctrl+tab"),
+		key.WithHelp("ctrl+tab", "next tab"),
+	)
+	km.Chat.TabPrev = key.NewBinding(
+		key.WithKeys("ctrl+shift+tab"),
+		key.WithHelp("ctrl+shift+tab", "previous tab"),
+	)
+	km.Chat.TabClose = key.NewBinding(
+		key.WithKeys("ctrl+w"),
+		key.WithHelp("ctrl+w", "close tab"),
+	)
+	km.Chat.TabReopen = key.NewBinding(
+		key.WithKeys("ctrl+shift+t"),
+		key.WithHelp("ctrl+shift+t", "reopen tab"),
 	)
 	km.Chat.ScrollLeft = key.NewBinding(
 		key.WithKeys("shift+left", "H"),
@@ -420,8 +465,26 @@ func actionBinding(km *KeyMap, action string) *key.Binding {
 		return &km.Chat.Expand
 	case "open":
 		return &km.Chat.Open
-	case "peek":
-		return &km.Chat.Peek
+	case "session_parent":
+		return &km.Chat.ParentSession
+	case "session_sibling_prev":
+		return &km.Chat.PrevSibling
+	case "session_sibling_next":
+		return &km.Chat.NextSibling
+	case "session_children_picker":
+		return &km.Chat.OpenChildren
+	case "session_back":
+		return &km.Chat.NavHistoryBack
+	case "session_forward":
+		return &km.Chat.NavHistoryForward
+	case "session_tab_next":
+		return &km.Chat.TabNext
+	case "session_tab_prev":
+		return &km.Chat.TabPrev
+	case "session_tab_close":
+		return &km.Chat.TabClose
+	case "session_tab_reopen":
+		return &km.Chat.TabReopen
 	case "focus_sidebar":
 		return &km.Chat.FocusSidebar
 	case "focus_chat":
