@@ -515,6 +515,10 @@ func subagentRowDescription(sty *styles.Styles, description string) string {
 // appendSubagentRowModel appends " · <model>" to a rendered header,
 // truncating the model rather than pushing the row past the width.
 func appendSubagentRowModel(sty *styles.Styles, header, model string, width int) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return header
+	}
 	const minModelWidth = 12
 	room := width - lipgloss.Width(header) - 1
 	if room < minModelWidth {
