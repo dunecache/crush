@@ -499,20 +499,35 @@ func addNestedTools(sty *styles.Styles, root *tree.Tree, nested []ToolMessageIte
 	}
 }
 
-// SubagentRow renders one subagent dispatch as a single line: the status
-// glyph, the subagent's name in its identity hue, its label, the latest
-// action or final summary, and its model. Subagent detail belongs in the
-// child session the row navigates to, so the row never grows a body.
+// SubagentRow renders one subagent dispatch as a single line. A running
+// or streaming dispatch renders the pending "Delegating…" row; otherwise
+// the row carries the status glyph, the subagent's name in its identity
+// hue, its label, the latest action or final summary, and its model.
+// Subagent detail belongs in the child session the row navigates to, so
+// the row never grows a body, even when the item is expanded.
 func SubagentRow(sty *styles.Styles, status ToolStatus, label, description, model string, width int, opts *ToolRenderOpts) string {
-	header := toolHeader(sty, status, RenderSubagentName(sty, label), width, opts, subagentRowDescription(sty, description))
+	if status == ToolStatusRunning || status == ToolStatusStreaming {
+		if opts != nil {
+			return pendingInlineTool(sty, "Delegating…", opts.Anim)
+		}
+		return pendingInlineTool(sty, "Delegating…", nil)
+	}
+	rowOpts := opts
+	if opts != nil {
+		copied := *opts
+		copied.ExpandedContent = false
+		rowOpts = &copied
+	}
+	header := toolHeader(sty, status, RenderSubagentName(sty, label), width, rowOpts, subagentRowDescription(sty, description))
 	return appendSubagentRowModel(sty, header, model, width)
 }
 
 // subagentRowDescription renders "— <description>", the em dash opencode
 // puts between the agent and its description, or nothing when there is
-// no description to show.
+// no description to show. Runs of whitespace collapse to single spaces,
+// so a multiline description cannot make the row wrap.
 func subagentRowDescription(sty *styles.Styles, description string) string {
-	desc := strings.TrimSpace(description)
+	desc := strings.Join(strings.Fields(description), " ")
 	if desc == "" {
 		return ""
 	}
@@ -527,7 +542,10 @@ func appendSubagentRowModel(sty *styles.Styles, header, model string, width int)
 		return header
 	}
 	const minModelWidth = 12
-	room := width - lipgloss.Width(header) - 1
+	// Reserve the leading space and the two-cell "· " separator as well
+	// as the model text, or the appended suffix overflows the row.
+	const separatorWidth = 3
+	room := width - lipgloss.Width(header) - separatorWidth
 	if room < minModelWidth {
 		return header
 	}
