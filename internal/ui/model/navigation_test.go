@@ -229,3 +229,24 @@ func TestRunLeaderActionOpenRecordsNavigationHistory(t *testing.T) {
 	require.Equal(t, []string{m.session.ID, id}, m.navStack)
 	require.Equal(t, 1, m.navPos)
 }
+
+// The forest is built once per session list load and reused across
+// frames; a new list invalidates it.
+func TestSessionForestCachesBetweenListLoads(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI()
+	first := m.sessionForest()
+	second := m.sessionForest()
+	require.Same(t, first.ByID["p"], second.ByID["p"])
+
+	m.applySessionList([]session.Session{
+		{ID: "p", Title: "Parent", CreatedAt: navBase},
+		{ID: "z", Title: "Z", ParentSessionID: "p", CreatedAt: navBase + 9},
+	})
+	third := m.sessionForest()
+	require.NotSame(t, first.ByID["p"], third.ByID["p"])
+	require.Contains(t, third.ByID["p"].Children, "z")
+
+	m.applySessionList(nil)
+	require.Empty(t, m.sessionForest().ByID)
+}
