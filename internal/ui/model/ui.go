@@ -616,6 +616,27 @@ type UI struct {
 	// only the open state needs remembering.
 	peekOpen bool
 
+	// allSessions is every session the workspace knows about, loaded once
+	// per session switch so the session family can be derived without a
+	// database read during a render.
+	allSessions    []session.Session
+	sessionsLoaded bool
+
+	// navStack is the session navigation history, newest last, and navPos
+	// is the index of the session being viewed. Back and forward history
+	// share the one slice, so navigating anywhere truncates the entries
+	// past the current position.
+	navStack []string
+	navPos   int
+
+	// pickerOpen reports whether the subagent family picker is showing,
+	// pickerSelected is the session its rows highlight, and pickerShowAll
+	// widens it past the running subagents when the user asks for every
+	// one.
+	pickerOpen     bool
+	pickerSelected string
+	pickerShowAll  bool
+
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
 
@@ -1227,6 +1248,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
+
+	case sessionListLoadedMsg:
+		m.applySessionList(msg.sessions)
 
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
