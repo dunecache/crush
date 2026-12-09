@@ -342,17 +342,22 @@ func (m *UI) handleTabKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	if m.state != uiChat || !m.hasSession() || m.activeInline != nil {
 		return false, nil
 	}
+	// A busy editor keeps its keys: ctrl+w is word delete there, and
+	// completions or bang mode own the prompt. Cycling and direct tab
+	// selection still work over a draft; close and reopen wait.
+	editorBusy := m.focus == uiFocusEditor &&
+		(m.completionsOpen || m.bangMode || m.textarea.Value() != "")
 	switch {
 	case key.Matches(msg, m.keyMap.Chat.TabNext):
 		return true, m.cycleSessionTab(1)
 	case key.Matches(msg, m.keyMap.Chat.TabPrev):
 		return true, m.cycleSessionTab(-1)
-	case key.Matches(msg, m.keyMap.Chat.TabClose):
+	case !editorBusy && key.Matches(msg, m.keyMap.Chat.TabClose):
 		if len(m.sessionTabs) == 0 {
 			return false, nil
 		}
 		return true, m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
-	case key.Matches(msg, m.keyMap.Chat.TabReopen):
+	case !editorBusy && key.Matches(msg, m.keyMap.Chat.TabReopen):
 		return true, m.reopenClosedTab()
 	case msg.Mod&(tea.ModCtrl) != 0 && msg.Code >= '1' && msg.Code <= '9':
 		idx := int(msg.Code - '1')
