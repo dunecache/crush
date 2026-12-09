@@ -135,3 +135,79 @@ func TestDispatchRowRendersOneLine(t *testing.T) {
 	require.Contains(t, lines[0], "Betty")
 	require.Contains(t, lines[0], "look")
 }
+
+// A running dispatch keeps its identity row: name, latest action, and
+// model on one line, with the pending glyph rather than a body.
+func TestSubagentRowIsOneLineWhenRunning(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	got := SubagentRow(&sty, ToolStatusRunning, "betty-store", "reading internal/session/store.go", "anthropic/haiku-4.5", 80, &ToolRenderOpts{})
+	plain := ansi.Strip(got)
+	require.NotContains(t, plain, "\n")
+	require.Contains(t, plain, "Betty")
+	require.Contains(t, plain, "store")
+	require.Contains(t, plain, "reading internal/session/store.go")
+	require.Contains(t, plain, "anthropic/haiku-4.5")
+	require.LessOrEqual(t, ansi.StringWidth(plain), 80)
+}
+
+// A finished dispatch row shows its final description and model on one
+// line.
+func TestSubagentRowShowsDescriptionAndModelWhenDone(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	got := SubagentRow(&sty, ToolStatusSuccess, "betty-store", "found 1 race", "anthropic/gpt-5", 90, &ToolRenderOpts{})
+	plain := ansi.Strip(got)
+	require.NotContains(t, plain, "\n")
+	require.Contains(t, plain, "Betty")
+	require.Contains(t, plain, "found 1 race")
+	require.Contains(t, plain, "anthropic/gpt-5")
+}
+
+// Expansion and a narrow width must not make the row wrap: expanded
+// parameters truncate and multiline descriptions collapse.
+func TestSubagentRowStaysOneLineWhenExpandedAtNarrowWidth(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	got := SubagentRow(&sty, ToolStatusSuccess, "betty-store",
+		"first line\nsecond line with enough extra text to wrap far past a narrow pane",
+		"anthropic/claude-haiku-4-5-20251001", 48,
+		&ToolRenderOpts{ExpandedContent: true})
+	plain := ansi.Strip(got)
+	require.NotContains(t, plain, "\n")
+	require.Contains(t, plain, "Betty")
+	require.LessOrEqual(t, ansi.StringWidth(plain), 48)
+}
+
+// The agent item carries no nested tools: SessionNavigable is the only
+// navigation surface it offers.
+func TestAgentItemHasNoNestedTools(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	item := NewAgentToolMessageItem(&sty, message.ToolCall{
+		ID: "c", Name: agent.SubagentToolName, Input: `{"prompt":"look","label":"r"}`, Finished: true,
+	}, nil, false)
+	_, ok := any(item).(NestedToolContainer)
+	require.False(t, ok)
+}
+
+// Reopening a finished dispatch clears its stale report, so the row
+// returns to the running state instead of the old outcome.
+func TestMarkDispatchRunningClearsStaleReport(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	item := NewToolMessageItem(&sty, "m", message.ToolCall{
+		ID: "c", Name: agent.SubagentToolName, Input: `{"prompt":"look","label":"r"}`, Finished: true,
+	}, &message.ToolResult{ToolCallID: "c", Metadata: `{"label":"betty-r"}`}, false, os.TempDir()).(*AgentToolMessageItem)
+
+	item.SetReport(message.SubAgentReport{Label: "betty-r", Output: "old result"})
+	require.True(t, item.HasReport())
+
+	item.MarkDispatchRunning()
+	require.False(t, item.HasReport())
+	require.Nil(t, item.Report())
+
+	status, ok := item.DispatchStatus()
+	require.True(t, ok)
+	require.True(t, status.Running)
+}
