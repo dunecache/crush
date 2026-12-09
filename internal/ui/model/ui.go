@@ -611,11 +611,6 @@ type UI struct {
 	// rather than once per frame.
 	subAgentsRunning int
 
-	// peekOpen reports whether the subagent peek pane is showing. Its
-	// content is re-derived from the current selection every frame, so
-	// only the open state needs remembering.
-	peekOpen bool
-
 	// allSessions is every session the workspace knows about, loaded once
 	// per session switch so the session family can be derived without a
 	// database read during a render.
@@ -3830,14 +3825,6 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		return m.toggleCompactMode()
-	case "peek":
-		if m.state != uiChat || !m.hasSession() || m.focus != uiFocusMain || m.chat == nil {
-			return nil
-		}
-		if _, ok := m.chat.SelectedChildSessionID(); ok {
-			m.peekOpen = !m.peekOpen
-		}
-		return nil
 	case "focus_sidebar":
 		if m.state == uiChat && !m.isCompact && m.hasSession() && m.sidebarScrollable {
 			m.focus = uiFocusSidebar
@@ -4116,23 +4103,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		m.leaderPending = true
 		cmds = append(cmds, m.status.ShowKeyed(leaderStatusKey, leaderPendingMsg()))
 		return tea.Batch(cmds...)
-	}
-
-	// The peek pane captures esc to close and enter to drill in. It is a
-	// tree surface, so it only does so while the transcript has focus; the
-	// composer keeps enter and esc for sending and interrupting.
-	if m.peekOpen && m.state == uiChat && m.hasSession() && m.focus == uiFocusMain {
-		switch {
-		case key.Matches(msg, m.keyMap.Chat.Cancel):
-			m.peekOpen = false
-			return tea.Batch(cmds...)
-		case key.Matches(msg, m.keyMap.Chat.Open):
-			m.peekOpen = false
-			if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-				cmds = append(cmds, m.loadSession(sessionID))
-			}
-			return tea.Batch(cmds...)
-		}
 	}
 
 	// Tab always toggles focus between editor and chat, even when
@@ -4643,10 +4613,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				cmds = append(cmds, m.navigateBack())
 			case key.Matches(msg, m.keyMap.Chat.NavHistoryForward):
 				cmds = append(cmds, m.navigateForward())
-			case key.Matches(msg, m.keyMap.Chat.Peek):
-				if _, ok := m.chat.SelectedChildSessionID(); ok {
-					m.peekOpen = !m.peekOpen
-				}
 			case key.Matches(msg, m.keyMap.Chat.Expand):
 				m.chat.ToggleExpandedSelectedItem()
 			case key.Matches(msg, m.keyMap.Chat.Up):
@@ -4929,24 +4895,6 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			Min: image.Pt(4, 1),
 			Max: image.Pt(8, 3),
 		})
-	}
-
-	// The peek pane is a transient surface over the bottom of the
-	// transcript, above the composer. Dialogs still draw over it.
-	if m.state == uiChat && m.peekOpen {
-		if view, ok := m.peekView(layout.main.Dx()); ok {
-			h := lipgloss.Height(view)
-			w := lipgloss.Width(view)
-			x := layout.main.Min.X
-			y := layout.editor.Min.Y - h - 1
-			if y < layout.main.Min.Y {
-				y = layout.main.Min.Y
-			}
-			uv.NewStyledString(view).Draw(scr, image.Rectangle{
-				Min: image.Pt(x, y),
-				Max: image.Pt(x+w, y+h),
-			})
-		}
 	}
 
 	// This needs to come last to overlay on top of everything. We always pass
