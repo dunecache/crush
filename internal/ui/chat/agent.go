@@ -499,19 +499,14 @@ func addNestedTools(sty *styles.Styles, root *tree.Tree, nested []ToolMessageIte
 	}
 }
 
-// SubagentRow renders one subagent dispatch as a single line. A running
-// or streaming dispatch renders the pending "Delegating…" row; otherwise
-// the row carries the status glyph, the subagent's name in its identity
-// hue, its label, the latest action or final summary, and its model.
-// Subagent detail belongs in the child session the row navigates to, so
-// the row never grows a body, even when the item is expanded.
+// SubagentRow renders one subagent dispatch as a single line: the status
+// glyph, the subagent's name in its identity hue, its label, the latest
+// action or final summary, and its model. A running dispatch keeps that
+// identity row with the pending glyph; only the streaming-input state
+// renders as "Delegating…", and RenderTool owns that label. Subagent
+// detail belongs in the child session the row navigates to, so the row
+// never grows a body, even when the item is expanded.
 func SubagentRow(sty *styles.Styles, status ToolStatus, label, description, model string, width int, opts *ToolRenderOpts) string {
-	if status == ToolStatusRunning || status == ToolStatusStreaming {
-		if opts != nil {
-			return pendingInlineTool(sty, "Delegating…", opts.Anim)
-		}
-		return pendingInlineTool(sty, "Delegating…", nil)
-	}
 	rowOpts := opts
 	if opts != nil {
 		copied := *opts
