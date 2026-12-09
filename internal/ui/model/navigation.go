@@ -35,8 +35,10 @@ func (m *UI) loadSessionList() tea.Cmd {
 // family unloaded rather than empty, so a workspace that reports no
 // sessions does not wipe a family the UI already knew about.
 func (m *UI) applySessionList(sessions []session.Session) {
-	m.allSessions = sessions
 	m.sessionsLoaded = len(sessions) > 0
+	if m.sessionsLoaded {
+		m.allSessions = sessions
+	}
 }
 
 // sessionForest projects the loaded sessions into the session family. The
@@ -138,11 +140,23 @@ func (m *UI) navigateForward() tea.Cmd {
 
 // openSubagentPicker opens the subagent family picker over the composer,
 // selecting the session being viewed so the list opens where the user is.
+// Callers that toggle use [toggleSubagentPicker].
 func (m *UI) openSubagentPicker() {
 	m.pickerOpen = true
 	if m.session != nil {
 		m.pickerSelected = m.session.ID
 	}
+}
+
+// toggleSubagentPicker opens the subagent family picker when it is
+// closed and closes it when it is open, so every binding agrees on what
+// the key does.
+func (m *UI) toggleSubagentPicker() {
+	if m.pickerOpen {
+		m.closeSubagentPicker()
+		return
+	}
+	m.openSubagentPicker()
 }
 
 // closeSubagentPicker closes the subagent family picker.
