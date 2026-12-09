@@ -3918,7 +3918,7 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-			return m.loadSession(sessionID)
+			return m.navigateToSession(sessionID)
 		}
 		return nil
 	case "editor_open_editor":
