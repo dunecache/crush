@@ -291,18 +291,16 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 // dispatch prompt's first line.
 func subagentDispatchDescription(opts *ToolRenderOpts, report *message.SubAgentReport) string {
 	if report != nil && report.Output != "" {
-		if first, _, _ := strings.Cut(report.Output, "\n"); true {
-			return strings.TrimSpace(first)
-		}
+		first, _, _ := strings.Cut(report.Output, "\n")
+		return strings.TrimSpace(first)
 	}
 	if task := backgroundedTask(opts); task != "" {
 		return task
 	}
 	var params agent.AgentDispatchParams
 	if err := json.Unmarshal([]byte(opts.ToolCall.Input), &params); err == nil {
-		if first, _, _ := strings.Cut(params.Prompt, "\n"); true {
-			return strings.TrimSpace(first)
-		}
+		first, _, _ := strings.Cut(params.Prompt, "\n")
+		return strings.TrimSpace(first)
 	}
 	return ""
 }
