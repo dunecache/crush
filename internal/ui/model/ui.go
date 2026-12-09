@@ -1324,7 +1324,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pubsub.Event[session.Session]:
 		if msg.Type == pubsub.DeletedEvent {
-			if m.session != nil && m.session.ID == msg.Payload.ID {
+			if cmd := m.handleSessionDeletedEvent(msg.Payload.ID); cmd != nil {
+				cmds = append(cmds, cmd)
+			} else if m.session != nil && m.session.ID == msg.Payload.ID {
 				if cmd := m.newSession(); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
