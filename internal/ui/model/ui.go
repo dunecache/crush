@@ -5780,6 +5780,18 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		}
 	}
 
+	// Carve the tab strip from the very top of the transcript, above the
+	// breadcrumb, whenever tabs exist and the pane can carry them.
+	if m.state == uiChat && len(m.sessionTabs) > 0 && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
+		var tabsRect, mainRect image.Rectangle
+		layout.Vertical(
+			layout.Len(1),
+			layout.Fill(1),
+		).Split(uiLayout.main).Assign(&tabsRect, &mainRect)
+		uiLayout.tabs = tabsRect
+		uiLayout.main = mainRect
+	}
+
 	// Carve the breadcrumb from the top of the transcript and the picker
 	// from its bottom, so both surfaces shrink the chat instead of
 	// covering it. The breadcrumb only exists outside compact mode.
