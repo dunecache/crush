@@ -5751,6 +5751,32 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		}
 	}
 
+	// Carve the breadcrumb from the top of the transcript and the picker
+	// from its bottom, so both surfaces shrink the chat instead of
+	// covering it. The breadcrumb only exists outside compact mode.
+	if m.state == uiChat && !m.isCompact {
+		if m.breadcrumbLabel() != "" && w >= 44 && uiLayout.main.Dy() > 2 {
+			var breadcrumbRect, mainRect image.Rectangle
+			layout.Vertical(
+				layout.Len(1),
+				layout.Fill(1),
+			).Split(uiLayout.main).Assign(&breadcrumbRect, &mainRect)
+			uiLayout.breadcrumb = breadcrumbRect
+			uiLayout.main = mainRect
+		}
+	}
+	if m.state == uiChat && m.pickerOpen {
+		if pickerHeight := m.pickerHeight(); pickerHeight > 0 && uiLayout.main.Dy() > pickerHeight {
+			var mainRect, pickerRect image.Rectangle
+			layout.Vertical(
+				layout.Len(uiLayout.main.Dy()-pickerHeight),
+				layout.Fill(1),
+			).Split(uiLayout.main).Assign(&mainRect, &pickerRect)
+			uiLayout.main = mainRect
+			uiLayout.picker = pickerRect
+		}
+	}
+
 	// While the first send docks, the editor and the transcript interpolate
 	// between their home and chat positions.
 	m.applyHomeDock(&uiLayout)
