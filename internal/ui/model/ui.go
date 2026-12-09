@@ -2739,6 +2739,12 @@ func (m *UI) applyAction(action dialog.Action) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 
+	// Skill selector message.
+	case dialog.ActionOpenSkillSelector:
+		if cmd := m.openSkillSelectorDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	// Command dialog messages.
 	case dialog.ActionToggleYoloMode:
 		if m.mode == uiInputModePlan {
