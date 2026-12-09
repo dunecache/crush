@@ -41,6 +41,8 @@ func TestCycleSessionTabWrapsBothWays(t *testing.T) {
 
 	require.NotNil(t, m.cycleSessionTab(1))
 	require.Equal(t, 0, m.activeSessionTab)
+	// Simulate the load completing: the viewed session is now "a".
+	m.session = &session.Session{ID: "a", Title: "A"}
 
 	require.NotNil(t, m.cycleSessionTab(-1))
 	require.Equal(t, 2, m.activeSessionTab)
@@ -92,6 +94,8 @@ func TestCloseAndReopenSessionTab(t *testing.T) {
 	require.NotNil(t, m.closeSessionTab("b"))
 	require.Equal(t, []string{"p", "a"}, m.sessionTabs)
 	require.Equal(t, 1, m.activeSessionTab)
+	// Simulate the predecessor load completing.
+	m.session = &session.Session{ID: "a", Title: "A"}
 
 	require.NotNil(t, m.reopenClosedTab())
 	require.Equal(t, []string{"p", "a", "b"}, m.sessionTabs)
@@ -146,6 +150,8 @@ func TestHandleTabKeyCycles(t *testing.T) {
 	require.True(t, handled)
 	require.NotNil(t, cmd)
 	require.Equal(t, 1, m.activeSessionTab)
+	// Simulate the cycled-to session finishing its load.
+	m.session = &session.Session{ID: "b", Title: "B"}
 
 	handled, cmd = m.handleTabKey(tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl})
 	require.True(t, handled)
