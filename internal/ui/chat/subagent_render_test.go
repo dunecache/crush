@@ -32,7 +32,7 @@ func TestSubagentReportAlignsWithHeader(t *testing.T) {
 	require.Equal(t, headerText, len(body)-len(strings.TrimLeft(body, " ")), "body: %q", body)
 }
 
-// The dispatch header shows the model the subagent actually runs on, which
+// The dispatch row shows the model the subagent actually runs on, which
 // the dispatch result records even without an override.
 func TestDispatchHeaderShowsRunModel(t *testing.T) {
 	t.Parallel()
@@ -48,7 +48,10 @@ func TestDispatchHeaderShowsRunModel(t *testing.T) {
 		Metadata:   `{"label":"sasha-audit","run_model":"hyper/glm-5"}`,
 	}, false, os.TempDir())
 	lines := renderPlain(t, item)
-	require.Contains(t, lines[0], "Subagent → Sasha audit (model=hyper/glm-5)")
+	require.Contains(t, lines[0], "Sasha")
+	require.Contains(t, lines[0], "audit")
+	require.Contains(t, lines[0], "hyper/glm-5")
+	require.NotContains(t, lines[0], "\n")
 }
 
 // A long model name on a narrow pane is what hid the override's model: the
@@ -115,12 +118,12 @@ func TestDispatchAdoptsTheNameItWasGiven(t *testing.T) {
 		Metadata:   `{"label":"xochitl-audit"}`,
 	})
 	require.Equal(t, "xochitl-audit", dispatch.DispatchLabel())
-	require.Contains(t, renderPlain(t, dispatch)[0], "Subagent → Xóchitl audit")
+	require.Contains(t, renderPlain(t, dispatch)[0], "Xóchitl")
 }
 
-// A subagent's item is a single header line until expanded, when its prompt
-// and the tool calls it made become visible.
-func TestDispatchCollapsesToHeaderUntilExpanded(t *testing.T) {
+// A subagent's row stays one line no matter how much work the subagent
+// did: the detail belongs in the child session the row navigates to.
+func TestDispatchRowStaysOneLineWithNestedTools(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "m", message.ToolCall{
@@ -135,13 +138,6 @@ func TestDispatchCollapsesToHeaderUntilExpanded(t *testing.T) {
 
 	lines := renderPlain(t, item)
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "Subagent →")
+	require.Contains(t, lines[0], "Betty")
 	require.NotContains(t, lines[0], "f00.go")
-
-	item.ToggleExpanded()
-	out := strings.Join(renderPlain(t, item), "\n")
-	require.Contains(t, out, "Task")
-	require.Contains(t, out, "look")
-	require.Contains(t, out, "f00.go")
-	require.Contains(t, out, fmt.Sprintf("f%02d.go", collapsedNestedTools+4))
 }
