@@ -303,7 +303,7 @@ func (m *UI) renderSubagentPicker(width int) string {
 		}
 
 		text := entry.Prefix + entry.Label
-		if entry.Title != "" && entry.Title != entry.Label && width >= 60 {
+		if entry.Title != "" && entry.Title != entry.Label && width >= 80 {
 			text += " · " + entry.Title
 		}
 		line := marker + glyph + " " + textStyle.Render(text)
