@@ -5780,6 +5780,14 @@ type uiLayout struct {
 
 	// session details is the area for the session details overlay in compact mode.
 	sessionDetails uv.Rectangle
+
+	// breadcrumb is the one-row parent path carved from the top of main
+	// while viewing a subagent session.
+	breadcrumb uv.Rectangle
+
+	// picker is the subagent family picker rows carved from the bottom of
+	// main while the picker is open.
+	picker uv.Rectangle
 }
 
 func (m *UI) openEditor(value string) tea.Cmd {
