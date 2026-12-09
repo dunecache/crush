@@ -35,7 +35,10 @@ type Node struct {
 	Children []string
 	// Hidden reports whether the session is an internal title session.
 	Hidden bool
-	// Depth is 0 for a root and parent depth plus one otherwise.
+	// Depth counts visible ancestors: a root is 0, every other
+	// session is its visible parent's depth plus one, and a
+	// hidden session shares its visible parent's depth because
+	// it is never shown.
 	Depth int
 
 	// createdAt orders siblings and roots.
@@ -226,7 +229,7 @@ func Build(sessions []session.Session) Forest {
 			byID[top.id].Depth = top.depth
 			for _, kid := range childrenOf[top.id] {
 				depth := top.depth
-				if !byID[kid].Hidden {
+				if !byID[top.id].Hidden {
 					depth++
 				}
 				stack = append(stack, frame{id: kid, depth: depth})
