@@ -638,6 +638,14 @@ type UI struct {
 	pickerSelected string
 	pickerShowAll  bool
 
+	// sessionTabs is the open session strip in visit order, and
+	// activeSessionTab is the tab for the session being viewed.
+	// closedSessionTabs remembers recently closed tabs, newest last,
+	// so ctrl+shift+t can restore them.
+	sessionTabs       []string
+	activeSessionTab  int
+	closedSessionTabs []string
+
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
 
