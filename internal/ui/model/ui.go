@@ -5776,7 +5776,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 	// from its bottom, so both surfaces shrink the chat instead of
 	// covering it. The breadcrumb only exists outside compact mode.
 	if m.state == uiChat && !m.isCompact {
-		if m.breadcrumbLabel() != "" && w >= 44 && uiLayout.main.Dy() > 2 {
+		if m.breadcrumbLabel() != "" && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
 			var breadcrumbRect, mainRect image.Rectangle
 			layout.Vertical(
 				layout.Len(1),
