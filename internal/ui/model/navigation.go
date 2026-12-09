@@ -39,15 +39,23 @@ func (m *UI) applySessionList(sessions []session.Session) {
 	if m.sessionsLoaded {
 		m.allSessions = sessions
 	}
+	m.forestCached = false
 }
 
 // sessionForest projects the loaded sessions into the session family. The
 // zero forest answers every query with a miss, so callers never nil-check.
+// The build is cached until the next session list lands: layout and
+// rendering ask for the family every frame, and rebuilding it per frame
+// would re-sort every session on every tick.
 func (m *UI) sessionForest() sessionnav.Forest {
 	if !m.sessionsLoaded {
 		return sessionnav.Forest{}
 	}
-	return sessionnav.Build(m.allSessions)
+	if !m.forestCached {
+		m.forestCache = sessionnav.Build(m.allSessions)
+		m.forestCached = true
+	}
+	return m.forestCache
 }
 
 // navigateToSession pushes a session onto the navigation stack and loads
