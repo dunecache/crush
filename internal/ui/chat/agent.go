@@ -278,12 +278,17 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 	if report := r.agent.report; report != nil {
 		status = reportToolStatus(report)
 	}
+	// A dispatched subagent keeps running after its tool result lands,
+	// when the computed tool status already reads success. Until its
+	// report settles the dispatch, the row is a running row.
+	if r.agent.dispatchLabel != "" && !r.agent.dispatchSettled() {
+		status = ToolStatusRunning
+	}
 
 	label := r.agent.dispatchLabel
 	if label == "" {
-		label = prettifyToolName(opts.ToolCall.Name)
 		// Synchronous calls carry no stable label, so the row names the tool.
-		return toolHeader(sty, status, label, cappedWidth, opts)
+		label = prettifyToolName(opts.ToolCall.Name)
 	}
 
 	description := subagentDispatchDescription(opts, r.agent.report)
