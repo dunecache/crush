@@ -1,0 +1,197 @@
+package model
+
+import (
+	"testing"
+
+	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/ui/sessionnav"
+	"github.com/stretchr/testify/require"
+)
+
+// navBase is a fixed CreatedAt base so navigation ordering never reads the
+// clock.
+const navBase int64 = 1_700_000_500
+
+// newNavTestUI returns a focused uiChat model positioned in child session
+// "a" of parent "p", whose only parent link runs through a hidden title
+// session so the hidden-node rules are exercised everywhere.
+func newNavTestUI() *UI {
+	u := newTestUI()
+	u.sessionsLoaded = true
+	u.allSessions = []session.Session{
+		{ID: "p", Title: "Parent", CreatedAt: navBase},
+		{ID: "title-p", Title: "Generate a title", ParentSessionID: "p", CreatedAt: navBase + 1},
+		{ID: "a", Title: "A", ParentSessionID: "p", CreatedAt: navBase + 2},
+		{ID: "b", Title: "B", ParentSessionID: "p", CreatedAt: navBase + 3},
+	}
+	u.session = &session.Session{ID: "a", Title: "A", ParentSessionID: "p"}
+	u.navStack = []string{"a"}
+	u.navPos = 0
+	return u
+}
+
+func TestNavigateToSiblingLandsOnNextVisibleChild(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	require.NotNil(t, u.navigateToSibling(1))
+	require.Equal(t, []string{"a", "b"}, u.navStack)
+	require.Equal(t, 1, u.navPos)
+}
+
+func TestNavigateToSiblingWrapsAtTheEnd(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.session = &session.Session{ID: "b", Title: "B", ParentSessionID: "p"}
+	require.NotNil(t, u.navigateToSibling(1))
+	require.Equal(t, []string{"b", "a"}, u.navStack)
+	require.Equal(t, 1, u.navPos)
+}
+
+func TestNavigateToSiblingHasNoTargetWhenAlone(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.allSessions = append(u.allSessions, session.Session{
+		ID: "lonely", ParentSessionID: "p", CreatedAt: navBase + 4,
+	})
+	u.session = &session.Session{ID: "lonely", ParentSessionID: "p"}
+	require.Nil(t, u.navigateToSibling(1))
+	require.Nil(t, u.navigateToSibling(-1))
+	require.Equal(t, []string{"lonely"}, u.navStack)
+	require.Equal(t, 0, u.navPos)
+}
+
+func TestNavigateToParentGoesUpOneLevel(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	require.NotNil(t, u.navigateToParent())
+	require.Equal(t, []string{"a", "p"}, u.navStack)
+	require.Equal(t, 1, u.navPos)
+	require.Equal(t, "p", u.navStack[u.navPos])
+}
+
+func TestNavigateToParentReturnsNilAtRoot(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.session = &session.Session{ID: "p", Title: "Parent"}
+	require.Nil(t, u.navigateToParent())
+	require.Equal(t, []string{"a", "p"}, u.navStack)
+	require.Equal(t, 0, u.navPos)
+}
+
+func TestNavigateToParentSkipsHiddenAncestors(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	// "deep" hangs off a hidden title session, so the back path must reach
+	// the visible grandparent rather than stopping at the hidden one.
+	u.allSessions = append(u.allSessions, session.Session{
+		ID: "deep", ParentSessionID: "title-p", CreatedAt: navBase + 5,
+	})
+	u.session = &session.Session{ID: "deep", ParentSessionID: "title-p"}
+	require.NotNil(t, u.navigateToParent())
+	require.Equal(t, "p", u.navStack[u.navPos])
+}
+
+func TestNavigateToSessionTruncatesForwardHistory(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.navStack = []string{"a", "b"}
+	u.navPos = 0
+	require.NotNil(t, u.navigateToSession("p"))
+	require.Equal(t, []string{"a", "p"}, u.navStack)
+	require.Equal(t, 1, u.navPos)
+}
+
+func TestNavigateBackAndForwardWalkTheStack(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.navStack = []string{"a", "b", "p"}
+	u.navPos = 2
+
+	id, ok := u.navBackTarget()
+	require.True(t, ok)
+	require.Equal(t, "b", id)
+	require.NotNil(t, u.navigateBack())
+	require.Equal(t, 1, u.navPos)
+
+	require.NotNil(t, u.navigateBack())
+	require.Equal(t, 0, u.navPos)
+
+	require.Nil(t, u.navigateBack())
+	require.Equal(t, 0, u.navPos)
+
+	require.NotNil(t, u.navigateForward())
+	require.Equal(t, 1, u.navPos)
+	require.NotNil(t, u.navigateForward())
+	require.Equal(t, 2, u.navPos)
+
+	id, ok = u.navForwardTarget()
+	require.False(t, ok)
+	require.Empty(t, id)
+	require.Nil(t, u.navigateForward())
+	require.Equal(t, 2, u.navPos)
+}
+
+func TestOpenSubagentPickerSelectsTheCurrentSession(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	require.False(t, u.pickerOpen)
+	u.openSubagentPicker()
+	require.True(t, u.pickerOpen)
+	require.Equal(t, "a", u.pickerSelected)
+}
+
+func TestCloseSubagentPickerTogglesOff(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.openSubagentPicker()
+	u.closeSubagentPicker()
+	require.False(t, u.pickerOpen)
+}
+
+func TestSessionForestDerivesTheVisibleFamily(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	f := u.sessionForest()
+	require.True(t, f.ByID["title-p"].Hidden)
+
+	got, ok := f.SiblingShift("a", 1)
+	require.True(t, ok)
+	require.Equal(t, "b", got)
+
+	got, ok = f.Ancestor("a")
+	require.True(t, ok)
+	require.Equal(t, "p", got)
+
+	require.Equal(t, []string{"p", "a"}, f.Path("a"))
+}
+
+func TestSessionForestIsEmptyWhenSessionsAreNotLoaded(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.sessionsLoaded = false
+	f := u.sessionForest()
+	require.Empty(t, f.ByID)
+	_, ok := f.Ancestor("a")
+	require.False(t, ok)
+}
+
+func TestApplySessionListMarksTheFamilyLoaded(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.sessionsLoaded = false
+	u.applySessionList(nil)
+	require.False(t, u.sessionsLoaded)
+	u.applySessionList([]session.Session{{ID: "p", CreatedAt: navBase}})
+	require.True(t, u.sessionsLoaded)
+	require.Len(t, u.allSessions, 1)
+}
+
+func TestNavigateCommandsNeedASession(t *testing.T) {
+	t.Parallel()
+	u := newNavTestUI()
+	u.session = nil
+	require.Nil(t, u.navigateToParent())
+	require.Nil(t, u.navigateToSibling(1))
+	require.Nil(t, u.navigateToSession(""))
+	require.Nil(t, u.navigateToSession("a"))
+}
