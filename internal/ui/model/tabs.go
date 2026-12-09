@@ -13,6 +13,11 @@ import (
 // closedTabsCap bounds how many closed tabs ctrl+shift+t can restore.
 const closedTabsCap = 10
 
+// sessionTabsCap bounds the strip syncActiveTab grows by visit order:
+// the oldest non-viewed tab is evicted past it instead of accumulating
+// every session the UI ever loads.
+const sessionTabsCap = 12
+
 // clampActiveTab returns activeSessionTab bounded inside the tab slice.
 // It does not assign: render paths call it every frame, and a view must
 // never mutate the model. Callers that need the marker moved assign the
@@ -37,7 +42,16 @@ func (m *UI) syncActiveTab() {
 		return
 	}
 	m.sessionTabs = append(m.sessionTabs, m.session.ID)
-	m.activeSessionTab = len(m.sessionTabs) - 1
+	for len(m.sessionTabs) > sessionTabsCap {
+		evict := slices.IndexFunc(m.sessionTabs, func(id string) bool {
+			return id != m.session.ID
+		})
+		if evict < 0 {
+			break
+		}
+		m.sessionTabs = slices.Delete(m.sessionTabs, evict, evict+1)
+	}
+	m.activeSessionTab = slices.Index(m.sessionTabs, m.session.ID)
 }
 
 // activeTabIndex resolves the tab to highlight: the viewed session when
