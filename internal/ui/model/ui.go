@@ -3878,6 +3878,41 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			m.chat.ToggleExpandedSelectedItem()
 		}
 		return nil
+	case "session_parent":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToParent()
+	case "session_sibling_prev":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToSibling(-1)
+	case "session_sibling_next":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToSibling(1)
+	case "session_children_picker":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		if m.pickerOpen {
+			m.closeSubagentPicker()
+			return nil
+		}
+		m.openSubagentPicker()
+		return nil
+	case "session_back":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateBack()
+	case "session_forward":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateForward()
 	case "open":
 		if m.chat == nil {
 			return nil
