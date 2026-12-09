@@ -60,6 +60,7 @@ import (
 	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/logo"
 	"github.com/charmbracelet/crush/internal/ui/notification"
+	"github.com/charmbracelet/crush/internal/ui/sessionnav"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/version"
@@ -616,6 +617,11 @@ type UI struct {
 	// database read during a render.
 	allSessions    []session.Session
 	sessionsLoaded bool
+
+	// forestCache memoizes sessionForest() until the next session list
+	// lands, so layout and rendering do not rebuild the family per frame.
+	forestCache  sessionnav.Forest
+	forestCached bool
 
 	// navStack is the session navigation history, newest last, and navPos
 	// is the index of the session being viewed. Back and forward history
