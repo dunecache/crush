@@ -4142,6 +4142,15 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 
+	// The subagent picker captures its keys while open, ahead of the
+	// interrupt and focus handlers below.
+	if handled, cmd := m.handlePickerKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
+	}
+
 	// Handle the interrupt key when the agent is busy. Esc only means
 	// "interrupt" while the composer is focused and nothing is layered
 	// over it: the autocomplete popup and shell (bang) mode claim esc
