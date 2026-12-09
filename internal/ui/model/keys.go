@@ -72,7 +72,6 @@ type KeyMap struct {
 		ClearHighlight    key.Binding
 		Expand            key.Binding
 		Open              key.Binding
-		Peek              key.Binding
 		ParentSession     key.Binding
 		PrevSibling       key.Binding
 		NextSibling       key.Binding
@@ -341,10 +340,6 @@ func DefaultKeyMap() KeyMap {
 		key.WithKeys("enter"),
 		key.WithHelp("enter", "open subagent"),
 	)
-	km.Chat.Peek = key.NewBinding(
-		key.WithKeys("alt+p"),
-		key.WithHelp("alt+p", "peek subagent"),
-	)
 	km.Chat.ParentSession = key.NewBinding(
 		key.WithKeys("alt+up"),
 		key.WithHelp("alt+↑", "parent session"),
@@ -450,8 +445,6 @@ func actionBinding(km *KeyMap, action string) *key.Binding {
 		return &km.Chat.Expand
 	case "open":
 		return &km.Chat.Open
-	case "peek":
-		return &km.Chat.Peek
 	case "session_parent":
 		return &km.Chat.ParentSession
 	case "session_sibling_prev":
