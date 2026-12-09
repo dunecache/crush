@@ -31,6 +31,8 @@ type SessionNavigable interface {
 }
 
 // AgentToolMessageItem is a message item that represents an agent tool call.
+// It renders as a single subagent row and no longer renders its subagent's
+// nested tools: a row navigates to the child session instead.
 type AgentToolMessageItem struct {
 	*baseToolMessageItem
 
@@ -324,87 +326,41 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 		return pendingInlineTool(sty, "Delegating…", opts.Anim)
 	}
 
-	var params agent.AgentParams
-	_ = json.Unmarshal([]byte(opts.ToolCall.Input), &params)
-
-	prompt := params.Prompt
-	if prompt == "" {
-		prompt = backgroundedTask(opts)
-	}
-	if !opts.ExpandedContent {
-		prompt = strings.ReplaceAll(prompt, "\n", " ")
-	}
-
 	status := opts.Status
 	if report := r.agent.report; report != nil {
 		status = reportToolStatus(report)
 	}
 
-	var header string
-	if r.agent.dispatchLabel != "" {
-		header = subagentHeader(sty, status, "Subagent", r.agent.dispatchLabel, dispatchRunModel(opts), cappedWidth, opts)
-	} else {
-		header = toolHeader(sty, status, prettifyToolName(opts.ToolCall.Name), cappedWidth, opts)
-	}
-	if opts.Compact || !opts.ExpandedContent {
-		return header
+	label := r.agent.dispatchLabel
+	if label == "" {
+		label = prettifyToolName(opts.ToolCall.Name)
+		// Synchronous calls carry no stable label, so the row names the tool.
+		return toolHeader(sty, status, label, cappedWidth, opts)
 	}
 
-	taskTag := sty.Tool.AgentTaskTag.Render("Task")
-	taskTagWidth := lipgloss.Width(taskTag)
-	remainingWidth := min(cappedWidth-taskTagWidth-3, maxTextWidth-taskTagWidth-3)
+	description := subagentDispatchDescription(opts, r.agent.report)
+	return SubagentRow(sty, status, label, description, dispatchRunModel(opts), cappedWidth, opts)
+}
 
-	expandedHeader := header
-	if strings.TrimSpace(prompt) != "" {
-		promptText := sty.Tool.AgentPrompt.Width(remainingWidth).Render(prompt)
-		expandedHeader = lipgloss.JoinVertical(
-			lipgloss.Left,
-			header,
-			"",
-			lipgloss.JoinHorizontal(
-				lipgloss.Left,
-				taskTag,
-				" ",
-				promptText,
-			),
-		)
-	}
-
-	var parts []string
-	if len(r.agent.nestedTools) > 0 {
-		childTools := tree.Root(expandedHeader)
-		addNestedTools(sty, childTools, r.agent.nestedTools, remainingWidth, true)
-		parts = append(parts, roundedTree(childTools, taskTagWidth-5).String())
-	} else {
-		parts = append(parts, expandedHeader)
-	}
-
-	stillRunning := !opts.HasResult()
-	if r.agent.dispatchLabel != "" {
-		stillRunning = !r.agent.dispatchSettled()
-	}
-	if stillRunning && !opts.IsCanceled() {
-		parts = append(parts, "", opts.Anim.Render())
-	}
-
-	result := lipgloss.JoinVertical(lipgloss.Left, parts...)
-
-	if report := r.agent.report; report != nil {
-		if report.Output == "" {
-			return result
+// subagentDispatchDescription derives the row's description in priority
+// order: the report's first output line, the backgrounded task, then the
+// dispatch prompt's first line.
+func subagentDispatchDescription(opts *ToolRenderOpts, report *message.SubAgentReport) string {
+	if report != nil && report.Output != "" {
+		if first, _, _ := strings.Cut(report.Output, "\n"); true {
+			return strings.TrimSpace(first)
 		}
-		body := toolOutputMarkdownContent(sty, report.Output, cappedWidth-toolBodyLeftPaddingTotal, true)
-		return joinToolParts(result, body)
 	}
-	if r.agent.dispatchLabel != "" {
-		return result
+	if task := backgroundedTask(opts); task != "" {
+		return task
 	}
-	if opts.HasResult() && opts.Result.Content != "" {
-		body := toolOutputMarkdownContent(sty, opts.Result.Content, cappedWidth-toolBodyLeftPaddingTotal, true)
-		return joinToolParts(result, body)
+	var params agent.AgentDispatchParams
+	if err := json.Unmarshal([]byte(opts.ToolCall.Input), &params); err == nil {
+		if first, _, _ := strings.Cut(params.Prompt, "\n"); true {
+			return strings.TrimSpace(first)
+		}
 	}
-
-	return result
+	return ""
 }
 
 // -----------------------------------------------------------------------------
@@ -590,6 +546,37 @@ func addNestedTools(sty *styles.Styles, root *tree.Tree, nested []ToolMessageIte
 	for _, tool := range nested {
 		root.Child(tool.Render(width))
 	}
+}
+
+// SubagentRow renders one subagent dispatch as a single line: the status
+// glyph, the subagent's name in its identity hue, its label, the latest
+// action or final summary, and its model. Subagent detail belongs in the
+// child session the row navigates to, so the row never grows a body.
+func SubagentRow(sty *styles.Styles, status ToolStatus, label, description, model string, width int, opts *ToolRenderOpts) string {
+	header := toolHeader(sty, status, RenderSubagentName(sty, label), width, opts, subagentRowDescription(sty, description))
+	return appendSubagentRowModel(sty, header, model, width)
+}
+
+// subagentRowDescription renders "— <description>", the em dash opencode
+// puts between the agent and its description, or nothing when there is
+// no description to show.
+func subagentRowDescription(sty *styles.Styles, description string) string {
+	desc := strings.TrimSpace(description)
+	if desc == "" {
+		return ""
+	}
+	return sty.Tool.ParamMain.Render("— " + desc)
+}
+
+// appendSubagentRowModel appends " · <model>" to a rendered header,
+// truncating the model rather than pushing the row past the width.
+func appendSubagentRowModel(sty *styles.Styles, header, model string, width int) string {
+	const minModelWidth = 12
+	room := width - lipgloss.Width(header) - 1
+	if room < minModelWidth {
+		return header
+	}
+	return header + " " + sty.Tool.ParamMain.Render("· "+ansi.Truncate(model, room, "…"))
 }
 
 // subagentHeader renders "✓ Create Subagent → Betty date-impl (model=hyper/glm-5)", truncating the model rather than dropping it.
