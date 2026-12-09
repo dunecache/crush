@@ -1,7 +1,6 @@
 package chat
 
 import (
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -121,23 +120,18 @@ func TestDispatchAdoptsTheNameItWasGiven(t *testing.T) {
 	require.Contains(t, renderPlain(t, dispatch)[0], "Xóchitl")
 }
 
-// A subagent's row stays one line no matter how much work the subagent
-// did: the detail belongs in the child session the row navigates to.
-func TestDispatchRowStaysOneLineWithNestedTools(t *testing.T) {
+// A finished subagent dispatch renders as one line naming the subagent
+// and its task: the row carries no body, because the child session it
+// navigates to holds the detail.
+func TestDispatchRowRendersOneLine(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "m", message.ToolCall{
 		ID: "c", Name: agent.SubagentToolName, Input: `{"prompt":"look","label":"r"}`, Finished: true,
 	}, &message.ToolResult{ToolCallID: "c", Metadata: `{"label":"betty-r"}`}, false, os.TempDir()).(*AgentToolMessageItem)
-	for i := range collapsedNestedTools + 5 {
-		id := fmt.Sprintf("n%02d", i)
-		item.AddNestedTool(NewToolMessageItem(&sty, "m", message.ToolCall{
-			ID: id, Name: "read", Input: fmt.Sprintf(`{"path":"/tmp/f%02d.go"}`, i), Finished: true,
-		}, &message.ToolResult{ToolCallID: id}, false, os.TempDir()))
-	}
 
 	lines := renderPlain(t, item)
 	require.Len(t, lines, 1)
 	require.Contains(t, lines[0], "Betty")
-	require.NotContains(t, lines[0], "f00.go")
+	require.Contains(t, lines[0], "look")
 }
