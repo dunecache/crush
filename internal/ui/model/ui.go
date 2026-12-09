@@ -3897,11 +3897,7 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		if m.state != uiChat || !m.hasSession() {
 			return nil
 		}
-		if m.pickerOpen {
-			m.closeSubagentPicker()
-			return nil
-		}
-		m.openSubagentPicker()
+		m.toggleSubagentPicker()
 		return nil
 	case "session_back":
 		if m.state != uiChat || !m.hasSession() {
@@ -4640,10 +4636,8 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			case key.Matches(msg, m.keyMap.Chat.NextSibling):
 				cmds = append(cmds, m.navigateToSibling(1))
 			case key.Matches(msg, m.keyMap.Chat.OpenChildren):
-				if m.pickerOpen {
-					m.closeSubagentPicker()
-				} else {
-					m.openSubagentPicker()
+				if m.state == uiChat && m.hasSession() {
+					m.toggleSubagentPicker()
 				}
 			case key.Matches(msg, m.keyMap.Chat.NavHistoryBack):
 				cmds = append(cmds, m.navigateBack())
