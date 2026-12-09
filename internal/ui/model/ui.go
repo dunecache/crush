@@ -3913,6 +3913,26 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		return m.navigateForward()
+	case "session_tab_next":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.cycleSessionTab(1)
+	case "session_tab_prev":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.cycleSessionTab(-1)
+	case "session_tab_close":
+		if m.state != uiChat || !m.hasSession() || len(m.sessionTabs) == 0 {
+			return nil
+		}
+		return m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
+	case "session_tab_reopen":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.reopenClosedTab()
 	case "open":
 		if m.chat == nil {
 			return nil
