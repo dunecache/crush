@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/ui/sessionnav"
 	"github.com/stretchr/testify/require"
 )
 
