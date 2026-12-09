@@ -189,13 +189,9 @@ func (m *UI) handleSessionDeletedEvent(id string) tea.Cmd {
 		return nil
 	case !viewedDeleted:
 		// The active marker pointed at a tab that is not the viewed
-		// session; fall back to the predecessor so the strip keeps
-		// highlighting a live session.
-		if idx > 0 {
-			m.activeSessionTab = idx - 1
-		} else {
-			m.activeSessionTab = 0
-		}
+		// session; resync it to the viewed session so the marker, the
+		// highlight, and the next ctrl+w all agree.
+		m.syncActiveTab()
 		return nil
 	default:
 		if idx > 0 {
