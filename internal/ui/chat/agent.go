@@ -145,6 +145,10 @@ func (a *AgentToolMessageItem) MarkDispatchRunning() {
 	a.dispatchReported = false
 	a.dispatchStarted = time.Now()
 	a.dispatchReportedAt = time.Time{}
+	// The previous run's report is stale once the subagent is reopened:
+	// keeping it would render the old outcome and description over the
+	// new run. The next report replaces it.
+	a.report = nil
 	a.clearCache()
 	a.Bump()
 }
