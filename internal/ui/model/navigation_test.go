@@ -199,3 +199,33 @@ func TestNavigateCommandsNeedASession(t *testing.T) {
 	require.Nil(t, u.navigateToSession(""))
 	require.Nil(t, u.navigateToSession("a"))
 }
+
+// selectedChildSessionID2 returns the selected item's child session ID, or
+// the empty string, for tests that need it as a single value.
+func selectedChildSessionID2(t *testing.T, chat *Chat) string {
+	t.Helper()
+	id, _ := chat.SelectedChildSessionID()
+	return id
+}
+
+func TestRunLeaderActionOpenRecordsNavigationHistory(t *testing.T) {
+	pinTTLs(t)
+	m := newBusyUI(&countingWorkspace{ready: true})
+	m.sessionsLoaded = false
+
+	item := replayDispatchItem(t, m.com.Styles, "m1", "c1", "betty-store", false)
+	id, ok := item.ChildSessionID()
+	require.True(t, ok)
+	require.NotEmpty(t, id)
+
+	m.chat.SetMessages(item)
+	m.chat.SetSelected(0)
+	require.Equal(t, id, selectedChildSessionID2(t, m.chat))
+
+	m.navStack = []string{m.session.ID}
+	m.navPos = 0
+	cmd := m.runLeaderAction("open")
+	require.NotNil(t, cmd, "the leader open action must return a command")
+	require.Equal(t, []string{m.session.ID, id}, m.navStack)
+	require.Equal(t, 1, m.navPos)
+}
