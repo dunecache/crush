@@ -54,7 +54,9 @@ type Forest struct {
 //
 // Sessions with an empty ID are skipped, and a duplicate ID keeps its
 // first occurrence. Sibling and root order is creation time, then ID,
-// applied after parent cycles are broken. The input is not mutated.
+// applied after parent cycles are broken. Depth counts visible
+// ancestors only and matches len(Path(id))-1. The input is not
+// mutated.
 func Build(sessions []session.Session) Forest {
 	byID := make(map[string]*Node, len(sessions))
 	// childrenOf holds every child ID by parent ID, hidden included,
@@ -223,7 +225,11 @@ func Build(sessions []session.Session) Forest {
 			stack = stack[:len(stack)-1]
 			byID[top.id].Depth = top.depth
 			for _, kid := range childrenOf[top.id] {
-				stack = append(stack, frame{id: kid, depth: top.depth + 1})
+				depth := top.depth
+				if !byID[kid].Hidden {
+					depth++
+				}
+				stack = append(stack, frame{id: kid, depth: depth})
 			}
 		}
 	}
@@ -233,10 +239,9 @@ func Build(sessions []session.Session) Forest {
 
 // Path returns the root-first chain of visible sessions down to id.
 //
-// Hidden sessions never appear. A visible session directly below a
-// hidden one is left out as well, but the walk continues to the
-// visible ancestors above the hidden session. It returns nil for an
-// unknown or empty ID.
+// Hidden sessions never appear in the chain, and the visible
+// sessions below a hidden session stay in the chain. It returns nil
+// for an unknown or empty ID.
 func (f Forest) Path(id string) []string {
 	if id == "" {
 		return nil
@@ -252,7 +257,7 @@ func (f Forest) Path(id string) []string {
 			break
 		}
 		seen[cur.ID] = true
-		if !cur.Hidden && !f.parentHidden(cur) {
+		if !cur.Hidden {
 			rev = append(rev, cur.ID)
 		}
 		if cur.Parent == "" {
@@ -402,15 +407,6 @@ func (f Forest) VisibleDescendants(root string) []string {
 		return nil
 	}
 	return out
-}
-
-// parentHidden reports whether node's parent exists and is hidden.
-func (f Forest) parentHidden(n *Node) bool {
-	if n.Parent == "" {
-		return false
-	}
-	parent, ok := f.ByID[n.Parent]
-	return ok && parent != nil && parent.Hidden
 }
 
 // childrenIndex groups every child ID by parent ID in sibling order.
