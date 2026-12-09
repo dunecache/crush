@@ -89,7 +89,8 @@ func (m *UI) closeSessionTab(id string) tea.Cmd {
 	if idx < 0 {
 		return nil
 	}
-	wasActive := idx == m.clampActiveTab()
+	active := m.clampActiveTab()
+	wasActive := idx == active
 	m.closedSessionTabs = append(m.closedSessionTabs, id)
 	if len(m.closedSessionTabs) > closedTabsCap {
 		m.closedSessionTabs = m.closedSessionTabs[len(m.closedSessionTabs)-closedTabsCap:]
@@ -99,11 +100,12 @@ func (m *UI) closeSessionTab(id string) tea.Cmd {
 		m.activeSessionTab = 0
 		return nil
 	}
-	if idx < m.activeSessionTab {
-		m.activeSessionTab--
+	if idx < active {
+		m.activeSessionTab = active - 1
 		return nil
 	}
 	if !wasActive {
+		m.activeSessionTab = active
 		return nil
 	}
 	if idx > 0 {
