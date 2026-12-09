@@ -4794,6 +4794,12 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			m.chat.Draw(scr, layout.main)
 		}
 		if !partial {
+			if layout.breadcrumb.Dy() > 0 {
+				uv.NewStyledString(m.renderBreadcrumb(layout.breadcrumb.Dx())).Draw(scr, layout.breadcrumb)
+			}
+			if layout.picker.Dy() > 0 {
+				uv.NewStyledString(m.renderSubagentPicker(layout.picker.Dx())).Draw(scr, layout.picker)
+			}
 			if layout.pills.Dy() > 0 && m.pillsView != "" {
 				uv.NewStyledString(m.pillsView).Draw(scr, layout.pills)
 			}
