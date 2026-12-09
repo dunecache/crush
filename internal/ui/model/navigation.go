@@ -62,9 +62,10 @@ func (m *UI) sessionForest() sessionnav.Forest {
 // it. Forward history past the current position is dropped, matching how
 // a browser truncates redo entries on a new navigation. It reports nil
 // without a session or an empty ID, so callers can pass it straight to
-// tea.Batch.
+// tea.Batch. Navigating to the viewed session is a no-op, so activating
+// its tab or picker row cannot duplicate stack entries or reload it.
 func (m *UI) navigateToSession(id string) tea.Cmd {
-	if id == "" || m.session == nil {
+	if id == "" || m.session == nil || id == m.session.ID {
 		return nil
 	}
 	if m.navPos < 0 || m.navPos >= len(m.navStack)-1 {
