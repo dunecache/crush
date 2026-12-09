@@ -51,10 +51,13 @@ func TestNavigateToSiblingWrapsAtTheEnd(t *testing.T) {
 func TestNavigateToSiblingHasNoTargetWhenAlone(t *testing.T) {
 	t.Parallel()
 	u := newNavTestUI()
-	u.allSessions = append(u.allSessions, session.Session{
-		ID: "lonely", ParentSessionID: "p", CreatedAt: navBase + 4,
-	})
-	u.session = &session.Session{ID: "lonely", ParentSessionID: "p"}
+	// "lonely" is the only child of its own parent, so it has no siblings
+	// to move between.
+	u.allSessions = append(u.allSessions,
+		session.Session{ID: "q", Title: "Q", CreatedAt: navBase + 4},
+		session.Session{ID: "lonely", ParentSessionID: "q", CreatedAt: navBase + 5},
+	)
+	u.session = &session.Session{ID: "lonely", ParentSessionID: "q"}
 	require.Nil(t, u.navigateToSibling(1))
 	require.Nil(t, u.navigateToSibling(-1))
 	require.Equal(t, []string{"a"}, u.navStack)
