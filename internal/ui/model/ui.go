@@ -1498,7 +1498,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case DelayedClickMsg:
 		// Handle delayed single-click action (e.g., expansion).
 		if _, sessionID := m.chat.HandleDelayedClick(msg); sessionID != "" {
-			cmds = append(cmds, m.loadSession(sessionID))
+			cmds = append(cmds, m.navigateToSession(sessionID))
 		}
 	case tea.MouseClickMsg:
 		// Pass mouse events to dialogs first if any are open.
@@ -3928,6 +3928,15 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return nil
 	case "editor_escape":
+		// In a subagent session esc returns to the parent, but only on an
+		// empty composer and while nothing is streaming, so a half-typed
+		// prompt and an interrupt are both still reachable.
+		if m.state == uiChat && m.hasSession() && !m.isAgentBusy() &&
+			m.textarea.Value() == "" {
+			if cmd := m.navigateToParent(); cmd != nil {
+				return cmd
+			}
+		}
 		return m.handleHistoryEscape(nil)
 	case "editor_history_prev":
 		return m.handleHistoryUp(nil)
