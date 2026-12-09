@@ -116,6 +116,13 @@ func TestSiblingsReturnsVisibleChildrenOfParent(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, f.Siblings("b"))
 	// A hidden node still reports its visible siblings.
 	require.Equal(t, []string{"a", "b"}, f.Siblings("title-p"))
+	// A hidden node shifts between its visible siblings like any other.
+	got, ok := f.SiblingShift("title-p", 1)
+	require.True(t, ok)
+	require.Equal(t, "b", got)
+	got, ok = f.SiblingShift("title-p", -1)
+	require.True(t, ok)
+	require.Equal(t, "a", got)
 }
 
 func TestSiblingShiftWrapsAndReturnsFalseForUnknown(t *testing.T) {
@@ -160,7 +167,7 @@ func TestSiblingShiftSingleChildIsFalse(t *testing.T) {
 	require.Empty(t, got)
 }
 
-func TestPathSkipsHiddenAncestors(t *testing.T) {
+func TestPathKeepsVisibleNodesBelowHiddenAncestor(t *testing.T) {
 	t.Parallel()
 	f := Build([]session.Session{
 		{ID: "p", CreatedAt: testEpoch},
@@ -168,12 +175,27 @@ func TestPathSkipsHiddenAncestors(t *testing.T) {
 		{ID: "h", ParentSessionID: "title-p", CreatedAt: testEpoch + 2},
 		{ID: "a", ParentSessionID: "h", CreatedAt: testEpoch + 3},
 	})
-	require.Equal(t, []string{"p", "a"}, f.Path("a"))
+	// A hidden node is omitted from the chain, but the visible nodes
+	// below it stay in it.
+	require.Equal(t, []string{"p", "h", "a"}, f.Path("a"))
+	require.Equal(t, []string{"p", "h"}, f.Path("h"))
 	require.Equal(t, []string{"p"}, f.Path("p"))
-	require.Equal(t, []string{"p"}, f.Path("h"))
-	// A hidden node has no visible path through itself.
 	require.Equal(t, []string{"p"}, f.Path("title-p"))
 	require.Nil(t, f.Path("missing"))
+}
+
+func TestDepthMatchesVisiblePathLength(t *testing.T) {
+	t.Parallel()
+	f := Build([]session.Session{
+		{ID: "p", CreatedAt: testEpoch},
+		{ID: "title-p", ParentSessionID: "p", CreatedAt: testEpoch + 1},
+		{ID: "h", ParentSessionID: "title-p", CreatedAt: testEpoch + 2},
+		{ID: "a", ParentSessionID: "h", CreatedAt: testEpoch + 3},
+		{ID: "b", ParentSessionID: "p", CreatedAt: testEpoch + 4},
+	})
+	for _, id := range []string{"p", "title-p", "h", "a", "b"} {
+		require.Equal(t, len(f.Path(id))-1, f.ByID[id].Depth, "depth of %s must match its visible path", id)
+	}
 }
 
 func TestAncestorSkipsHiddenAndRoots(t *testing.T) {
