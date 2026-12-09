@@ -36,7 +36,8 @@ func (m *UI) breadcrumbLabel() string {
 // renderBreadcrumb draws breadcrumbLabel on one line, with the arrow in
 // the accent style and the chain dimmed. It renders nothing below 44
 // columns, where the back path lives on the picker and the alt+up key
-// instead of a truncated label.
+// instead of a truncated label. A chain too wide for the pane keeps its
+// tail: the current session is the part the user came for.
 func (m *UI) renderBreadcrumb(width int) string {
 	if width < 44 {
 		return ""
@@ -45,9 +46,43 @@ func (m *UI) renderBreadcrumb(width int) string {
 	if label == "" {
 		return ""
 	}
+	label = truncateBreadcrumbLabel(label, width)
 	t := m.com.Styles
-	rest := strings.TrimPrefix(label, "← ")
-	rendered := t.Initialize.Accent.Render("←") + " " +
-		t.Resource.RowDescBase.Foreground(t.Resource.DefaultDescFg).Render(rest)
+	var rendered string
+	if strings.HasPrefix(label, "← ") {
+		rest := strings.TrimPrefix(label, "← ")
+		rendered = t.Initialize.Accent.Render("←") + " " +
+			t.Resource.RowDescBase.Foreground(t.Resource.DefaultDescFg).Render(rest)
+	} else {
+		rendered = t.Resource.RowDescBase.Foreground(t.Resource.DefaultDescFg).Render(label)
+	}
 	return ansi.Truncate(rendered, width, "…")
+}
+
+// truncateBreadcrumbLabel shortens an over-wide label from the left when
+// it is a chain, keeping the last segments that fit. Single labels fall
+// through to the right truncation in renderBreadcrumb.
+func truncateBreadcrumbLabel(label string, width int) string {
+	if ansi.StringWidth(label) <= width {
+		return label
+	}
+	parts := strings.Split(label, " › ")
+	if len(parts) < 3 {
+		return label
+	}
+	kept := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		candidate := parts[i]
+		if kept != "" {
+			candidate += " › " + kept
+		}
+		if ansi.StringWidth("… "+candidate) > width {
+			break
+		}
+		kept = candidate
+	}
+	if kept == "" {
+		return label
+	}
+	return "… " + kept
 }
