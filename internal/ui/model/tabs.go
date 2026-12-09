@@ -13,14 +13,15 @@ import (
 // closedTabsCap bounds how many closed tabs ctrl+shift+t can restore.
 const closedTabsCap = 10
 
-// clampActiveTab keeps activeSessionTab inside the tab slice.
+// clampActiveTab returns activeSessionTab bounded inside the tab slice.
+// It does not assign: render paths call it every frame, and a view must
+// never mutate the model. Callers that need the marker moved assign the
+// result themselves.
 func (m *UI) clampActiveTab() int {
 	if len(m.sessionTabs) == 0 {
-		m.activeSessionTab = 0
 		return 0
 	}
-	m.activeSessionTab = max(0, min(m.activeSessionTab, len(m.sessionTabs)-1))
-	return m.activeSessionTab
+	return max(0, min(m.activeSessionTab, len(m.sessionTabs)-1))
 }
 
 // syncActiveTab makes the viewed session the active tab, appending it
