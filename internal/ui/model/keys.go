@@ -369,11 +369,11 @@ func DefaultKeyMap() KeyMap {
 		key.WithHelp("ctrl+alt+→", "forward"),
 	)
 	km.Chat.TabNext = key.NewBinding(
-		key.WithKeys("ctrl+tab", "alt+down"),
+		key.WithKeys("ctrl+tab"),
 		key.WithHelp("ctrl+tab", "next tab"),
 	)
 	km.Chat.TabPrev = key.NewBinding(
-		key.WithKeys("ctrl+shift+tab", "alt+up"),
+		key.WithKeys("ctrl+shift+tab"),
 		key.WithHelp("ctrl+shift+tab", "previous tab"),
 	)
 	km.Chat.TabClose = key.NewBinding(
