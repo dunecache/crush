@@ -36,8 +36,6 @@ type SessionNavigable interface {
 type AgentToolMessageItem struct {
 	*baseToolMessageItem
 
-	nestedTools []ToolMessageItem
-
 	// dispatchLabel is set for subagent calls that were handed off, which return as soon
 	// as the subagent starts. Such an item keeps spinning until the
 	// subagent's report arrives and clears it, since the tool result
@@ -54,9 +52,8 @@ type AgentToolMessageItem struct {
 }
 
 var (
-	_ ToolMessageItem     = (*AgentToolMessageItem)(nil)
-	_ NestedToolContainer = (*AgentToolMessageItem)(nil)
-	_ SessionNavigable    = (*AgentToolMessageItem)(nil)
+	_ ToolMessageItem  = (*AgentToolMessageItem)(nil)
+	_ SessionNavigable = (*AgentToolMessageItem)(nil)
 )
 
 // NewAgentToolMessageItem creates a new [AgentToolMessageItem].
@@ -204,13 +201,9 @@ func (a *AgentToolMessageItem) dispatchSettled() bool {
 
 // Advance implements [Animatable].
 //
-// Advances the parent's own spinner and every spinning nested tool in
-// one frame, bumping the parent's F6 list-cache version. Nested tools
-// are not list entries of their own — their IDs map to this parent's
-// index in idInxMap and their renders are embedded inline in this
-// parent's output — so the list only checks the parent's version.
-// Without the bump, the list cache would serve the previously rendered
-// frame indefinitely and the spinner would appear frozen.
+// Advances the row's own spinner and bumps the item's list-cache
+// version. Without the bump, the list cache would serve the previously
+// rendered frame indefinitely and the spinner would appear frozen.
 func (a *AgentToolMessageItem) Advance() bool {
 	if a.Status() == ToolStatusCanceled {
 		return false
@@ -224,23 +217,10 @@ func (a *AgentToolMessageItem) Advance() bool {
 		return false
 	}
 	changed := a.anim.Advance()
-	changed = advanceNested(a.nestedTools) || changed
 	if changed {
 		a.Bump()
 	}
 	return changed
-}
-
-// restyleAnim implements [animRestyler]. It also reaches nested tools,
-// which are not list entries of their own and therefore never receive
-// the call directly.
-func (a *AgentToolMessageItem) restyleAnim() {
-	a.baseToolMessageItem.restyleAnim()
-	for _, nested := range a.nestedTools {
-		if ar, ok := nested.(animRestyler); ok {
-			ar.restyleAnim()
-		}
-	}
 }
 
 // advanceNested advances every spinning animatable tool in tools and
@@ -253,42 +233,6 @@ func advanceNested(tools []ToolMessageItem) bool {
 		}
 	}
 	return changed
-}
-
-// NestedTools returns the nested tools.
-func (a *AgentToolMessageItem) NestedTools() []ToolMessageItem {
-	return a.nestedTools
-}
-
-// SetNestedTools sets the nested tools.
-//
-// SetNestedTools always bumps the version. The previous design
-// deduped when the slice's length and element pointers were
-// unchanged, but the live update path in internal/ui/model/ui.go
-// mutates existing children in place (SetToolCall / SetResult on the
-// same pointers) and then calls SetNestedTools with the same slice.
-// Pointer-equality dedupe in that case skips the parent Bump even
-// though the parent's rendered output (which embeds the children
-// inline) has changed, leaving a stale parent entry in the list
-// cache. Always bumping is cheap (one uint64 increment) and called
-// at most once per agent event; in the rare case the slice is
-// truly unchanged the worst case is one extra parent re-render
-// while every child cache hit stays warm.
-func (a *AgentToolMessageItem) SetNestedTools(tools []ToolMessageItem) {
-	a.nestedTools = tools
-	a.clearCache()
-	a.Bump()
-}
-
-// AddNestedTool adds a nested tool.
-func (a *AgentToolMessageItem) AddNestedTool(tool ToolMessageItem) {
-	// Mark nested tools as simple (compact) rendering.
-	if s, ok := tool.(Compactable); ok {
-		s.SetCompact(true)
-	}
-	a.nestedTools = append(a.nestedTools, tool)
-	a.clearCache()
-	a.Bump()
 }
 
 // DispatchStatus reports what a dispatched subagent is up to. The second
@@ -322,7 +266,7 @@ type AgentToolRenderContext struct {
 // RenderTool implements the [ToolRenderer] interface.
 func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *ToolRenderOpts) string {
 	cappedWidth := cappedMessageWidth(width)
-	if !opts.ToolCall.Finished && !opts.IsCanceled() && len(r.agent.nestedTools) == 0 && r.agent.report == nil {
+	if !opts.ToolCall.Finished && !opts.IsCanceled() && r.agent.report == nil {
 		return pendingInlineTool(sty, "Delegating…", opts.Anim)
 	}
 
