@@ -4168,6 +4168,15 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 
+	// Session tab keys cycle, close, reopen, and select tabs from either
+	// focus zone.
+	if handled, cmd := m.handleTabKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
+	}
+
 	// Handle the interrupt key when the agent is busy. Esc only means
 	// "interrupt" while the composer is focused and nothing is layered
 	// over it: the autocomplete popup and shell (bang) mode claim esc
