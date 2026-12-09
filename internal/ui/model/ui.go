@@ -4631,8 +4631,24 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			case key.Matches(msg, m.keyMap.Chat.Open):
 				if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-					cmds = append(cmds, m.loadSession(sessionID))
+					cmds = append(cmds, m.navigateToSession(sessionID))
 				}
+			case key.Matches(msg, m.keyMap.Chat.ParentSession):
+				cmds = append(cmds, m.navigateToParent())
+			case key.Matches(msg, m.keyMap.Chat.PrevSibling):
+				cmds = append(cmds, m.navigateToSibling(-1))
+			case key.Matches(msg, m.keyMap.Chat.NextSibling):
+				cmds = append(cmds, m.navigateToSibling(1))
+			case key.Matches(msg, m.keyMap.Chat.OpenChildren):
+				if m.pickerOpen {
+					m.closeSubagentPicker()
+				} else {
+					m.openSubagentPicker()
+				}
+			case key.Matches(msg, m.keyMap.Chat.NavHistoryBack):
+				cmds = append(cmds, m.navigateBack())
+			case key.Matches(msg, m.keyMap.Chat.NavHistoryForward):
+				cmds = append(cmds, m.navigateForward())
 			case key.Matches(msg, m.keyMap.Chat.Peek):
 				if _, ok := m.chat.SelectedChildSessionID(); ok {
 					m.peekOpen = !m.peekOpen
