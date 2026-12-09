@@ -97,7 +97,11 @@ bottom; items are ordered by user-visible impact and dependency.
   report. Reports attach to their dispatch item through `SetReport`; only
   orphan reports keep a `SubAgentReportItem`. Agent identity colors are done
   (DESIGN.md §3.2.4); sidebar row hit-testing and permission attribution
-  remain deferred (see `docs/design/DESIGN.md`).
+  remain deferred (see `docs/design/DESIGN.md`). Session navigation parity
+  (2026-12-09) superseded the expandable trace and peek pane: rows no
+  longer expand, and child navigation goes through the family picker,
+  breadcrumb, and session tabs
+  (`docs/plans/2026-12-09-session-nav-opencode-parity.md`).
 
 ### [ ] 7. Centralize one-line tool summaries
 - **Target:** new `internal/ui/chat/summary.go` (or `toolsummary.go`).
