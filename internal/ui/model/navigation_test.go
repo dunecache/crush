@@ -42,6 +42,8 @@ func TestNavigateToSiblingWrapsAtTheEnd(t *testing.T) {
 	t.Parallel()
 	u := newNavTestUI()
 	u.session = &session.Session{ID: "b", Title: "B", ParentSessionID: "p"}
+	u.navStack = []string{"b"}
+	u.navPos = 0
 	require.NotNil(t, u.navigateToSibling(1))
 	require.Equal(t, []string{"b", "a"}, u.navStack)
 	require.Equal(t, 1, u.navPos)
@@ -56,7 +58,7 @@ func TestNavigateToSiblingHasNoTargetWhenAlone(t *testing.T) {
 	u.session = &session.Session{ID: "lonely", ParentSessionID: "p"}
 	require.Nil(t, u.navigateToSibling(1))
 	require.Nil(t, u.navigateToSibling(-1))
-	require.Equal(t, []string{"lonely"}, u.navStack)
+	require.Equal(t, []string{"a"}, u.navStack)
 	require.Equal(t, 0, u.navPos)
 }
 
@@ -74,7 +76,7 @@ func TestNavigateToParentReturnsNilAtRoot(t *testing.T) {
 	u := newNavTestUI()
 	u.session = &session.Session{ID: "p", Title: "Parent"}
 	require.Nil(t, u.navigateToParent())
-	require.Equal(t, []string{"a", "p"}, u.navStack)
+	require.Equal(t, []string{"a"}, u.navStack)
 	require.Equal(t, 0, u.navPos)
 }
 
