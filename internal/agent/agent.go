@@ -151,6 +151,74 @@ type SessionAgentCall struct {
 	channelMeta map[string]string
 }
 
+// withCacheControlOptions returns a copy of agentTools with cache-control
+// provider options applied to a clone of the last tool, so the shared
+// tool instances other runs hold are never mutated (#25). Tools that
+// cannot be cloned are wrapped in a delegating tool with its own options.
+func withCacheControlOptions(agentTools []fantasy.AgentTool, opts fantasy.ProviderOptions) []fantasy.AgentTool {
+	if len(agentTools) == 0 {
+		return agentTools
+	}
+	out := slices.Clone(agentTools)
+	last := out[len(out)-1]
+	if clone, ok := cloneAgentTool(last); ok {
+		clone.SetProviderOptions(opts)
+		out[len(out)-1] = clone
+		return out
+	}
+	out[len(out)-1] = &cacheControlTool{inner: last, opts: opts}
+	return out
+}
+
+// cloneAgentTool shallow-clones known tool types so per-run provider
+// options don't mutate shared instances (#25).
+func cloneAgentTool(tool fantasy.AgentTool) (fantasy.AgentTool, bool) {
+	switch t := tool.(type) {
+	case *tools.Tool:
+		cp := *t
+		return &cp, true
+	case *hookedTool:
+		if inner, ok := cloneAgentTool(t.inner); ok {
+			return &hookedTool{inner: inner, runner: t.runner}, true
+		}
+	case *aliasedTool:
+		if inner, ok := cloneAgentTool(t.inner); ok {
+			cp := *t
+			cp.inner = inner
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+// cacheControlTool delegates to inner but reports its own provider
+// options, for tool types that cannot be shallow-cloned (#25).
+type cacheControlTool struct {
+	inner fantasy.AgentTool
+	opts  fantasy.ProviderOptions
+}
+
+func (t *cacheControlTool) Info() fantasy.ToolInfo { return t.inner.Info() }
+func (t *cacheControlTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return t.inner.Run(ctx, call)
+}
+func (t *cacheControlTool) ProviderOptions() fantasy.ProviderOptions { return t.opts }
+func (t *cacheControlTool) SetProviderOptions(opts fantasy.ProviderOptions) {
+	t.opts = opts
+}
+func (t *cacheControlTool) MCP() string {
+	if m, ok := t.inner.(interface{ MCP() string }); ok {
+		return m.MCP()
+	}
+	return ""
+}
+func (t *cacheControlTool) MCPToolName() string {
+	if m, ok := t.inner.(interface{ MCPToolName() string }); ok {
+		return m.MCPToolName()
+	}
+	return ""
+}
+
 // filterToolsForChannel scopes the tool list for a turn. A channel-originated
 // turn (channel != "") sees only the originating channel server's tools plus
 // all non-channel tools — the model's reach is restricted to the channel it
@@ -985,10 +1053,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		systemPrompt += "\n\n<mcp-instructions>\n" + serverInstructions + "\n</mcp-instructions>"
 	}
 
-	if len(agentTools) > 0 {
-		// Add Anthropic caching to the last tool.
-		agentTools[len(agentTools)-1].SetProviderOptions(a.getCacheControlOptions())
-	}
+	agentTools = withCacheControlOptions(agentTools, a.getCacheControlOptions())
 
 	agent := fantasy.NewAgent(
 		largeModel.Model,

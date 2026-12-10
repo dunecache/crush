@@ -3,6 +3,7 @@ package agent
 import (
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/stretchr/testify/require"
 )
 
@@ -128,4 +129,22 @@ func TestCoordinatorIsSessionBusy_NeedsNoSessionService(t *testing.T) {
 	defer forget()
 	require.True(t, coord.IsSessionBusy("child"))
 	require.False(t, coord.IsSessionBusy("unrelated"))
+}
+
+// TestWithCacheControlDoesNotMutateSharedTool verifies applying cache
+// options clones the last tool instead of mutating the shared instance
+// other sessions/runs hold (#25).
+func TestWithCacheControlDoesNotMutateSharedTool(t *testing.T) {
+	t.Parallel()
+
+	shared := &recordingTool{name: "last"}
+	shared.SetProviderOptions(fantasy.ProviderOptions{"orig": nil})
+	tools := []fantasy.AgentTool{&recordingTool{name: "first"}, shared}
+
+	out := withCacheControlOptions(tools, fantasy.ProviderOptions{"cache": nil})
+	require.Len(t, out, 2)
+	require.Contains(t, shared.ProviderOptions(), "orig", "shared instance must keep its options")
+	require.NotContains(t, shared.ProviderOptions(), "cache")
+	require.Contains(t, out[1].ProviderOptions(), "cache", "run copy carries cache options")
+	require.NotSame(t, shared, out[1], "last tool must be a clone for this run")
 }
