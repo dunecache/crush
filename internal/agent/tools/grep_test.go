@@ -1,12 +1,18 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"testing"
 
+	"charm.land/fantasy"
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/permission/testutil"
+	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -493,4 +499,42 @@ func TestSearchFilesWithRegexCaseSensitivity(t *testing.T) {
 	insensitive, err := searchFilesWithRegex("hello", root, "", false)
 	require.NoError(t, err)
 	require.Len(t, insensitive, 1, "case-insensitive search must match")
+}
+
+type denyOutsidePermissions struct {
+	testutil.MockPermissionService
+	requests []permission.CreatePermissionRequest
+}
+
+func (m *denyOutsidePermissions) Request(_ context.Context, req permission.CreatePermissionRequest) (bool, error) {
+	m.requests = append(m.requests, req)
+	return false, nil
+}
+
+func TestGrepOutsideWorkdirRequiresPermission(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	outsideDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("top secret"), 0o644))
+
+	perms := &denyOutsidePermissions{MockPermissionService: testutil.MockPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest]()}}
+	tool := NewGrepTool(perms, workingDir, config.ToolGrep{})
+
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+	input, err := json.Marshal(GrepParams{Pattern: "secret", Path: outsideDir})
+	require.NoError(t, err)
+	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "test-call", Name: GrepToolName, Input: string(input)})
+	require.NoError(t, err)
+	require.Len(t, perms.requests, 1, "outside-workdir grep must request permission")
+	require.True(t, resp.IsError)
+	require.NotContains(t, resp.Content, "top secret")
+
+	// Inside-workdir search must not prompt.
+	perms.requests = nil
+	input, err = json.Marshal(GrepParams{Pattern: "secret", Path: workingDir})
+	require.NoError(t, err)
+	_, err = tool.Run(ctx, fantasy.ToolCall{ID: "test-call-2", Name: GrepToolName, Input: string(input)})
+	require.NoError(t, err)
+	require.Empty(t, perms.requests)
 }

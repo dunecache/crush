@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/permission"
 )
 
 const (
@@ -59,7 +60,12 @@ type GlobResponseMetadata struct {
 	Truncated     bool `json:"truncated"`
 }
 
-func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
+type GlobPermissionsParams struct {
+	Pattern string `json:"pattern"`
+	Path    string `json:"path,omitempty"`
+}
+
+func NewGlobTool(permissions permission.Service, workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 	return fantasy.NewAgentTool(
 		GlobToolName,
 		globDescription(),
@@ -68,7 +74,14 @@ func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 				return fantasy.NewTextErrorResponse("pattern is required"), nil
 			}
 
-			searchPath := cmp.Or(params.Path, workingDir)
+			rawSearchPath := cmp.Or(params.Path, workingDir)
+			searchPath, proceed, err := requestOutsidePermission(ctx, permissions, workingDir, rawSearchPath, GlobToolName, call.ID, GlobPermissionsParams{Pattern: params.Pattern, Path: rawSearchPath})
+			if err != nil {
+				return fantasy.ToolResponse{}, err
+			}
+			if !proceed {
+				return NewPermissionDeniedResponse(), nil
+			}
 
 			limit := params.Limit
 			if limit <= 0 {

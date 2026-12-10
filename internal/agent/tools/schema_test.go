@@ -60,13 +60,13 @@ func TestMigratedToolSchemas(t *testing.T) {
 		},
 		{
 			name:         "glob",
-			tool:         NewGlobTool(wd, config.ToolGlob{}),
+			tool:         NewGlobTool(perms, wd, config.ToolGlob{}),
 			wantParams:   []string{"hidden", "limit", "path", "pattern"},
 			wantRequired: []string{"pattern"},
 		},
 		{
 			name:         "grep",
-			tool:         NewGrepTool(wd, config.ToolGrep{}),
+			tool:         NewGrepTool(perms, wd, config.ToolGrep{}),
 			wantParams:   []string{"caseSensitive", "include", "limit", "literal", "path", "pattern"},
 			wantRequired: []string{"pattern"},
 		},
