@@ -754,11 +754,18 @@ func turnFinish(largeModel Model, sessionID string, reason fantasy.FinishReason)
 // notifies observers. A scheduled retry first drops the failed attempt's
 // partial stream so the next attempt renders cleanly; a zero attempt clears
 // the status once the next attempt starts.
-func (a *sessionAgent) publishRetryStatus(ctx context.Context, call SessionAgentCall, assistant **message.Message, status retryStatus) {
-	if status.Attempt > 0 && assistant != nil && *assistant != nil {
-		(*assistant).ResetStreamedContent()
-		if err := a.messages.Update(ctx, **assistant); err != nil {
-			slog.Error("Failed to reset message on retry", "error", err)
+func (a *sessionAgent) publishRetryStatus(ctx context.Context, call SessionAgentCall, assistant **message.Message, assistantMu *sync.Mutex, status retryStatus) {
+	if status.Attempt > 0 && assistant != nil && assistantMu != nil {
+		assistantMu.Lock()
+		if *assistant != nil {
+			(*assistant).ResetStreamedContent()
+			snap := **assistant
+			assistantMu.Unlock()
+			if err := a.messages.Update(ctx, snap); err != nil {
+				slog.Error("Failed to reset message on retry", "error", err)
+			}
+		} else {
+			assistantMu.Unlock()
 		}
 	}
 	if a.notify == nil {
@@ -903,6 +910,22 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	// message of the turn is the value reachable through this
 	// pointer when the defer runs.
 	var currentAssistant *message.Message
+	// assistantMu serializes all currentAssistant mutation. Fantasy
+	// invokes OnToolCall/OnToolResult concurrently for parallel tool
+	// calls, and every callback mutates this message unsynchronized
+	// (#17). PrepareStep reassigns the pointer (also under this lock);
+	// readers snapshot under it via assistantSnapshot.
+	var assistantMu sync.Mutex
+	assistantSnapshot := func() *message.Message {
+		assistantMu.Lock()
+		defer assistantMu.Unlock()
+		if currentAssistant == nil {
+			return nil
+		}
+		cp := *currentAssistant
+		return &cp
+	}
+	_ = assistantSnapshot
 	// Drain any debounced message updates before returning. message.Service
 	// already flushes synchronously on terminal updates, but a defer here
 	// guarantees the contract at every Run exit (success, error, panic
@@ -931,9 +954,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			return
 		}
 		complete := notify.RunComplete{SessionID: call.SessionID, RunID: call.RunID}
-		if currentAssistant != nil {
-			complete.MessageID = currentAssistant.ID
-			complete.Text = currentAssistant.Content().String()
+		if snap := assistantSnapshot(); snap != nil {
+			complete.MessageID = snap.ID
+			complete.Text = snap.Content().String()
 		}
 		if retErr != nil {
 			complete.Error = retErr.Error()
@@ -1058,7 +1081,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		maxOutputTokens = &call.MaxOutputTokens
 	}
 	retryCtx := withRetryObserver(genCtx, func(status retryStatus) {
-		a.publishRetryStatus(genCtx, call, &currentAssistant, status)
+		a.publishRetryStatus(genCtx, call, &currentAssistant, &assistantMu, status)
 	})
 	result, err = agent.Stream(retryCtx, fantasy.AgentStreamCall{
 		Prompt:           modelContext + message.PromptWithTextAttachments(call.Prompt, call.Attachments),
@@ -1159,28 +1182,42 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			callContext = context.WithValue(callContext, tools.ChannelContextKey, call.Channel)
 			callContext = context.WithValue(callContext, tools.SupportsImagesContextKey, largeModel.CatwalkCfg.Capabilities.Vision)
 			callContext = context.WithValue(callContext, tools.ModelNameContextKey, largeModel.CatwalkCfg.Name)
+			assistantMu.Lock()
 			currentAssistant = &assistantMsg
+			assistantMu.Unlock()
 			return callContext, prepared, err
 		},
 		OnReasoningStart: func(id string, reasoning fantasy.ReasoningContent) error {
+			assistantMu.Lock()
 			currentAssistant.AppendReasoningContent(reasoning.Text)
-			return a.messages.Update(genCtx, *currentAssistant)
+			snap := *currentAssistant
+			assistantMu.Unlock()
+			return a.messages.Update(genCtx, snap)
 		},
 		OnReasoningDelta: func(id string, text string) error {
+			assistantMu.Lock()
 			currentAssistant.AppendReasoningContent(text)
-			return a.messages.Update(genCtx, *currentAssistant)
+			snap := *currentAssistant
+			assistantMu.Unlock()
+			return a.messages.Update(genCtx, snap)
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
+			assistantMu.Lock()
 			applyReasoningMetadata(currentAssistant, reasoning)
 			currentAssistant.FinishThinking()
-			return a.messages.Update(genCtx, *currentAssistant)
+			snap := *currentAssistant
+			assistantMu.Unlock()
+			return a.messages.Update(genCtx, snap)
 		},
 		OnTextDelta: func(id string, text string) error {
 			// Strip the leading newline only when printing. This is
 			// particularly important in non-interactive mode where leading
 			// newlines are very visible.
+			assistantMu.Lock()
 			currentAssistant.AppendContent(text)
-			return a.messages.Update(genCtx, *currentAssistant)
+			snap := *currentAssistant
+			assistantMu.Unlock()
+			return a.messages.Update(genCtx, snap)
 		},
 		OnToolInputStart: func(id string, toolName string) error {
 			name, _ := a.canonicalToolCall(toolName, "")
@@ -1190,10 +1227,13 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				ProviderExecuted: false,
 				Finished:         false,
 			}
+			assistantMu.Lock()
 			currentAssistant.AddToolCall(toolCall)
+			snap := *currentAssistant
+			assistantMu.Unlock()
 			// Use parent ctx instead of genCtx to ensure the update succeeds
 			// even if the request is canceled mid-stream
-			return a.messages.Update(ctx, *currentAssistant)
+			return a.messages.Update(ctx, snap)
 		},
 		OnRetry: func(err *fantasy.ProviderError, delay time.Duration) {
 			slog.Warn("Provider request failed, retrying", providerRetryLogFields(err, delay)...)
@@ -1201,8 +1241,11 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			// concatenate with partial content from the failed attempt.
 			// On the final attempt (no more retries), any partial content
 			// stays in the message as useful context beneath the error.
+			assistantMu.Lock()
 			currentAssistant.ResetStreamedContent()
-			if updateErr := a.messages.Update(genCtx, *currentAssistant); updateErr != nil {
+			snap := *currentAssistant
+			assistantMu.Unlock()
+			if updateErr := a.messages.Update(genCtx, snap); updateErr != nil {
 				slog.Error("Failed to reset message on retry", "error", updateErr)
 			}
 		},
@@ -1226,10 +1269,13 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				ProviderExecuted: false,
 				Finished:         true,
 			}
+			assistantMu.Lock()
 			currentAssistant.AddToolCall(toolCall)
+			snap := *currentAssistant
+			assistantMu.Unlock()
 			// Use parent ctx instead of genCtx to ensure the update succeeds
 			// even if the request is canceled mid-stream
-			return a.messages.Update(ctx, *currentAssistant)
+			return a.messages.Update(ctx, snap)
 		},
 		OnToolResult: func(result fantasy.ToolResultContent) error {
 			toolResult := a.convertToToolResult(result)
@@ -1246,7 +1292,10 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			toolResult.FinishedAtMs = time.Now().UnixMilli()
 			// Use parent ctx instead of genCtx to ensure the message is created
 			// even if the request is canceled mid-stream
-			_, createMsgErr := a.messages.Create(ctx, currentAssistant.SessionID, message.CreateMessageParams{
+			assistantMu.Lock()
+			assistantSessionID := currentAssistant.SessionID
+			assistantMu.Unlock()
+			_, createMsgErr := a.messages.Create(ctx, assistantSessionID, message.CreateMessageParams{
 				Role: message.Tool,
 				Parts: []message.ContentPart{
 					toolResult,
@@ -1274,9 +1323,11 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 					}
 				}
 			}
+			assistantMu.Lock()
 			currentAssistant.AddFinish(finishReason, finishMessage, finishDetails)
 			currentAssistant.PrismModelID, currentAssistant.PrismModelName = extractPrismModel(stepResult.ProviderMetadata)
 			currentAssistant.PrismHypercreditSavings, currentAssistant.PrismDollarSavings = extractPrismSavings(stepResult.ProviderMetadata)
+			assistantMu.Unlock()
 			sessionLock.Lock()
 			defer sessionLock.Unlock()
 
@@ -1289,6 +1340,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			if !stepStartedAt.IsZero() {
 				stepDuration = time.Since(stepStartedAt)
 			}
+			assistantMu.Lock()
 			currentAssistant.UpdateFinish(func(f *message.Finish) {
 				f.Agent = call.AgentName
 				f.DurationMs = stepDuration.Milliseconds()
@@ -1298,6 +1350,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				f.TotalTokens = usage.TotalTokens
 				f.EstimatedUsage = estimated
 			})
+			snapFinish := *currentAssistant
+			assistantMu.Unlock()
 			pricingModel := a.modelForStepCost(largeModel, stepResult.ProviderMetadata)
 			a.updateSessionUsage(pricingModel, &updatedSession, usage, a.openrouterCost(stepResult.ProviderMetadata), estimated)
 			_, sessionErr := a.sessions.Save(ctx, updatedSession)
@@ -1305,7 +1359,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				return sessionErr
 			}
 			currentSession = updatedSession
-			return a.messages.Update(genCtx, *currentAssistant)
+			return a.messages.Update(genCtx, snapFinish)
 		},
 		StopWhen: []fantasy.StopCondition{
 			func(_ []fantasy.StepResult) bool {
@@ -1342,12 +1396,12 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	// must still land.
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cleanupCancel()
-	if currentAssistant != nil {
+	if assistantSnapshot() != nil {
 		answered := func(id string) bool {
 			_, ok := answeredToolCalls.Get(id)
 			return ok
 		}
-		if settleErr := a.settleTurn(cleanupCtx, currentAssistant, answered, err); settleErr != nil {
+		if settleErr := a.settleTurn(cleanupCtx, assistantSnapshot(), answered, err); settleErr != nil {
 			slog.Error("Failed to settle unanswered tool calls",
 				"session_id", call.SessionID, "error", settleErr)
 		}
@@ -1362,8 +1416,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			"is_cancel", isCancelErr)
 		// Fire once the turn's final state is written, whichever return
 		// below is taken, and outlive the cancelled run context.
-		defer a.fireTurnHook(context.WithoutCancel(ctx), call, turnEndEvent(err, currentAssistant))
-		if currentAssistant == nil {
+		defer a.fireTurnHook(context.WithoutCancel(ctx), call, turnEndEvent(err, assistantSnapshot()))
+		if assistantSnapshot() == nil {
 			// Cancel-before-assistant-creation window: the run was
 			// canceled after activeRequests.Set but before PrepareStep
 			// created the assistant message. Without this, the turn
@@ -1379,6 +1433,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			return result, err
 		}
 		// Ensure we finish thinking on error to close the reasoning state.
+		assistantMu.Lock()
 		currentAssistant.FinishThinking()
 		var fantasyErr *fantasy.Error
 		var providerErr *fantasy.ProviderError
@@ -1417,7 +1472,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		} else {
 			currentAssistant.AddFinish(message.FinishReasonError, defaultTitle, err.Error())
 		}
-		updateErr := a.messages.Update(cleanupCtx, *currentAssistant)
+		snapErr := *currentAssistant
+		assistantMu.Unlock()
+		updateErr := a.messages.Update(cleanupCtx, snapErr)
 		if updateErr != nil {
 			return nil, updateErr
 		}
@@ -1447,7 +1504,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			slog.Info("PreCompact hook blocked compaction", "session_id", call.SessionID)
 		case summarizeErr != nil:
 			return nil, summarizeErr
-		case len(currentAssistant.ToolCalls()) > 0:
+		case len(assistantSnapshot().ToolCalls()) > 0:
 			existing, _ := a.messageQueue.Get(call.SessionID)
 			call.Prompt = fmt.Sprintf("The previous session was interrupted because it got too long, the initial user request was: `%s`", call.Prompt)
 			// The rewritten prompt is a new message, not the report.
@@ -1456,7 +1513,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			continued = true
 		}
 	}
-	finished := currentAssistant != nil && !continued
+	finished := assistantSnapshot() != nil && !continued
 
 	// Route the finished turn's response back to the channel it came
 	// from. Runs before the busy state is released so a follow-up push
@@ -1464,7 +1521,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	// carries a closing note when the response stopped short, because a
 	// channel recipient sees only the text, never the TUI banner.
 	if finished {
-		a.sendChannelReply(ctx, call, channelReplyText(currentAssistant), completedToolCalls.Copy())
+		a.sendChannelReply(ctx, call, channelReplyText(assistantSnapshot()), completedToolCalls.Copy())
 	}
 
 	// Release active request before publishing the notification.
@@ -1475,7 +1532,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	cancel()
 
 	if finished {
-		a.fireTurnHook(ctx, call, turnEndEvent(nil, currentAssistant))
+		a.fireTurnHook(ctx, call, turnEndEvent(nil, assistantSnapshot()))
 	}
 
 	// Send notification that agent has finished its turn (skip for
@@ -1573,9 +1630,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	mu.Unlock()
 	if outerOwesRunComplete {
 		complete := notify.RunComplete{SessionID: call.SessionID, RunID: call.RunID}
-		if currentAssistant != nil {
-			complete.MessageID = currentAssistant.ID
-			complete.Text = currentAssistant.Content().String()
+		if snap := assistantSnapshot(); snap != nil {
+			complete.MessageID = snap.ID
+			complete.Text = snap.Content().String()
 		}
 		if ctx.Err() != nil {
 			complete.Cancelled = true
