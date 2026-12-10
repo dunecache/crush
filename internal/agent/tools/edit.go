@@ -236,6 +236,22 @@ func notFoundError(content, old string) error {
 // and records the read in the file tracker. Callers must convert line endings
 // before calling this function.
 func commitFileChange(edit editContext, sessionID, filePath, oldContent, newContent string) error {
+	// Re-validate immediately before writing: the file may have changed
+	// during the (unbounded) permission prompt after oldContent was
+	// read. Compare against the on-disk content converted the same way
+	// callers read it is not possible here (CRLF), so compare hashes of
+	// the raw bytes the caller approved by snapshotting at load time is
+	// overkill; instead re-read and require the current content, with
+	// line endings normalized, to still match oldContent (#57).
+	if current, err := os.ReadFile(filePath); err == nil {
+		currentUnix, _ := fsext.ToUnixLineEndings(string(current))
+		expectedUnix, _ := fsext.ToUnixLineEndings(oldContent)
+		if currentUnix != expectedUnix {
+			return staleWriteError(filePath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to re-read file before writing: %w", err)
+	}
 	if err := os.WriteFile(filePath, []byte(newContent), 0o644); err != nil {
 		return fmt.Errorf("failed to write file: %w", err)
 	}
