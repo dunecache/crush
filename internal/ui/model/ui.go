@@ -3070,6 +3070,10 @@ func (m *UI) applyAction(action dialog.Action) tea.Cmd {
 		m.dialog.CloseDialog(dialog.ReasoningID)
 	case dialog.ActionPermissionResponse:
 		m.dialog.CloseDialog(dialog.PermissionsID)
+		// Restore composer focus blurred by openPermissionsDialog (#38).
+		if m.focus == uiFocusEditor {
+			cmds = append(cmds, m.textarea.Focus())
+		}
 		switch msg.Action {
 		case dialog.PermissionAllow:
 			m.com.Workspace.PermissionGrant(msg.Permission)
@@ -7338,6 +7342,9 @@ func (m *UI) openPermissionsDialog(perm permission.PermissionRequest) tea.Cmd {
 	}
 	// Close any existing permissions dialog first.
 	m.dialog.CloseDialog(dialog.PermissionsID)
+	// Blur the composer while the modal is open so its frame does not
+	// render as focused while keys go to the dialog (#38).
+	m.textarea.Blur()
 
 	// Get diff mode from config.
 	var opts []dialog.PermissionsOption
