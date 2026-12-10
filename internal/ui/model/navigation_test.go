@@ -14,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// navSessions returns the shared session family for navigation
+// tests: root "p" with hidden "title-p" and visible children
+// "a" and "b".
 func navSessions() []session.Session {
 	return []session.Session{
 		{ID: "p", Title: "Parent", CreatedAt: 100},
@@ -98,6 +101,48 @@ func TestPickerToggleSelectsCurrentSession(t *testing.T) {
 	require.Equal(t, "a", m.pickerSelected)
 	require.NotNil(t, m.navigateToSession("b"))
 	require.False(t, m.pickerOpen)
+}
+
+func TestPickerOpenTriggersSessionListLoad(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI(t)
+	m.sessionsLoaded = false
+	m.allSessions = nil
+	cmd := m.sessionNavCmd("session_children_picker")
+	require.NotNil(t, cmd)
+	require.True(t, m.pickerOpen)
+	msg := cmd()
+	loaded, ok := msg.(sessionListLoadedMsg)
+	require.True(t, ok)
+	m.Update(loaded)
+	require.True(t, m.sessionsLoaded)
+	require.Equal(t, []string{"p", "a"}, m.sessionForest().Path("a"))
+}
+
+func TestNavigateSiblingAltRightWithDraftStaysInEditor(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI(t)
+	m.textarea.SetValue("hello world")
+	m.textarea.CursorStart()
+	m.handleKeyPressMsg(tea.KeyPressMsg{
+		Code: tea.KeyRight,
+		Mod:  tea.ModAlt,
+	})
+	require.Equal(t, "a", m.session.ID)
+	require.Equal(t, []string{"a"}, m.navStack)
+	require.Equal(t, "hello world", m.textarea.Value())
+}
+
+func TestNavigateFirstHopBackSeedsStartingSession(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI(t)
+	m.navStack = nil
+	m.navPos = 0
+	require.NotNil(t, m.navigateToSession("b"))
+	require.Equal(t, []string{"a", "b"}, m.navStack)
+	require.Equal(t, 1, m.navPos)
+	require.NotNil(t, m.navigateBack())
+	require.Equal(t, 0, m.navPos)
 }
 
 func TestEscInDraftDoesNotReturnToParent(t *testing.T) {

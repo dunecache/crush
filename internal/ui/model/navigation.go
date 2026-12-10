@@ -29,6 +29,47 @@ func (m *UI) loadSessionList() tea.Cmd {
 	}
 }
 
+// loadedListContains reports whether id is present in the loaded
+// session list.
+func (m *UI) loadedListContains(id string) bool {
+	for _, s := range m.allSessions {
+		if s.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionListNeedsRefresh reports whether the loaded session list
+// should be re-fetched: it has never loaded, or the current session
+// is absent from it (for example a subagent dispatched after the
+// list was loaded).
+func (m *UI) sessionListNeedsRefresh() bool {
+	if !m.sessionsLoaded {
+		return true
+	}
+	if m.session == nil {
+		return false
+	}
+	return !m.loadedListContains(m.session.ID)
+}
+
+// editorSiblingAvailable reports whether an editor-focus sibling
+// key should navigate instead of falling through to the textarea
+// (where alt+left/right are word-jump). It requires an empty
+// composer and, once the list is loaded and contains the current
+// session, an existing sibling in that direction.
+func (m *UI) editorSiblingAvailable(dir int) bool {
+	if m.session == nil || m.textarea.Value() != "" {
+		return false
+	}
+	if m.sessionListNeedsRefresh() {
+		return true
+	}
+	_, ok := m.sessionForest().SiblingShift(m.session.ID, dir)
+	return ok
+}
+
 // sessionForest builds the session family from the loaded list. It
 // returns an empty forest until the list has loaded.
 func (m *UI) sessionForest() sessionnav.Forest {
@@ -62,11 +103,18 @@ func (m *UI) visibleParentID() (string, bool) {
 // navigateToSession records id in the navigation history and loads
 // it. A consecutive duplicate of the stack tip reloads in place
 // without pushing a second entry. The picker closes on navigation.
+// An empty stack is seeded with the current session first, so the
+// first drill-in can be undone with navigateBack.
 func (m *UI) navigateToSession(id string) tea.Cmd {
 	if id == "" {
 		return nil
 	}
 	m.closeSubagentPicker()
+	if len(m.navStack) == 0 && m.session != nil &&
+		m.session.ID != "" && m.session.ID != id {
+		m.navStack = []string{m.session.ID}
+		m.navPos = 0
+	}
 	if len(m.navStack) > 0 &&
 		m.navStack[len(m.navStack)-1] == id {
 		m.navPos = len(m.navStack) - 1
@@ -91,12 +139,13 @@ func (m *UI) navigateToSession(id string) tea.Cmd {
 
 // navigateToParent loads the nearest visible parent of the current
 // session. It loads the session list first when that has not
-// happened yet, and returns nil when there is no visible parent.
+// happened yet or the list is stale, and returns nil when there is
+// no visible parent.
 func (m *UI) navigateToParent() tea.Cmd {
 	if m.session == nil {
 		return nil
 	}
-	if !m.sessionsLoaded {
+	if m.sessionListNeedsRefresh() {
 		return m.loadSessionList()
 	}
 	parent, ok := m.visibleParentID()
@@ -108,12 +157,13 @@ func (m *UI) navigateToParent() tea.Cmd {
 
 // navigateToSibling loads the next or previous visible sibling of
 // the current session. It loads the session list first when that
-// has not happened yet, and returns nil at either edge.
+// has not happened yet or the list is stale, and returns nil at
+// either edge.
 func (m *UI) navigateToSibling(dir int) tea.Cmd {
 	if m.session == nil {
 		return nil
 	}
-	if !m.sessionsLoaded {
+	if m.sessionListNeedsRefresh() {
 		return m.loadSessionList()
 	}
 	sibling, ok := m.sessionForest().SiblingShift(m.session.ID, dir)
@@ -129,6 +179,7 @@ func (m *UI) navigateBack() tea.Cmd {
 	if len(m.navStack) == 0 || m.navPos <= 0 {
 		return nil
 	}
+	m.closeSubagentPicker()
 	m.navPos--
 	return m.loadSession(m.navStack[m.navPos])
 }
@@ -139,6 +190,7 @@ func (m *UI) navigateForward() tea.Cmd {
 	if m.navPos < 0 || m.navPos >= len(m.navStack)-1 {
 		return nil
 	}
+	m.closeSubagentPicker()
 	m.navPos++
 	return m.loadSession(m.navStack[m.navPos])
 }
@@ -179,7 +231,7 @@ func (m *UI) sessionNavCmd(action string) tea.Cmd {
 			return nil
 		}
 		m.openSubagentPicker()
-		return nil
+		return m.loadSessionList()
 	case "session_back":
 		return m.navigateBack()
 	case "session_forward":

@@ -1184,7 +1184,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
-		if msg.session.ParentSessionID != "" && !m.sessionsLoaded {
+		if (msg.session.ParentSessionID != "" && !m.sessionsLoaded) ||
+			(m.sessionsLoaded && !m.loadedListContains(msg.session.ID)) {
 			cmds = append(cmds, m.loadSessionList())
 		}
 		m.sidebarOffset = 0
@@ -1228,6 +1229,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sessionListLoadedMsg:
 		m.allSessions = msg.sessions
 		m.sessionsLoaded = true
+		m.updateLayoutAndSize()
 
 	case sessionFilesUpdatesMsg:
 		m.sessionFiles = msg.sessionFiles
@@ -4480,16 +4482,20 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				if cmd := m.sessionNavCmd("session_parent"); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
-			case key.Matches(msg, m.keyMap.Chat.PrevSibling):
+			case key.Matches(msg, m.keyMap.Chat.PrevSibling) &&
+				m.editorSiblingAvailable(-1):
 				if cmd := m.sessionNavCmd("session_sibling_prev"); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
-			case key.Matches(msg, m.keyMap.Chat.NextSibling):
+			case key.Matches(msg, m.keyMap.Chat.NextSibling) &&
+				m.editorSiblingAvailable(1):
 				if cmd := m.sessionNavCmd("session_sibling_next"); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 			case key.Matches(msg, m.keyMap.Chat.OpenChildrenPicker):
-				_ = m.sessionNavCmd("session_children_picker")
+				if cmd := m.sessionNavCmd("session_children_picker"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			case key.Matches(msg, m.keyMap.Chat.BackSession):
 				if cmd := m.sessionNavCmd("session_back"); cmd != nil {
 					cmds = append(cmds, cmd)
@@ -4669,7 +4675,9 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					cmds = append(cmds, cmd)
 				}
 			case key.Matches(msg, m.keyMap.Chat.OpenChildrenPicker):
-				_ = m.sessionNavCmd("session_children_picker")
+				if cmd := m.sessionNavCmd("session_children_picker"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			case key.Matches(msg, m.keyMap.Chat.BackSession):
 				if cmd := m.sessionNavCmd("session_back"); cmd != nil {
 					cmds = append(cmds, cmd)

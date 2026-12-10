@@ -39,6 +39,17 @@ func TestSkillSelectorAttachesSelectedSkill(t *testing.T) {
 	require.Equal(t, "plan", attach.Name)
 }
 
+func TestSkillSelectorDownThenEnterAttachesSecondSkill(t *testing.T) {
+	t.Parallel()
+	d := newSkillsSelectorForTest(t, skillCommandsForTest())
+	require.Nil(t, d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyDown}))
+	action := d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyEnter})
+	attach, ok := action.(ActionAttachSkill)
+	require.True(t, ok)
+	require.Equal(t, "/skills/review/SKILL.md", attach.ID)
+	require.Equal(t, "review", attach.Name)
+}
+
 func TestSkillSelectorFiltersAsYouType(t *testing.T) {
 	t.Parallel()
 	d := newSkillsSelectorForTest(t, skillCommandsForTest())

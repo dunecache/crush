@@ -170,6 +170,8 @@ func (d *SkillsSelector) inputCursor() *tea.Cursor {
 	return cur
 }
 
+// dialogContent renders the selector dialog: title, filter
+// input, skill rows, and help footer.
 func (d *SkillsSelector) dialogContent() string {
 	t := d.com.Styles
 	innerWidth := max(0, d.width-t.Dialog.View.GetHorizontalFrameSize())

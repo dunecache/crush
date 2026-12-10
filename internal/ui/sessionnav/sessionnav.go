@@ -151,6 +151,8 @@ func Build(sessions []session.Session) Forest {
 	return Forest{Roots: roots, ByID: byID}
 }
 
+// removeString returns ids without target, preserving the order
+// of the remaining entries.
 func removeString(ids []string, target string) []string {
 	kept := ids[:0]
 	for _, id := range ids {
