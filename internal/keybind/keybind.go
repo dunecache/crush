@@ -76,6 +76,7 @@ var LeaderActions = []string{
 	"new_session",
 	"details",
 	"toggle_pills",
+	"cancel_queue",
 	"toggle_sidebar",
 	"peek",
 	"focus_sidebar",

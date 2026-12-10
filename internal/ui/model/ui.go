@@ -3801,6 +3801,11 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		return m.togglePillsExpanded()
+	case "cancel_queue":
+		if m.state != uiChat || !m.hasSession() || m.promptQueue.Shown() == 0 {
+			return nil
+		}
+		return m.cancelQueuedPrompts()
 	case "toggle_sidebar":
 		if !m.canToggleSidebar() {
 			return nil
@@ -3984,6 +3989,13 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		case key.Matches(msg, m.keyMap.Chat.TogglePills):
 			if m.state == uiChat && m.hasSession() {
 				if cmd := m.togglePillsExpanded(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return true
+			}
+		case key.Matches(msg, m.keyMap.Chat.CancelQueue):
+			if m.state == uiChat && m.hasSession() && m.promptQueue.Shown() > 0 {
+				if cmd := m.cancelQueuedPrompts(); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 				return true
@@ -6703,7 +6715,7 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	// prompts never show, matching the server's list.
 	var pendingID uint64
 	if queued && !hidden {
-		pendingID = m.promptQueue.Add(content)
+		pendingID = m.promptQueue.Add(content, attachments...)
 		m.updateLayoutAndSize()
 	}
 	cmds = append(cmds, func() tea.Msg {

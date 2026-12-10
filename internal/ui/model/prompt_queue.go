@@ -1,6 +1,10 @@
 package model
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/charmbracelet/crush/internal/message"
+)
 
 // promptQueue is what the queue pill shows: the last fetched server queue
 // plus prompts submitted behind a busy turn that no fetch has reported yet.
@@ -14,9 +18,17 @@ type promptQueue struct {
 
 // pendingPrompt is a submitted prompt the server queue may not hold yet.
 type pendingPrompt struct {
-	id      uint64
-	prompt  string
-	settled bool
+	id          uint64
+	prompt      string
+	attachments []message.Attachment
+	settled     bool
+}
+
+// QueuedPayload is a queued prompt with its full attachments, so
+// cancelling the queue can restore it losslessly (#39).
+type QueuedPayload struct {
+	Prompt      string
+	Attachments []message.Attachment
 }
 
 // Items returns the fetched queue followed by the unreported pending prompts.
@@ -60,10 +72,31 @@ func (q *promptQueue) ClearServer() {
 }
 
 // Add records a prompt being submitted behind a busy turn and returns its id.
-func (q *promptQueue) Add(prompt string) uint64 {
+func (q *promptQueue) Add(prompt string, attachments ...message.Attachment) uint64 {
 	q.nextID++
-	q.pending = append(q.pending, pendingPrompt{id: q.nextID, prompt: prompt})
+	q.pending = append(q.pending, pendingPrompt{id: q.nextID, prompt: prompt, attachments: slices.Clone(attachments)})
 	return q.nextID
+}
+
+// Payloads returns queued prompts with attachments. Fetched (server)
+// entries have no local attachment record and return text-only payloads;
+// locally pending entries carry their original attachments (#39).
+func (q *promptQueue) Payloads() []QueuedPayload {
+	items := q.Items()
+	byPrompt := make(map[string][][]message.Attachment)
+	for _, entry := range q.pending {
+		byPrompt[entry.prompt] = append(byPrompt[entry.prompt], entry.attachments)
+	}
+	payloads := make([]QueuedPayload, 0, len(items))
+	for _, text := range items {
+		payload := QueuedPayload{Prompt: text}
+		if atts, ok := byPrompt[text]; ok && len(atts) > 0 {
+			payload.Attachments = atts[0]
+			byPrompt[text] = atts[1:]
+		}
+		payloads = append(payloads, payload)
+	}
+	return payloads
 }
 
 // Settle marks a submission as finished. It keeps showing until the next

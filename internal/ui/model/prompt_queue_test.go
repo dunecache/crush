@@ -198,3 +198,21 @@ func TestQueuedPrompt_HiddenNeverShows(t *testing.T) {
 	_ = m.sendMessageInternal("continue the plan", true)
 	require.Zero(t, m.promptQueue.Shown(), "a hidden prompt stays out of the pill")
 }
+
+// TestPromptQueuePayloadsPreserveAttachments verifies queued prompts keep
+// their attachments for lossless cancel-restore (#39).
+func TestPromptQueuePayloadsPreserveAttachments(t *testing.T) {
+	t.Parallel()
+
+	var q promptQueue
+	att := message.Attachment{FilePath: "/tmp/a.txt", FileName: "a.txt", MimeType: "text/plain", Content: []byte("hi")}
+	q.Add("with attachment", att)
+	q.Add("plain")
+
+	payloads := q.Payloads()
+	require.Len(t, payloads, 2)
+	require.Equal(t, "with attachment", payloads[0].Prompt)
+	require.Len(t, payloads[0].Attachments, 1)
+	require.Equal(t, "/tmp/a.txt", payloads[0].Attachments[0].FilePath)
+	require.Empty(t, payloads[1].Attachments)
+}

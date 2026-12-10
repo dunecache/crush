@@ -163,10 +163,11 @@ func (m *UI) changeAttachments(change func() bool) (bool, tea.Cmd) {
 
 // cancelQueuedPrompts clears the server queue and returns its prompts to
 // the composer, so the cancel can be undone by editing and sending them
-// again.
+// again. Locally recorded attachments are restored with their prompts
+// instead of being silently dropped (#39).
 func (m *UI) cancelQueuedPrompts() tea.Cmd {
-	items := m.promptQueue.Items()
-	if len(items) == 0 {
+	payloads := m.promptQueue.Payloads()
+	if len(payloads) == 0 {
 		return nil
 	}
 	if m.hasSession() {
@@ -177,19 +178,29 @@ func (m *UI) cancelQueuedPrompts() tea.Cmd {
 	m.pillsExpanded = false
 	m.pillsAutoExpanded = false
 
-	value := strings.Join(items, "\n")
+	texts := make([]string, 0, len(payloads))
+	var restored []message.Attachment
+	for _, payload := range payloads {
+		texts = append(texts, payload.Prompt)
+		restored = append(restored, payload.Attachments...)
+	}
+
+	value := strings.Join(texts, "\n")
 	if existing := strings.TrimSpace(m.textarea.Value()); existing != "" {
 		value = existing + "\n" + value
 	}
 	prevHeight := m.textarea.Height()
 	m.textarea.SetValue(value)
 	m.textarea.CursorEnd()
+	if m.attachments != nil && len(restored) > 0 {
+		m.attachments.Add(restored...)
+	}
 	m.updateLayoutAndSize()
 	m.renderPills()
 	if m.chat.Follow() {
 		m.chat.ScrollToBottom()
 	}
-	return tea.Batch(m.handleTextareaHeightChange(prevHeight), m.dispatchPromptQueueRefresh())
+	return tea.Batch(m.handleTextareaHeightChange(prevHeight), m.dispatchPromptQueueRefresh(), m.attachmentPreviewCmd())
 }
 
 // pillsAreaHeight calculates the total height needed for the pills area.

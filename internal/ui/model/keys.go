@@ -52,6 +52,7 @@ type KeyMap struct {
 		Tab            key.Binding
 		Details        key.Binding
 		TogglePills    key.Binding
+		CancelQueue    key.Binding
 		ToggleSidebar  key.Binding
 		PillLeft       key.Binding
 		PillRight      key.Binding
@@ -255,6 +256,11 @@ func DefaultKeyMap() KeyMap {
 		key.WithKeys("ctrl+t", "ctrl+space"),
 		key.WithHelp("ctrl+t", "toggle tasks"),
 	)
+	// CancelQueue has no default direct key (rebind or place behind the
+	// leader); cancelling the queue restores prompts to the composer.
+	km.Chat.CancelQueue = key.NewBinding(
+		key.WithHelp("cancel queued prompts", "cancel queue"),
+	)
 	km.Chat.ToggleSidebar = key.NewBinding(
 		key.WithKeys("ctrl+b"),
 		key.WithHelp("ctrl+b", "toggle sidebar"),
@@ -412,6 +418,8 @@ func actionBinding(km *KeyMap, action string) *key.Binding {
 		return &km.Chat.Details
 	case "toggle_pills":
 		return &km.Chat.TogglePills
+	case "cancel_queue":
+		return &km.Chat.CancelQueue
 	case "toggle_sidebar":
 		return &km.Chat.ToggleSidebar
 	case "copy":
