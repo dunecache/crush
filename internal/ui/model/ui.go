@@ -7730,7 +7730,7 @@ func (m *UI) handlePasteMsg(msg tea.PasteMsg) tea.Cmd {
 	}
 
 	if m.focus != uiFocusEditor {
-		return nil
+		return util.ReportWarn("Focus the composer to paste")
 	}
 
 	if label, ok := pasteLabel(msg.Content); ok {
