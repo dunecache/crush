@@ -443,7 +443,12 @@ func toGooglePrompt(prompt fantasy.Prompt, isVertexAI bool) (*wireContent, []wir
 			}
 
 		default:
-			panic("unsupported message role: " + msg.Role)
+			// Skip unknown roles with a warning instead of crashing
+			// the turn (#51).
+			warnings = append(warnings, fantasy.CallWarning{
+				Type:    fantasy.CallWarningTypeOther,
+				Message: fmt.Sprintf("unsupported message role %q skipped", msg.Role),
+			})
 		}
 	}
 	return systemInstructions, contents, warnings

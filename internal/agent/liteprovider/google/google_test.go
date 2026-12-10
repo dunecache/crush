@@ -332,3 +332,31 @@ func TestErrorMapping(t *testing.T) {
 	require.Equal(t, 50, providerErr.ContextMaxTokens)
 	require.True(t, strings.Contains(providerErr.Message, "exceeds maximum"))
 }
+
+// TestWithVertexEmptyDoesNotPanic verifies missing project/location is a
+// construction error (deferred to New), not a panic (#51).
+func TestWithVertexEmptyDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("WithVertex panicked: %v", r)
+		}
+	}()
+	p, err := New(WithVertex("", ""))
+	require.Error(t, err)
+	require.Nil(t, p)
+}
+
+// TestToGooglePromptUnsupportedRoleWarns verifies an unknown message
+// role is skipped with a warning instead of panicking (#51).
+func TestToGooglePromptUnsupportedRoleWarns(t *testing.T) {
+	t.Parallel()
+
+	_, contents, warnings := toGooglePrompt(fantasy.Prompt{
+		fantasy.NewUserMessage("hi"),
+		{Role: "bogus-role"},
+	}, false)
+	require.Len(t, contents, 1)
+	require.NotEmpty(t, warnings)
+}
