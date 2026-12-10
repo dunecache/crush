@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -125,6 +127,11 @@ type coordinator struct {
 	// models is shared by every agent; rebuildMu serializes rebuilds of it.
 	models    csync.Value[coordinatorModels]
 	rebuildMu sync.Mutex
+	// modelsKey fingerprints the last successful model rebuild; unchanged
+	// config skips rebuildModels entirely (#20). toolsKeys does the same
+	// per agent name for buildTools. Guarded by rebuildMu.
+	modelsKey string
+	toolsKeys map[string]string
 
 	// awsRefresh shares one AWS SSO login among requests that need it.
 	awsRefresh singleflight.Group
@@ -1260,23 +1267,103 @@ func (c *coordinator) reconcilePrimaries(ctx context.Context) {
 	c.skillKeysMu.Unlock()
 }
 
+// modelsFingerprint covers everything rebuildModels reads: both selected
+// models and their provider configs (including OAuth tokens and catalog
+// models). Secrets are hashed, never logged.
+func (c *coordinator) modelsFingerprint() string {
+	cfg := c.cfg.Config()
+	h := fnv.New64a()
+	write := func(v any) {
+		b, _ := json.Marshal(v)
+		h.Write(b)
+	}
+	write(cfg.Models[config.SelectedModelTypeLarge])
+	write(cfg.Models[config.SelectedModelTypeSmall])
+	for _, slot := range []config.SelectedModelType{config.SelectedModelTypeLarge, config.SelectedModelTypeSmall} {
+		sel := cfg.Models[slot]
+		if pc, ok := cfg.Providers.Get(sel.Provider); ok {
+			write(pc)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum64())
+}
+
+// toolsFingerprint covers everything buildTools reads for one agent.
+func (c *coordinator) toolsFingerprint(ctx context.Context, name string, agentCfg config.Agent) string {
+	h := fnv.New64a()
+	write := func(v any) {
+		b, _ := json.Marshal(v)
+		h.Write(b)
+	}
+	write(agentCfg)
+	write(c.cfg.Config().Agents[config.AgentTask])
+	write(c.cfg.Config().Agents[config.AgentCoder])
+	write(c.cfg.Config().MCP)
+	write(c.cfg.Config().Tools)
+	if opts := c.cfg.Config().Options; opts != nil {
+		write(opts.DataDirectory)
+		write(opts.Attribution)
+		write(opts.GetMaxBackgroundJobs())
+		write(opts.GetCoreutils())
+	}
+	write(c.cfg.Config().Permissions)
+	write(c.skillToggleKey(ctx))
+	write(c.cfg.Config().Models)
+	write(c.workDir())
+	// MCP availability can change without a config edit (servers connect).
+	toolNames := tools.GetMCPTools(c.permissions, c.cfg, c.workDir())
+	names := make([]string, 0, len(toolNames))
+	for _, t := range toolNames {
+		names = append(names, t.Name())
+	}
+	slices.Sort(names)
+	write(names)
+	return fmt.Sprintf("%x", h.Sum64())
+}
+
 // updateAgentModels rebuilds the shared models and the given agent's tools
-// from the current config.
+// from the current config, skipping both when their fingerprints are
+// unchanged since the last build (#20).
 func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent, name string) error {
-	if err := c.rebuildModels(ctx); err != nil {
-		return err
+	c.rebuildMu.Lock()
+	modelsKey := c.modelsFingerprint()
+	toolsKey := ""
+	agentCfg, hasAgent := c.cfg.Config().Agents[name]
+	if hasAgent {
+		toolsKey = c.toolsFingerprint(ctx, name, agentCfg)
+	}
+	cachedTools := c.toolsKeys != nil && c.toolsKeys[name] == toolsKey
+	cachedModels := c.modelsKey != "" && c.modelsKey == modelsKey
+	c.rebuildMu.Unlock()
+
+	if !cachedModels {
+		if err := c.rebuildModels(ctx); err != nil {
+			return err
+		}
+		c.rebuildMu.Lock()
+		c.modelsKey = modelsKey
+		c.rebuildMu.Unlock()
 	}
 
-	agentCfg, ok := c.cfg.Config().Agents[name]
-	if !ok {
+	if !hasAgent {
 		return fmt.Errorf("%w: %s", errMainAgentNotFound, name)
 	}
+	if cachedTools {
+		return nil
+	}
 
-	tools, err := c.buildTools(ctx, agentCfg, false, agent.Model)
+	built, err := c.buildTools(ctx, agentCfg, false, agent.Model)
 	if err != nil {
 		return err
 	}
-	agent.SetTools(tools)
+	agent.SetTools(built)
+
+	c.rebuildMu.Lock()
+	if c.toolsKeys == nil {
+		c.toolsKeys = map[string]string{}
+	}
+	c.toolsKeys[name] = toolsKey
+	c.rebuildMu.Unlock()
 	return nil
 }
 

@@ -1,8 +1,16 @@
 package agent
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"charm.land/fantasy"
+	"github.com/charmbracelet/crush/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -128,4 +136,58 @@ func TestCoordinatorIsSessionBusy_NeedsNoSessionService(t *testing.T) {
 	defer forget()
 	require.True(t, coord.IsSessionBusy("child"))
 	require.False(t, coord.IsSessionBusy("unrelated"))
+}
+
+// TestUpdateAgentModelsSkipsUnchanged verifies a second run with
+// unchanged config does not rebuild models (modelsGen unchanged) (#20).
+func TestUpdateAgentModelsSkipsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c","object":"chat.completion","created":0,"model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	env := testEnv(t)
+	crushJSON := fmt.Sprintf(`{
+  "options": {"disable_default_providers": true, "disable_provider_auto_update": true},
+  "providers": {"mock": {"id": "mock", "name": "Mock", "type": "openai-compat",
+    "base_url": %q, "api_key": "k",
+    "models": [{"id": "mock-model", "name": "Mock", "context_window": 8192, "default_max_tokens": 128}]}},
+  "models": {"large": {"provider": "mock", "model": "mock-model"},
+             "small": {"provider": "mock", "model": "mock-model"}}
+}`, srv.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "crush.json"), []byte(crushJSON), 0o644))
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
+	require.NoError(t, err)
+	cfg.SetupAgents()
+
+	coord := &coordinator{
+		cfg:         cfg,
+		sessions:    env.sessions,
+		messages:    env.messages,
+		permissions: env.permissions,
+		history:     env.history,
+		filetracker: *env.filetracker,
+		agents:      map[string]SessionAgent{},
+	}
+	name := config.AgentCoder
+	agentCfg, ok := cfg.Config().Agents[name]
+	require.True(t, ok)
+
+	agent := newMockAgent("mock", 128, func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+		return agentResultWithText("ok"), nil
+	})
+	coord.agents[name] = agent
+
+	require.NoError(t, coord.updateAgentModels(t.Context(), agent, name))
+	gen1 := coord.modelsGen.Load()
+	require.Greater(t, gen1, uint64(0))
+	builtTools := agent // mock SetTools is a no-op; gen is the rebuild signal
+
+	require.NoError(t, coord.updateAgentModels(t.Context(), agent, name))
+	require.Equal(t, gen1, coord.modelsGen.Load(), "unchanged config must not rebuild models")
+	_ = builtTools
+	_ = agentCfg
 }
