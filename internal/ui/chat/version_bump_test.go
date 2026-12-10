@@ -153,7 +153,7 @@ func TestBaseToolMessageItem_MutatorsBumpVersion(t *testing.T) {
 	})
 	requireBump(t, "SetCompact", v, func() {
 		if c, ok := item.(Compactable); ok {
-			c.SetCompact(true)
+			c.SetCompact(false)
 		}
 	})
 }

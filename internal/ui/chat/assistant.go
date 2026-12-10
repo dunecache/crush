@@ -928,8 +928,8 @@ func (a *AssistantMessageItem) renderThinking(thinking string, width int) string
 }
 
 // renderThinkingCollapsible renders reasoning in the OpenCode style: a
-// one-line header (`+ Thinking: <summary>` while streaming or
-// `+ Thought: <summary> · <duration>` once done) and, only while expanded, a
+// one-line header (`▸ Thinking: <summary>` while streaming or
+// `▸ Thought: <summary> · <duration>` once done) and, only while expanded, a
 // left-ruled body. The body is omitted entirely when collapsed so a finished
 // turn stays compact.
 func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width int) string {
@@ -963,12 +963,12 @@ func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width 
 	return result
 }
 
-// thinkingHeaderText builds the collapsed/expanded reasoning label. The leading
-// marker mirrors OpenCode's `+`/`-` affordance.
+// thinkingHeaderText builds the collapsed/expanded reasoning label. The
+// leading marker mirrors OpenCode's `▸`/`▾` affordance.
 func (a *AssistantMessageItem) thinkingHeaderText(thinking string, open, done bool) string {
-	marker := "+"
+	marker := "▸"
 	if open {
-		marker = "-"
+		marker = "▾"
 	}
 
 	var label string

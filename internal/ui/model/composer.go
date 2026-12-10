@@ -204,8 +204,10 @@ func composerMetaPlain(d composerMeta) string {
 	return text
 }
 
-// composerMetadataRow renders the agent, provider, model, reasoning, and
-// context limit line inside the composer body.
+// composerMetadataRow renders the mode and model line inside the composer
+// body, matching the landing prompt: `Build · <model>` (mode first). Context
+// and cost live on the status line and the rail; reasoning effort stays
+// reachable from the effort key rather than the row.
 func (m *UI) composerMetadataRow(width int) string {
 	if width <= 0 {
 		return ""
@@ -219,57 +221,15 @@ func (m *UI) composerMetadataRow(width int) string {
 		}
 		return ansi.Truncate(style.Render(d.agent), width, "")
 	}
-	if d.agent == "" && !d.auto && d.model == "" && d.limit == "" {
+	if d.model == "" {
 		return ""
 	}
-	d = m.composerMetaLayout(width, d)
 
-	gap := func() string { return t.Editor.MetadataModel.UnsetForeground().Render(" ") }
-	dim := t.Editor.MetadataDot
-	base := t.Editor.MetadataModel
-
-	var b strings.Builder
-	write := func(s string) { b.WriteString(s) }
-
-	if d.agent != "" {
-		write(t.Editor.MetadataAgent.Render(d.agent))
-	}
-	if d.auto {
-		if d.agent != "" {
-			write(gap())
-		}
-		write(dim.Render("auto"))
-	}
-	if d.model != "" {
-		if d.agent != "" || d.auto {
-			write(gap())
-			write(dim.Render("·"))
-			write(gap())
-		}
-		write(base.Render(d.model))
-		if d.provider != "" {
-			write(gap())
-			write(dim.Render(d.provider))
-		}
-		if d.variant != "" {
-			write(gap())
-			write(dim.Render("·"))
-			write(gap())
-			write(t.Editor.FooterWarn.Render(d.variant))
-		}
-		if d.speed != "" {
-			write(gap())
-			write(dim.Render("·"))
-			write(gap())
-			write(base.Render(d.speed))
-		}
-		if d.limit != "" {
-			write(gap())
-			write(gap())
-			write(t.Editor.MetadataLimit.Render(d.limit))
-		}
-	}
-	return ansi.Truncate(b.String(), width, "")
+	mode := t.Editor.MetadataAgent.Render(firstScreenAgentLabel(m.mode))
+	dot := t.Editor.MetadataDot.Render(" · ")
+	prefix := ansi.StringWidth(mode + dot)
+	model := truncateMeta(d.model, max(1, width-prefix))
+	return ansi.Truncate(mode+dot+t.Editor.MetadataModel.Render(model), width, "")
 }
 
 // composerFooterRow renders the run state while the agent or a subagent
@@ -313,17 +273,34 @@ func (m *UI) composerFooterRow(width int) string {
 					t.Editor.Footer.Render(" to run this in the background")
 			}
 		}
-		return ansi.Truncate(line, width, "…")
+		return t.Editor.Footer.Render(m.alignFooterPath(line, width))
 	}
 
-	label := home.Short(m.com.Workspace.WorkingDir())
-	if branch := m.gitBranchLabel(); branch != "" {
-		label += ":" + branch
+	return t.Editor.Footer.Render(m.alignFooterPath("", width))
+}
+
+// alignFooterPath pins the cwd:branch label to the right edge of the footer
+// row, keeping any left-hand content (the run state) where it is. When both
+// cannot fit, the left content wins and the path is dropped.
+func (m *UI) alignFooterPath(left string, width int) string {
+	var label string
+	if m.com.Workspace != nil {
+		label = home.Short(m.com.Workspace.WorkingDir())
+		if branch := m.gitBranchLabel(); branch != "" {
+			label += ":" + branch
+		}
+		if source := m.composerSourceLabel(); source != "" {
+			label += "  " + source
+		}
 	}
-	if source := m.composerSourceLabel(); source != "" {
-		label += "  " + source
+	if left == "" {
+		return ansi.Truncate(strings.Repeat(" ", max(0, width-ansi.StringWidth(label)))+label, width, "…")
 	}
-	return t.Editor.Footer.Render(ansi.Truncate(label, width, "…"))
+	gap := width - ansi.StringWidth(left) - ansi.StringWidth(label)
+	if gap < 2 {
+		return ansi.Truncate(left, width, "…")
+	}
+	return left + strings.Repeat(" ", gap) + label
 }
 
 // subagentWorkingLabel names the subagents the footer is waiting on, using

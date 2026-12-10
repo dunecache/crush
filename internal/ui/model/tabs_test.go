@@ -126,11 +126,13 @@ func TestSessionDeletedCurrentTabNavigatesToNeighbor(t *testing.T) {
 func TestRenderSessionTabs(t *testing.T) {
 	t.Parallel()
 	m := newNavTestUI()
-	require.Empty(t, m.renderSessionTabs(80))
+	plain := ansi.Strip(m.renderSessionTabs(80))
+	require.Contains(t, plain, "│")
+	require.Contains(t, plain, "+")
 
 	m.sessionTabs = []string{"p", "a", "b"}
 	m.activeSessionTab = 1
-	plain := ansi.Strip(m.renderSessionTabs(80))
+	plain = ansi.Strip(m.renderSessionTabs(80))
 	require.Contains(t, plain, "Parent")
 	require.Contains(t, plain, "│")
 	require.NotContains(t, plain, "\n")

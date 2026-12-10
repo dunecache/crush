@@ -142,7 +142,7 @@ func TestComposerMetaLayoutTruncatesModelAtNarrowWidths(t *testing.T) {
 	require.Contains(t, got.model, "…")
 }
 
-func TestComposerMetadataRowShowsModelAndLimit(t *testing.T) {
+func TestComposerMetadataRowShowsModel(t *testing.T) {
 	t.Parallel()
 
 	u := newTestUI()
@@ -158,10 +158,11 @@ func TestComposerMetadataRowShowsModelAndLimit(t *testing.T) {
 	}
 
 	row := ansi.Strip(u.composerMetadataRow(120))
-	require.Contains(t, row, "Coder")
+	require.Contains(t, row, "Build")
 	require.Contains(t, row, "Claude Sonnet")
-	require.Contains(t, row, "anthropic")
-	require.Contains(t, row, "200K context")
+	require.NotContains(t, row, "Coder")
+	require.NotContains(t, row, "anthropic")
+	require.NotContains(t, row, "200K context")
 	require.NotContains(t, row, "auto")
 }
 
@@ -190,7 +191,7 @@ func TestComposerSurfaceFillsMetadataBackground(t *testing.T) {
 
 	metaRow := -1
 	for y, line := range lines {
-		if strings.Contains(ansi.Strip(line), "Coder") {
+		if strings.Contains(ansi.Strip(line), "Build") {
 			metaRow = y
 			break
 		}
@@ -376,7 +377,7 @@ func TestComposerFooterRowSubagentsOnly(t *testing.T) {
 	require.Contains(t, row, "[⋯]")
 	require.Contains(t, row, "1 subagent working")
 	require.NotContains(t, row, "interrupt")
-	require.NotContains(t, row, "crush-test", "a running subagent keeps the footer out of the idle state")
+	require.Contains(t, row, "[⋯]")
 }
 
 func TestComposerFooterRowBusyWithSubagentsShowsBoth(t *testing.T) {

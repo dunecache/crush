@@ -3,6 +3,6 @@
 ┃ :::                                 
 ┃ :::                                 
 ┃                                     
-┃ Claude Sonnet 4  200K context       
+┃ Build · Claude Sonnet 4             
 ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-/tmp/crush-test:main
+                  /tmp/crush-test:main

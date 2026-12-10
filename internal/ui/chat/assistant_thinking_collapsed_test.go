@@ -47,7 +47,7 @@ func TestThinkingCollapsedByDefaultHidesBody(t *testing.T) {
 
 	plain := ansi.Strip(item.RawRender(80))
 	require.Contains(t, plain, "Thinking")
-	require.Contains(t, plain, "+ Thinking")
+	require.Contains(t, plain, "▸ Thinking")
 	require.NotContains(t, plain, "secret reasoning text")
 	require.NotContains(t, plain, "┃")
 	require.Equal(t, 1, lipgloss.Height(item.thinkingSec.out),
@@ -55,7 +55,7 @@ func TestThinkingCollapsedByDefaultHidesBody(t *testing.T) {
 
 	require.True(t, item.ToggleExpanded())
 	expanded := ansi.Strip(item.RawRender(80))
-	require.Contains(t, expanded, "- Thinking")
+	require.Contains(t, expanded, "▾ Thinking")
 	require.Contains(t, expanded, "secret reasoning text")
 	require.Contains(t, expanded, "┃", "expanded reasoning must show the left rule")
 }

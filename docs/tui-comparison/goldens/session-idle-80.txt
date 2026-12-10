@@ -1,5 +1,5 @@
 
-
+ │ golden                                                                  │ +
 
 
 
@@ -17,7 +17,7 @@
  ┃  ┃                                                                          
  ┃  ┃                                                                          
  ┃                                                                             
- ┃  Coder · Claude Sonnet 4 anthropic  200K context                            
+ ┃  Build · Claude Sonnet 4                                                    
  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
- /tmp/crush-test:main
- tab focus chat • shift+tab mode • / or ctrl+p commands • ctrl+j newline …
+                                                             /tmp/crush-test:ma
+ shift+tab mode • / or ctrl+p commands • ctrl+d details • ctrl+g more

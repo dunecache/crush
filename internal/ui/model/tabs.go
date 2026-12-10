@@ -279,7 +279,7 @@ func (m *UI) sessionTabTitles() map[string]string {
 // nothing below 44 columns or with no tabs, mirroring the other narrow
 // degradations.
 func (m *UI) renderSessionTabs(width int) string {
-	return m.renderSessionTabsWithAction(width, "")
+	return m.renderSessionTabsWithAction(width, "+")
 }
 
 // renderLandingSessionTabs draws the home tab strip with the new-session
@@ -291,7 +291,13 @@ func (m *UI) renderLandingSessionTabs(width int) string {
 // renderSessionTabsWithAction draws the tab strip on one line and, when
 // action is non-empty, reserves the right edge for it.
 func (m *UI) renderSessionTabsWithAction(width int, action string) string {
-	if width < 44 || len(m.sessionTabs) == 0 {
+	ids := m.sessionTabs
+	active := m.activeTabIndex()
+	if len(ids) == 0 && m.hasSession() {
+		ids = []string{m.session.ID}
+		active = 0
+	}
+	if width < 44 || len(ids) == 0 {
 		return ""
 	}
 	t := m.com.Styles
@@ -309,8 +315,8 @@ func (m *UI) renderSessionTabsWithAction(width int, action string) string {
 	if stripWidth < 20 {
 		return ""
 	}
-	active := m.activeTabIndex()
-	chosen, overflow := tabSelections(m.sessionTabs, active, stripWidth)
+
+	chosen, overflow := tabSelections(ids, active, stripWidth)
 	titles := m.sessionTabTitles()
 
 	type segment struct {
@@ -319,9 +325,9 @@ func (m *UI) renderSessionTabsWithAction(width int, action string) string {
 	}
 	segments := make([]segment, 0, len(chosen)+1)
 	for _, idx := range chosen {
-		label := titles[m.sessionTabs[idx]]
+		label := titles[ids[idx]]
 		if label == "" {
-			label = m.sessionTabs[idx]
+			label = ids[idx]
 		}
 		segments = append(segments, segment{text: label, active: idx == active})
 	}
@@ -386,7 +392,7 @@ func (m *UI) handleTabKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		return true, m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
 	case !editorBusy && key.Matches(msg, m.keyMap.Chat.TabReopen):
 		return true, m.reopenClosedTab()
-	case msg.Mod&(tea.ModCtrl) != 0 && msg.Code >= '1' && msg.Code <= '9':
+	case msg.Mod&tea.ModCtrl != 0 && msg.Code >= '1' && msg.Code <= '9':
 		idx := int(msg.Code - '1')
 		if idx < len(m.sessionTabs) {
 			return true, m.activateSessionTab(idx)
