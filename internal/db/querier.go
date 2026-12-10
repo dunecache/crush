@@ -49,6 +49,7 @@ type Querier interface {
 	// message too, but the user never typed it, so it has no place in the
 	// prompt history.
 	ListAllUserMessages(ctx context.Context) ([]Message, error)
+	GetMaxFileVersion(ctx context.Context, path string, sessionID string) (int64, error)
 	ListFilesByPath(ctx context.Context, path string) ([]File, error)
 	ListFilesBySession(ctx context.Context, sessionID string) ([]File, error)
 	ListLatestSessionFiles(ctx context.Context, sessionID string) ([]File, error)

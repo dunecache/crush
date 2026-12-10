@@ -122,6 +122,19 @@ func (q *Queries) GetFileByPathAndSession(ctx context.Context, arg GetFileByPath
 	return i, err
 }
 
+const getMaxFileVersion = `-- name: GetMaxFileVersion :one
+SELECT COALESCE(MAX(version), -1) AS max_version
+FROM files
+WHERE path = ? AND session_id = ?
+`
+
+func (q *Queries) GetMaxFileVersion(ctx context.Context, path string, sessionID string) (int64, error) {
+	row := q.queryRow(ctx, nil, getMaxFileVersion, path, sessionID)
+	var maxVersion int64
+	err := row.Scan(&maxVersion)
+	return maxVersion, err
+}
+
 const listFilesByPath = `-- name: ListFilesByPath :many
 SELECT id, session_id, path, content, version, created_at, updated_at
 FROM files
