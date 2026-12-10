@@ -151,6 +151,27 @@ type SessionAgentCall struct {
 	channelMeta map[string]string
 }
 
+// mcpNameOf returns the MCP server name for a tool, unwrapping
+// hooked/aliased wrappers so per-step filtering sees through them.
+// Empty means the tool is not an MCP tool.
+func mcpNameOf(tool fantasy.AgentTool) string {
+	switch t := tool.(type) {
+	case *tools.Tool:
+		return t.MCP()
+	case *hookedTool:
+		if t.inner != nil {
+			return mcpNameOf(t.inner)
+		}
+	case *aliasedTool:
+		if t.inner != nil {
+			return mcpNameOf(t.inner)
+		}
+	case interface{ MCP() string }:
+		return t.MCP()
+	}
+	return ""
+}
+
 // filterToolsForChannel scopes the tool list for a turn. A channel-originated
 // turn (channel != "") sees only the originating channel server's tools plus
 // all non-channel tools — the model's reach is restricted to the channel it
@@ -1940,8 +1961,8 @@ func (a *sessionAgent) filterDisabledMCPTools(ctx context.Context, toolList []fa
 	}
 	filtered := make([]fantasy.AgentTool, 0, len(toolList))
 	for _, t := range toolList {
-		if mcpTool, ok := t.(*tools.Tool); ok {
-			if _, off := disabled[mcpTool.MCP()]; off {
+		if name := mcpNameOf(t); name != "" {
+			if _, off := disabled[name]; off {
 				continue
 			}
 		}
