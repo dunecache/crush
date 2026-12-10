@@ -16,7 +16,16 @@ Known limitations / follow-ons (honest status):
   Google-family/Azure/Vercel/OpenRouter clients and the OpenAI
   Responses API — additive `Provider` impls within the P2 seam. A
   workspace whose selected provider has no Rust client fails runs fast
-  with a clear not-configured error naming the provider.
+  with a not-configured error (naming the provider when a provider
+  id is known).
+- Trust model: the TCP listener is an **unauthenticated control
+  plane** — any local process that can reach the TCP port can push
+  config (`config/set` can retarget a provider `base_url` and
+  credentials resolution) and trigger runs. The unix socket
+  (owner-only permissions) is the safe default. An authentication
+  decision is required before any non-loopback TCP exposure or a
+  default flip to TCP (P5); no guardrails for `config/set` exist
+  yet either, deliberately deferred to that decision.
 - Provider-key and refresh-oauth endpoints are not implemented in the
   Rust supervisor yet (they fall through to the 501 fallback).
 - Rust config writes are in-memory only: `config/set|remove|model`
@@ -301,9 +310,10 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   config. Retry's overflow exclusion depends on this existing.
 - **Unsupported providers/transports:** per-workspace routing, not
   per-run. A workspace whose selected provider has no Rust client
-  fails runs fast with a clear error naming the provider; no silent
-  routing to Go (no Go process exists). Supervisor selection is
-  per-process (`CRUSH_SUPERVISOR`), never mid-flight per run.
+  fails runs fast with a not-configured error (naming the provider
+  when a provider id is known); no silent routing to Go (no Go
+  process exists). Supervisor selection is per-process
+  (`CRUSH_SUPERVISOR`), never mid-flight per run.
 - **Default-flip gate:** wire-level parity via ported
   `internal/server/e2e_agent_test.go` + `e2e_test.go` scenarios
   against the Rust binary, ported retry/background/cancel unit
