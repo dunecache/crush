@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package anthropic
 
 import "charm.land/fantasy"

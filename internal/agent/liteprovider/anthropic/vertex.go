@@ -1,4 +1,4 @@
-//go:build liteprovider && !nogoogle
+//go:build !nogoogle
 
 package anthropic
 

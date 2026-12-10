@@ -1,5 +1,3 @@
-//go:build liteprovider && nobedrock
-
 package anthropic
 
 import (
@@ -8,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestRegistrationDecodeTypeNative proves that in pure mode each anthropic
+// TestRegistrationDecodeTypeNative proves that each anthropic
 // type ID decodes to the lite type, i.e. the lite init() registration ran.
 func TestRegistrationDecodeTypeNative(t *testing.T) {
 	t.Parallel()

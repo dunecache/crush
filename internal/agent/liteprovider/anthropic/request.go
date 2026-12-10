@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package anthropic
 
 import (
@@ -139,7 +137,10 @@ func (a languageModel) prepareParams(call fantasy.Call) (*messagesRequest, []fan
 		if providerOptions.DisableParallelToolUse != nil {
 			disableParallelToolUse = *providerOptions.DisableParallelToolUse
 		}
-		rawTools, toolChoice, toolWarnings := a.toTools(call.Tools, call.ToolChoice, disableParallelToolUse)
+		// Bedrock does not support disable_parallel_tool_use; fantasy's
+		// anthropic provider omits it there (param.Opt left unset).
+		includeParallel := !a.options.useBedrock
+		rawTools, toolChoice, toolWarnings := a.toTools(call.Tools, call.ToolChoice, disableParallelToolUse, includeParallel)
 		params.Tools = rawTools
 		params.ToolChoice = toolChoice
 		warnings = append(warnings, toolWarnings...)
@@ -617,7 +618,7 @@ func decodeToolCallInputAny(toolCall fantasy.ToolCallPart) (any, *fantasy.CallWa
 	return inputAny, nil
 }
 
-func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolChoice, disableParallelToolCalls bool) ([]any, any, []fantasy.CallWarning) {
+func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolChoice, disableParallelToolCalls bool, includeParallel bool) ([]any, any, []fantasy.CallWarning) {
 	var rawTools []any
 	var warnings []fantasy.CallWarning
 
@@ -678,35 +679,37 @@ func (a languageModel) toTools(tools []fantasy.Tool, toolChoice *fantasy.ToolCho
 	}
 
 	var anthropicToolChoice any
+	withParallel := func(choice map[string]any) map[string]any {
+		if includeParallel {
+			choice["disable_parallel_tool_use"] = disableParallelToolCalls
+		}
+		return choice
+	}
 	if toolChoice == nil {
 		if disableParallelToolCalls {
-			anthropicToolChoice = map[string]any{
-				"type":                      "auto",
-				"disable_parallel_tool_use": true,
-			}
+			anthropicToolChoice = withParallel(map[string]any{
+				"type": "auto",
+			})
 		}
 		return rawTools, anthropicToolChoice, warnings
 	}
 
 	switch *toolChoice {
 	case fantasy.ToolChoiceAuto:
-		anthropicToolChoice = map[string]any{
-			"type":                      "auto",
-			"disable_parallel_tool_use": disableParallelToolCalls,
-		}
+		anthropicToolChoice = withParallel(map[string]any{
+			"type": "auto",
+		})
 	case fantasy.ToolChoiceRequired:
-		anthropicToolChoice = map[string]any{
-			"type":                      "any",
-			"disable_parallel_tool_use": disableParallelToolCalls,
-		}
+		anthropicToolChoice = withParallel(map[string]any{
+			"type": "any",
+		})
 	case fantasy.ToolChoiceNone:
 		anthropicToolChoice = map[string]any{"type": "none"}
 	default:
-		anthropicToolChoice = map[string]any{
-			"type":                      "tool",
-			"name":                      string(*toolChoice),
-			"disable_parallel_tool_use": disableParallelToolCalls,
-		}
+		anthropicToolChoice = withParallel(map[string]any{
+			"type": "tool",
+			"name": string(*toolChoice),
+		})
 	}
 	return rawTools, anthropicToolChoice, warnings
 }
