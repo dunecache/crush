@@ -1192,6 +1192,35 @@ Implemented in the current tree:
   a subagent's name and the parent's raised block. Known roles map to fixed
   theme colors; any other label hashes into the fallback palette, so the
   same label keeps its hue across restarts.
+- **Session family navigation.** The pure `internal/ui/sessionnav` package
+  builds the session forest from `ParentSessionID` links, filtering hidden
+  `title-*` sessions and breaking cycles so malformed data cannot loop
+  navigation. `alt+up` loads the nearest visible parent, `alt+left` /
+  `alt+right` move to the previous / next visible sibling without wrapping,
+  and `alt+[` / `alt+]` walk the in-memory navigation history. With an
+  empty composer outside bang mode, history browsing, and completion,
+  `esc` returns to the parent instead of interrupting; a draft is never
+  eaten.
+- **Breadcrumb.** In a child session the transcript header carries a
+  `← root › … › parent` row naming the ancestor chain. It is hidden at a
+  root and below 44 columns, and drops leading ancestors (then truncates)
+  to fit.
+- **Subagent picker.** `ctrl+down` toggles a transient picker over the
+  transcript listing the current session's family: the current and running
+  rows by default, all visible rows after `ctrl+a`. `up` / `down` move,
+  `enter` opens the selection, `esc` closes, and `ctrl+d` interrupts the
+  agent. Running state derives from the current transcript's dispatch
+  items (plus the busy current session); at most five rows show at once.
+- **Peek pane (kept).** `alt+p` still previews the selected subagent's
+  recent nested activity over the parent transcript; `esc` closes it and
+  `enter` opens the full child session. The session-navigation hybrid
+  deliberately keeps the peek pane, the expandable subagent row, and its
+  nested tool trace alongside the new navigation surfaces.
+- **`/skills` selector.** Typed `/skills` opens a filterable skill
+  selector dialog (the `attach_skill` catalog entry); `enter` attaches
+  the chosen skill through the existing `ActionAttachSkill` handling. The
+  repository skill toggles remain reachable from the palette as the
+  palette-only `toggle_skills` entry.
 
 Deferred:
 
@@ -1200,8 +1229,9 @@ Deferred:
 - **Permission attribution.** A permission request does not yet name the
   waiting child in the transcript or sidebar.
 
-Still design-only: grouped activity rows, the peek pane, the drilled-in
-breadcrumb, the delegation budget summary, and the delegation map command.
+Still design-only: grouped activity rows, the delegation budget summary,
+and the delegation map command. Session tabs are deferred; a later plan
+reuses `navigateToSession`.
 
 ---
 
@@ -1381,12 +1411,16 @@ In addition to section 4's delegation work, the current tree implements:
   command mapping is pinned by tests, `/variants` and quote-aware arguments
   are explicitly deferred, and the goldens and command docs match the
   catalog.
+- **Session navigation hybrid.** Section 4 records parent/sibling/history
+  navigation, the breadcrumb, the subagent picker, and the `/skills`
+  selector; the expandable subagent row, nested tool trace, and peek pane
+  are intentionally kept. Session tabs remain deferred.
 
 Known gaps against this design, all scheduled above:
 
 - Chips and inline image previews, per-step token table, per-tool panels,
-  grouped activity rows, peek pane, drilled-in breadcrumb, delegation budget
-  summary and map command (parity checklist P1 items / later).
+  grouped activity rows, delegation budget summary and map command
+  (parity checklist P1 items / later).
 
 ## 9. Document index
 

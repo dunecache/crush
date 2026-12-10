@@ -97,7 +97,10 @@ bottom; items are ordered by user-visible impact and dependency.
   report. Reports attach to their dispatch item through `SetReport`; only
   orphan reports keep a `SubAgentReportItem`. Agent identity colors are done
   (DESIGN.md §3.2.4); sidebar row hit-testing and permission attribution
-  remain deferred (see `docs/design/DESIGN.md`).
+  remain deferred (see `docs/design/DESIGN.md`). Session-navigation hybrid
+  (2026-12-10): parent/sibling/history keys, breadcrumb, subagent picker,
+  and the `/skills` selector shipped alongside the kept expandable row and
+  peek pane; see `docs/design/DESIGN.md` §4.
 
 ### [ ] 7. Centralize one-line tool summaries
 - **Target:** new `internal/ui/chat/summary.go` (or `toolsummary.go`).
