@@ -1816,9 +1816,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case openEditorMsg:
 		prevHeight := m.textarea.Height()
 		m.textarea.SetValue(msg.Text)
-		m.resetMentions()
+		// Preserve mention/paste linkage across the editor round-trip
+		// (#41): re-sync mentions against the new text (tokens that
+		// moved are relocated, deleted ones detach) instead of
+		// forgetting them. Pastes were expanded before export, so
+		// their labels no longer match; drop only paste blocks whose
+		// label is gone, keeping any the user retyped verbatim.
+		m.syncMentions()
+		m.pastes = m.pastes.retainPresent(msg.Text)
 		m.textarea.MoveToEnd()
-		m.pastes.reset()
 		m.syncBangModeFromTextarea()
 		cmds = append(cmds, m.updateTextareaWithPrevHeight(msg, prevHeight))
 	case shellStreamMsg:
@@ -3948,9 +3954,8 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return nil
 	case "editor_open_editor":
-		if m.isAgentBusy() {
-			return util.ReportWarn("Agent is working, please wait...")
-		}
+		// Draft-only edit: allowed while streaming (#41). The editor
+		// only touches the composer text; nothing is sent.
 		editorValue := m.expandPastedText(m.textarea.Value())
 		if m.bangMode {
 			editorValue = "!" + editorValue
@@ -4448,10 +4453,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.chat.SetSelected(m.chat.Len() - 1)
 				}
 			case key.Matches(msg, m.keyMap.Editor.OpenEditor):
-				if m.isAgentBusy() {
-					cmds = append(cmds, util.ReportWarn("Agent is working, please wait..."))
-					break
-				}
+				// Draft-only: allowed while streaming (#41).
 				editorValue := m.expandPastedText(m.textarea.Value())
 				if m.bangMode {
 					editorValue = "!" + editorValue
