@@ -17,7 +17,7 @@ use crush_supervisor::events;
 use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
-    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, Usage,
+    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolDef, Usage,
 };
 use crush_supervisor::retry::retry_reason;
 use crush_supervisor::supervisor::{CancellationToken, Supervisor};
@@ -921,5 +921,189 @@ async fn invalid_base_urls_fail_cleanly_and_send_no_request() {
         cap.headers.is_empty(),
         "no request may be sent for invalid bases, got: {:?}",
         cap.headers
+    );
+}
+
+fn shell_tool_def() -> ToolDef {
+    ToolDef {
+        name: "shell".to_string(),
+        description: "Run a shell command".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        }),
+    }
+}
+
+fn tool_call_part(id: &str) -> ContentPart {
+    ContentPart::ToolCall(proto::ToolCall {
+        id: id.to_string(),
+        name: "shell".to_string(),
+        input: "{\"command\":\"ls\"}".to_string(),
+        call_type: "function".to_string(),
+        finished: true,
+        started_at_ms: 0,
+    })
+}
+
+fn tool_result_part(id: &str, content: &str, is_error: bool) -> ContentPart {
+    ContentPart::ToolResult(proto::ToolResult {
+        tool_call_id: id.to_string(),
+        name: "shell".to_string(),
+        content: content.to_string(),
+        data: String::new(),
+        mime_type: String::new(),
+        metadata: String::new(),
+        is_error,
+        finished_at_ms: 0,
+    })
+}
+
+#[tokio::test]
+async fn openai_tool_loop_wire_tools_and_tool_result() {
+    // A step-2-shaped request: empty prompt (the user turn rides in
+    // the transcript), an assistant tool call, a tool result, and
+    // the shell tool definition.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string());
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "run ls".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![tool_call_part("call_1")],
+            ..Default::default()
+        },
+        Message {
+            role: "tool".to_string(),
+            parts: vec![tool_result_part("call_1", "ran", false)],
+            ..Default::default()
+        },
+    ];
+    req.tools = vec![shell_tool_def()];
+    let parts = collect(&provider, req).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["tools"],
+        serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }]),
+        "OpenAI tools wire shape: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": "run ls"},
+            {"role": "assistant", "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "shell", "arguments": "{\"command\":\"ls\"}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ran"},
+        ]),
+        "step-2 OpenAI messages (no trailing user turn for the empty prompt): {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_tool_loop_wire_tools_and_tool_result() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_7\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "run ls".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![tool_call_part("toolu_1")],
+            ..Default::default()
+        },
+        Message {
+            role: "tool".to_string(),
+            parts: vec![tool_result_part("toolu_1", "ran", false)],
+            ..Default::default()
+        },
+        Message {
+            role: "tool".to_string(),
+            parts: vec![tool_result_part("toolu_2", "boom", true)],
+            ..Default::default()
+        },
+    ];
+    req.tools = vec![shell_tool_def()];
+    let parts = collect_anthropic(&provider, req).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    assert_eq!(parts[0], ProviderPart::Text("ok".to_string()));
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["tools"],
+        serde_json::json!([{
+            "name": "shell",
+            "description": "Run a shell command",
+            "input_schema": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        }]),
+        "Anthropic tools wire shape: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": "run ls"},
+            {"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "shell",
+                "input": {"command": "ls"},
+            }]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ran", "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "boom", "is_error": true},
+            ]},
+        ]),
+        "step-2 Anthropic messages: consecutive tool results group into one user turn: {}",
+        cap.body
     );
 }

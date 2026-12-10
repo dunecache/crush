@@ -92,12 +92,27 @@ impl Provider for OpenAiProvider {
                 format!("Bearer {}", self.api_key),
             ));
         }
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "stream": true,
             "stream_options": {"include_usage": true},
             "messages": build_messages(&req.messages, &req.prompt),
         });
+        if !req.tools.is_empty() {
+            body["tools"] = json!(
+                req.tools
+                    .iter()
+                    .map(|tool| json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.input_schema,
+                        },
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {
             let mut sse = transport
@@ -138,29 +153,78 @@ impl Provider for OpenAiProvider {
     }
 }
 
-/// Builds the wire `messages`: each transcript turn's text parts
-/// concatenated (user/assistant turns only; every other part type
-/// is skipped in P2) followed by the current prompt as a final
-/// user turn. The transcript predates this turn's user message,
-/// so the final turn is always appended.
+/// Builds the wire `messages`: transcript text turns, assistant
+/// `tool_calls` (from `ToolCall` parts), and tool results as
+/// `role: "tool"` messages (from `ToolResult` parts on `tool`
+/// messages or embedded in an assistant turn), followed by the
+/// current prompt as a final user turn when non-empty. The
+/// transcript predates this turn's user message on step 1 (so
+/// the prompt turn is appended); on later tool-loop steps the
+/// user turn already rides in the transcript and the prompt is
+/// empty, so nothing is appended.
 fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     for message in transcript {
-        if message.role != "user" && message.role != "assistant" {
-            continue;
-        }
         let mut text = String::new();
+        let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
+        let mut results: Vec<&crate::proto::ToolResult> = Vec::new();
         for part in &message.parts {
-            if let ContentPart::Text(text_part) = part {
-                text.push_str(&text_part.text);
+            match part {
+                ContentPart::Text(text_part) => text.push_str(&text_part.text),
+                ContentPart::ToolCall(call) => calls.push(call),
+                ContentPart::ToolResult(result) => results.push(result),
+                _ => {}
             }
         }
-        if !text.is_empty() {
-            messages.push(json!({"role": message.role, "content": text}));
+        match message.role.as_str() {
+            "tool" => {
+                for result in results {
+                    messages.push(tool_result_message(result));
+                }
+            }
+            "user" | "assistant" => {
+                if message.role == "assistant" && !calls.is_empty() {
+                    let mut object = json!({"role": "assistant"});
+                    if !text.is_empty() {
+                        object["content"] = json!(text);
+                    }
+                    object["tool_calls"] = json!(
+                        calls
+                            .iter()
+                            .map(|call| json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.input,
+                                },
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                    messages.push(object);
+                } else if !text.is_empty() {
+                    messages.push(json!({"role": message.role, "content": text}));
+                }
+                for result in results {
+                    messages.push(tool_result_message(result));
+                }
+            }
+            _ => {}
         }
     }
-    messages.push(json!({"role": "user", "content": prompt}));
+    if !prompt.is_empty() {
+        messages.push(json!({"role": "user", "content": prompt}));
+    }
     messages
+}
+
+/// One OpenAI tool-result message for a persisted result.
+fn tool_result_message(result: &crate::proto::ToolResult) -> Value {
+    json!({
+        "role": "tool",
+        "tool_call_id": result.tool_call_id,
+        "content": result.content,
+    })
 }
 
 /// Accumulates one streaming step's tool calls and finish state.

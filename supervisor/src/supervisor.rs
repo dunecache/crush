@@ -37,8 +37,8 @@ use crate::db::{self, Db};
 use crate::events;
 use crate::proto;
 use crate::provider::{
-    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolDispatcher,
-    Usage, resolve_provider, stub_enabled_from_env,
+    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
+    ToolDef, ToolDispatcher, Usage, resolve_provider, stub_enabled_from_env,
 };
 use crate::retry::{RetryPolicy, RetryStatus, retry_reason};
 use crate::workspace::{Registry, RegistryError, new_uuid};
@@ -596,6 +596,20 @@ impl Drop for ForegroundDropGuard {
     }
 }
 
+/// Maximum provider steps per run (one step = one provider
+/// stream plus its tool dispatch; retry attempts within a step
+/// do not count). Go has no numeric cap to mirror: fantasy's
+/// agent loop is unbounded (`for stepNumber := 0; ;` in its
+/// `agent.go`, breaking only on stop conditions), and Crush's
+/// only step stop conditions are the auto-summarize threshold
+/// and repeated-tool-call loop detection
+/// (`internal/agent/loop_detection.go`, window 10 / more than 5
+/// repeats). 100 is therefore a new safety bound for the
+/// supervisor loop, not a Go port: a run still calling tools
+/// after this many steps ends with an error terminal instead of
+/// looping forever.
+pub const MAX_STEPS: usize = 100;
+
 /// Per-workspace run supervisor. Cloneable; all clones share one
 /// state (the coordinator the workspace's clients share).
 #[derive(Clone)]
@@ -611,6 +625,7 @@ pub struct Supervisor {
     /// per-run config resolution (tests and embeddings).
     provider_fixed: bool,
     tool_dispatcher: Option<Arc<dyn ToolDispatcher>>,
+    max_steps: usize,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -648,6 +663,7 @@ impl Supervisor {
             provider,
             provider_fixed: false,
             tool_dispatcher: None,
+            max_steps: MAX_STEPS,
         }
     }
 
@@ -664,6 +680,15 @@ impl Supervisor {
     /// through `dispatcher` (only behind a `tool_use` finish).
     pub fn with_tool_dispatcher(mut self, dispatcher: Arc<dyn ToolDispatcher>) -> Self {
         self.tool_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Returns a copy capped at `max_steps` provider steps per
+    /// run (0 is normalized to 1 when a run starts; see
+    /// [`MAX_STEPS`]). Tests use this to exercise the cap
+    /// without scripting the full default.
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps;
         self
     }
 
@@ -1806,34 +1831,35 @@ impl Supervisor {
             effective_prompt.push_str(folded);
         }
 
-        // The assistant record exists before the provider call so
-        // streamed parts update one row (and its SSE message).
-        let (model_id, provider_id) = self.selected_model();
-        let assistant = match self.persist_message(
-            session_id,
-            "assistant",
-            Vec::new(),
-            &model_id,
-            &provider_id,
-        ) {
-            Ok(msg) => msg,
-            Err(err) => return error_complete(session_id, run_id, &err),
-        };
-        self.publish_message(&assistant, true);
-        let mut assistant_msg = assistant.clone();
-
         // The step provider is selected fresh for this run: the
         // injected provider when the stub env wins (or a fixed
         // provider was supplied), otherwise a real provider resolved
         // from the synced config snapshot. A resolution failure goes
         // through the existing provider-error path (errored
-        // RunComplete, banner title preserved, provider_id already
-        // stamped on the assistant message above) — never a hang.
+        // RunComplete, banner title preserved) — never a hang. The
+        // error path persists its own assistant record so the
+        // recorded shape matches the old single-step path.
         let step_provider = match self.step_provider() {
             Ok(provider) => provider,
             Err(err) => {
+                let (model_id, provider_id) = self.selected_model();
+                let assistant = match self.persist_message(
+                    session_id,
+                    "assistant",
+                    Vec::new(),
+                    &model_id,
+                    &provider_id,
+                ) {
+                    Ok(msg) => {
+                        self.publish_message(&msg, true);
+                        msg
+                    }
+                    Err(persist_err) => {
+                        return error_complete(session_id, run_id, &persist_err);
+                    }
+                };
                 return self
-                    .finish_with_error(session_id, run_id, &assistant_msg, &err)
+                    .finish_with_error(session_id, run_id, &assistant, &err)
                     .await;
             }
         };
@@ -1842,75 +1868,252 @@ impl Supervisor {
         // config snapshot (config changes apply to the next run).
         let policy = self.retry_policy();
 
-        let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
-        let mut finish: Option<(String, Usage)> = None;
-        let mut provider_error: Option<ProviderError> = None;
-        let mut cancelled = false;
-        let mut attempt: u64 = 0;
+        // Tool definitions offered on every step: the wired
+        // dispatcher's defs (empty when no dispatcher is wired,
+        // which keeps the P1 single-step behavior).
+        let tool_defs: Vec<ToolDef> = self
+            .tool_dispatcher
+            .as_ref()
+            .map(|dispatcher| dispatcher.tool_defs())
+            .unwrap_or_default();
+        let max_steps = self.max_steps.max(1);
 
-        'attempts: loop {
-            attempt += 1;
-            pending_tool_calls.clear();
-            let mut emitted_this_attempt = false;
+        // Earlier steps' messages in transcript order (one
+        // assistant per step, one tool message per result, plus
+        // user messages folded at step boundaries), replayed on
+        // steps after the first together with `synthetic_user`
+        // (the step-1 user turn as sent). This mirrors Go: its
+        // `PrepareStep` creates a fresh assistant per step and
+        // `OnToolResult` persists each result as its own
+        // `role: tool` message.
+        let mut step_messages: Vec<proto::Message> = Vec::new();
+        let mut synthetic_user: Option<proto::Message> = None;
+        let mut step_idx: usize = 0;
 
-            if attempt > 1 {
-                // Entering a retry attempt clears the status shown
-                // while waiting (Go's `reportRetry(retryStatus{})` at
-                // the top of attempts after the first).
-                self.publish_retry_status(
-                    session_id,
-                    run_id,
-                    &RetryStatus {
-                        attempt: 0,
-                        message: String::new(),
-                        next_unix_ms: 0,
-                    },
-                );
-                if let Err(err) = self
-                    .fold_queued_prompts(session_id, &mut effective_prompt)
+        'steps: loop {
+            step_idx += 1;
+
+            // Fold queued follow-ups at this step boundary (the
+            // pre-first-step fold above already ran for step 1):
+            // cancel-covered calls settle, run_id-less calls fold
+            // in as user messages, run_id calls keep their place
+            // for handoff. Fold semantics are unchanged across
+            // steps; only the carrier differs (transcript
+            // messages here, prompt text on step 1).
+            if step_idx > 1
+                && let Err(err) = self
+                    .fold_queued_for_step(session_id, &mut step_messages)
                     .await
-                {
-                    return error_complete(session_id, run_id, &err);
+            {
+                return error_complete(session_id, run_id, &err);
+            }
+
+            // The assistant record for this step exists before the
+            // provider call so streamed parts update one row (and
+            // its SSE message).
+            let (model_id, provider_id) = self.selected_model();
+            let assistant = match self.persist_message(
+                session_id,
+                "assistant",
+                Vec::new(),
+                &model_id,
+                &provider_id,
+            ) {
+                Ok(msg) => msg,
+                Err(err) => return error_complete(session_id, run_id, &err),
+            };
+            self.publish_message(&assistant, true);
+            let mut assistant_msg = assistant;
+
+            let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
+            let mut finish: Option<(String, Usage)> = None;
+            let mut provider_error: Option<ProviderError> = None;
+            let mut cancelled = false;
+            let mut attempt: u64 = 0;
+
+            'attempts: loop {
+                attempt += 1;
+                pending_tool_calls.clear();
+                let mut emitted_this_attempt = false;
+
+                if attempt > 1 {
+                    // Entering a retry attempt clears the status shown
+                    // while waiting (Go's `reportRetry(retryStatus{})` at
+                    // the top of attempts after the first).
+                    self.publish_retry_status(
+                        session_id,
+                        run_id,
+                        &RetryStatus {
+                            attempt: 0,
+                            message: String::new(),
+                            next_unix_ms: 0,
+                        },
+                    );
+                    // Fold semantics match the pre-step fold: on
+                    // step 1 the folded prompts ride in the prompt
+                    // text; on later steps they join the transcript.
+                    if step_idx == 1 {
+                        if let Err(err) = self
+                            .fold_queued_prompts(session_id, &mut effective_prompt)
+                            .await
+                        {
+                            return error_complete(session_id, run_id, &err);
+                        }
+                    } else if let Err(err) = self
+                        .fold_queued_for_step(session_id, &mut step_messages)
+                        .await
+                    {
+                        return error_complete(session_id, run_id, &err);
+                    }
                 }
-            }
 
-            if run_token.is_cancelled() {
-                cancelled = true;
-                break;
-            }
+                if run_token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
 
-            let retry_interrupt = CancellationToken::new();
-            let provider_ctx = ProviderCtx {
-                token: run_token.clone(),
-                retry_interrupt: retry_interrupt.clone(),
-                workspace_id: self.inner.workspace_id.clone(),
-                session_id: session_id.to_string(),
-                run_id: run_id.to_string(),
-            };
-            let request = ProviderRequest {
-                workspace_id: self.inner.workspace_id.clone(),
-                session_id: session_id.to_string(),
-                run_id: run_id.to_string(),
-                prompt: effective_prompt.clone(),
-                messages: history.clone(),
-                attachments: attachments.to_vec(),
-            };
+                let retry_interrupt = CancellationToken::new();
+                let provider_ctx = ProviderCtx {
+                    token: run_token.clone(),
+                    retry_interrupt: retry_interrupt.clone(),
+                    workspace_id: self.inner.workspace_id.clone(),
+                    session_id: session_id.to_string(),
+                    run_id: run_id.to_string(),
+                };
+                // Step 1 sends the pre-turn transcript plus the
+                // prompt (the clients append it as the final user
+                // turn). Later steps send the transcript including
+                // the user turn as sent on step 1 and every earlier
+                // step's messages, with an empty prompt.
+                let (request_messages, request_prompt) = if step_idx == 1 {
+                    (history.clone(), effective_prompt.clone())
+                } else {
+                    let mut messages = history.clone();
+                    if let Some(user) = &synthetic_user {
+                        messages.push(user.clone());
+                    }
+                    messages.extend(step_messages.iter().cloned());
+                    (messages, String::new())
+                };
+                let request = ProviderRequest {
+                    workspace_id: self.inner.workspace_id.clone(),
+                    session_id: session_id.to_string(),
+                    run_id: run_id.to_string(),
+                    prompt: request_prompt,
+                    messages: request_messages,
+                    attachments: attachments.to_vec(),
+                    tools: tool_defs.clone(),
+                };
 
-            // Race provider setup against the run token so a cancel
-            // during setup aborts promptly instead of hanging a
-            // waiter on a slow first byte.
-            let setup = tokio::select! {
-                biased;
-                _ = run_token.cancelled() => None,
-                result = step_provider.stream(&provider_ctx, request) => Some(result),
-            };
-            let Some(stream_result) = setup else {
-                cancelled = true;
-                break;
-            };
-            let mut stream = match stream_result {
-                Ok(stream) => stream,
-                Err(err) => {
+                // Race provider setup against the run token so a cancel
+                // during setup aborts promptly instead of hanging a
+                // waiter on a slow first byte.
+                let setup = tokio::select! {
+                    biased;
+                    _ = run_token.cancelled() => None,
+                    result = step_provider.stream(&provider_ctx, request) => Some(result),
+                };
+                let Some(stream_result) = setup else {
+                    cancelled = true;
+                    break;
+                };
+                let mut stream = match stream_result {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        match self
+                            .retry_decision(
+                                session_id,
+                                run_id,
+                                &policy,
+                                attempt,
+                                run_token,
+                                &retry_interrupt,
+                                err,
+                                emitted_this_attempt,
+                            )
+                            .await
+                        {
+                            RetryDecision::Retry => continue 'attempts,
+                            RetryDecision::Cancelled => {
+                                cancelled = true;
+                                break 'attempts;
+                            }
+                            RetryDecision::Finish(err) => {
+                                provider_error = Some(err);
+                                break 'attempts;
+                            }
+                        }
+                    }
+                };
+
+                let mut attempt_error: Option<ProviderError> = None;
+                loop {
+                    if run_token.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    let next = tokio::select! {
+                        biased;
+                        _ = run_token.cancelled() => {
+                            cancelled = true;
+                            None
+                        }
+                        item = stream.next() => item,
+                    };
+                    let Some(part) = next else {
+                        break;
+                    };
+                    match part {
+                        ProviderPart::Text(text) => {
+                            emitted_this_attempt = true;
+                            append_text_part(&mut assistant_msg.parts, &text);
+                            self.update_and_publish(&assistant_msg);
+                        }
+                        ProviderPart::ToolCall { id, name, input } => {
+                            emitted_this_attempt = true;
+                            pending_tool_calls.push(ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                            });
+                            assistant_msg.parts.push(proto::ContentPart::ToolCall(
+                                proto::ToolCall {
+                                    id,
+                                    name,
+                                    input,
+                                    call_type: String::new(),
+                                    finished: true,
+                                    started_at_ms: 0,
+                                },
+                            ));
+                            self.update_and_publish(&assistant_msg);
+                        }
+                        ProviderPart::Finish { reason, usage } => {
+                            finish = Some((reason, usage));
+                            break;
+                        }
+                        ProviderPart::Error(err) => {
+                            attempt_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                drop(stream);
+
+                if cancelled || run_token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+
+                // A stream that ends without a Finish (and without an
+                // explicit error or cancellation) is a provider failure,
+                // not a successful empty turn.
+                if attempt_error.is_none() && finish.is_none() {
+                    attempt_error =
+                        Some(ProviderError::new("provider stream ended without finish"));
+                }
+
+                if let Some(err) = attempt_error {
                     match self
                         .retry_decision(
                             session_id,
@@ -1935,174 +2138,155 @@ impl Supervisor {
                         }
                     }
                 }
-            };
 
-            let mut attempt_error: Option<ProviderError> = None;
-            loop {
-                if run_token.is_cancelled() {
-                    cancelled = true;
-                    break;
-                }
-                let next = tokio::select! {
-                    biased;
-                    _ = run_token.cancelled() => {
-                        cancelled = true;
-                        None
-                    }
-                    item = stream.next() => item,
-                };
-                let Some(part) = next else {
-                    break;
-                };
-                match part {
-                    ProviderPart::Text(text) => {
-                        emitted_this_attempt = true;
-                        append_text_part(&mut assistant_msg.parts, &text);
-                        self.update_and_publish(&assistant_msg);
-                    }
-                    ProviderPart::ToolCall { id, name, input } => {
-                        emitted_this_attempt = true;
-                        pending_tool_calls.push(ToolCall {
-                            id: id.clone(),
-                            name: name.clone(),
-                            input: input.clone(),
-                        });
-                        assistant_msg
-                            .parts
-                            .push(proto::ContentPart::ToolCall(proto::ToolCall {
-                                id,
-                                name,
-                                input,
-                                call_type: String::new(),
-                                finished: true,
-                                started_at_ms: 0,
-                            }));
-                        self.update_and_publish(&assistant_msg);
-                    }
-                    ProviderPart::Finish { reason, usage } => {
-                        finish = Some((reason, usage));
-                        break;
-                    }
-                    ProviderPart::Error(err) => {
-                        attempt_error = Some(err);
-                        break;
-                    }
-                }
+                // Success: a Finish was received this attempt.
+                break 'attempts;
             }
-            drop(stream);
 
             if cancelled || run_token.is_cancelled() {
-                cancelled = true;
-                break;
+                append_finish_part(
+                    &mut assistant_msg.parts,
+                    "canceled",
+                    "User canceled request",
+                    "",
+                );
+                self.update_and_publish(&assistant_msg);
+                return proto::RunComplete {
+                    session_id: session_id.to_string(),
+                    run_id: run_id.to_string(),
+                    message_id: assistant_msg.id.clone(),
+                    text: message_text_content(&assistant_msg),
+                    error: String::new(),
+                    cancelled: true,
+                };
             }
 
-            // A stream that ends without a Finish (and without an
-            // explicit error or cancellation) is a provider failure,
-            // not a successful empty turn.
-            if attempt_error.is_none() && finish.is_none() {
-                attempt_error = Some(ProviderError::new("provider stream ended without finish"));
+            if let Some(err) = provider_error {
+                return self
+                    .finish_with_error(session_id, run_id, &assistant_msg, &err)
+                    .await;
             }
 
-            if let Some(err) = attempt_error {
-                match self
-                    .retry_decision(
+            let Some((reason, usage)) = finish else {
+                // Unreachable by construction (EOF becomes a provider
+                // error above); surface it as one instead of a success.
+                return self
+                    .finish_with_error(
                         session_id,
                         run_id,
-                        &policy,
-                        attempt,
-                        run_token,
-                        &retry_interrupt,
-                        err,
-                        emitted_this_attempt,
+                        &assistant_msg,
+                        &ProviderError::new("provider stream ended without finish"),
                     )
-                    .await
-                {
-                    RetryDecision::Retry => continue 'attempts,
-                    RetryDecision::Cancelled => {
-                        cancelled = true;
-                        break 'attempts;
-                    }
-                    RetryDecision::Finish(err) => {
-                        provider_error = Some(err);
-                        break 'attempts;
-                    }
-                }
+                    .await;
+            };
+            let mapped = map_finish_reason(&reason);
+            if usage.input_tokens != 0 || usage.output_tokens != 0 || usage.total_tokens != 0 {
+                self.add_session_usage(session_id, &usage);
             }
 
-            // Success: a Finish was received this attempt.
-            break 'attempts;
-        }
+            // Tool dispatch is gated on a tool_use finish: tool calls
+            // streamed in a step that ends any other way never run.
+            // With a dispatcher wired and calls to run, the turn
+            // continues into the next step; without one (or without
+            // calls) the P1 behavior stands and the turn ends here.
+            let should_dispatch = is_tool_use_reason(&reason)
+                && !pending_tool_calls.is_empty()
+                && self.tool_dispatcher.is_some();
+            if should_dispatch {
+                let dispatcher = self
+                    .tool_dispatcher
+                    .clone()
+                    .expect("dispatcher presence checked above");
+                let tool_ctx = ToolCtx {
+                    workspace_id: self.inner.workspace_id.clone(),
+                    session_id: session_id.to_string(),
+                    run_token: run_token.clone(),
+                };
+                let dispatched = tokio::select! {
+                    biased;
+                    _ = run_token.cancelled() => None,
+                    results = dispatcher.dispatch(&tool_ctx, &pending_tool_calls) => Some(results),
+                };
+                let Some(results) = dispatched else {
+                    append_finish_part(
+                        &mut assistant_msg.parts,
+                        "canceled",
+                        "User canceled request",
+                        "",
+                    );
+                    self.update_and_publish(&assistant_msg);
+                    return proto::RunComplete {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        message_id: assistant_msg.id.clone(),
+                        text: message_text_content(&assistant_msg),
+                        error: String::new(),
+                        cancelled: true,
+                    };
+                };
+                let results = align_tool_results(&pending_tool_calls, results);
+                // Each result persists as its own tool message (the
+                // Go `OnToolResult` shape), never inside the
+                // assistant message.
+                let mut tool_msgs: Vec<proto::Message> = Vec::new();
+                for result in results {
+                    match self.persist_message(
+                        session_id,
+                        "tool",
+                        vec![proto::ContentPart::ToolResult(result)],
+                        "",
+                        "",
+                    ) {
+                        Ok(msg) => {
+                            self.publish_message(&msg, true);
+                            tool_msgs.push(msg);
+                        }
+                        Err(err) => return error_complete(session_id, run_id, &err),
+                    }
+                }
+                if step_idx >= max_steps {
+                    return self
+                        .finish_with_error(
+                            session_id,
+                            run_id,
+                            &assistant_msg,
+                            &ProviderError::new(format!(
+                                "step limit exceeded after {max_steps} steps"
+                            )),
+                        )
+                        .await;
+                }
+                append_finish_part(
+                    &mut assistant_msg.parts,
+                    &mapped.reason,
+                    &mapped.banner_message,
+                    &mapped.banner_details,
+                );
+                self.update_and_publish(&assistant_msg);
+                if step_idx == 1 {
+                    synthetic_user = Some(synthetic_user_message(&user_msg, &effective_prompt));
+                }
+                step_messages.push(assistant_msg);
+                step_messages.extend(tool_msgs);
+                continue 'steps;
+            }
 
-        if cancelled || run_token.is_cancelled() {
             append_finish_part(
                 &mut assistant_msg.parts,
-                "canceled",
-                "User canceled request",
-                "",
+                &mapped.reason,
+                &mapped.banner_message,
+                &mapped.banner_details,
             );
             self.update_and_publish(&assistant_msg);
+
             return proto::RunComplete {
                 session_id: session_id.to_string(),
                 run_id: run_id.to_string(),
                 message_id: assistant_msg.id.clone(),
                 text: message_text_content(&assistant_msg),
-                error: String::new(),
-                cancelled: true,
+                error: mapped.error_text(&reason),
+                cancelled: false,
             };
-        }
-
-        if let Some(err) = provider_error {
-            return self
-                .finish_with_error(session_id, run_id, &assistant_msg, &err)
-                .await;
-        }
-
-        let Some((reason, usage)) = finish else {
-            // Unreachable by construction (EOF becomes a provider
-            // error above); surface it as one instead of a success.
-            return self
-                .finish_with_error(
-                    session_id,
-                    run_id,
-                    &assistant_msg,
-                    &ProviderError::new("provider stream ended without finish"),
-                )
-                .await;
-        };
-        let mapped = map_finish_reason(&reason);
-
-        // Tool dispatch is gated on a tool_use finish: tool calls
-        // streamed in a step that ends any other way never run.
-        if is_tool_use_reason(&reason)
-            && let Some(dispatcher) = &self.tool_dispatcher
-        {
-            let results = dispatcher.dispatch(&pending_tool_calls);
-            for result in results {
-                assistant_msg
-                    .parts
-                    .push(proto::ContentPart::ToolResult(result));
-            }
-            self.update_and_publish(&assistant_msg);
-        }
-
-        append_finish_part(
-            &mut assistant_msg.parts,
-            &mapped.reason,
-            &mapped.banner_message,
-            &mapped.banner_details,
-        );
-        self.update_and_publish(&assistant_msg);
-        if usage.input_tokens != 0 || usage.output_tokens != 0 || usage.total_tokens != 0 {
-            self.add_session_usage(session_id, &usage);
-        }
-
-        proto::RunComplete {
-            session_id: session_id.to_string(),
-            run_id: run_id.to_string(),
-            message_id: assistant_msg.id.clone(),
-            text: message_text_content(&assistant_msg),
-            error: mapped.error_text(&reason),
-            cancelled: false,
         }
     }
 
@@ -2264,24 +2448,51 @@ impl Supervisor {
         (fold, dropped)
     }
 
-    /// Folds queued follow-ups into `effective_prompt` before a
-    /// retry attempt, persisting and publishing each folded user
-    /// message (existing fold semantics).
-    async fn fold_queued_prompts(
+    /// Drains, persists, and publishes the queued calls that
+    /// fold into the active turn, returning the persisted user
+    /// messages in queue order.
+    async fn drain_and_persist_folds(
         &self,
         session_id: &str,
-        effective_prompt: &mut String,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<proto::Message>, String> {
         let (fold, dropped) = self.drain_queue_partition(session_id);
         self.settle_dropped_async(dropped).await;
+        let mut persisted = Vec::new();
         for call in &fold {
             let parts =
                 user_message_parts(&call.prompt, call.hidden_user_message, &call.attachments);
             let msg = self.persist_message(session_id, "user", parts, "", "")?;
             self.publish_message(&msg, true);
-            effective_prompt.push_str("\n\n");
-            effective_prompt.push_str(&call.prompt);
+            persisted.push(msg);
         }
+        Ok(persisted)
+    }
+
+    /// Folds queued follow-ups into `effective_prompt` before a
+    /// step-1 retry attempt (existing single-step semantics: the
+    /// folded prompts ride in the request prompt text).
+    async fn fold_queued_prompts(
+        &self,
+        session_id: &str,
+        effective_prompt: &mut String,
+    ) -> Result<(), String> {
+        for msg in self.drain_and_persist_folds(session_id).await? {
+            effective_prompt.push_str("\n\n");
+            effective_prompt.push_str(&message_text_content(&msg));
+        }
+        Ok(())
+    }
+
+    /// Folds queued follow-ups into the running step transcript
+    /// at a step boundary (or before a later-step retry attempt):
+    /// the persisted user messages ride in the request
+    /// `messages`, so no prompt text is appended.
+    async fn fold_queued_for_step(
+        &self,
+        session_id: &str,
+        sink: &mut Vec<proto::Message>,
+    ) -> Result<(), String> {
+        sink.extend(self.drain_and_persist_folds(session_id).await?);
         Ok(())
     }
 
@@ -2925,6 +3136,73 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Aligns dispatcher results to the dispatched calls by
+/// `tool_call_id`: each call takes its matching result, a call
+/// with no match gets an error result synthesized here, and
+/// unmatched extras are dropped (an orphan result would corrupt
+/// the next step's transcript).
+fn align_tool_results(
+    calls: &[ToolCall],
+    results: Vec<proto::ToolResult>,
+) -> Vec<proto::ToolResult> {
+    let mut remaining = results;
+    calls
+        .iter()
+        .map(|call| {
+            match remaining
+                .iter()
+                .position(|result| result.tool_call_id == call.id)
+            {
+                Some(position) => remaining.remove(position),
+                None => proto::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: format!("tool dispatcher returned no result for call {}", call.id),
+                    data: String::new(),
+                    mime_type: String::new(),
+                    metadata: String::new(),
+                    is_error: true,
+                    finished_at_ms: now_millis(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Builds the user turn replayed on steps after the first: the
+/// persisted user message with its text replaced by the prompt
+/// actually sent on step 1 (model context and any step-1 folds
+/// included), so later steps replay the identical user turn
+/// instead of re-sending it as the trailing prompt.
+fn synthetic_user_message(user_msg: &proto::Message, sent_prompt: &str) -> proto::Message {
+    let mut msg = user_msg.clone();
+    let mut parts: Vec<proto::ContentPart> = Vec::with_capacity(msg.parts.len());
+    let mut replaced = false;
+    for part in msg.parts.drain(..) {
+        match part {
+            proto::ContentPart::Text(text) if !replaced => {
+                replaced = true;
+                parts.push(proto::ContentPart::Text(proto::TextContent {
+                    text: sent_prompt.to_string(),
+                    hidden: text.hidden,
+                }));
+            }
+            other => parts.push(other),
+        }
+    }
+    if !replaced {
+        parts.insert(
+            0,
+            proto::ContentPart::Text(proto::TextContent {
+                text: sent_prompt.to_string(),
+                hidden: false,
+            }),
+        );
+    }
+    msg.parts = parts;
+    msg
 }
 
 /// Whether a provider finish reason gates tool dispatch. The
@@ -3813,22 +4091,389 @@ mod tests {
     }
 
     impl ToolDispatcher for CountingDispatcher {
-        fn dispatch(&self, calls: &[ToolCall]) -> Vec<proto::ToolResult> {
-            *self.count.lock().expect("count mutex") += calls.len();
-            calls
-                .iter()
-                .map(|call| proto::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: "ok".to_string(),
-                    data: String::new(),
-                    mime_type: String::new(),
-                    metadata: String::new(),
-                    is_error: false,
-                    finished_at_ms: 0,
-                })
-                .collect()
+        fn dispatch<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            calls: &'a [ToolCall],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<proto::ToolResult>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                *self.count.lock().expect("count mutex") += calls.len();
+                calls
+                    .iter()
+                    .map(|call| proto::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "ok".to_string(),
+                        data: String::new(),
+                        mime_type: String::new(),
+                        metadata: String::new(),
+                        is_error: false,
+                        finished_at_ms: 0,
+                    })
+                    .collect()
+            })
         }
+    }
+
+    // --- Tool loop (Task 1, P4) -------------------------------------------
+
+    /// Provider replaying one script per call (the last script repeats
+    /// when `repeat_last`), recording every request it receives.
+    struct StepProvider {
+        scripts: Mutex<std::collections::VecDeque<Vec<ProviderPart>>>,
+        last: Mutex<Vec<ProviderPart>>,
+        repeat_last: bool,
+        requests: Mutex<Vec<ProviderRequest>>,
+        calls: AtomicU64,
+    }
+
+    impl StepProvider {
+        fn new(scripts: Vec<Vec<ProviderPart>>, repeat_last: bool) -> Arc<Self> {
+            let first = scripts.first().cloned().unwrap_or_default();
+            Arc::new(StepProvider {
+                scripts: Mutex::new(scripts.into_iter().collect()),
+                last: Mutex::new(first),
+                repeat_last,
+                requests: Mutex::new(Vec::new()),
+                calls: AtomicU64::new(0),
+            })
+        }
+
+        fn call_count(&self) -> u64 {
+            self.calls.load(AtomicOrdering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests.lock().expect("requests mutex").clone()
+        }
+    }
+
+    impl Provider for StepProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.requests.lock().expect("requests mutex").push(req);
+            let parts = {
+                let mut scripts = self.scripts.lock().expect("scripts mutex");
+                match scripts.pop_front() {
+                    Some(parts) => {
+                        *self.last.lock().expect("last mutex") = parts.clone();
+                        parts
+                    }
+                    None if self.repeat_last => self.last.lock().expect("last mutex").clone(),
+                    None => vec![ProviderPart::finish("end_turn")],
+                }
+            };
+            Box::pin(async move { Ok(boxed_parts(parts)) })
+        }
+    }
+
+    /// One dispatch observed by [`RecordingDispatcher`].
+    #[derive(Debug, Clone)]
+    struct SeenDispatch {
+        workspace_id: String,
+        session_id: String,
+        token_cancelled: bool,
+        calls: Vec<ToolCall>,
+    }
+
+    /// Async dispatcher double recording its context and calls and
+    /// answering every call with `content` ("ran" by default).
+    #[derive(Default)]
+    struct RecordingDispatcher {
+        seen: Mutex<Vec<SeenDispatch>>,
+    }
+
+    impl ToolDispatcher for RecordingDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            calls: &'a [ToolCall],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<proto::ToolResult>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.seen.lock().expect("seen mutex").push(SeenDispatch {
+                    workspace_id: ctx.workspace_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    token_cancelled: ctx.run_token.is_cancelled(),
+                    calls: calls.to_vec(),
+                });
+                calls
+                    .iter()
+                    .map(|call| proto::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "ran".to_string(),
+                        data: String::new(),
+                        mime_type: String::new(),
+                        metadata: String::new(),
+                        is_error: false,
+                        finished_at_ms: 0,
+                    })
+                    .collect()
+            })
+        }
+
+        fn tool_defs(&self) -> Vec<ToolDef> {
+            vec![ToolDef {
+                name: "shell".to_string(),
+                description: "Run a shell command".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                }),
+            }]
+        }
+    }
+
+    fn shell_tool_call(id: &str) -> ProviderPart {
+        ProviderPart::ToolCall {
+            id: id.to_string(),
+            name: "shell".to_string(),
+            input: "{\"command\":\"ls\"}".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_loop_two_step_dispatches_and_continues() {
+        let provider = StepProvider::new(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("toolltwo", provider_dyn);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "run ls",
+                "run-loop",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("tool-loop run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done", "final text comes from step 2: {rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "two provider steps");
+
+        // The recording provider's step-2 request carries the tool
+        // call and its result, with tools plumbed on both steps.
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(
+            requests[0]
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["shell".to_string()],
+            "step-1 request carries the dispatcher tool defs"
+        );
+        assert_eq!(
+            requests[1]
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["shell".to_string()],
+            "step-2 request carries the dispatcher tool defs"
+        );
+        assert!(
+            requests[1].prompt.is_empty(),
+            "step-2 prompt is empty (the user turn rides in messages): {:?}",
+            requests[1].prompt
+        );
+        let step2 = &requests[1].messages;
+        assert!(
+            step2.iter().any(|m| {
+                m.role == "assistant"
+                    && m.parts.iter().any(|p| matches!(
+                        p,
+                        proto::ContentPart::ToolCall(call) if call.id == "c1" && call.name == "shell"
+                    ))
+            }),
+            "step-2 transcript has the step-1 assistant tool call: {step2:?}"
+        );
+        assert!(
+            step2.iter().any(|m| {
+                m.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        proto::ContentPart::ToolResult(result)
+                            if result.tool_call_id == "c1" && result.content == "ran"
+                    )
+                })
+            }),
+            "step-2 transcript has the tool result: {step2:?}"
+        );
+
+        // The dispatcher saw the run context and exactly the one call.
+        let seen = dispatcher.seen.lock().expect("seen mutex").clone();
+        assert_eq!(seen.len(), 1, "one dispatch: {seen:?}");
+        assert_eq!(seen[0].workspace_id, h.ws_id, "dispatcher workspace");
+        assert_eq!(seen[0].session_id, "s1", "dispatcher session");
+        assert!(!seen[0].token_cancelled, "run token live during dispatch");
+        assert_eq!(seen[0].calls.len(), 1, "one call dispatched");
+        assert_eq!(seen[0].calls[0].id, "c1");
+        assert_eq!(seen[0].calls[0].name, "shell");
+
+        // Exactly one RunComplete for the run.
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-loop").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(
+            run_completes(&captured, "run-loop").len(),
+            1,
+            "exactly one terminal: {captured:?}"
+        );
+
+        // Persisted transcript: one assistant per step, the tool
+        // result as its own tool message (the Go shape).
+        let msgs = messages(&h, "s1");
+        let assistants: Vec<&proto::Message> =
+            msgs.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistants.len(), 2, "one assistant per step: {msgs:?}");
+        assert_eq!(
+            finish_reason(assistants[0]).as_deref(),
+            Some("tool_use"),
+            "step-1 finish: {:?}",
+            assistants[0].parts
+        );
+        assert!(
+            assistants[0].parts.iter().any(|p| matches!(
+                p,
+                proto::ContentPart::ToolCall(call) if call.id == "c1"
+            )),
+            "step-1 tool call persisted: {:?}",
+            assistants[0].parts
+        );
+        let tool_msgs: Vec<&proto::Message> = msgs.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_msgs.len(), 1, "one tool message: {msgs:?}");
+        assert!(
+            tool_msgs[0].parts.iter().any(|p| matches!(
+                p,
+                proto::ContentPart::ToolResult(result)
+                    if result.tool_call_id == "c1" && result.content == "ran"
+            )),
+            "tool result persisted: {:?}",
+            tool_msgs[0].parts
+        );
+        assert_eq!(assistants[1].id, rc.message_id, "terminal names step 2");
+        assert_eq!(super::message_text_content(assistants[1]), "done");
+        assert_eq!(
+            finish_reason(assistants[1]).as_deref(),
+            Some("end_turn"),
+            "step-2 finish: {:?}",
+            assistants[1].parts
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_loop_cap_ends_with_error_terminal() {
+        let provider = StepProvider::new(
+            vec![vec![
+                shell_tool_call("c1"),
+                ProviderPart::finish("tool_use"),
+            ]],
+            true,
+        );
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("toollcap", provider_dyn);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone())
+            .with_max_steps(3);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "loop forever",
+                "run-cap",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("capped run completes")
+        .expect("terminal payload");
+        assert!(
+            rc.error.contains("step limit"),
+            "cap surfaces as an error terminal: {rc:?}"
+        );
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "provider called exactly up to the patched cap"
+        );
+        assert_eq!(
+            dispatcher.seen.lock().expect("seen mutex").len(),
+            3,
+            "each capped step still dispatched its tool call"
+        );
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-cap").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(
+            run_completes(&captured, "run-cap").len(),
+            1,
+            "exactly one terminal: {captured:?}"
+        );
+
+        let msgs = messages(&h, "s1");
+        let assistants: Vec<&proto::Message> =
+            msgs.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(
+            assistants.len(),
+            3,
+            "one assistant per capped step: {msgs:?}"
+        );
+        assert_eq!(
+            finish_reason(assistants[2]).as_deref(),
+            Some("error"),
+            "final step carries the error finish: {:?}",
+            assistants[2].parts
+        );
     }
 
     // --- Retry loop (Task 2) -------------------------------------------------
@@ -4371,18 +5016,21 @@ mod tests {
 
     #[tokio::test]
     async fn tool_dispatch_only_on_tool_use_finish() {
-        let stub_provider = stub(vec![
-            ProviderPart::ToolCall {
-                id: "c1".to_string(),
-                name: "shell".to_string(),
-                input: "{}".to_string(),
-            },
-            ProviderPart::finish("end_turn"),
-        ]);
+        // Three scripted steps across two runs on one provider:
+        // a tool call ending `end_turn` (never dispatched), then a
+        // `tool_use` step dispatched into a second step (the loop).
+        let provider = StepProvider::new(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("end_turn")],
+                vec![shell_tool_call("c2"), ProviderPart::finish("tool_use")],
+                vec![text("after"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
         let dispatcher = Arc::new(CountingDispatcher {
             count: std::sync::Mutex::new(0),
         });
-        let provider_dyn: Arc<dyn Provider> = stub_provider.clone();
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
         let h = harness("toolgate", provider_dyn);
         let supervisor = h
             .supervisor
@@ -4412,18 +5060,8 @@ mod tests {
             "tools never dispatch without a tool_use finish"
         );
 
-        // Finish(tool_use): dispatch exactly the streamed calls.
-        stub_provider.set_script(StubScript {
-            parts: vec![
-                ProviderPart::ToolCall {
-                    id: "c2".to_string(),
-                    name: "shell".to_string(),
-                    input: "{}".to_string(),
-                },
-                ProviderPart::finish("tool_use"),
-            ],
-            delay: Duration::ZERO,
-        });
+        // Finish(tool_use): dispatch exactly the streamed call, then
+        // continue into the next step.
         let accepted = supervisor.begin_accepted("s-use");
         let rc = supervisor
             .run_accepted(
@@ -4438,6 +5076,7 @@ mod tests {
             .await
             .expect("terminal");
         assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+        assert_eq!(rc.text, "after", "step-2 text: {rc:?}");
         assert_eq!(
             *dispatcher.count.lock().expect("count mutex"),
             1,
@@ -4445,19 +5084,28 @@ mod tests {
         );
 
         let msgs = messages(&h, "s-use");
-        let assistant = msgs
-            .iter()
-            .find(|m| m.role == "assistant")
-            .expect("assistant recorded");
         assert!(
-            assistant.parts.iter().any(|p| matches!(
-                p,
-                proto::ContentPart::ToolResult(r) if r.tool_call_id == "c2" && r.content == "ok"
-            )),
-            "tool result recorded: {:?}",
-            assistant.parts
+            msgs.iter().any(|m| {
+                m.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        proto::ContentPart::ToolResult(r)
+                            if r.tool_call_id == "c2" && r.content == "ok"
+                    )
+                })
+            }),
+            "tool result recorded in the transcript: {msgs:?}"
         );
-        assert_eq!(finish_reason(assistant).as_deref(), Some("tool_use"));
+        let calling = msgs
+            .iter()
+            .find(|m| {
+                m.role == "assistant"
+                    && m.parts
+                        .iter()
+                        .any(|part| matches!(part, proto::ContentPart::ToolCall(c) if c.id == "c2"))
+            })
+            .expect("calling assistant recorded");
+        assert_eq!(finish_reason(calling).as_deref(), Some("tool_use"));
     }
 
     #[tokio::test]

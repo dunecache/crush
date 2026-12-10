@@ -104,12 +104,24 @@ impl Provider for AnthropicProvider {
             ("x-api-key".to_string(), self.api_key.clone()),
             ("anthropic-version".to_string(), "2023-06-01".to_string()),
         ];
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
             "stream": true,
             "messages": build_messages(&req.messages, &req.prompt),
         });
+        if !req.tools.is_empty() {
+            body["tools"] = json!(
+                req.tools
+                    .iter()
+                    .map(|tool| json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {
             let mut sse = transport
@@ -150,29 +162,91 @@ impl Provider for AnthropicProvider {
     }
 }
 
-/// Builds the wire `messages`: each transcript turn's text parts
-/// concatenated (user/assistant turns only; every other part type
-/// is skipped in P2) followed by the current prompt as a final
-/// user turn. The transcript predates this turn's user message,
-/// so the final turn is always appended.
+/// Builds the wire `messages`: transcript text turns (plain
+/// string content), assistant `tool_use` blocks (the call input
+/// parsed from its JSON string, `{}` when unparsable), and tool
+/// results as `tool_result` blocks in a user turn (from
+/// `ToolResult` parts on `tool` messages or embedded in an
+/// assistant turn; consecutive results group into one user
+/// turn), followed by the current prompt as a final user turn
+/// when non-empty (see the OpenAI builder for the step shape).
 fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
+    let mut pending_results: Vec<Value> = Vec::new();
     for message in transcript {
-        if message.role != "user" && message.role != "assistant" {
-            continue;
-        }
         let mut text = String::new();
+        let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
+        let mut results: Vec<Value> = Vec::new();
         for part in &message.parts {
-            if let ContentPart::Text(text_part) = part {
-                text.push_str(&text_part.text);
+            match part {
+                ContentPart::Text(text_part) => text.push_str(&text_part.text),
+                ContentPart::ToolCall(call) => calls.push(call),
+                ContentPart::ToolResult(result) => results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": result.tool_call_id,
+                    "content": result.content,
+                    "is_error": result.is_error,
+                })),
+                _ => {}
             }
         }
-        if !text.is_empty() {
-            messages.push(json!({"role": message.role, "content": text}));
+        match message.role.as_str() {
+            "tool" => pending_results.extend(results),
+            "user" => {
+                flush_tool_results(&mut messages, &mut pending_results);
+                if !results.is_empty() {
+                    pending_results.extend(results);
+                } else if !text.is_empty() {
+                    messages.push(json!({"role": "user", "content": text}));
+                }
+            }
+            "assistant" => {
+                flush_tool_results(&mut messages, &mut pending_results);
+                if !calls.is_empty() {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    for call in calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": tool_use_input(&call.input),
+                        }));
+                    }
+                    messages.push(json!({"role": "assistant", "content": blocks}));
+                } else if !text.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": text}));
+                }
+                pending_results.extend(results);
+            }
+            _ => {}
         }
     }
-    messages.push(json!({"role": "user", "content": prompt}));
+    flush_tool_results(&mut messages, &mut pending_results);
+    if !prompt.is_empty() {
+        messages.push(json!({"role": "user", "content": prompt}));
+    }
     messages
+}
+
+/// Emits accumulated tool results as one user turn, in order.
+fn flush_tool_results(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
+    if !pending.is_empty() {
+        let blocks = std::mem::take(pending);
+        messages.push(json!({"role": "user", "content": blocks}));
+    }
+}
+
+/// Parses a persisted tool-call input string into the object
+/// the `tool_use` block carries (`{}` when the input is not a
+/// JSON object).
+fn tool_use_input(input: &str) -> Value {
+    serde_json::from_str::<Value>(input)
+        .ok()
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}))
 }
 
 /// One in-flight `tool_use` content block.

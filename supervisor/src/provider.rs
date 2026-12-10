@@ -40,6 +40,16 @@ pub struct ToolCall {
     pub input: String,
 }
 
+/// One tool offered to the model on a provider step: the wire
+/// definitions the clients serialize as OpenAI `tools[]` function
+/// entries or Anthropic `tools[]` entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
 /// One streamed piece of a provider step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderPart {
@@ -186,6 +196,8 @@ pub struct ProviderRequest {
     pub prompt: String,
     pub messages: Vec<proto::Message>,
     pub attachments: Vec<proto::Attachment>,
+    /// Tool definitions offered on this step (empty: no tools).
+    pub tools: Vec<ToolDef>,
 }
 
 /// A provider step's part stream.
@@ -202,13 +214,38 @@ pub trait Provider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>>;
 }
 
+/// Per-dispatch tool context: addressing fields plus the run's
+/// cancellation token (leaf of the workspace -> session -> run
+/// tree), so a dispatcher can abort work promptly on cancel. The
+/// per-call tool_call_id rides on each `ToolCall` instead.
+#[derive(Debug, Clone)]
+pub struct ToolCtx {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub run_token: CancellationToken,
+}
+
 /// Executes tool calls for a step that finished with
-/// `reason == "tool_use"`. The supervisor calls this only behind that
-/// gate; no executor is wired in P1 (tools land in P4), so the
-/// supervisor's default is no dispatcher and a `tool_use` finish
-/// simply ends the turn.
+/// `reason == "tool_use"`. The supervisor calls this only behind
+/// that gate; no executor is wired yet (the shell tool lands in
+/// the next P4 task), so the supervisor's default is no
+/// dispatcher and a `tool_use` finish simply ends the turn. The
+/// boxed-future return keeps the trait object-safe. Results are
+/// expected one per call, in call order with matching
+/// `tool_call_id`s; the supervisor fills any missing entry with
+/// an error result and drops unmatched extras.
 pub trait ToolDispatcher: Send + Sync {
-    fn dispatch(&self, calls: &[ToolCall]) -> Vec<proto::ToolResult>;
+    fn dispatch<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        calls: &'a [ToolCall],
+    ) -> Pin<Box<dyn Future<Output = Vec<proto::ToolResult>> + Send + 'a>>;
+
+    /// Tool definitions offered to the model while this
+    /// dispatcher is wired (empty by default).
+    fn tool_defs(&self) -> Vec<ToolDef> {
+        Vec::new()
+    }
 }
 
 /// A scripted provider step: parts emitted in order, sleeping
