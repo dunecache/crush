@@ -1280,10 +1280,6 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			sessionLock.Lock()
 			defer sessionLock.Unlock()
 
-			updatedSession, getSessionErr := a.sessions.Get(ctx, call.SessionID)
-			if getSessionErr != nil {
-				return getSessionErr
-			}
 			usage, estimated := fallbackStepUsage(stepMessages, stepResult)
 			stepDuration := time.Duration(0)
 			if !stepStartedAt.IsZero() {
@@ -1299,12 +1295,14 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				f.EstimatedUsage = estimated
 			})
 			pricingModel := a.modelForStepCost(largeModel, stepResult.ProviderMetadata)
-			a.updateSessionUsage(pricingModel, &updatedSession, usage, a.openrouterCost(stepResult.ProviderMetadata), estimated)
-			_, sessionErr := a.sessions.Save(ctx, updatedSession)
-			if sessionErr != nil {
+			// Mutate the in-memory session for local reads, then persist
+			// with atomic targeted writes (#26) instead of whole-row Save
+			// from a snapshot that clobbers concurrent title/cost writers.
+			beforeCost := currentSession.Cost
+			a.updateSessionUsage(pricingModel, &currentSession, usage, a.openrouterCost(stepResult.ProviderMetadata), estimated)
+			if sessionErr := a.sessions.AddUsage(ctx, call.SessionID, currentSession.PromptTokens, currentSession.CompletionTokens, currentSession.Cost-beforeCost); sessionErr != nil {
 				return sessionErr
 			}
-			currentSession = updatedSession
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
 		StopWhen: []fantasy.StopCondition{
@@ -1737,18 +1735,29 @@ func (a *sessionAgent) summarize(ctx context.Context, largeModel Model, sessionI
 		return err
 	}
 
+	beforeCost := currentSession.Cost
 	a.updateSessionUsage(largeModel, &currentSession, resp.TotalUsage, overrideCost, false)
+	costDelta := currentSession.Cost - beforeCost
 
 	// Just in case, get just the last usage info.
 	usage := resp.Response.Usage
-	currentSession.SummaryMessageID = summaryMessage.ID
-	currentSession.CompletionTokens = summaryCompletionTokens(usage, summaryMessage)
-	currentSession.PromptTokens = 0
-	currentSession.EstimatedUsage = usageIsZero(usage)
-	_, err = a.sessions.Save(genCtx, currentSession)
-	if err != nil {
+	summaryPromptTokens := int64(0)
+	summaryCompletion := summaryCompletionTokens(usage, summaryMessage)
+	// Targeted atomic writes (#26): SetSummary assigns summary+counters,
+	// AddCost accumulates summary cost without clobbering concurrent
+	// title/cost updates via whole-row Save.
+	if err = a.sessions.SetSummary(genCtx, sessionID, summaryMessage.ID, summaryPromptTokens, summaryCompletion); err != nil {
 		return err
 	}
+	if costDelta != 0 {
+		if err = a.sessions.AddCost(genCtx, sessionID, costDelta); err != nil {
+			return err
+		}
+	}
+	currentSession.SummaryMessageID = summaryMessage.ID
+	currentSession.CompletionTokens = summaryCompletion
+	currentSession.PromptTokens = summaryPromptTokens
+	currentSession.EstimatedUsage = usageIsZero(usage)
 	a.hooks.Run(ctx, hooks.Event{Name: hooks.EventPostCompact, SessionID: sessionID, Trigger: trigger})
 
 	// Release the active request before processing queued messages so that

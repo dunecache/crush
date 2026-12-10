@@ -1,6 +1,7 @@
 package session
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/db"
@@ -253,4 +254,37 @@ func TestSessionDirectoryRoundTrip(t *testing.T) {
 	child, err := sessions.CreateTaskSession(t.Context(), "tool-call-directory", created.ID, "child")
 	require.NoError(t, err)
 	require.Equal(t, "/repo/other", child.Directory)
+}
+
+// TestAddCostAndUsageConcurrentIncrements verifies atomic increments do
+// not lose updates under concurrency (#26).
+func TestAddCostAndUsageConcurrentIncrements(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Cleanup(func() {
+		require.NoError(t, db.Release(dataDir))
+	})
+
+	conn, err := db.Connect(t.Context(), dataDir)
+	require.NoError(t, err)
+	sessions := NewService(db.New(conn), conn)
+
+	created, err := sessions.Create(t.Context(), "increments")
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			require.NoError(t, sessions.AddCost(t.Context(), created.ID, 1.5))
+			require.NoError(t, sessions.AddUsage(t.Context(), created.ID, 10, 5, 0.5))
+		}()
+	}
+	wg.Wait()
+
+	got, err := sessions.Get(t.Context(), created.ID)
+	require.NoError(t, err)
+	require.InDelta(t, 16*1.5+16*0.5, got.Cost, 1e-9)
+	require.EqualValues(t, 10, got.PromptTokens)    // assigned, not accumulated
+	require.EqualValues(t, 5, got.CompletionTokens) // assigned, not accumulated
 }
