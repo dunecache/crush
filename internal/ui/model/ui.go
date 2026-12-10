@@ -4094,6 +4094,41 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 
+	// The subagent picker captures its navigation keys while open.
+	// It only does so with transcript focus, or with an empty
+	// composer, so typing keeps the composer keys.
+	if m.pickerOpen && m.state == uiChat && m.hasSession() &&
+		(m.focus == uiFocusMain || m.textarea.Value() == "") {
+		switch {
+		case key.Matches(msg, m.keyMap.Chat.Up):
+			m.movePickerSelection(-1)
+			return tea.Batch(cmds...)
+		case key.Matches(msg, m.keyMap.Chat.Down):
+			m.movePickerSelection(1)
+			return tea.Batch(cmds...)
+		case key.Matches(msg, m.keyMap.Chat.Open):
+			m.clampPickerSelection()
+			selected := m.pickerSelected
+			m.closeSubagentPicker()
+			if cmd := m.navigateToSession(selected); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return tea.Batch(cmds...)
+		case key.Matches(msg, m.keyMap.Chat.Cancel):
+			m.closeSubagentPicker()
+			return tea.Batch(cmds...)
+		case msg.String() == "ctrl+a":
+			m.pickerShowAll = !m.pickerShowAll
+			m.clampPickerSelection()
+			return tea.Batch(cmds...)
+		case msg.String() == "ctrl+d":
+			if cmd := m.cancelAgent(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return tea.Batch(cmds...)
+		}
+	}
+
 	// Tab always toggles focus between editor and chat, even when
 	// an inline editor is active. This lets users collapse the
 	// question form to view chat.
@@ -4942,6 +4977,25 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			y := layout.editor.Min.Y - h - 1
 			if y < layout.main.Min.Y {
 				y = layout.main.Min.Y
+			}
+			uv.NewStyledString(view).Draw(scr, image.Rectangle{
+				Min: image.Pt(x, y),
+				Max: image.Pt(x+w, y+h),
+			})
+		}
+	}
+
+	// The subagent picker is a transient surface over the top of
+	// the transcript, below the breadcrumb when that row is carved.
+	// Dialogs still draw over it.
+	if m.state == uiChat && m.pickerOpen {
+		if view := m.renderSubagentPicker(layout.main.Dx()); view != "" {
+			h := lipgloss.Height(view)
+			w := lipgloss.Width(view)
+			x := layout.main.Min.X
+			y := layout.main.Min.Y
+			if layout.breadcrumb.Dy() > 0 {
+				y = layout.breadcrumb.Max.Y
 			}
 			uv.NewStyledString(view).Draw(scr, image.Rectangle{
 				Min: image.Pt(x, y),
