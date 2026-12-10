@@ -19,6 +19,10 @@ import (
 	"charm.land/fantasy"
 )
 
+// maxErrorBodyBytes caps error response bodies read by ErrorFromResponse
+// so a hostile endpoint cannot exhaust memory (#46).
+const maxErrorBodyBytes = 1 << 20
+
 // Options configures a Client.
 type Options struct {
 	HTTPClient *http.Client
@@ -172,7 +176,7 @@ func ErrorFromResponse(resp *http.Response) error {
 
 	body := []byte{}
 	if resp.Body != nil {
-		read, err := io.ReadAll(resp.Body)
+		read, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		resp.Body.Close()
 		if err != nil {
 			return fmt.Errorf("read error response body: %w", err)
