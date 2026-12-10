@@ -282,23 +282,38 @@ func (m retryModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.Stre
 				continue
 			}
 
+			// Buffer this attempt's parts until it terminates cleanly:
+			// a mid-stream failure must not leak partial parts that the
+			// retry would duplicate downstream (#23). Streaming latency
+			// for the failed attempt is moot — its parts are discarded
+			// anyway; successful attempts flush in order at the end.
+			var buffered []fantasy.StreamPart
 			var streamErr error
-			stopped := false
 			stream(func(part fantasy.StreamPart) bool {
 				if part.Type == fantasy.StreamPartTypeError {
 					streamErr = part.Error
 					return false
 				}
-				if !yield(part) {
-					stopped = true
-					return false
-				}
+				buffered = append(buffered, part)
 				return true
 			})
-			if stopped || streamErr == nil {
+			if streamErr == nil {
+				for _, part := range buffered {
+					if !yield(part) {
+						return
+					}
+				}
 				return
 			}
 			if !m.retry(ctx, attempt, streamErr) {
+				// Attempt exhausted: surface the buffered partials
+				// (useful context beneath the error, as before) then
+				// the error part.
+				for _, part := range buffered {
+					if !yield(part) {
+						return
+					}
+				}
 				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: streamErr})
 				return
 			}

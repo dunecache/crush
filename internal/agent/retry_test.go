@@ -334,3 +334,48 @@ func (m *retryFakeModel) Stream(context.Context, fantasy.Call) (fantasy.StreamRe
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, Delta: "ok"})
 	}, nil
 }
+
+// midStreamFailModel yields a text delta then an error part on the first
+// attempt, then succeeds — the partial delta must not be yielded twice.
+type midStreamFailModel struct {
+	fantasy.LanguageModel
+	calls atomic.Int32
+	err   error
+}
+
+func (m *midStreamFailModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+	call := m.calls.Add(1)
+	return func(yield func(fantasy.StreamPart) bool) {
+		if call == 1 {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "1", Delta: "partial-"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: m.err})
+			return
+		}
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "1", Delta: "full"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+// TestRetryModelStreamMidStreamErrorDoesNotDuplicate verifies retry
+// re-yields are buffered: parts from a failed attempt never reach the
+// consumer (#23).
+func TestRetryModelStreamMidStreamErrorDoesNotDuplicate(t *testing.T) {
+	t.Parallel()
+
+	inner := &midStreamFailModel{err: newRetryableError()}
+	model := newRetryModel(inner, newRetryPolicy(0, time.Millisecond, 30*time.Second))
+
+	stream, err := model.Stream(t.Context(), fantasy.Call{})
+	require.NoError(t, err)
+
+	var deltas []string
+	stream(func(part fantasy.StreamPart) bool {
+		if part.Type == fantasy.StreamPartTypeTextDelta {
+			deltas = append(deltas, part.Delta)
+		}
+		return true
+	})
+
+	require.Equal(t, []string{"full"}, deltas, "failed attempt's partial parts must be discarded")
+	require.EqualValues(t, 2, inner.calls.Load())
+}
