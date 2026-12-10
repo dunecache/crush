@@ -1,7 +1,6 @@
 # Client/Server Mode
 
-Normally, each `crush` you start runs on its own. The TUI, the agent, your LSPs
-and MCP servers, and the session database all live in that one process, and they
+Normally, each `crush` you start runs on its own. The TUI, the agent, your MCP servers, and the session database all live in that one process, and they
 all go away when you quit. This page calls that local mode.
 
 Client/server mode splits Crush in two. A background `crush server` process runs
@@ -9,7 +8,7 @@ the agent and everything around it, and the TUI becomes a client that talks to
 the server over HTTP. You get two things out of that:
 
 - Several Crush windows can work in the same project at once. They see the same
-  sessions, and the LSPs and MCP servers only start once.
+  sessions, and MCP servers only start once.
 - Other programs, like an editor plugin or a script, can talk to Crush too. See
   [API.md](./API.md).
 
@@ -65,7 +64,7 @@ workspace.
 
 A workspace stays open while at least one client is connected to it. When the
 last one leaves, the server closes it: it stops whatever the agent is still
-doing, stops the LSPs and MCP servers, and closes the database. That's what
+doing, stops the MCP servers, and closes the database. That's what
 happens when you quit Crush in local mode, too.
 
 A client that quits normally leaves right away. If a client disappears without
@@ -149,7 +148,7 @@ same.
 The server gets its environment from the terminal that started it, and it reads
 that environment once. Everything that runs inside the server uses it: your
 config (including any `$VARIABLES` in your [`crushrc`](../config/README.md)),
-LSPs, MCP servers, and the commands the agent runs.
+MCP servers, and the commands the agent runs.
 
 That has a catch. Say you start Crush in one terminal, then open a second
 terminal, activate a Python virtualenv, and start Crush there too. The agent in

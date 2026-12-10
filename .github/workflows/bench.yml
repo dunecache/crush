@@ -13,7 +13,7 @@ on:
         default: "."
       packages:
         description: "Packages to benchmark"
-        default: "./internal/lsp/ ./internal/agent/tools/mcp/"
+        default: "./internal/agent/tools/mcp/"
       count:
         description: "Runs per benchmark (-count)"
         default: "6"
