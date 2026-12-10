@@ -89,6 +89,8 @@ func NewWriteTool(
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to check file: %s", err)), nil
 			}
 
+			snapshot, _ := snapshotFile(filePath)
+
 			oldContent := ""
 			if fileInfo != nil && !fileInfo.IsDir() {
 				oldBytes, readErr := os.ReadFile(filePath)
@@ -130,6 +132,18 @@ func NewWriteTool(
 					Removals:  removals,
 				})
 				return resp, nil
+			}
+
+			// Re-validate after the prompt: abort if the file changed
+			// since the pre-prompt snapshot (#57).
+			if snapshot.exists {
+				changed, snapErr := snapshot.changedSince(filePath)
+				if snapErr != nil {
+					return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to check file: %s", snapErr)), nil
+				}
+				if changed {
+					return fantasy.NewTextErrorResponse(staleWriteError(filePath).Error()), nil
+				}
 			}
 
 			if err = writeFileWithParents(filePath, []byte(params.Content)); err != nil {

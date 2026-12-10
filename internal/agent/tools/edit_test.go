@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,4 +85,45 @@ func TestDeleteContentRejectsMultipleMatchesWithoutReplaceAll(t *testing.T) {
 	content, err := os.ReadFile(filePath)
 	require.NoError(t, err)
 	require.Equal(t, "alpha\nbeta\nalpha\n", string(content))
+}
+
+// mutateEditPermissions rewrites the target file inside Request to
+// simulate a concurrent edit landing during the permission prompt.
+type mutateEditPermissions struct {
+	mockPermissionService
+	target  string
+	content string
+}
+
+func (m *mutateEditPermissions) Request(ctx context.Context, req permission.CreatePermissionRequest) (bool, error) {
+	_ = os.WriteFile(m.target, []byte(m.content), 0o644)
+	return true, nil
+}
+
+// TestReplaceContentAbortsWhenFileChangesDuringPrompt verifies edit
+// aborts instead of overwriting a concurrent change made after the
+// pre-prompt read (#57).
+func TestReplaceContentAbortsWhenFileChangesDuringPrompt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "test.txt")
+	require.NoError(t, os.WriteFile(filePath, []byte("alpha\nbeta\n"), 0o644))
+
+	edit := editContext{
+		ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
+		permissions: &mutateEditPermissions{target: filePath, content: "concurrent\n"},
+		files:       &mockHistoryService{},
+		filetracker: &mockEditFileTracker{lastRead: time.Now().Add(time.Second)},
+		workingDir:  dir,
+	}
+
+	resp, err := replaceContent(edit, filePath, "beta", "BETA", false, fantasy.ToolCall{ID: "call"})
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "modified since")
+
+	content, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	require.Equal(t, "concurrent\n", string(content), "concurrent change must not be overwritten")
 }
