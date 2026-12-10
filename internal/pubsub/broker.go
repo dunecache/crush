@@ -254,20 +254,27 @@ func (b *Broker[T]) Publish(t EventType, payload T) {
 // after timeout — recovery is the subscriber's responsibility (e.g. a
 // re-fetch on the next session-visible event).
 func (b *Broker[T]) PublishMustDeliver(ctx context.Context, t EventType, payload T) {
+	// Snapshot subscribers under the lock, then deliver unlocked (#34):
+	// holding RLock across per-subscriber blocking sends starved
+	// Subscribe/Shutdown (write lock) for up to timeout×subscribers.
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-
 	select {
 	case <-b.done:
+		b.mu.RUnlock()
 		return
 	default:
 	}
+	subs := make([]*subscription[T], 0, len(b.subs))
+	for sub := range b.subs {
+		subs = append(subs, sub)
+	}
+	timeout := b.mustDeliverTimeout
+	b.mu.RUnlock()
 
 	event := Event[T]{Type: t, Payload: payload, MustDeliver: true}
 	key := b.key(event)
-	timeout := b.mustDeliverTimeout
 
-	for sub := range b.subs {
+	for _, sub := range subs {
 		if sub.publishMustDeliver(ctx, event, key, timeout) {
 			continue
 		}
