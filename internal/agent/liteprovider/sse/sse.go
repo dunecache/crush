@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package sse implements a minimal Server-Sent Events decoder.
 package sse
 

@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package openai
 
 const chatNormalSSE = `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}

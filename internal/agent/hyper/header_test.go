@@ -1,5 +1,3 @@
-//go:build !liteprovider
-
 package hyper
 
 import (
@@ -7,13 +5,14 @@ import (
 	"net/http"
 	"testing"
 
-	"charm.land/fantasy/providers/openai"
 	"github.com/stretchr/testify/require"
+
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openai"
 )
 
 var _ func(http.Header, *openai.ProviderMetadata) = HeaderFunc
 
-func TestHeaderFuncSignature(t *testing.T) {
+func TestHeaderFuncSignatureLite(t *testing.T) {
 	t.Parallel()
 
 	header := http.Header{

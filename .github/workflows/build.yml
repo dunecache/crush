@@ -24,9 +24,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      - run: go mod tidy
-      - run: git diff --exit-code
-      - run: ./scripts/check-build-tags.sh
+      # Tidy, tag matrix, and dependency assertions are platform-independent;
+      # the per-OS jobs only need to compile and test natively.
+      - if: matrix.os == 'ubuntu-latest'
+        run: go mod tidy
+      - if: matrix.os == 'ubuntu-latest'
+        run: git diff --exit-code
+      - if: matrix.os == 'ubuntu-latest'
+        run: ./scripts/check-build-tags.sh
         shell: bash
-      - run: go build -race ./...
+      # `go test` compiles every package, so a separate `go build ./...`
+      # would only repeat the same work.
       - run: go test -race -failfast ./...

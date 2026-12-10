@@ -1,13 +1,11 @@
-//go:build !liteprovider
-
 package agent
 
 import (
 	"testing"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"charm.land/fantasy/providers/anthropic"
-	"charm.land/fantasy/providers/openaicompat"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/anthropic"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openaicompat"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/stretchr/testify/assert"

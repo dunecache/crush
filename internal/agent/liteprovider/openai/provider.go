@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package openai implements the lite OpenAI provider for both the Chat
 // Completions and Responses APIs. It mirrors the fantasy provider surface
 // without depending on the generated OpenAI SDK.

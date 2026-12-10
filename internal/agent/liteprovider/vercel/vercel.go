@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package vercel implements a Vercel AI Gateway provider on the lite
 // OpenAI-compatible core.
 package vercel

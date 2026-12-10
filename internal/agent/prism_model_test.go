@@ -1,5 +1,3 @@
-//go:build !liteprovider
-
 package agent
 
 import (
@@ -16,7 +14,7 @@ import (
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/message"
 
-	"charm.land/fantasy/providers/openai"
+	liteopenai "github.com/charmbracelet/crush/internal/agent/liteprovider/openai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,9 +22,9 @@ func TestExtractPrismModel(t *testing.T) {
 	t.Parallel()
 
 	prismMetadata := func(header http.Header) fantasy.ProviderMetadata {
-		metadata := &openai.ProviderMetadata{}
+		metadata := &liteopenai.ProviderMetadata{}
 		hyper.HeaderFunc(header, metadata)
-		return fantasy.ProviderMetadata{openai.Name: metadata}
+		return fantasy.ProviderMetadata{liteopenai.Name: metadata}
 	}
 
 	t.Run("returns the routed model ID and name", func(t *testing.T) {
@@ -45,10 +43,10 @@ func TestExtractPrismModel(t *testing.T) {
 		require.Empty(t, modelID)
 		require.Empty(t, modelName)
 
-		metadata := &openai.ProviderMetadata{
+		metadata := &liteopenai.ProviderMetadata{
 			ExtraFields: map[string]json.RawMessage{"remaining": json.RawMessage(`{"hypercredits": 10}`)},
 		}
-		modelID, modelName = extractPrismModel(fantasy.ProviderMetadata{openai.Name: metadata})
+		modelID, modelName = extractPrismModel(fantasy.ProviderMetadata{liteopenai.Name: metadata})
 		require.Empty(t, modelID)
 		require.Empty(t, modelName)
 	})
@@ -69,13 +67,13 @@ func TestExtractPrismModel(t *testing.T) {
 const prismCostTestExpectedCost = 0.0002
 
 func prismCostTestMetadata(modelID string) fantasy.ProviderMetadata {
-	metadata := &openai.ProviderMetadata{}
+	metadata := &liteopenai.ProviderMetadata{}
 	header := http.Header{}
 	if modelID != "" {
 		header.Set(hyper.PrismModelIDHeader, modelID)
 	}
 	hyper.HeaderFunc(header, metadata)
-	return fantasy.ProviderMetadata{openai.Name: metadata}
+	return fantasy.ProviderMetadata{liteopenai.Name: metadata}
 }
 
 func prismCostTestModel(languageModel fantasy.LanguageModel) (Model, *config.ConfigStore) {
@@ -208,10 +206,10 @@ func TestSummarizeCapturesPrismModel(t *testing.T) {
 	header.Set(hyper.PrismModelIDHeader, "prism-42")
 	header.Set(hyper.PrismModelNameHeader, "GPT-5.2 Codex Max")
 	header.Set(hyper.PrismHypercreditSavingsHeader, "1.5")
-	metadata := &openai.ProviderMetadata{}
+	metadata := &liteopenai.ProviderMetadata{}
 	hyper.HeaderFunc(header, metadata)
 
-	model := &fakePrismLanguageModel{metadata: fantasy.ProviderMetadata{openai.Name: metadata}}
+	model := &fakePrismLanguageModel{metadata: fantasy.ProviderMetadata{liteopenai.Name: metadata}}
 
 	env := testEnv(t)
 	agent := newPrismCostTestAgent(env, model)
@@ -249,10 +247,10 @@ func TestRunUsesPrismRoutedModelCost(t *testing.T) {
 	header := http.Header{}
 	header.Set(hyper.PrismModelIDHeader, "prism-42")
 	header.Set(hyper.PrismModelNameHeader, "GPT-5.2 Codex Max")
-	metadata := &openai.ProviderMetadata{}
+	metadata := &liteopenai.ProviderMetadata{}
 	hyper.HeaderFunc(header, metadata)
 
-	model := &fakePrismLanguageModel{metadata: fantasy.ProviderMetadata{openai.Name: metadata}}
+	model := &fakePrismLanguageModel{metadata: fantasy.ProviderMetadata{liteopenai.Name: metadata}}
 	env := testEnv(t)
 	agent := newPrismCostTestAgent(env, model)
 	sess, err := env.sessions.Create(t.Context(), "test")
@@ -276,10 +274,10 @@ func TestGenerateTitleUsesPrismRoutedModelCost(t *testing.T) {
 	header := http.Header{}
 	header.Set(hyper.PrismModelIDHeader, "prism-42")
 	header.Set(hyper.PrismModelNameHeader, "GPT-5.2 Codex Max")
-	metadata := &openai.ProviderMetadata{}
+	metadata := &liteopenai.ProviderMetadata{}
 	hyper.HeaderFunc(header, metadata)
 
-	model := &fakePrismLanguageModel{metadata: fantasy.ProviderMetadata{openai.Name: metadata}}
+	model := &fakePrismLanguageModel{metadata: fantasy.ProviderMetadata{liteopenai.Name: metadata}}
 	env := testEnv(t)
 	agent := newPrismCostTestAgent(env, model)
 	sess, err := env.sessions.Create(t.Context(), "test")
@@ -335,9 +333,9 @@ func TestExtractPrismSavings(t *testing.T) {
 	t.Parallel()
 
 	prismMetadata := func(header http.Header) fantasy.ProviderMetadata {
-		metadata := &openai.ProviderMetadata{}
+		metadata := &liteopenai.ProviderMetadata{}
 		hyper.HeaderFunc(header, metadata)
-		return fantasy.ProviderMetadata{openai.Name: metadata}
+		return fantasy.ProviderMetadata{liteopenai.Name: metadata}
 	}
 
 	t.Run("returns both savings figures when reported", func(t *testing.T) {
@@ -361,12 +359,12 @@ func TestExtractPrismSavings(t *testing.T) {
 
 	t.Run("returns nil when malformed", func(t *testing.T) {
 		t.Parallel()
-		metadata := &openai.ProviderMetadata{
+		metadata := &liteopenai.ProviderMetadata{
 			ExtraFields: map[string]json.RawMessage{
 				hyper.PrismHypercreditSavingsField: json.RawMessage(`"not-a-number"`),
 			},
 		}
-		hypercredits, dollars := extractPrismSavings(fantasy.ProviderMetadata{openai.Name: metadata})
+		hypercredits, dollars := extractPrismSavings(fantasy.ProviderMetadata{liteopenai.Name: metadata})
 		require.Nil(t, hypercredits)
 		require.Nil(t, dollars)
 	})

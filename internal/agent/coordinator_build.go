@@ -1,5 +1,3 @@
-//go:build !liteprovider
-
 package agent
 
 import (
@@ -11,13 +9,13 @@ import (
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/anthropic"
-	"charm.land/fantasy/providers/azure"
-	"charm.land/fantasy/providers/openai"
-	"charm.land/fantasy/providers/openaicompat"
-	"charm.land/fantasy/providers/openrouter"
-	"charm.land/fantasy/providers/vercel"
 	"github.com/charmbracelet/crush/internal/agent/hyper"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/anthropic"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/azure"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openai"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openaicompat"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openrouter"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/vercel"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/charmbracelet/crush/internal/event"
@@ -25,7 +23,6 @@ import (
 	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/oauth/copilot"
 	openaioauth "github.com/charmbracelet/crush/internal/oauth/openai"
-	openaisdk "github.com/charmbracelet/openai-go/option"
 )
 
 func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string) (fantasy.Provider, error) {
@@ -167,9 +164,7 @@ func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers 
 		// router headers so the UI can show which model answered.
 		opts = append(
 			opts,
-			openaicompat.WithLanguageModelOptions(
-				openai.WithLanguageModelHeaderFunc(hyper.HeaderFunc),
-			),
+			openaicompat.WithLanguageModelHeaderFunc(hyper.HeaderFunc),
 			// Hyper supports both Brotli and GZip for compressed requests.
 			openaicompat.WithRequestCompression(
 				openaicompat.EncodingBrotli,
@@ -188,8 +183,8 @@ func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers 
 		opts = append(opts, openaicompat.WithHeaders(headers))
 	}
 
-	for extraKey, extraValue := range extraBody {
-		opts = append(opts, openaicompat.WithSDKOptions(openaisdk.WithJSONSet(extraKey, extraValue)))
+	if len(extraBody) > 0 {
+		opts = append(opts, openaicompat.WithExtraBody(extraBody))
 	}
 
 	return openaicompat.New(opts...)
