@@ -7,6 +7,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/key"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -99,8 +101,10 @@ func TestRender_DeletingModeKeepsChipLayout(t *testing.T) {
 	idle := r.Render(atts, false, true, 200)
 	deleting := r.Render(atts, true, true, 200)
 
-	require.Equal(t, lipgloss.Width(idle), lipgloss.Width(deleting),
-		"entering delete-mode must not shift the chips")
+	// Chips themselves must not shift; the trailing mode hint (#42)
+	// legitimately widens the row in delete mode.
+	require.Less(t, lipgloss.Width(idle), lipgloss.Width(deleting),
+		"delete-mode adds the hint but must not shift the chips")
 	require.Contains(t, deleting, styles.TextIcon,
 		"delete-mode must keep the chip's icon")
 	require.Contains(t, deleting, "0")
@@ -610,4 +614,42 @@ func TestRender_NoAttachmentsRendersNothing(t *testing.T) {
 	r := newTestRenderer()
 	require.Empty(t, r.Render(nil, false, true, 80))
 	require.Empty(t, r.bounds)
+}
+
+// TestDeleteModeMultiDigit verifies indices >= 10 are reachable by typing
+// multi-digit numbers in delete mode (#42).
+func TestDeleteModeMultiDigit(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	m := New(NewRenderer(sty.Attachments), Keymap{
+		DeleteMode: key.NewBinding(key.WithKeys("ctrl+r")),
+		DeleteAll:  key.NewBinding(key.WithKeys("r")),
+		Escape:     key.NewBinding(key.WithKeys("esc")),
+	})
+	for i := range 12 {
+		m.Update(message.Attachment{FileName: fmt.Sprintf("f%d.txt", i)})
+	}
+	require.Len(t, m.List(), 12)
+
+	require.True(t, m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}))
+	// Type "11" then Enter confirms.
+	require.True(t, m.Update(tea.KeyPressMsg{Code: '1', Text: "1"}))
+	require.True(t, m.Update(tea.KeyPressMsg{Code: '1', Text: "1"}))
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	require.Len(t, m.List(), 11)
+	for _, att := range m.List() {
+		require.NotEqual(t, "f11.txt", att.FileName)
+	}
+}
+
+// TestDeleteModeHint verifies delete mode renders a visible footer hint
+// instead of consuming keys silently (#42).
+func TestDeleteModeHint(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRenderer()
+	atts := []message.Attachment{{FileName: "a.txt"}, {FileName: "b.txt"}}
+	out := ansi.Strip(r.Render(atts, true, true, 80))
+	require.Contains(t, out, "esc", "delete-mode hint must name the exit key")
 }
