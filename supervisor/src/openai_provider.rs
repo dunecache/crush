@@ -1,0 +1,383 @@
+//! OpenAI-compatible streaming provider over
+//! [`crate::transport::Transport`]: POSTs `{base_url}/chat/completions`
+//! with `stream: true`, maps the persisted transcript's text turns
+//! plus the current prompt into `messages`, and decodes the SSE
+//! chunk stream into [`ProviderPart`]s (text deltas verbatim per
+//! chunk, tool calls accumulated by `index` and emitted just
+//! before the finish part).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use crate::proto::{ContentPart, Message};
+use crate::provider::{
+    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
+};
+use crate::transport::{Transport, parse_error_body};
+
+/// OpenAI-compatible chat-completions streaming client.
+pub struct OpenAiProvider {
+    pub transport: Arc<Transport>,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl OpenAiProvider {
+    /// Builds a provider on the shared process transport.
+    pub fn new(base_url: String, api_key: String, model: String) -> Self {
+        OpenAiProvider {
+            transport: Transport::shared(),
+            base_url,
+            api_key,
+            model,
+        }
+    }
+
+    /// Builds a provider over an explicit transport (tests, custom
+    /// clients).
+    pub fn with_transport(
+        transport: Arc<Transport>,
+        base_url: String,
+        api_key: String,
+        model: String,
+    ) -> Self {
+        OpenAiProvider {
+            transport,
+            base_url,
+            api_key,
+            model,
+        }
+    }
+}
+
+/// Builds a provider on the shared process transport (see
+/// [`OpenAiProvider::new`]).
+pub fn new(base_url: String, api_key: String, model: String) -> OpenAiProvider {
+    OpenAiProvider::new(base_url, api_key, model)
+}
+
+impl Provider for OpenAiProvider {
+    fn stream<'a>(
+        &'a self,
+        ctx: &'a ProviderCtx,
+        req: ProviderRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>> {
+        let transport = self.transport.clone();
+        let token = ctx.token.clone();
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if !self.api_key.is_empty() {
+            headers.push((
+                "authorization".to_string(),
+                format!("Bearer {}", self.api_key),
+            ));
+        }
+        let body = json!({
+            "model": self.model,
+            "stream": true,
+            "messages": build_messages(&req.messages, &req.prompt),
+        });
+        Box::pin(async move {
+            let mut sse = transport.post_sse(url, headers, body, &token).await?;
+            let stream: ProviderStream = Box::pin(async_stream::stream! {
+                let mut state = ChunkState::default();
+                while let Some(item) = sse.next().await {
+                    match item {
+                        Err(err) => {
+                            yield ProviderPart::Error(err);
+                            return;
+                        }
+                        Ok(payload) => {
+                            if payload.trim() == "[DONE]" {
+                                break;
+                            }
+                            match state.consume(&payload) {
+                                Consume::Parts(parts) => {
+                                    for part in parts {
+                                        yield part;
+                                    }
+                                }
+                                Consume::Error(err) => {
+                                    yield ProviderPart::Error(err);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                for part in state.finish_parts() {
+                    yield part;
+                }
+            });
+            Ok(stream)
+        })
+    }
+}
+
+/// Builds the wire `messages`: each transcript turn's text parts
+/// concatenated (user/assistant turns only; every other part type
+/// is skipped in P2) followed by the current prompt as a final
+/// user turn. The transcript predates this turn's user message,
+/// so the final turn is always appended.
+fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
+    let mut messages: Vec<Value> = Vec::new();
+    for message in transcript {
+        if message.role != "user" && message.role != "assistant" {
+            continue;
+        }
+        let mut text = String::new();
+        for part in &message.parts {
+            if let ContentPart::Text(text_part) = part {
+                text.push_str(&text_part.text);
+            }
+        }
+        if !text.is_empty() {
+            messages.push(json!({"role": message.role, "content": text}));
+        }
+    }
+    messages.push(json!({"role": "user", "content": prompt}));
+    messages
+}
+
+/// Accumulates one streaming step's tool calls and finish state.
+#[derive(Default)]
+struct ChunkState {
+    /// First-seen order of tool-call indices.
+    order: Vec<i64>,
+    calls: Vec<AccumulatedCall>,
+    finish_reason: Option<String>,
+    usage: Usage,
+}
+
+struct AccumulatedCall {
+    index: i64,
+    id: String,
+    name: String,
+    input: String,
+}
+
+enum Consume {
+    Parts(Vec<ProviderPart>),
+    Error(ProviderError),
+}
+
+impl ChunkState {
+    /// Folds one SSE `data:` payload into parts to emit now
+    /// (text deltas; tool calls wait for the finish).
+    fn consume(&mut self, payload: &str) -> Consume {
+        let chunk: Value = match serde_json::from_str(payload) {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                return Consume::Error(ProviderError::new(format!("parse provider chunk: {err}")));
+            }
+        };
+        // A mid-stream {"error":{...}} chunk ends the step as an
+        // error part (status 0: no HTTP response carried it).
+        if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+            let _ = error;
+            let (message, _error_type) = parse_error_body(payload.as_bytes());
+            let message = if message.is_empty() {
+                payload.trim().to_string()
+            } else {
+                message
+            };
+            return Consume::Error(ProviderError::new(message));
+        }
+        if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
+            self.usage = Usage {
+                input_tokens: usage
+                    .get("prompt_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                output_tokens: usage
+                    .get("completion_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                total_tokens: usage
+                    .get("total_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            };
+        }
+        let mut parts = Vec::new();
+        let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
+            return Consume::Parts(parts);
+        };
+        for choice in choices {
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+            {
+                self.finish_reason = Some(reason.to_string());
+            }
+            let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+                continue;
+            };
+            if let Some(text) = delta_text(delta.get("content"))
+                && !text.is_empty()
+            {
+                parts.push(ProviderPart::Text(text));
+            }
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tool_call in tool_calls {
+                    self.accumulate(tool_call);
+                }
+            }
+        }
+        Consume::Parts(parts)
+    }
+
+    /// Accumulates one `delta.tool_calls[]` fragment by `index`:
+    /// id, name, and arguments all concatenate across chunks.
+    fn accumulate(&mut self, fragment: &Value) {
+        let index = fragment.get("index").and_then(Value::as_i64).unwrap_or(0);
+        let position = match self.calls.iter().position(|call| call.index == index) {
+            Some(position) => position,
+            None => {
+                self.order.push(index);
+                self.calls.push(AccumulatedCall {
+                    index,
+                    id: String::new(),
+                    name: String::new(),
+                    input: String::new(),
+                });
+                self.calls.len() - 1
+            }
+        };
+        let call = &mut self.calls[position];
+        if let Some(id) = fragment.get("id").and_then(Value::as_str) {
+            call.id.push_str(id);
+        }
+        if let Some(function) = fragment.get("function").and_then(Value::as_object) {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                call.name.push_str(name);
+            }
+            if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                call.input.push_str(arguments);
+            }
+        }
+    }
+
+    /// The closing parts: every accumulated tool call (first-seen
+    /// order), then the finish with the mapped reason and usage.
+    fn finish_parts(&self) -> Vec<ProviderPart> {
+        let mut parts = Vec::new();
+        for index in &self.order {
+            if let Some(call) = self.calls.iter().find(|call| call.index == *index) {
+                parts.push(ProviderPart::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                });
+            }
+        }
+        let reason = match self.finish_reason.as_deref() {
+            Some("stop") => "end_turn".to_string(),
+            Some("tool_calls") | Some("function_call") => "tool_use".to_string(),
+            Some("length") => "max_tokens".to_string(),
+            Some("content_filter") => "content_filter".to_string(),
+            // Unknown reasons pass through verbatim; the
+            // supervisor owns the "provider stopped" mapping.
+            Some(other) => other.to_string(),
+            None if !self.order.is_empty() => "tool_use".to_string(),
+            None => "unknown".to_string(),
+        };
+        parts.push(ProviderPart::Finish {
+            reason,
+            usage: self.usage.clone(),
+        });
+        parts
+    }
+}
+
+/// Reads a `delta.content` value: a plain string, or (some
+/// compatible providers) an array of text fragments.
+fn delta_text(content: Option<&Value>) -> Option<String> {
+    match content {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(fragment);
+                }
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::TextContent;
+
+    #[test]
+    fn build_messages_keeps_text_turns_and_appends_prompt() {
+        let transcript = vec![
+            Message {
+                role: "user".to_string(),
+                parts: vec![ContentPart::Text(TextContent {
+                    text: "q".to_string(),
+                    hidden: false,
+                })],
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".to_string(),
+                parts: vec![ContentPart::Text(TextContent {
+                    text: "a".to_string(),
+                    hidden: false,
+                })],
+                ..Default::default()
+            },
+            Message {
+                role: "system".to_string(),
+                parts: vec![ContentPart::Text(TextContent {
+                    text: "sys".to_string(),
+                    hidden: false,
+                })],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_messages(&transcript, "now"),
+            vec![
+                json!({"role": "user", "content": "q"}),
+                json!({"role": "assistant", "content": "a"}),
+                json!({"role": "user", "content": "now"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn finish_reason_mapping_matches_the_supervisor_contract() {
+        let mut state = ChunkState::default();
+        assert_eq!(
+            state.finish_parts().last(),
+            Some(&ProviderPart::finish("unknown"))
+        );
+        state.finish_reason = Some("stop".to_string());
+        assert_eq!(
+            state.finish_parts().last(),
+            Some(&ProviderPart::finish("end_turn"))
+        );
+        state.finish_reason = Some("length".to_string());
+        assert_eq!(
+            state.finish_parts().last(),
+            Some(&ProviderPart::finish("max_tokens"))
+        );
+        state.finish_reason = Some("weird_new_reason".to_string());
+        assert_eq!(
+            state.finish_parts().last(),
+            Some(&ProviderPart::finish("weird_new_reason"))
+        );
+    }
+}
