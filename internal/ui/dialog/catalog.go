@@ -383,13 +383,20 @@ func systemCommands(params SystemCommandParams) []Command {
 			})
 		}
 		if params.Config.Options != nil && len(params.Config.Options.SkillsPaths) > 0 {
-			appendSystem(project, Command{
-				ID:     "toggle_skills",
-				Title:  "Skills",
-				Action: ActionOpenDialog{DialogID: SkillsTogglesID},
-				Drill:  true,
-				Slash:  &Slash{Name: "skills"},
-			})
+			appendSystem(project,
+				Command{
+					ID:     "toggle_skills",
+					Title:  "Skills",
+					Action: ActionOpenDialog{DialogID: SkillsTogglesID},
+					Drill:  true,
+				},
+				Command{
+					ID:     "attach_skill",
+					Title:  "Attach Skill",
+					Action: ActionOpenSkillSelector{},
+					Slash:  &Slash{Name: "skills"},
+				},
+			)
 		}
 		appendSystem(project, Command{
 			ID:     "channels",

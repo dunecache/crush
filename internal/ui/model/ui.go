@@ -3160,6 +3160,8 @@ func (m *UI) applyAction(action dialog.Action) tea.Cmd {
 	case dialog.ActionAttachSkill:
 		m.dialog.CloseFrontDialog()
 		cmds = append(cmds, m.attachSkill(msg.ID, msg.Name))
+	case dialog.ActionOpenSkillSelector:
+		cmds = append(cmds, m.openSkillsSelectorDialog())
 	case dialog.ActionRunMCPPrompt:
 		// A slash command never enters the prompt queue: while the agent
 		// is busy it reports a warning instead (DESIGN.md §7.2).

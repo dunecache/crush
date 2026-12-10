@@ -70,7 +70,8 @@ func TestCatalogSystemSlashNames(t *testing.T) {
 		"init":                    "init",
 		"worktrees":               "worktrees",
 		"toggle_mcps":             "mcps",
-		"toggle_skills":           "skills",
+		"toggle_skills":           "",
+		"attach_skill":            "skills",
 		"channels":                "channels",
 		"select_reasoning_effort": "",
 		"toggle_thinking":         "",
@@ -79,6 +80,31 @@ func TestCatalogSystemSlashNames(t *testing.T) {
 	for id, name := range want {
 		require.Equal(t, name, names[id], "command %s slash name", id)
 	}
+}
+
+// TestCatalogSkillSelectorSplit pins the /skills split: the toggles row
+// stays palette-only, and the typed slash name opens the skill selector.
+func TestCatalogSkillSelectorSplit(t *testing.T) {
+	t.Parallel()
+
+	cmdList := BuildCatalog(catalogFixture(), nil, nil)
+
+	toggle, ok := CommandByID(cmdList, "toggle_skills")
+	require.True(t, ok, "toggle_skills must stay in the palette")
+	require.Nil(t, toggle.Slash, "toggle_skills is palette-only after the split")
+	require.True(t, toggle.Drill)
+	require.Equal(t, ActionOpenDialog{DialogID: SkillsTogglesID}, toggle.Action)
+
+	attach, ok := CommandByID(cmdList, "attach_skill")
+	require.True(t, ok, "attach_skill must be in the catalog")
+	require.NotNil(t, attach.Slash)
+	require.Equal(t, "skills", attach.Slash.Name)
+	require.IsType(t, ActionOpenSkillSelector{}, attach.Action)
+
+	bySlash, ok := LookupSlash(cmdList, "skills")
+	require.True(t, ok)
+	require.Equal(t, "attach_skill", bySlash.ID,
+		"typed /skills opens the selector, not the toggles")
 }
 
 // TestCatalogDefersOpenCodeOnlyCommands pins the S5 command mapping: commands

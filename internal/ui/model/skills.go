@@ -280,6 +280,21 @@ func (m *UI) openSkillsTogglesDialog() tea.Cmd {
 	return m.refreshSkillOverrides()
 }
 
+// openSkillsSelectorDialog opens the skill selector used to attach a
+// skill to the conversation.
+func (m *UI) openSkillsSelectorDialog() tea.Cmd {
+	if m.dialog.ContainsDialog(dialog.SkillsSelectorID) {
+		m.dialog.BringToFront(dialog.SkillsSelectorID)
+		return nil
+	}
+	d, err := dialog.NewSkillsSelector(m.com, m.customCommands)
+	if err != nil {
+		return util.ReportError(err)
+	}
+	m.dialog.OpenDialog(d)
+	return nil
+}
+
 // applySkillToggle persists a skills toggle. Local toggles write a
 // repository-scoped override; global toggles edit the config's
 // options.disabled_skills list. Mirrors applyMCPToggle.

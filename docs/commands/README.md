@@ -130,13 +130,19 @@ session/model/window/env state):
 | `init` | Initialize project | `/init` | — | `ActionInitializeProject` |
 | `worktrees` | Worktrees | `/worktrees` (`worktree`) | — | `ActionOpenDialog{WorktreesID}` |
 | `toggle_mcps` | MCPs | `/mcps` | MCP configured | `ActionOpenDialog{MCPTogglesID}` |
-| `toggle_skills` | Skills | `/skills` | skills paths configured | `ActionOpenDialog{SkillsTogglesID}` |
+| `toggle_skills` | Skills | — | skills paths configured | `ActionOpenDialog{SkillsTogglesID}` |
+| `attach_skill` | Attach Skill | `/skills` | skills paths configured | `ActionOpenSkillSelector` |
 | `channels` | Channels | `/channels` | config present | `ActionOpenDialog{ChannelsID}` |
 | `enable_docker_mcp` / `disable_docker_mcp` | Docker MCP catalog | `/docker-mcp` | catalog available/enabled | `ActionEnableDockerMCP` / `ActionDisableDockerMCP` |
 
 `select_reasoning_effort` and `toggle_thinking` stay palette-only: the
 provider-dependent reasoning surface is a drill-in, not a slash command.
 `/variants` is deferred for the same reason (DESIGN.md §7.3).
+
+Typed `/skills` opens the attach selector (`attach_skill`): a filterable
+list of user-invocable skills whose selection attaches the skill to the
+composer. The skills toggles dialog stays in the palette as the
+palette-only `toggle_skills` row.
 
 ### Deferred OpenCode commands
 

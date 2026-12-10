@@ -145,6 +145,9 @@ type (
 		ID   string
 		Name string
 	}
+	// ActionOpenSkillSelector is sent when the user asks to attach a
+	// skill, from the typed /skills slash command or the palette row.
+	ActionOpenSkillSelector struct{}
 	// ActionRunMCPPrompt is a message to run a custom command.
 	ActionRunMCPPrompt struct {
 		Title       string
