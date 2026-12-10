@@ -543,6 +543,30 @@ func ApplyKeybindings(km *KeyMap, leader string, overrides map[string]string) er
 	}
 	sort.Strings(actions)
 
+	// Reject duplicate keys/chords up front (#44): routing order would
+	// otherwise silently win and shadow the later action.
+	seen := map[string]string{}
+	for _, action := range actions {
+		spec := overrides[action]
+		for _, token := range strings.Fields(spec) {
+			if token == "leader" {
+				continue
+			}
+			if prev, dup := seen[token]; dup && prev != action {
+				return fmt.Errorf("keybinding %q is bound to both %q and %q", token, prev, action)
+			}
+			seen[token] = action
+		}
+		if strings.HasPrefix(strings.TrimSpace(spec), "leader ") {
+			chord := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(spec), "leader "))
+			key := "leader " + chord
+			if prev, dup := seen[key]; dup && prev != action {
+				return fmt.Errorf("keybinding %q is bound to both %q and %q", key, prev, action)
+			}
+			seen[key] = action
+		}
+	}
+
 	for _, action := range actions {
 		spec := overrides[action]
 		if !keybind.IsAction(action) {
