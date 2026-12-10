@@ -36,7 +36,7 @@ use crate::events;
 use crate::proto;
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolDispatcher,
-    Usage,
+    Usage, resolve_provider, stub_enabled_from_env,
 };
 use crate::retry::{RetryPolicy, RetryStatus, retry_reason};
 use crate::workspace::{Registry, RegistryError, new_uuid};
@@ -453,7 +453,15 @@ fn partition_queue(
 #[derive(Clone)]
 pub struct Supervisor {
     inner: Arc<SupervisorInner>,
+    /// Provider injected at construction (the stub selected by
+    /// `CRUSH_SUPERVISOR_STUB`, or a test/embedding override). Used
+    /// when the stub env wins or [`Supervisor::with_fixed_provider`]
+    /// marked it fixed; otherwise each run resolves a real provider
+    /// from the workspace config snapshot (see `step_provider`).
     provider: Arc<dyn Provider>,
+    /// When true the injected `provider` always wins, skipping
+    /// per-run config resolution (tests and embeddings).
+    provider_fixed: bool,
     tool_dispatcher: Option<Arc<dyn ToolDispatcher>>,
 }
 
@@ -467,8 +475,12 @@ impl std::fmt::Debug for Supervisor {
 
 impl Supervisor {
     /// Builds a supervisor for `workspace_id` over `registry` (DB,
-    /// config, busy probes) and `broker` (SSE events), streaming
-    /// steps through `provider`.
+    /// config, busy probes) and `broker` (SSE events). `provider` is
+    /// the injected provider: steps stream through it when the stub
+    /// env (`CRUSH_SUPERVISOR_STUB`) selects the stub or
+    /// [`Supervisor::with_fixed_provider`] marked it fixed;
+    /// otherwise each run resolves a real provider from the
+    /// workspace config snapshot (see `step_provider`).
     pub fn new(
         workspace_id: impl Into<String>,
         registry: Registry,
@@ -485,8 +497,18 @@ impl Supervisor {
         Supervisor {
             inner,
             provider,
+            provider_fixed: false,
             tool_dispatcher: None,
         }
+    }
+
+    /// Returns a copy of this supervisor always streaming steps
+    /// through the provider injected at construction, skipping
+    /// per-run config resolution (tests and embeddings that supply
+    /// their own provider).
+    pub fn with_fixed_provider(mut self) -> Self {
+        self.provider_fixed = true;
+        self
     }
 
     /// Returns a copy of this supervisor dispatching tool calls
@@ -1382,6 +1404,22 @@ impl Supervisor {
         self.publish_message(&assistant, true);
         let mut assistant_msg = assistant.clone();
 
+        // The step provider is selected fresh for this run: the
+        // injected provider when the stub env wins (or a fixed
+        // provider was supplied), otherwise a real provider resolved
+        // from the synced config snapshot. A resolution failure goes
+        // through the existing provider-error path (errored
+        // RunComplete, banner title preserved, provider_id already
+        // stamped on the assistant message above) — never a hang.
+        let step_provider = match self.step_provider() {
+            Ok(provider) => provider,
+            Err(err) => {
+                return self
+                    .finish_with_error(session_id, run_id, &assistant_msg, &err)
+                    .await;
+            }
+        };
+
         // The retry policy is read fresh for this run from the synced
         // config snapshot (config changes apply to the next run).
         let policy = self.retry_policy();
@@ -1446,7 +1484,7 @@ impl Supervisor {
             let setup = tokio::select! {
                 biased;
                 _ = run_token.cancelled() => None,
-                result = self.provider.stream(&provider_ctx, request) => Some(result),
+                result = step_provider.stream(&provider_ctx, request) => Some(result),
             };
             let Some(stream_result) = setup else {
                 cancelled = true;
@@ -1871,9 +1909,13 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
-    fn selected_model(&self) -> (String, String) {
-        let value = self
-            .inner
+    /// The cloned `models.large` value from the synced config
+    /// snapshot (`Value::Null` when no model is selected). Unlike
+    /// [`Supervisor::selected_model`] (the tuple used to stamp
+    /// messages) this carries the whole object resolution needs
+    /// (`provider`, `model`, `max_tokens`, ...).
+    fn selected_model_value(&self) -> Value {
+        self.inner
             .registry
             .get(&self.inner.workspace_id)
             .ok()
@@ -1882,22 +1924,47 @@ impl Supervisor {
                 cfg.get("models")
                     .and_then(Value::as_object)
                     .and_then(|models| models.get("large").cloned())
-            });
-        match value {
-            Some(model) => (
-                model
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                model
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-            None => (String::new(), String::new()),
+            })
+            .unwrap_or(Value::Null)
+    }
+
+    /// The workspace's synced config snapshot as a raw value
+    /// (`Value::Null` when the registry has no config for it).
+    fn config_snapshot_value(&self) -> Value {
+        self.inner
+            .registry
+            .get(&self.inner.workspace_id)
+            .ok()
+            .and_then(|ws| ws.config)
+            .unwrap_or(Value::Null)
+    }
+
+    /// Selects the provider for one run's steps: the injected
+    /// provider when the stub env wins (`CRUSH_SUPERVISOR_STUB`,
+    /// unchanged) or a fixed provider was supplied, otherwise a real
+    /// provider resolved per run from the config snapshot. A
+    /// resolution failure is the caller's not-configured error path.
+    fn step_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
+        if self.provider_fixed || stub_enabled_from_env() {
+            return Ok(self.provider.clone());
         }
+        resolve_provider(&self.config_snapshot_value(), &self.selected_model_value())
+    }
+
+    fn selected_model(&self) -> (String, String) {
+        let model = self.selected_model_value();
+        (
+            model
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            model
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        )
     }
 
     fn add_session_usage(&self, session_id: &str, usage: &Usage) {
@@ -2592,17 +2659,33 @@ mod tests {
     }
 
     fn harness(tag: &str, provider: Arc<dyn Provider>) -> Harness {
+        // Existing harness tests drive the injected provider directly,
+        // so the supervisor is marked fixed (skips per-run resolution).
+        harness_with_config(tag, provider, None, true)
+    }
+
+    fn harness_with_config(
+        tag: &str,
+        provider: Arc<dyn Provider>,
+        config: Option<Value>,
+        fixed: bool,
+    ) -> Harness {
         let data_dir = temp_data_dir(tag);
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                config,
                 ..Default::default()
             })
             .expect("create workspace");
         let broker = Broker::new();
-        let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider);
+        let mut supervisor =
+            Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider);
+        if fixed {
+            supervisor = supervisor.with_fixed_provider();
+        }
         Harness {
             supervisor,
             registry,
@@ -4924,5 +5007,308 @@ mod tests {
 
         h.supervisor.cancel("s1");
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    /// One HTTP request captured by the mock upstream below.
+    #[derive(Debug, Clone, Default)]
+    struct CapturedHttp {
+        request_line: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|pos| pos + 4)
+    }
+
+    /// Spawns a loopback mock upstream answering every request with
+    /// the given status and body (SSE payloads for 200, an error
+    /// envelope otherwise). Returns its base URL (no path) and every
+    /// captured request in arrival order.
+    async fn spawn_mock_upstream(
+        status: u16,
+        body: String,
+    ) -> (String, Arc<Mutex<Vec<CapturedHttp>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let addr = listener.local_addr().expect("mock upstream addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break buf.len(),
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = find_header_end(&buf) {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+                let mut content_length = 0usize;
+                let mut headers = Vec::new();
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or_default().to_string();
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        let name = name.trim().to_ascii_lowercase();
+                        let value = value.trim().to_string();
+                        if name == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                while buf.len() < head_end.min(buf.len()) + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body_bytes = &buf[head_end.min(buf.len())..];
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                cap.lock().expect("capture mutex").push(CapturedHttp {
+                    request_line,
+                    headers,
+                    body: parsed,
+                });
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "X",
+                };
+                let head_out = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head_out.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    fn finish_part(msg: &proto::Message) -> Option<&proto::Finish> {
+        msg.parts.iter().find_map(|part| match part {
+            proto::ContentPart::Finish(finish) => Some(finish),
+            _ => None,
+        })
+    }
+
+    fn mock_config(base: &str) -> Value {
+        serde_json::json!({
+            "providers": {
+                "mock": {"type": "openai", "base_url": format!("{base}/v1"), "api_key": "mock-key"}
+            },
+            "models": {"large": {"model": "gpt-mock", "provider": "mock"}}
+        })
+    }
+
+    #[tokio::test]
+    async fn resolved_openai_provider_streams_mock_reply_end_to_end() {
+        // No stub env: the run must resolve the workspace's
+        // openai-compat provider entry pointing at the mock upstream
+        // (the injected not-configured provider must not be used).
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from mock\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, captured) = spawn_mock_upstream(200, sse.to_string()).await;
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config("resolvedmock", injected, Some(mock_config(&base)), false);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello agent",
+                "run-resolved",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("resolved run finishes within 5s")
+        .expect("active run returns its terminal payload");
+        assert_eq!(rc.text, "Hello from mock");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-resolved").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-resolved").len(),
+            1,
+            "exactly one run_complete: {events:?}"
+        );
+
+        let msgs = messages(&h, "s1");
+        let assistant = msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant persisted");
+        assert_eq!(assistant.provider, "mock");
+        assert_eq!(assistant.model, "gpt-mock");
+        assert_eq!(super::message_text_content(assistant), "Hello from mock");
+
+        let captured = captured.lock().expect("capture mutex");
+        assert_eq!(captured.len(), 1, "exactly one upstream request");
+        let req = &captured[0];
+        assert!(
+            req.request_line.contains("/v1/chat/completions"),
+            "resolved base_url + chat path: {}",
+            req.request_line
+        );
+        assert_eq!(req.body["model"], "gpt-mock");
+        assert_eq!(
+            req.body["messages"],
+            serde_json::json!([{"role": "user", "content": "hello agent"}])
+        );
+        let auth = req
+            .headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(auth, Some("Bearer mock-key"));
+    }
+
+    #[tokio::test]
+    async fn resolved_provider_401_surfaces_once_with_provider_stamped() {
+        // A 401 from the resolved provider surfaces through the
+        // existing error path exactly once (never retried, never
+        // refreshed), with provider_id stamped on the assistant
+        // message from the selected model.
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let (base, captured) = spawn_mock_upstream(
+            401,
+            r#"{"error":{"message":"bad key","type":"invalid_request_error"}}"#.to_string(),
+        )
+        .await;
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config("resolved401", injected, Some(mock_config(&base)), false);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello agent",
+                "run-401",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("401 run finishes within 5s")
+        .expect("active run returns its terminal payload");
+        assert!(!rc.cancelled, "401 is an error, not a cancel: {rc:?}");
+        assert!(
+            rc.error.contains("bad key"),
+            "401 message surfaces verbatim: {rc:?}"
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-401").is_empty()
+        })
+        .await;
+        assert_eq!(run_completes(&events, "run-401").len(), 1);
+
+        let msgs = messages(&h, "s1");
+        let assistant = msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant persisted");
+        assert_eq!(
+            assistant.provider, "mock",
+            "provider_id stamped on error path"
+        );
+        let finish = finish_part(assistant).expect("error finish recorded");
+        assert_eq!(finish.reason, "error");
+        assert_eq!(finish.message, "Unauthorized", "banner title preserved");
+        assert!(finish.details.contains("bad key"));
+
+        let captured = captured.lock().expect("capture mutex");
+        assert_eq!(captured.len(), 1, "401 is never retried or refreshed");
+    }
+
+    #[tokio::test]
+    async fn unresolved_provider_run_errors_not_configured_with_title_preserved() {
+        // Selected provider with no snapshot entry: resolution fails
+        // and the run ends through the existing not-configured error
+        // path (title preserved, provider_id stamped), never a hang.
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m-x", "provider": "ghost"}}
+        });
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config("unresolved", injected, Some(config), false);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello agent",
+                "run-ghost",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("unresolved run errors promptly, never hangs")
+        .expect("active run returns its terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert!(
+            rc.error.contains("provider not configured"),
+            "not-configured error path: {rc:?}"
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-ghost").is_empty()
+        })
+        .await;
+        assert_eq!(run_completes(&events, "run-ghost").len(), 1);
+
+        let msgs = messages(&h, "s1");
+        let assistant = msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant persisted");
+        assert_eq!(
+            assistant.provider, "ghost",
+            "provider_id from selected model"
+        );
+        assert_eq!(assistant.model, "m-x");
+        let finish = finish_part(assistant).expect("error finish recorded");
+        assert_eq!(finish.reason, "error");
+        assert_eq!(finish.message, "Provider not configured", "title preserved");
+        assert!(finish.details.contains("model provider not configured"));
     }
 }

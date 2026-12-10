@@ -17,6 +17,8 @@ use std::time::Duration;
 use futures_core::Stream;
 use serde_json::Value;
 
+use crate::anthropic_provider::AnthropicProvider;
+use crate::openai_provider::OpenAiProvider;
 use crate::proto;
 use crate::supervisor::CancellationToken;
 
@@ -349,6 +351,204 @@ pub fn provider_from_env() -> Arc<dyn Provider> {
     }
 }
 
+/// Provider parameters resolved from one workspace config snapshot
+/// entry plus the selected model. [`resolve_provider`] turns this
+/// into a concrete client; tests assert on the parameters directly
+/// because a trait object carries no fields to inspect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProviderConfig {
+    /// True for the Anthropic Messages client, false for the
+    /// OpenAI-compatible chat-completions client.
+    pub anthropic: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Anthropic only; the OpenAI-compatible client ignores this.
+    pub max_tokens: i64,
+}
+
+/// Default Anthropic API base (the client appends `/v1/messages`).
+pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// Default OpenAI API base for the `openai` provider type (the
+/// client appends `/chat/completions`).
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// Anthropic `max_tokens` when the selected model carries none (or a
+/// non-positive one).
+pub const DEFAULT_ANTHROPIC_MAX_TOKENS: i64 = 8192;
+
+/// Expands `$VAR`/`${VAR}` references from the process environment.
+/// Unresolved variables expand to the empty string (the server then
+/// rejects the request, e.g. with a 401), matching Go's lenient
+/// expansion. `$(...)` command substitution is never executed: the
+/// dollar sign passes through verbatim, so a key template like
+/// `$(echo hacked)` stays that literal string. A lone `$`, a braced
+/// name with invalid characters, and an unterminated `${` likewise
+/// stay literal.
+pub fn expand_env(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            // Command substitution is deliberately not executed:
+            // keep the '$' literal so `$(...)` survives verbatim.
+            Some('(') => out.push('$'),
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c);
+                }
+                if closed
+                    && !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.push_str(&std::env::var(&name).unwrap_or_default());
+                } else {
+                    out.push_str("${");
+                    out.push_str(&name);
+                    if closed {
+                        out.push('}');
+                    }
+                }
+            }
+            Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                let mut name = String::new();
+                while matches!(chars.peek(), Some(&c) if c.is_ascii_alphanumeric() || c == '_') {
+                    name.push(chars.next().expect("peeked char exists"));
+                }
+                out.push_str(&std::env::var(&name).unwrap_or_default());
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+/// Resolves provider parameters from the synced config `snapshot`
+/// (`{providers: {<id>: entry}, models: {...}}`) and the selected
+/// model value (`models.large`, `{model, provider, max_tokens?}`).
+///
+/// Every missing piece — empty selected provider, missing entry,
+/// `disable: true`, oauth-only entry (oauth present, no `api_key`
+/// template; deferred), or an unknown provider type with no
+/// `base_url` — is the existing not-configured error, never a hang
+/// or panic. The unknown-type error names the provider. An
+/// unresolved `$VAR` in `api_key` expands to empty and still
+/// resolves (pinned choice: the server's 401 surfaces through the
+/// normal provider error path; resolution never refreshes tokens).
+pub fn resolve_provider_config(
+    snapshot: &Value,
+    selected: &Value,
+) -> Result<ResolvedProviderConfig, ProviderError> {
+    let provider_id = selected
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if provider_id.is_empty() {
+        return Err(ProviderError::provider_not_configured());
+    }
+    let Some(entry) = snapshot
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get(provider_id))
+        .and_then(Value::as_object)
+    else {
+        return Err(ProviderError::provider_not_configured());
+    };
+    if entry.get("disable").and_then(Value::as_bool) == Some(true) {
+        return Err(ProviderError::provider_not_configured());
+    }
+    let raw_api_key = entry
+        .get("api_key")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let oauth_present = entry.get("oauth").is_some_and(|value| !value.is_null());
+    if oauth_present && raw_api_key.is_empty() {
+        // OAuth-only entries are deferred: no token refresh exists
+        // in the supervisor yet, so fail fast as not-configured.
+        return Err(ProviderError::provider_not_configured());
+    }
+    // ProviderConfig.Type defaults to openai when empty/missing;
+    // only "anthropic" selects the Messages client, everything else
+    // is OpenAI-compatible.
+    let kind = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let anthropic = kind == "anthropic";
+    let explicit_base = entry
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let base_url = if !explicit_base.is_empty() {
+        explicit_base.to_string()
+    } else if anthropic {
+        ANTHROPIC_DEFAULT_BASE_URL.to_string()
+    } else if kind.is_empty() || kind == "openai" {
+        OPENAI_DEFAULT_BASE_URL.to_string()
+    } else {
+        return Err(ProviderError {
+            title: "Provider not configured".to_string(),
+            message: format!("model provider not configured: {provider_id}"),
+            status: 0,
+            headers: Vec::new(),
+            transport_retryable: false,
+        });
+    };
+    let model = selected
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let max_tokens = selected
+        .get("max_tokens")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+    Ok(ResolvedProviderConfig {
+        anthropic,
+        base_url,
+        api_key: expand_env(raw_api_key),
+        model,
+        max_tokens,
+    })
+}
+
+/// Resolves the real provider for one run from the workspace config
+/// snapshot and the selected model (see
+/// [`resolve_provider_config`] for the failure rules). The returned
+/// client is built fresh per run on the shared transport.
+pub fn resolve_provider(
+    snapshot: &Value,
+    selected: &Value,
+) -> Result<Arc<dyn Provider>, ProviderError> {
+    let cfg = resolve_provider_config(snapshot, selected)?;
+    if cfg.anthropic {
+        Ok(Arc::new(AnthropicProvider::new(
+            cfg.base_url,
+            cfg.api_key,
+            cfg.model,
+            cfg.max_tokens,
+        )))
+    } else {
+        Ok(Arc::new(OpenAiProvider::new(
+            cfg.base_url,
+            cfg.api_key,
+            cfg.model,
+        )))
+    }
+}
+
 fn stub_delay_from_env() -> Duration {
     match std::env::var("CRUSH_SUPERVISOR_STUB_DELAY_MS") {
         Ok(v) => v
@@ -527,5 +727,209 @@ mod tests {
         let err = ProviderError::provider_not_configured();
         assert_eq!(err.message, "model provider not configured");
         assert!(err.message.contains("provider not configured"));
+    }
+
+    fn snapshot(providers: serde_json::Value) -> Value {
+        serde_json::json!({ "providers": providers })
+    }
+
+    fn selected(provider: &str, model: &str) -> Value {
+        serde_json::json!({ "model": model, "provider": provider })
+    }
+
+    #[test]
+    fn resolve_provider_anthropic_expands_env_key_and_defaults_base() {
+        unsafe { std::env::set_var("CRUSH_SUP_TEST_ANTH_KEY", "anth-secret") }
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "$CRUSH_SUP_TEST_ANTH_KEY"}
+        }));
+        let sel = selected("anth", "claude-x");
+        let cfg = resolve_provider_config(&snap, &sel).expect("anthropic entry resolves");
+        assert!(
+            cfg.anthropic,
+            "type anthropic must pick the Anthropic client"
+        );
+        assert_eq!(cfg.api_key, "anth-secret", "$VAR expands from process env");
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.model, "claude-x");
+        assert_eq!(
+            cfg.max_tokens, 8192,
+            "default max_tokens when selected omits it"
+        );
+        assert!(
+            resolve_provider(&snap, &sel).is_ok(),
+            "public constructor succeeds for a full entry"
+        );
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_ANTH_KEY") }
+    }
+
+    #[test]
+    fn resolve_provider_openai_literal_key_defaults_base() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
+            .expect("openai entry resolves");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.api_key, "lit-key");
+        assert_eq!(cfg.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn resolve_provider_openai_compat_custom_base_wins() {
+        let snap = snapshot(serde_json::json!({
+            "local": {"type": "openai", "api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg =
+            resolve_provider_config(&snap, &selected("local", "m")).expect("custom base resolves");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+
+        // Missing type defaults to openai-compat (Go ProviderConfig.Type
+        // default), still honoring an explicit base_url.
+        let snap = snapshot(serde_json::json!({
+            "local": {"api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("local", "m"))
+            .expect("typeless entry resolves as openai-compat");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+    }
+
+    #[test]
+    fn resolve_provider_missing_entry_and_empty_provider_are_not_configured() {
+        let snap = snapshot(serde_json::json!({}));
+        let err = resolve_provider_config(&snap, &selected("ghost", "m"))
+            .expect_err("missing provider entry must fail");
+        assert_eq!(err, ProviderError::provider_not_configured());
+        let err = resolve_provider_config(&snap, &selected("", "m"))
+            .expect_err("empty selected provider must fail");
+        assert_eq!(err, ProviderError::provider_not_configured());
+        match resolve_provider(&snap, &selected("ghost", "m")) {
+            Ok(_) => panic!("public fn must fail for a missing entry"),
+            Err(err) => assert_eq!(err, ProviderError::provider_not_configured()),
+        }
+    }
+
+    #[test]
+    fn resolve_provider_disabled_entry_is_not_configured() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k", "disable": true}
+        }));
+        let err = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
+            .expect_err("disabled provider must fail");
+        assert_eq!(err, ProviderError::provider_not_configured());
+    }
+
+    #[test]
+    fn resolve_provider_missing_env_var_yields_empty_key_but_still_constructs() {
+        // Pinned choice: an unresolved $VAR expands to "" and resolution
+        // succeeds; the server then answers 401 through the normal
+        // provider error path.
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_MISSING_9F3KEY") }
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "$CRUSH_SUP_TEST_MISSING_9F3KEY"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
+            .expect("missing env var still constructs");
+        assert_eq!(cfg.api_key, "", "unresolved var expands to empty");
+        assert!(resolve_provider(&snap, &selected("openai", "gpt-x")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_oauth_only_entry_is_not_configured() {
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"type": "openai", "oauth": {"access_token": "tok"}}
+        }));
+        let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+            .expect_err("oauth-only entry is deferred");
+        assert_eq!(err, ProviderError::provider_not_configured());
+
+        // An oauth entry that also carries an api_key template resolves
+        // through the key (the raw template is non-empty).
+        unsafe { std::env::set_var("CRUSH_SUP_TEST_OAUTH_KEY", "oauth-key") }
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"type": "openai", "oauth": {"access_token": "tok"},
+                        "api_key": "$CRUSH_SUP_TEST_OAUTH_KEY"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+            .expect("oauth + api_key template resolves via the key");
+        assert_eq!(cfg.api_key, "oauth-key");
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_OAUTH_KEY") }
+    }
+
+    #[test]
+    fn resolve_provider_unknown_kind_needs_explicit_base_and_names_provider() {
+        let snap = snapshot(serde_json::json!({
+            "custom": {"type": "azure-custom", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("custom", "m"))
+            .expect_err("unknown kind without base_url must fail");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("custom"),
+            "error names the provider: {}",
+            err.message
+        );
+
+        let snap = snapshot(serde_json::json!({
+            "custom": {"type": "azure-custom", "api_key": "k",
+                       "base_url": "http://localhost:9/v2"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom", "m"))
+            .expect("unknown kind with base_url resolves as openai-compat");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, "http://localhost:9/v2");
+    }
+
+    #[test]
+    fn resolve_provider_max_tokens_comes_from_selected_when_positive() {
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "k"}
+        }));
+        let mut sel = selected("anth", "claude-x");
+        sel["max_tokens"] = serde_json::json!(4096);
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert_eq!(cfg.max_tokens, 4096);
+
+        for bad in [0, -12] {
+            sel["max_tokens"] = serde_json::json!(bad);
+            let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+            assert_eq!(
+                cfg.max_tokens, 8192,
+                "non-positive {bad} falls back to 8192"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_env_expands_dollar_vars_and_never_runs_commands() {
+        unsafe {
+            std::env::set_var("CRUSH_SUP_TEST_EXPAND", "expanded");
+            std::env::remove_var("CRUSH_SUP_TEST_EXPAND_MISSING");
+        }
+        assert_eq!(expand_env("$CRUSH_SUP_TEST_EXPAND"), "expanded");
+        assert_eq!(expand_env("${CRUSH_SUP_TEST_EXPAND}"), "expanded");
+        assert_eq!(
+            expand_env("pre-${CRUSH_SUP_TEST_EXPAND}-post"),
+            "pre-expanded-post"
+        );
+        assert_eq!(
+            expand_env("pre-$CRUSH_SUP_TEST_EXPAND-post"),
+            "pre-expanded-post"
+        );
+        assert_eq!(expand_env("$CRUSH_SUP_TEST_EXPAND_MISSING"), "");
+        assert_eq!(expand_env("${CRUSH_SUP_TEST_EXPAND_MISSING}"), "");
+        assert_eq!(expand_env("plain literal"), "plain literal");
+        // Command substitution is never executed (security): the
+        // template passes through verbatim instead of running.
+        assert_eq!(expand_env("$(echo hacked)"), "$(echo hacked)");
+        assert_eq!(expand_env("$"), "$");
+        assert_eq!(
+            expand_env("${CRUSH_SUP_TEST_EXPAND"),
+            "${CRUSH_SUP_TEST_EXPAND"
+        );
+        assert_eq!(expand_env("${}"), "${}");
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_EXPAND") }
     }
 }
