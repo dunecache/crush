@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"charm.land/fantasy"
@@ -34,6 +35,71 @@ type Request struct {
 	Body      any
 	ExtraBody map[string]any
 	Gzip      bool
+}
+
+// sensitiveQueryParams are redacted from URLs before logging (#45).
+var sensitiveQueryParams = []string{"key", "api_key", "apikey", "access_token", "token", "password", "secret", "auth"}
+
+// redactURLForLog replaces sensitive query parameter values with
+// REDACTED so debug logs never carry credentials (#45).
+func redactURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[unparseable url]"
+	}
+	q := u.Query()
+	changed := false
+	for _, name := range sensitiveQueryParams {
+		if q.Has(name) {
+			q.Set(name, "REDACTED")
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// debugBodyPreview renders a bounded, credential-redacted preview of a
+// request body for debug logging (#45). Bodies are never logged in full.
+func debugBodyPreview(body []byte) string {
+	const maxPreview = 256
+	text := string(body)
+	// Redact common credential fields regardless of JSON shape.
+	for _, field := range []string{"api_key", "apikey", "access_token", "password", "secret", "authorization"} {
+		text = redactJSONField(text, field)
+	}
+	if len(text) > maxPreview {
+		text = text[:maxPreview] + "…(truncated)"
+	}
+	return text
+}
+
+func redactJSONField(text, field string) string {
+	needle := `"` + field + `"`
+	idx := strings.Index(text, needle)
+	if idx < 0 {
+		return text
+	}
+	rest := text[idx+len(needle):]
+	colon := strings.Index(rest, ":")
+	if colon < 0 {
+		return text
+	}
+	rest = rest[colon+1:]
+	// Skip whitespace, opening quote.
+	rest = strings.TrimLeft(rest, " \t")
+	if !strings.HasPrefix(rest, `"`) {
+		return text
+	}
+	rest = rest[1:]
+	end := strings.Index(rest, `"`)
+	if end < 0 {
+		return text
+	}
+	return text[:len(text)-len(rest)] + "REDACTED" + rest[end:]
 }
 
 // Client is an HTTP client with provider-friendly defaults.
@@ -90,9 +156,9 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 	httpReq.Header = headers
 
 	if c.debug {
-		log.Printf("liteprovider transport: %s %s", httpReq.Method, httpReq.URL)
+		log.Printf("liteprovider transport: %s %s", httpReq.Method, redactURLForLog(httpReq.URL.String()))
 		if hasBody {
-			log.Printf("liteprovider transport: request body: %s", body)
+			log.Printf("liteprovider transport: request body: %s", debugBodyPreview(body))
 		}
 	}
 
@@ -101,7 +167,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		return nil, err
 	}
 	if c.debug {
-		log.Printf("liteprovider transport: %s %s -> %d", httpReq.Method, httpReq.URL, resp.StatusCode)
+		log.Printf("liteprovider transport: %s %s -> %d", httpReq.Method, redactURLForLog(httpReq.URL.String()), resp.StatusCode)
 	}
 	return resp, nil
 }
