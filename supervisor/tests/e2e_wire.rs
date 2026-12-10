@@ -2047,13 +2047,12 @@ fn agent_queue_second_prompt_then_cancel_never_runs() {
     assert_eq!(status, 202, "second dispatch accepted (queued): {resp}");
 
     let queued_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/prompts/queued");
-    let (status, body) = http(&server, "GET", &queued_path, None).expect("queued");
-    assert_eq!(status, 200);
-    assert_eq!(
-        json(&body),
-        serde_json::json!(1),
-        "one queued prompt: {body}"
-    );
+    // The 202 precedes the spawned dispatch task enqueuing the
+    // prompt, so poll for the queue to reach one instead of racing
+    // the spawn.
+    poll_json_until(&server, &queued_path, Duration::from_secs(2), |v| {
+        v == &serde_json::json!(1)
+    });
 
     let list_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/prompts/list");
     let (status, body) = http(&server, "GET", &list_path, None).expect("queued list");
