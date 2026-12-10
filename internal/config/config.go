@@ -645,21 +645,24 @@ func (o *Options) GetRetryMaxAttempts() int {
 	return *o.RetryMaxAttempts
 }
 
-// GetRetryInitialDelay returns the wait before the first retry.
+// GetRetryInitialDelay returns the wait before the first retry,
+// clamped to at most [Options.GetRetryMaxDelay] so the initial wait
+// can never exceed the ceiling (#47).
 func (o *Options) GetRetryInitialDelay() time.Duration {
 	if o == nil || o.RetryInitialDelay == nil || *o.RetryInitialDelay <= 0 {
-		return DefaultRetryInitialDelay
+		return min(DefaultRetryInitialDelay, o.GetRetryMaxDelay())
 	}
-	return time.Duration(*o.RetryInitialDelay) * time.Second
+	return min(time.Duration(*o.RetryInitialDelay)*time.Second, o.GetRetryMaxDelay())
 }
 
 // GetRetryMaxDelay returns the ceiling for every retry wait, a provider
-// Retry-After header included. It never exceeds [DefaultRetryMaxDelay].
+// Retry-After header included. It never exceeds [DefaultRetryMaxDelay],
+// matching the documented schema promise (#47).
 func (o *Options) GetRetryMaxDelay() time.Duration {
 	if o == nil || o.RetryMaxDelay == nil || *o.RetryMaxDelay <= 0 {
 		return DefaultRetryMaxDelay
 	}
-	return time.Duration(*o.RetryMaxDelay) * time.Second
+	return min(time.Duration(*o.RetryMaxDelay)*time.Second, DefaultRetryMaxDelay)
 }
 
 // GetPinentryIntegrated reports whether the integrated pinentry is
