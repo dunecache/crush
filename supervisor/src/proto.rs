@@ -270,6 +270,33 @@ pub struct ShellCommandResponse {
     pub exit_code: i64,
 }
 
+/// Asks a running foreground shell tool call to keep running as a
+/// background job. Mirrors Go `proto.AgentBackgroundShellRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBackgroundShellRequest {
+    pub tool_call_id: String,
+}
+
+/// Reports whether a foreground shell tool call was moved to the
+/// background. Mirrors Go `proto.AgentBackgroundShellResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBackgroundShellResponse {
+    pub moved: bool,
+}
+
+/// Live output for a running tool call, published on the
+/// `tool_progress` payload type while a foreground shell runs.
+/// Display only: never persisted, never sent to the model. Mirrors
+/// Go `proto.ToolProgress`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolProgress {
+    pub session_id: String,
+    pub tool_call_id: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub shell_id: String,
+    pub output: String,
+}
+
 /// Authoritative end-of-run signal, emitted exactly once per top-level
 /// turn. Mirrors Go `proto.RunComplete`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

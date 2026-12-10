@@ -22,9 +22,10 @@
 //! before the first provider call.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{FutureExt as _, StreamExt};
 use serde_json::Value;
@@ -452,6 +453,110 @@ fn partition_queue(
     (fold, keep, dropped)
 }
 
+/// How long a foreground shell call runs before it auto-backgrounds
+/// when the caller passes no threshold (Go `DefaultAutoBackgroundAfter`).
+pub const DEFAULT_AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(60);
+
+/// Live-output poll interval for foreground shells (Go
+/// `progressPollInterval`).
+pub const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Trailing-output bound carried by one `tool_progress` event (Go
+/// `progressMaxBytes`).
+pub const PROGRESS_MAX_BYTES: usize = 64 * 1024;
+
+/// Outcome of one [`Supervisor::exec_foreground`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForegroundOutcome {
+    /// The command finished within the foreground window. Raw
+    /// streams (uncapped truncation is the caller's formatting
+    /// step, see [`format_output`]); the job left the manager.
+    Completed {
+        stdout: String,
+        stderr: String,
+        exit_code: i32,
+    },
+    /// The command is still running as a background job (timer or
+    /// explicit detach) and stays tracked in the manager.
+    Backgrounded {
+        job_id: String,
+        /// True when an explicit detach request moved it, false
+        /// when the auto-background timer did.
+        detached: bool,
+    },
+    /// The caller's token cancelled mid-run; the job was killed
+    /// and untracked.
+    Cancelled,
+    /// The job never started (workspace gone, background ceiling).
+    Failed { error: String },
+}
+
+/// Formats a finished foreground command's streams the way Go's
+/// `formatOutput` (tools/shell.go) does: each stream is bounded by
+/// the persist truncation (head/tail + spill file under
+/// `spill_dir`), stdout comes first, then the error section — the
+/// (truncated) stderr plus an `Exit code N` line for a nonzero
+/// exit. A `-1` exit (spawn/wait failure) already explains itself
+/// in stderr, so no describe line is added for it. Mirrors the bang
+/// endpoint's `RunAndCapture` combine for the common cases.
+pub fn format_output(stdout: &str, stderr: &str, exit_code: i32, spill_dir: &Path) -> String {
+    let stdout = crate::shell::truncate_for_persist(stdout, spill_dir);
+    let stderr = crate::shell::truncate_for_persist(stderr, spill_dir);
+
+    let mut error_message = stderr.clone();
+    if exit_code != 0 && exit_code != -1 {
+        if !error_message.is_empty() {
+            error_message.push('\n');
+        }
+        error_message.push_str(&format!("Exit code {exit_code}"));
+    }
+
+    let has_both_outputs = !stdout.is_empty() && !stderr.is_empty();
+    let mut out = stdout;
+    if has_both_outputs {
+        out.push('\n');
+    }
+    if !error_message.is_empty() {
+        out.push('\n');
+        out.push_str(&error_message);
+    }
+    out
+}
+
+/// Joins stdout/stderr the way Go's `combineProgressOutput` does:
+/// trailing CR/LF trimmed from each, the two joined with one
+/// newline when both are present.
+fn combine_progress_output(stdout: &str, stderr: &str) -> String {
+    let stdout = stdout.trim_end_matches(['\r', '\n']);
+    let stderr = stderr.trim_end_matches(['\r', '\n']);
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, _) => stderr.to_string(),
+        (_, true) => stdout.to_string(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
+}
+
+/// Keeps the last [`PROGRESS_MAX_BYTES`] of progress output,
+/// starting on a line boundary when one is available and
+/// preserving UTF-8 boundaries (Go `tailProgressOutput`).
+fn tail_progress_output(output: &str) -> String {
+    if output.len() <= PROGRESS_MAX_BYTES {
+        return output.to_string();
+    }
+    let bytes = output.as_bytes();
+    let mut start = output.len() - PROGRESS_MAX_BYTES;
+    while start < output.len() && bytes[start] & 0b1100_0000 == 0b1000_0000 {
+        start += 1;
+    }
+    let mut tail = &output[start..];
+    if let Some(idx) = tail.find('\n')
+        && idx < tail.len().saturating_sub(1)
+    {
+        tail = &tail[idx + 1..];
+    }
+    tail.to_string()
+}
+
 /// Per-workspace run supervisor. Cloneable; all clones share one
 /// state (the coordinator the workspace's clients share).
 #[derive(Clone)]
@@ -539,6 +644,231 @@ impl Supervisor {
     /// id, and `cancel_all` tears them down with the runs.
     pub fn background_manager(&self) -> Arc<BackgroundShellManager> {
         self.inner.background.clone()
+    }
+
+    /// Configured foreground/background ceiling for this workspace,
+    /// read fresh from the synced config snapshot (Go
+    /// `GetMaxBackgroundJobs`, default 50).
+    fn max_background_jobs(&self) -> usize {
+        let n = ConfigSnapshot::from_value(self.config_snapshot_value()).max_background_jobs();
+        if n > 0 { n as usize } else { 50 }
+    }
+
+    /// Runs `command` in the foreground through the background
+    /// manager (owner = this workspace), mirroring Go's
+    /// `executeShellCommand` wait loop (`tools/shell.go`):
+    ///
+    /// - waits on completion, the `auto_background_after` timer, an
+    ///   explicit detach (`request_detach` for `tool_call_id`), the
+    ///   caller's `token`, and a 200ms progress tick that publishes
+    ///   session-scoped `tool_progress` tail output (only when
+    ///   `tool_call_id` is non-empty, as in Go);
+    /// - a token cancel kills the job (`manager.kill`) and returns
+    ///   [`ForegroundOutcome::Cancelled`]; a job that finished in
+    ///   the same instant still reports `Completed`;
+    /// - completion removes the job from the manager (no kill);
+    ///   timer/detach leave it tracked and running. A detach or
+    ///   timer landing as the command completes loses to
+    ///   completion (the done re-check after the wait).
+    ///
+    /// `auto_background_after == Duration::ZERO` disables the timer
+    /// (the bang-mode endpoint runs to completion). The working
+    /// directory and extra environment come from the workspace
+    /// registry (resolved path; stored creator env appended over
+    /// the inherited environment).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_foreground(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        command: &str,
+        description: &str,
+        token: &CancellationToken,
+        auto_background_after: Duration,
+    ) -> ForegroundOutcome {
+        let cwd = match self.inner.registry.workspace_path(&self.inner.workspace_id) {
+            Ok(path) => path,
+            Err(err) => {
+                return ForegroundOutcome::Failed {
+                    error: err.to_string(),
+                };
+            }
+        };
+        let env = self.inner.registry.workspace_env(&self.inner.workspace_id);
+        let shell = match self.inner.background.start_with_env(
+            &self.inner.workspace_id,
+            &cwd,
+            command,
+            description,
+            self.max_background_jobs(),
+            &env,
+        ) {
+            Ok(shell) => shell,
+            Err(err) => {
+                return ForegroundOutcome::Failed {
+                    error: format!("Failed to start shell: {err}"),
+                };
+            }
+        };
+        let job_id = shell.id().to_string();
+        let done_token = shell.done_token();
+        let detach_token = if tool_call_id.is_empty() {
+            None
+        } else {
+            Some(self.inner.background.register_detach(tool_call_id))
+        };
+
+        let timer = async {
+            if auto_background_after.is_zero() {
+                futures_util::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(auto_background_after).await;
+            }
+        };
+        tokio::pin!(timer);
+        let mut tick = tokio::time::interval(PROGRESS_POLL_INTERVAL);
+        tick.reset();
+
+        let mut last_seq = 0u64;
+        let mut last_output = String::new();
+        let mut detached = false;
+        let mut cancelled = false;
+
+        'wait: loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    cancelled = true;
+                    break 'wait;
+                }
+                _ = done_token.cancelled() => {
+                    break 'wait;
+                }
+                _ = async {
+                    match &detach_token {
+                        Some(detach) => detach.cancelled().await,
+                        None => futures_util::future::pending::<()>().await,
+                    }
+                } => {
+                    detached = true;
+                    break 'wait;
+                }
+                _ = tick.tick() => {
+                    let seq = shell.output_seq();
+                    if seq != last_seq {
+                        last_seq = seq;
+                        let (out_tail, err_tail) =
+                            shell.get_output_tail(PROGRESS_MAX_BYTES);
+                        let tail = tail_progress_output(&combine_progress_output(
+                            &out_tail,
+                            &err_tail,
+                        ));
+                        if tail != last_output {
+                            last_output = tail.clone();
+                            if !tool_call_id.is_empty() {
+                                let progress = proto::ToolProgress {
+                                    session_id: session_id.to_string(),
+                                    tool_call_id: tool_call_id.to_string(),
+                                    shell_id: job_id.clone(),
+                                    output: tail,
+                                };
+                                let value = serde_json::to_value(&progress)
+                                    .expect("tool_progress serializes");
+                                self.inner.broker.publish(
+                                    &self.inner.workspace_id,
+                                    events::payload_type::TOOL_PROGRESS,
+                                    events::event_type::UPDATED,
+                                    value,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = &mut timer => {
+                    break 'wait;
+                }
+            }
+        }
+
+        if !tool_call_id.is_empty() {
+            self.inner.background.unregister_detach(tool_call_id);
+        }
+
+        if cancelled && !shell.is_done() {
+            let _ = self
+                .inner
+                .background
+                .kill(&job_id, crate::background::KILL_WAIT_TIMEOUT)
+                .await;
+            return ForegroundOutcome::Cancelled;
+        }
+
+        if shell.is_done() {
+            let (stdout, stderr, _, exit_code) = shell.get_output();
+            let _ = self.inner.background.remove(&job_id);
+            return ForegroundOutcome::Completed {
+                stdout,
+                stderr,
+                exit_code,
+            };
+        }
+
+        ForegroundOutcome::Backgrounded { job_id, detached }
+    }
+
+    /// Persists one bang-mode shell command result as a user
+    /// message with a `ShellCommand` part and publishes it created
+    /// (Go `shell.PersistOutput` parity). A missing session (only
+    /// possible failure source is the messages FK) is skipped
+    /// silently, as in Go; other errors surface.
+    pub fn persist_shell_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        output: &str,
+        exit_code: i32,
+    ) -> Result<Option<proto::Message>, String> {
+        let parts = vec![proto::ContentPart::ShellCommand(proto::ShellCommand {
+            command: command.to_string(),
+            output: output.to_string(),
+            exit_code: i64::from(exit_code),
+        })];
+        match self.persist_message(session_id, "user", parts, "", "") {
+            Ok(msg) => {
+                self.publish_message(&msg, true);
+                Ok(Some(msg))
+            }
+            Err(err) if err.contains("FOREIGN KEY") => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Titles `session_id` with `title` when its title is still
+    /// empty (first-command titling for the shell-command
+    /// endpoint; Go's small-model `GenerateTitle` is deferred to
+    /// P5 — this sets the title only). Returns whether it titled.
+    pub fn title_session_if_empty(&self, session_id: &str, title: &str) -> Result<bool, String> {
+        self.with_db(|db| -> Result<bool, db::DbError> {
+            let Some(session) = db.get_session(session_id)? else {
+                return Ok(false);
+            };
+            if !session.title.is_empty() {
+                return Ok(false);
+            }
+            db.update_session(&db::UpdateSessionParams {
+                id: session.id.clone(),
+                parent_session_id: session.parent_session_id.clone(),
+                title: title.to_string(),
+                message_count: session.message_count,
+                prompt_tokens: session.prompt_tokens,
+                completion_tokens: session.completion_tokens,
+                cost: session.cost,
+                summary_message_id: session.summary_message_id.clone(),
+                channel: session.channel.clone(),
+                directory: session.directory.clone(),
+            })?;
+            Ok(true)
+        })
     }
 
     /// Takes an accept reservation for `session_id` (mirrors
@@ -748,23 +1078,24 @@ impl Supervisor {
             self.inner.sync_busy_flag(session_id);
         }
         // Workspace teardown also stops this workspace's
-        // background shells (owner-tagged). The bounded wait runs
-        // on the runtime when one is present; the synchronous
-        // fallback cancels tokens and lets each shell core's
-        // escalation finish the kill.
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                let manager = self.inner.background.clone();
-                let owner = self.inner.workspace_id.clone();
-                handle.spawn(async move {
-                    manager
-                        .kill_owned(&owner, crate::background::KILL_WAIT_TIMEOUT)
-                        .await;
-                });
-            }
-            Err(_) => {
-                self.inner.background.cancel_owned(&self.inner.workspace_id);
-            }
+        // background shells (owner-tagged): extract + token-cancel
+        // synchronously first — no fire-and-forget window where
+        // teardown returns but the kill has not been issued — then
+        // spawn only the bounded waiter over the extracted shells.
+        // Without a runtime the tokens are already cancelled above
+        // and each shell core's escalation finishes the kill.
+        let shells = self
+            .inner
+            .background
+            .take_owned_cancelled(&self.inner.workspace_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                crate::background::await_cancelled_shells(
+                    &shells,
+                    crate::background::KILL_WAIT_TIMEOUT,
+                )
+                .await;
+            });
         }
         self.settle_dropped_spawn(dropped);
     }
@@ -5342,5 +5673,334 @@ mod tests {
         assert_eq!(finish.reason, "error");
         assert_eq!(finish.message, "Provider not configured", "title preserved");
         assert!(finish.details.contains("model provider not configured"));
+    }
+
+    // --- Task 3: foreground runner -------------------------------------------
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 probes existence; no memory is dereferenced.
+        (unsafe { libc::kill(pid, 0) }) == 0
+    }
+
+    #[cfg(unix)]
+    async fn read_pid_file(path: &std::path::Path) -> Option<i32> {
+        for _ in 0..500 {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                return Some(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    async fn wait_pid_gone(pid: i32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !pid_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_job_done(job: &crate::background::BackgroundShell, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, job.done_token().cancelled())
+            .await
+            .is_ok()
+    }
+
+    /// (d) Detach flow: a detach requested mid-run backgrounds the job,
+    /// which keeps running and whose output stays readable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_foreground_detach_via_request_detach() {
+        let h = harness("fg-detach", stub(vec![]));
+        seed_session(&h, "s1");
+        let manager = h.supervisor.background_manager();
+        let token = CancellationToken::new();
+        let run = h.supervisor.clone();
+        let handle = tokio::spawn(async move {
+            run.exec_foreground(
+                "s1",
+                "call-detach",
+                "sleep 2; echo late",
+                "detach test",
+                &token,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        // Registration happens right after start; poll the request
+        // until it lands (first true wins) instead of racing sleeps.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut moved = false;
+        while Instant::now() < deadline {
+            if manager.request_detach("call-detach") {
+                moved = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            moved,
+            "detach request must find the waiting foreground call"
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("detach returns promptly")
+            .expect("exec task joins");
+        let ForegroundOutcome::Backgrounded { job_id, detached } = outcome else {
+            panic!("expected Backgrounded, got {outcome:?}");
+        };
+        assert!(detached, "explicit detach reports detached=true");
+        let job = manager.get(&job_id).expect("job stays in manager");
+        assert!(wait_job_done(&job, Duration::from_secs(10)).await);
+        let (stdout, _, done, exit_code) = job.get_output();
+        assert!(done);
+        assert_eq!(exit_code, 0, "stdout: {stdout}");
+        assert!(stdout.contains("late"), "late output readable: {stdout}");
+        let _ = manager
+            .kill(&job_id, crate::background::KILL_WAIT_TIMEOUT)
+            .await;
+    }
+
+    /// (e) Auto-background: the threshold timer backgrounds a slow
+    /// command quickly; output is readable once it finishes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_foreground_auto_backgrounds_after_threshold() {
+        let h = harness("fg-auto", stub(vec![]));
+        seed_session(&h, "s1");
+        let manager = h.supervisor.background_manager();
+        let token = CancellationToken::new();
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            h.supervisor.exec_foreground(
+                "s1",
+                "call-auto",
+                "sleep 1; echo bg",
+                "auto test",
+                &token,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("auto-background must return within 1s");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+        let ForegroundOutcome::Backgrounded { job_id, detached } = outcome else {
+            panic!("expected Backgrounded, got {outcome:?}");
+        };
+        assert!(!detached, "timer backgrounding reports detached=false");
+        let job = manager.get(&job_id).expect("job stays in manager");
+        assert!(wait_job_done(&job, Duration::from_secs(10)).await);
+        let (stdout, _, done, exit_code) = job.get_output();
+        assert!(done);
+        assert_eq!(exit_code, 0, "stdout: {stdout}");
+        assert!(stdout.contains("bg"), "bg output readable: {stdout}");
+        let _ = manager.remove(&job_id);
+    }
+
+    /// (f) Cancel mid-run: outcome Cancelled, process group dead,
+    /// manager entry removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_foreground_cancel_kills_group_and_removes_entry() {
+        let h = harness("fg-cancel", stub(vec![]));
+        seed_session(&h, "s1");
+        let ws_path = h.registry.get(&h.ws_id).expect("workspace").path;
+        let dir = PathBuf::from(&ws_path);
+        let pidfile = dir.join("grandchild.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let manager = h.supervisor.background_manager();
+        let token = CancellationToken::new();
+        let run_token = token.clone();
+        let run = h.supervisor.clone();
+        let cmd_for_task = command.clone();
+        let handle = tokio::spawn(async move {
+            run.exec_foreground(
+                "s1",
+                "call-cancel",
+                &cmd_for_task,
+                "cancel test",
+                &run_token,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        let pid = read_pid_file(&pidfile).await.expect("grandchild pid file");
+        assert!(pid_alive(pid), "grandchild {pid} should be running");
+        // Find the manager entry for this command before cancelling.
+        let job_id = manager
+            .list()
+            .into_iter()
+            .find(|id| manager.get(id).is_some_and(|job| job.command() == command))
+            .expect("foreground job tracked in manager");
+
+        token.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("cancel returns promptly")
+            .expect("exec task joins");
+        assert!(
+            matches!(outcome, ForegroundOutcome::Cancelled),
+            "expected Cancelled, got {outcome:?}"
+        );
+        assert!(
+            manager.get(&job_id).is_none(),
+            "manager entry removed on cancel"
+        );
+        let gone = wait_pid_gone(pid, Duration::from_secs(7)).await;
+        if !gone {
+            // SAFETY: signalling an int pid; no memory is dereferenced.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "grandchild {pid} survived foreground cancel");
+    }
+
+    /// Progress ticks publish session-scoped `tool_progress` events
+    /// with the running tail output (200ms poll, Go parity).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_foreground_publishes_tool_progress() {
+        let h = harness("fg-progress", stub(vec![]));
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let token = CancellationToken::new();
+        let run = h.supervisor.clone();
+        let handle = tokio::spawn(async move {
+            run.exec_foreground(
+                "s1",
+                "call-progress",
+                "echo first; sleep 1; echo second",
+                "progress test",
+                &token,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        let mut progress: Vec<Payload> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !handle.is_finished() {
+            match tokio::time::timeout(Duration::from_millis(100), sub.recv()).await {
+                Ok(Some(payload)) if payload.payload_type == "tool_progress" => {
+                    progress.push(payload);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("exec finishes")
+            .expect("exec task joins");
+        assert!(
+            matches!(outcome, ForegroundOutcome::Completed { exit_code: 0, .. }),
+            "expected Completed(0), got {outcome:?}"
+        );
+        let hit = progress.iter().find(|p| {
+            let inner = &p.payload["payload"];
+            inner["session_id"] == "s1"
+                && inner["tool_call_id"] == "call-progress"
+                && inner["output"]
+                    .as_str()
+                    .is_some_and(|o| o.contains("first"))
+        });
+        assert!(
+            hit.is_some(),
+            "tool_progress with session/tool ids + tail output: {progress:?}"
+        );
+        // Completed jobs leave the manager.
+        assert!(
+            h.supervisor.background_manager().list().iter().all(|id| {
+                h.supervisor
+                    .background_manager()
+                    .get(id)
+                    .is_none_or(|job| job.command() != "echo first; sleep 1; echo second")
+            }),
+            "completed foreground job must not stay tracked"
+        );
+    }
+
+    /// `format_output` parity with Go's `formatOutput`: stdout first,
+    /// stderr section (plus `Exit code N`) on failure, unchanged on
+    /// plain success.
+    #[test]
+    fn format_output_mirrors_go_combine_and_describe() {
+        let dir = temp_data_dir("fmtout");
+        assert_eq!(format_output("hello\n", "", 0, &dir), "hello\n");
+        assert_eq!(format_output("", "", 0, &dir), "");
+
+        let failed = format_output("out\n", "oops\n", 3, &dir);
+        assert!(failed.contains("out"), "{failed:?}");
+        assert!(failed.contains("oops"), "{failed:?}");
+        assert!(failed.contains("Exit code 3"), "{failed:?}");
+        assert!(
+            failed.find("out").unwrap() < failed.find("oops").unwrap(),
+            "stdout precedes stderr section: {failed:?}"
+        );
+
+        let quiet_fail = format_output("hi\n", "", 3, &dir);
+        assert!(quiet_fail.contains("hi"), "{quiet_fail:?}");
+        assert!(
+            quiet_fail.contains("Exit code 3"),
+            "nonzero exit described even without stderr: {quiet_fail:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mandatory carry-forward (b): `cancel_all` tears down only its
+    /// own workspace's background jobs; another workspace's job on the
+    /// shared manager keeps running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_all_kills_only_own_workspace_background_jobs() {
+        let a = harness("cancelall-a", stub(vec![]));
+        let b = harness("cancelall-b", stub(vec![]));
+        let dir_a = PathBuf::from(a.registry.get(&a.ws_id).expect("ws a").path);
+        let dir_b = PathBuf::from(b.registry.get(&b.ws_id).expect("ws b").path);
+        let manager = a.supervisor.background_manager();
+        let job_a = manager
+            .start(&a.ws_id, &dir_a, "sleep 30", "a job", 50)
+            .expect("start a job");
+        let job_b = manager
+            .start(&b.ws_id, &dir_b, "sleep 30", "b job", 50)
+            .expect("start b job");
+        assert!(!job_a.is_done());
+        assert!(!job_b.is_done());
+
+        a.supervisor.cancel_all();
+
+        assert!(
+            wait_job_done(&job_a, Duration::from_secs(10)).await,
+            "workspace a job must die with cancel_all"
+        );
+        assert!(
+            !job_b.is_done(),
+            "workspace b job must be untouched by a's cancel_all"
+        );
+        assert!(manager.get(job_a.id()).is_none(), "a job untracked");
+        assert!(manager.get(job_b.id()).is_some(), "b job still tracked");
+
+        b.supervisor.cancel_all();
+        assert!(
+            wait_job_done(&job_b, Duration::from_secs(10)).await,
+            "workspace b job dies with its own cancel_all"
+        );
     }
 }

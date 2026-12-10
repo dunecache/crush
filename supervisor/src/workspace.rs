@@ -649,6 +649,52 @@ impl Registry {
             .ok_or(RegistryError::NotFound)?
     }
 
+    /// The workspace's resolved absolute path (its dedup key): the
+    /// working directory shell commands run in.
+    pub fn workspace_path(&self, workspace_id: &str) -> Result<PathBuf, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(PathBuf::from(&ws.resolved_path))
+    }
+
+    /// The workspace's resolved data directory (the DB pool key):
+    /// oversized shell output spills under it.
+    pub fn workspace_data_dir(&self, workspace_id: &str) -> Result<PathBuf, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.db_dir.clone().ok_or(RegistryError::NotFound)
+    }
+
+    /// The workspace's stored creator env entries parsed as
+    /// `(key, value)` pairs (entries without `=` or with an empty
+    /// key are skipped), for shell commands — Go appends
+    /// `ws.Env` over the inherited environment. Unknown workspaces
+    /// report no entries. The internal copy is read directly;
+    /// [`Workspace::to_proto`] stripping never applies here.
+    pub fn workspace_env(&self, workspace_id: &str) -> Vec<(String, String)> {
+        let inner = self.lock();
+        let Some(ws) = inner.workspaces.get(workspace_id) else {
+            return Vec::new();
+        };
+        ws.proto
+            .env
+            .iter()
+            .filter_map(|entry| {
+                let (key, value) = entry.split_once('=')?;
+                if key.is_empty() {
+                    return None;
+                }
+                Some((key.to_string(), value.to_string()))
+            })
+            .collect()
+    }
+
     /// Applies a `config/set` mutation to the workspace snapshot.
     pub fn config_apply_set(
         &self,

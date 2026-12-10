@@ -230,6 +230,22 @@ impl BackgroundShellManager {
         description: &str,
         max_jobs: usize,
     ) -> Result<Arc<BackgroundShell>, String> {
+        self.start_with_env(owner, cwd, command, description, max_jobs, &[])
+    }
+
+    /// Like [`start`](Self::start) with extra environment entries
+    /// applied over the inherited environment (`bash -lc` runs with
+    /// the supervisor's env plus these, later wins — Go
+    /// `RunShellCommand` workspace-env parity).
+    pub fn start_with_env(
+        &self,
+        owner: &str,
+        cwd: &Path,
+        command: &str,
+        description: &str,
+        max_jobs: usize,
+        env: &[(String, String)],
+    ) -> Result<Arc<BackgroundShell>, String> {
         let shell = {
             let mut state = self.lock();
             if prune(&mut state.shells) >= max_jobs {
@@ -258,13 +274,14 @@ impl BackgroundShellManager {
         };
 
         let runner = shell.clone();
+        let env: Vec<(String, String)> = env.to_vec();
         let handle = tokio::spawn(async move {
             let outcome = Shell::new()
                 .exec_stream(
                     &runner.run_token,
                     &runner.command,
                     &runner.working_dir,
-                    &[],
+                    &env,
                     runner.stdout.clone(),
                     runner.stderr.clone(),
                 )
@@ -371,11 +388,21 @@ impl BackgroundShellManager {
     /// (`Supervisor::cancel_all`); each shell core escalates its
     /// own kill. Returns how many shells were cancelled.
     pub fn cancel_owned(&self, owner: &str) -> usize {
+        self.take_owned_cancelled(owner).len()
+    }
+
+    /// Synchronously extracts `owner`'s shells and cancels their
+    /// run tokens, returning the shells for a bounded waiter. The
+    /// cancel lands before this returns — no fire-and-forget window
+    /// where teardown has reported done but the kill has not been
+    /// issued; callers spawn only the wait (see
+    /// [`await_cancelled_shells`]).
+    pub fn take_owned_cancelled(&self, owner: &str) -> Vec<Arc<BackgroundShell>> {
         let shells = self.extract_owned(owner);
         for shell in &shells {
             shell.run_token.cancel();
         }
-        shells.len()
+        shells
     }
 
     /// Takes `owner`'s shells out of the map.
@@ -429,6 +456,14 @@ async fn kill_shells(shells: Vec<Arc<BackgroundShell>>, timeout: Duration) {
     for shell in &shells {
         shell.run_token.cancel();
     }
+    await_cancelled_shells(&shells, timeout).await;
+}
+
+/// Waits concurrently for shells whose run tokens were already
+/// cancelled (see [`BackgroundShellManager::take_owned_cancelled`])
+/// to complete, bounded per shell by `timeout`. Spawned by sync
+/// teardown paths as the bounded waiter half of a kill.
+pub async fn await_cancelled_shells(shells: &[Arc<BackgroundShell>], timeout: Duration) {
     let waits = shells.iter().map(|shell| wait_completion(shell, timeout));
     futures_util::future::join_all(waits).await;
 }

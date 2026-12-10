@@ -29,7 +29,7 @@ use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
-use crush_supervisor::supervisor::{Supervisor, validate_call};
+use crush_supervisor::supervisor::{CancellationToken, Supervisor, validate_call};
 use crush_supervisor::workspace::{Registry, RegistryError};
 
 /// Message carried by every 501 fallback response.
@@ -403,6 +403,10 @@ pub fn router(state: AppState) -> Router {
             post(post_agent_background),
         )
         .route(
+            "/v1/workspaces/{id}/agent/sessions/{session_id}/shell",
+            post(post_agent_shell_command),
+        )
+        .route(
             "/v1/workspaces/{id}/agent/sessions/{session_id}/prompts/queued",
             get(get_queued_prompts),
         )
@@ -702,13 +706,6 @@ struct AgentInitRequest {
 struct AgentSetMainRequest {
     #[serde(default, rename = "agent_id")]
     agent_id: String,
-}
-
-/// `proto.AgentBackgroundShellRequest` body.
-#[derive(Debug, Deserialize)]
-struct AgentBackgroundShellRequest {
-    #[serde(default, rename = "tool_call_id")]
-    tool_call_id: String,
 }
 
 /// `proto.SessionNote` body.
@@ -1438,24 +1435,118 @@ async fn post_agent_cancel(
     Response::new(Body::empty())
 }
 
-/// `POST .../agent/sessions/{sid}/background`: honest `200 {"moved":
-/// false}` until shell background jobs land (P3) — never a 501,
-/// matching Go's `bool` contract.
+/// `POST .../agent/sessions/{sid}/background`: asks a running
+/// foreground shell tool call to keep running as a background job
+/// (Go `BackgroundShell`): `200 {"moved": bool}`, never a 501.
 async fn post_agent_background(
     State(state): State<AppState>,
     AxumPath((id, _session_id)): AxumPath<(String, String)>,
     req: Request,
 ) -> Response {
-    let body: Result<AgentBackgroundShellRequest, Response> = read_json(req).await;
+    let body: Result<proto::AgentBackgroundShellRequest, Response> = read_json(req).await;
     let body = match body {
         Ok(v) if !v.tool_call_id.is_empty() => v,
         _ => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
     };
-    let _ = body;
     if state.registry.get(&id).is_err() {
         return registry_err_response(RegistryError::NotFound);
     }
-    json_response(StatusCode::OK, &serde_json::json!({ "moved": false }))
+    let moved = state
+        .background_manager_for(&id)
+        .request_detach(&body.tool_call_id);
+    json_response(
+        StatusCode::OK,
+        &proto::AgentBackgroundShellResponse { moved },
+    )
+}
+
+/// Cancels its token on drop. Held across the shell-command
+/// handler's await: a client disconnect drops the handler future,
+/// which kills the running command (Go request-context parity).
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// `POST .../agent/sessions/{sid}/shell`: runs a bang-mode shell
+/// command in the workspace, persists its result as a user message,
+/// and answers `{output, exit_code}` (Go `RunShellCommand`).
+/// `term_width` is accepted and ignored — the supervisor runs real
+/// `bash -lc` without a PTY. First-message titling sets the
+/// `"$ <command>"` title only; Go's small-model title generation is
+/// deferred (P5).
+async fn post_agent_shell_command(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let body: proto::ShellCommandRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.command.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "command is required");
+    }
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let supervisor = state.supervisor_for(&id);
+    let token = supervisor.workspace_token().child();
+    let _disconnect_guard = CancelOnDrop(token.clone());
+    let outcome = supervisor
+        .exec_foreground(
+            &session_id,
+            "",
+            &body.command,
+            "",
+            &token,
+            std::time::Duration::ZERO,
+        )
+        .await;
+    match outcome {
+        crush_supervisor::supervisor::ForegroundOutcome::Completed {
+            stdout,
+            stderr,
+            exit_code,
+        } => {
+            let data_dir = state.registry.workspace_data_dir(&id).unwrap_or_default();
+            let output =
+                crush_supervisor::supervisor::format_output(&stdout, &stderr, exit_code, &data_dir);
+            if let Err(err) =
+                supervisor.persist_shell_command(&session_id, &body.command, &output, exit_code)
+            {
+                eprintln!("Failed to persist shell command output: {err}");
+            }
+            if body.is_first_message {
+                let _ =
+                    supervisor.title_session_if_empty(&session_id, &format!("$ {}", body.command));
+            }
+            json_response(
+                StatusCode::OK,
+                &proto::ShellCommandResponse {
+                    output,
+                    exit_code: i64::from(exit_code),
+                },
+            )
+        }
+        crush_supervisor::supervisor::ForegroundOutcome::Cancelled => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "shell command cancelled")
+        }
+        crush_supervisor::supervisor::ForegroundOutcome::Failed { error } => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, &error)
+        }
+        crush_supervisor::supervisor::ForegroundOutcome::Backgrounded { .. } => {
+            // Unreachable: no auto-background timer and no detach
+            // registration on this path.
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "shell command backgrounded unexpectedly",
+            )
+        }
+    }
 }
 
 /// `GET .../prompts/queued`: the queued-prompt count as a bare

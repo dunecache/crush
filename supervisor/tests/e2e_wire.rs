@@ -2347,3 +2347,188 @@ fn agent_endpoints_validation_info_init_main_background() {
 
     server.shutdown_and_wait();
 }
+
+// --- Task 3: shell-command endpoint -----------------------------------------
+
+/// Creates a session with an empty title in `ws_id` and returns its id.
+fn create_untitled_session(server: &Server, ws_id: &str) -> String {
+    let path = format!("/v1/workspaces/{ws_id}/sessions");
+    let (status, body) =
+        http(server, "POST", &path, Some(r#"{"title":""}"#)).expect("create untitled session");
+    assert_eq!(status, 200, "create session: {status} {body}");
+    json(&body)["id"].as_str().expect("session id").to_string()
+}
+
+/// POSTs a bang-mode shell command and returns (status, parsed body).
+fn post_shell_command(
+    server: &Server,
+    ws_id: &str,
+    sid: &str,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    let path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/shell");
+    let (status, resp) = http(server, "POST", &path, Some(body)).expect("post shell command");
+    (status, json(&resp))
+}
+
+#[test]
+fn shell_command_echo_exit_code_persisted_and_stderr_combined() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_untitled_session(&server, &ws_id);
+
+    // (a) Basic run: output + exit code, ShellCommand part persisted.
+    let body = format!(r#"{{"session_id":"{sid}","command":"echo hello; exit 3"}}"#);
+    let (status, resp) = post_shell_command(&server, &ws_id, &sid, &body);
+    assert_eq!(status, 200, "shell command answers 200: {resp}");
+    let output = resp["output"].as_str().expect("output string");
+    assert!(output.contains("hello"), "output has stdout: {output:?}");
+    assert_eq!(resp["exit_code"], 3, "exit code propagated: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let (status, body) = http(&server, "GET", &msgs_path, None).expect("list messages");
+    assert_eq!(status, 200);
+    let msgs = json(&body);
+    let arr = msgs.as_array().expect("messages array");
+    assert_eq!(arr.len(), 1, "one persisted message: {body}");
+    assert_eq!(arr[0]["role"], "user", "persisted as user message: {body}");
+    let part = &arr[0]["parts"][0];
+    assert_eq!(part["type"], "shell_command", "shell_command part: {body}");
+    assert_eq!(part["data"]["command"], "echo hello; exit 3");
+    assert!(
+        part["data"]["output"]
+            .as_str()
+            .expect("part output")
+            .contains("hello"),
+        "persisted output: {body}"
+    );
+    assert_eq!(part["data"]["exit_code"], 3, "persisted exit code: {body}");
+
+    // formatOutput parity: stderr is combined into the output on failure.
+    let body2 = format!(r#"{{"session_id":"{sid}","command":"echo out; echo oops >&2; exit 3"}}"#);
+    let (status, resp2) = post_shell_command(&server, &ws_id, &sid, &body2);
+    assert_eq!(status, 200, "stderr command answers 200: {resp2}");
+    let output2 = resp2["output"].as_str().expect("output string");
+    assert!(output2.contains("out"), "stdout kept: {output2:?}");
+    assert!(output2.contains("oops"), "stderr combined: {output2:?}");
+    assert_eq!(resp2["exit_code"], 3);
+
+    // Validation: empty command is 400, unknown workspace is 404.
+    let empty_body = format!(r#"{{"session_id":"{sid}","command":""}}"#);
+    let (status, _) = post_shell_command(&server, &ws_id, &sid, &empty_body);
+    assert_eq!(status, 400, "empty command must be 400");
+    let missing_body = format!(r#"{{"session_id":"{sid}","command":"echo hi"}}"#);
+    let (status, _) = post_shell_command(&server, "nope", &sid, &missing_body);
+    assert_eq!(status, 404, "unknown workspace must be 404");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn shell_command_oversized_spills_and_spares_junk() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let data_dir = ws["data_dir"]
+        .as_str()
+        .expect("workspace data_dir")
+        .to_string();
+    let sid = create_untitled_session(&server, &ws_id);
+
+    // Seed a junk file in the spill dir: prune must spare non-matching files.
+    let spill_dir = std::path::Path::new(&data_dir).join("shell-output");
+    std::fs::create_dir_all(&spill_dir).expect("create spill dir");
+    let junk = spill_dir.join("keep.txt");
+    std::fs::write(&junk, b"keep me").expect("write junk");
+
+    let body = format!(r#"{{"session_id":"{sid}","command":"seq 1 5000"}}"#);
+    let (status, resp) = post_shell_command(&server, &ws_id, &sid, &body);
+    assert_eq!(status, 200, "oversized command answers 200: {resp}");
+    let output = resp["output"].as_str().expect("output string").to_string();
+    assert!(
+        output.contains("lines omitted"),
+        "truncation note present: {:.200}",
+        output
+    );
+    assert_eq!(resp["exit_code"], 0, "seq exit code: {resp}");
+
+    // The note names the spill file; it must exist under the workspace
+    // data dir's shell-output dir with the full plain output.
+    let marker = "lines omitted, full output: ";
+    let start = output.find(marker).expect("spill marker") + marker.len();
+    let spill_path_text = output[start..]
+        .lines()
+        .next()
+        .expect("spill path line")
+        .trim();
+    let spill = std::path::PathBuf::from(spill_path_text);
+    let expected_dir = std::path::Path::new(&data_dir).join("shell-output");
+    assert!(
+        spill.starts_with(&expected_dir),
+        "spill under ws data dir: {spill:?} vs {expected_dir:?}"
+    );
+    let name = spill
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("spill file name")
+        .to_string();
+    assert!(
+        name.starts_with("output-") && name.ends_with(".log"),
+        "spill name shape: {name}"
+    );
+    let spilled = std::fs::read_to_string(&spill).expect("read spill file");
+    assert!(spilled.starts_with("1\n"), "spill head: {:.40}", spilled);
+    assert!(spilled.trim_end().ends_with("5000"), "spill tail");
+    assert!(
+        junk.exists(),
+        "junk non-matching file in spill dir must survive pruning"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn shell_command_first_message_titles_session() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // (c) First message on an untitled session titles it "$ <command>".
+    let sid = create_untitled_session(&server, &ws_id);
+    let body =
+        format!(r#"{{"session_id":"{sid}","command":"echo hello","is_first_message":true}}"#);
+    let (status, resp) = post_shell_command(&server, &ws_id, &sid, &body);
+    assert_eq!(status, 200, "first-message command: {resp}");
+    let sess_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}");
+    let (status, body) = http(&server, "GET", &sess_path, None).expect("get session");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body)["title"],
+        "$ echo hello",
+        "session titled after first command: {body}"
+    );
+
+    // An already-titled session keeps its title.
+    let sid2 = create_session(&server, &ws_id);
+    let body2 =
+        format!(r#"{{"session_id":"{sid2}","command":"echo again","is_first_message":true}}"#);
+    let (status, _) = post_shell_command(&server, &ws_id, &sid2, &body2);
+    assert_eq!(status, 200);
+    let sess_path2 = format!("/v1/workspaces/{ws_id}/sessions/{sid2}");
+    let (status, body) = http(&server, "GET", &sess_path2, None).expect("get session 2");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body)["title"],
+        "AgentRun",
+        "existing title untouched: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
