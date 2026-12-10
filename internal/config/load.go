@@ -418,9 +418,14 @@ func PushPopCrushEnv() func() {
 			found = append(found, strings.TrimPrefix(pair[0], "CRUSH_"))
 		}
 	}
-	backups := make(map[string]string)
+	type backup struct {
+		value string
+		set   bool
+	}
+	backups := make(map[string]backup)
 	for _, ev := range found {
-		backups[ev] = os.Getenv(ev)
+		v, set := os.LookupEnv(ev)
+		backups[ev] = backup{value: v, set: set}
 	}
 
 	for _, ev := range found {
@@ -428,8 +433,12 @@ func PushPopCrushEnv() func() {
 	}
 
 	restore := func() {
-		for k, v := range backups {
-			os.Setenv(k, v)
+		for k, b := range backups {
+			if b.set {
+				os.Setenv(k, b.value)
+			} else {
+				os.Unsetenv(k)
+			}
 		}
 	}
 	return restore
