@@ -98,14 +98,20 @@ func (s *service) CreateWithDirectory(ctx context.Context, title, directory stri
 	return session, nil
 }
 
-func (s *service) CreateTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
+// createDeterministicSession inserts a session with a deterministic ID,
+// returning the existing row on conflict so retried tool calls and
+// repeat title generations are idempotent (#30).
+func (s *service) createDeterministicSession(ctx context.Context, id, parentSessionID, title string) (Session, error) {
 	dbSession, err := s.q.CreateSession(ctx, db.CreateSessionParams{
-		ID:              toolCallID,
+		ID:              id,
 		ParentSessionID: sql.NullString{String: parentSessionID, Valid: true},
 		Title:           title,
 		Directory:       s.parentDirectory(ctx, parentSessionID),
 	})
 	if err != nil {
+		if existing, getErr := s.q.GetSessionByID(ctx, id); getErr == nil {
+			return s.fromDBItem(existing), nil
+		}
 		return Session{}, err
 	}
 	session := s.fromDBItem(dbSession)
@@ -113,19 +119,12 @@ func (s *service) CreateTaskSession(ctx context.Context, toolCallID, parentSessi
 	return session, nil
 }
 
+func (s *service) CreateTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
+	return s.createDeterministicSession(ctx, toolCallID, parentSessionID, title)
+}
+
 func (s *service) CreateTitleSession(ctx context.Context, parentSessionID string) (Session, error) {
-	dbSession, err := s.q.CreateSession(ctx, db.CreateSessionParams{
-		ID:              "title-" + parentSessionID,
-		ParentSessionID: sql.NullString{String: parentSessionID, Valid: true},
-		Title:           "Generate a title",
-		Directory:       s.parentDirectory(ctx, parentSessionID),
-	})
-	if err != nil {
-		return Session{}, err
-	}
-	session := s.fromDBItem(dbSession)
-	s.Publish(pubsub.CreatedEvent, session)
-	return session, nil
+	return s.createDeterministicSession(ctx, "title-"+parentSessionID, parentSessionID, "Generate a title")
 }
 
 // parentDirectory returns the directory of the parent session so child

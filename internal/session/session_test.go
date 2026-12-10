@@ -254,3 +254,30 @@ func TestSessionDirectoryRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "/repo/other", child.Directory)
 }
+
+// TestDeterministicChildSessionsIdempotent verifies retried/concurrent
+// creation with the same deterministic ID returns the existing session
+// instead of a UNIQUE-constraint error (#30).
+func TestDeterministicChildSessionsIdempotent(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Cleanup(func() { require.NoError(t, db.Release(dataDir)) })
+
+	conn, err := db.Connect(t.Context(), dataDir)
+	require.NoError(t, err)
+	sessions := NewService(db.New(conn), conn)
+
+	parent, err := sessions.Create(t.Context(), "parent")
+	require.NoError(t, err)
+
+	first, err := sessions.CreateTaskSession(t.Context(), "tool-call-1", parent.ID, "Child")
+	require.NoError(t, err)
+	second, err := sessions.CreateTaskSession(t.Context(), "tool-call-1", parent.ID, "Child")
+	require.NoError(t, err, "retry with same toolCallID must reuse, not UNIQUE-fail")
+	require.Equal(t, first.ID, second.ID, "same deterministic ID must resolve to the same session")
+
+	t1, err := sessions.CreateTitleSession(t.Context(), parent.ID)
+	require.NoError(t, err)
+	t2, err := sessions.CreateTitleSession(t.Context(), parent.ID)
+	require.NoError(t, err, "second title generation must reuse the title session")
+	require.Equal(t, t1.ID, t2.ID, "same title session ID must resolve to the same session")
+}
