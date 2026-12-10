@@ -15,6 +15,14 @@
 //! - After the leader exits, reader tasks are joined with a 6s timeout
 //!   (Go `WaitDelay = killTimeout + 1s` parity) and aborted, so a
 //!   descendant holding a stdio pipe open cannot hang completion.
+//! - The group SIGINT retries briefly on ESRCH: `process_group(0)` is
+//!   applied pre-exec, so a group signal can race group formation when
+//!   the token is already cancelled. During the retry window the leader
+//!   pid is signalled directly as a fallback.
+//! - Dropping the `exec_stream` future does not orphan the kill path:
+//!   the child is `kill_on_drop`, the escalation task keeps watching the
+//!   run token itself (the stop watch only ends it on normal completion,
+//!   never on sender drop), and reader tasks stop when the token fires.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -112,7 +120,11 @@ impl Shell {
             .stderr(Stdio::piped())
             // Own process group (pgid == leader pid) so `kill(-pid, ...)`
             // reaches every descendant, Go `Setsid` parity for signalling.
-            .process_group(0);
+            .process_group(0)
+            // If the exec future is dropped, SIGKILL the leader instead
+            // of orphaning it; the token-driven escalation task (which
+            // outlives this future) handles the rest of the group.
+            .kill_on_drop(true);
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -132,32 +144,43 @@ impl Shell {
             return ShellOutcome { exit_code: -1 };
         };
 
-        let out_task = tokio::spawn(pump(out_pipe, stdout.clone()));
+        // Completion watches shared with the reader and escalation
+        // tasks. `leader` fires when the leader exits; `stop` fires on
+        // normal completion (and its sender dropping means this future
+        // was dropped — readers treat that as stop, the escalation task
+        // does not: it keeps honouring the token).
+        let (leader_tx, leader_rx) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Reader tasks also stop when the token fires, so after this
+        // future is dropped they cannot pump into the buffers forever.
+        let out_task = tokio::spawn(pump(
+            out_pipe,
+            stdout.clone(),
+            token.clone(),
+            stop_rx.clone(),
+        ));
         let out_abort = out_task.abort_handle();
-        let err_task = tokio::spawn(pump(err_pipe, stderr.clone()));
+        let err_task = tokio::spawn(pump(
+            err_pipe,
+            stderr.clone(),
+            token.clone(),
+            stop_rx.clone(),
+        ));
         let err_abort = err_task.abort_handle();
 
         // Kill-escalation task (Go `context.AfterFunc`): watches the
         // token, SIGINTs the group, then SIGKILLs after the grace even
-        // if the leader has already exited but members survive.
+        // if the leader has already exited but members survive. It
+        // outlives this future if the future is dropped.
         let pid = child.id().and_then(|id| i32::try_from(id).ok());
-        let (leader_tx, escalation) = match pid {
-            Some(pid) => {
-                let (leader_tx, leader_rx) = tokio::sync::watch::channel(false);
-                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-                let task_token = token.clone();
-                let handle = tokio::spawn(async move {
-                    escalate(task_token, pid, leader_rx, stop_rx).await;
-                });
-                (Some((leader_tx, stop_tx)), Some(handle))
-            }
-            None => (None, None),
-        };
+        let escalation = pid.map(|pid| {
+            let task_token = token.clone();
+            tokio::spawn(async move { escalate(task_token, pid, leader_rx, stop_rx).await })
+        });
 
         let wait_result = child.wait().await;
-        if let Some((leader_tx, _)) = &leader_tx {
-            let _ = leader_tx.send(true);
-        }
+        let _ = leader_tx.send(true);
         let exit_code = match &wait_result {
             Ok(status) => match status.code() {
                 Some(code) => code,
@@ -187,9 +210,7 @@ impl Shell {
         // Release the escalation task (no-op if it already fired; if a
         // cancel is mid-grace it finishes the SIGKILL first, as Go's
         // handler stays tracked until cleanup completes).
-        if let Some((_, stop_tx)) = &leader_tx {
-            let _ = stop_tx.send(true);
-        }
+        let _ = stop_tx.send(true);
         if let Some(handle) = escalation {
             let _ = handle.await;
         }
@@ -215,31 +236,73 @@ impl Shell {
     }
 }
 
-/// Streams one pipe into a capped buffer in 64KiB chunks until EOF.
+/// Streams one pipe into a capped buffer in 64KiB chunks until EOF, the
+/// run token fires, or the owning future goes away (`stop` sender drop).
+/// On token cancel it briefly drains already-buffered output (bounded)
+/// before stopping, so the final bytes are not lost. Dropping a pending
+/// `read` future here is safe: the only branch that abandons one also
+/// stops reading for good.
 #[cfg(unix)]
-async fn pump<R>(mut reader: R, buffer: Arc<CappedBuffer>)
-where
+async fn pump<R>(
+    mut reader: R,
+    buffer: Arc<CappedBuffer>,
+    token: CancellationToken,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) where
     R: AsyncRead + Unpin,
 {
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => buffer.write(&chunk[..n]),
-            Err(_) => break,
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, reader.read(&mut chunk)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => buffer.write(&chunk[..n]),
+                    }
+                }
+                break;
+            }
+            // Map to `bool` so the watch `Ref` (not `Send`) never
+            // reaches the select output held across the drain await.
+            _stopped = async { stop_rx.wait_for(|done| *done).await.is_ok() } => break,
+            result = reader.read(&mut chunk) => match result {
+                Ok(0) => break,
+                Ok(n) => buffer.write(&chunk[..n]),
+                Err(_) => break,
+            },
         }
     }
 }
 
-/// Signals a whole process group by negative PID.
+/// Sends `signal` to the process group led by `pid` (negative target).
 #[cfg(unix)]
 fn signal_group(pid: i32, signal: i32) -> io::Result<()> {
     if pid <= 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
-    // SAFETY: `kill` with a negative pid targets the process group whose
-    // id is `pid`; no memory is dereferenced.
-    let rc = unsafe { libc::kill(-pid, signal) };
+    signal_target(-pid, signal)
+}
+
+/// Sends `signal` to the single process `pid`.
+#[cfg(unix)]
+fn signal_pid(pid: i32, signal: i32) -> io::Result<()> {
+    if pid <= 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+    }
+    signal_target(pid, signal)
+}
+
+#[cfg(unix)]
+fn signal_target(target: i32, signal: i32) -> io::Result<()> {
+    // SAFETY: `kill` takes plain ints; no memory is dereferenced.
+    let rc = unsafe { libc::kill(target, signal) };
     if rc == 0 {
         Ok(())
     } else {
@@ -247,7 +310,54 @@ fn signal_group(pid: i32, signal: i32) -> io::Result<()> {
     }
 }
 
-/// Cancellation escalation for one child process group.
+/// Current process-group id of `pid`, or -1 on error.
+#[cfg(unix)]
+fn process_group_id(pid: i32) -> i32 {
+    if pid <= 0 {
+        return -1;
+    }
+    // SAFETY: `getpgid` takes a plain int; no memory is dereferenced.
+    unsafe { libc::getpgid(pid) }
+}
+
+/// True when `err` is ESRCH ("no such process/group").
+#[cfg(unix)]
+fn is_esrch(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// SIGINTs the process group, retrying briefly on ESRCH. ESRCH right
+/// after spawn usually means `process_group(0)` has not been applied
+/// yet (pre-exec) rather than that the group is gone: while the leader
+/// still exists but its pgid is not set, signal the leader pid directly
+/// and retry the group signal until the group forms. Returns `true`
+/// when the leader process itself is gone (nothing left to signal).
+#[cfg(unix)]
+async fn sigint_group_with_retry(pid: i32) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        match signal_group(pid, libc::SIGINT) {
+            Ok(()) => return false,
+            Err(err) if !is_esrch(&err) => return false,
+            Err(_) => {
+                if matches!(signal_pid(pid, 0), Err(err) if is_esrch(&err)) {
+                    return true;
+                }
+                if process_group_id(pid) != pid {
+                    let _ = signal_pid(pid, libc::SIGINT);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
+
+/// Cancellation escalation for one child process group. Runs as its own
+/// task so it keeps honouring the token even if the `exec_stream`
+/// future is dropped mid-run.
 #[cfg(unix)]
 async fn escalate(
     token: CancellationToken,
@@ -255,15 +365,24 @@ async fn escalate(
     mut leader_rx: tokio::sync::watch::Receiver<bool>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    // Wait for the run token itself. The stop watch only ends this task
+    // on normal completion (value `true` sent by `exec_stream`); its
+    // sender being dropped means the exec future was dropped, in which
+    // case the token remains authoritative and we keep watching it —
+    // a later cancel must still kill the group.
     tokio::select! {
         biased;
         _ = token.cancelled() => {}
-        _ = stop_rx.wait_for(|done| *done) => return,
+        // Map to `bool` so the watch `Ref` (not `Send`) is dropped
+        // before the `token.cancelled()` await below.
+        stopped = async { stop_rx.wait_for(|done| *done).await.is_ok() } => {
+            if stopped {
+                return;
+            }
+            token.cancelled().await;
+        }
     }
-    if matches!(
-        signal_group(pid, libc::SIGINT),
-        Err(err) if err.raw_os_error() == Some(libc::ESRCH)
-    ) {
+    if sigint_group_with_retry(pid).await {
         return;
     }
     let deadline = tokio::time::Instant::now() + KILL_GRACE;
@@ -276,10 +395,7 @@ async fn escalate(
             // The leader may exit on SIGINT while descendants live on;
             // stay until the grace expires unless the group is gone.
             if leader_done
-                && matches!(
-                    signal_group(pid, 0),
-                    Err(err) if err.raw_os_error() == Some(libc::ESRCH)
-                )
+                && matches!(signal_group(pid, 0), Err(err) if is_esrch(&err))
             {
                 return;
             }
@@ -739,6 +855,102 @@ mod tests {
         assert!(elapsed < Duration::from_secs(7), "took {elapsed:?}");
         assert!(!alive_after, "grandchild {pid} survived cancel");
         assert_ne!(outcome.exit_code, 0, "stdout: {}", out.string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Polls `pid_alive` until the pid disappears or `timeout` passes.
+    /// A killed orphan lingers as a zombie until init reaps it, so the
+    /// disappearance check must tolerate that lag.
+    #[cfg(unix)]
+    async fn wait_pid_gone(pid: i32, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if !pid_alive(pid) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn kill_pid_best_effort(pid: i32) {
+        if pid_alive(pid) {
+            // SAFETY: signalling an int pid; no memory is dereferenced.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn precancelled_token_kills_sleep_promptly() {
+        // Regression: with the token already cancelled before the call,
+        // the escalation SIGINT can race `process_group(0)` formation
+        // (ESRCH). It must retry/fall back, not give up and let
+        // `sleep 30` run to natural exit.
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        token.cancel();
+        let dir = temp_dir("precancel");
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            Shell::new().exec_stream(&token, "sleep 30", &dir, &[], out, err),
+        )
+        .await
+        .expect("pre-cancelled run exceeded 10s");
+        let elapsed = started.elapsed();
+        // < 5s also proves the pipe reached EOF (the sleep died):
+        // a surviving sleep holding stdout would take the 6s reader
+        // join timeout instead.
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        assert!(
+            matches!(outcome.exit_code, 130 | 137),
+            "exit_code {}",
+            outcome.exit_code
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_exec_future_then_cancelling_token_kills_process() {
+        // Regression: dropping the exec future must not orphan the run.
+        // `kill_on_drop` takes the leader, and the escalation task —
+        // which keeps watching the token itself — must still kill the
+        // grandchild when the token fires afterwards.
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("dropfuture");
+        let pidfile = dir.join("grandchild.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+
+        let shell = Shell::new();
+        let task_token = token.clone();
+        let task_out = out.clone();
+        let task_err = err.clone();
+        let task_dir = dir.clone();
+        let handle = tokio::spawn(async move {
+            shell
+                .exec_stream(&task_token, &command, &task_dir, &[], task_out, task_err)
+                .await
+        });
+
+        let pid = read_pid_file(&pidfile).await.expect("grandchild pid file");
+        assert!(pid_alive(pid), "grandchild {pid} should be running");
+
+        // Drop the exec future (task abort drops it mid-await), then
+        // cancel the token it was running under.
+        handle.abort();
+        token.cancel();
+
+        let gone = wait_pid_gone(pid, Duration::from_secs(7)).await;
+        kill_pid_best_effort(pid);
+        assert!(gone, "grandchild {pid} survived drop + token cancel");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
