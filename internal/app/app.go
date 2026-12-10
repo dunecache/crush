@@ -33,7 +33,6 @@ import (
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/location"
 	"github.com/charmbracelet/crush/internal/log"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
@@ -70,10 +69,8 @@ type App struct {
 
 	AgentCoordinator agent.Coordinator
 
-	LSPManager *lsp.Manager
-
-	// locations caches one runtime (coordinator + LSP manager) per
-	// session working directory.
+	// locations caches one runtime (coordinator) per session working
+	// directory.
 	locations *location.Registry
 	// sessionDirs caches each session's working directory so hot paths
 	// (tools, permissions, hooks) avoid a DB read.
@@ -153,14 +150,13 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, skillsMgr
 	}
 
 	app := &App{
-		Sessions:   sessions,
-		Messages:   messages,
-		History:    files,
-		Questions:  question.NewService(),
-		Pinentry:   pinentry.DefaultService(),
-		LSPManager: lsp.NewManagerForDir(store, store.BaseWorkingDir()),
-		Skills:     skillsMgr,
-		Worktrees:  worktree.NewService(q, store.BaseWorkingDir()),
+		Sessions:  sessions,
+		Messages:  messages,
+		History:   files,
+		Questions: question.NewService(),
+		Pinentry:  pinentry.DefaultService(),
+		Skills:    skillsMgr,
+		Worktrees: worktree.NewService(q, store.BaseWorkingDir()),
 
 		globalCtx:    ctx,
 		config:       store,
@@ -996,7 +992,7 @@ func (app *App) initCoderAgentWith(ctx context.Context, interactive bool) error 
 	}
 
 	// Rebuild the router and location registry. Any old runtimes were
-	// cancelled above; close them so their LSP servers are released.
+	// cancelled above; close them so their runtimes are released.
 	if app.locations != nil {
 		app.locations.Close()
 	}
@@ -1004,12 +1000,11 @@ func (app *App) initCoderAgentWith(ctx context.Context, interactive bool) error 
 	app.AgentCoordinator = newCoordinatorRouter(app)
 	app.locations = location.NewRegistry(app.buildLocationRuntime, nil)
 
-	rt, err := app.locations.Get(ctx, app.baseDir())
+	_, err := app.locations.Get(ctx, app.baseDir())
 	if err != nil {
 		slog.Error("Failed to create coder agent", "err", err)
 		return err
 	}
-	app.LSPManager = rt.LSP
 	return nil
 }
 
@@ -1150,12 +1145,10 @@ func (app *App) Shutdown() {
 	// Close herdr client to stop its background writer.
 	app.herdrClient.Close()
 
-	// Shutdown all LSP clients.
+	// Close location runtimes.
 	wg.Go(func() {
 		if app.locations != nil {
 			app.locations.Close()
-		} else if app.LSPManager != nil {
-			app.LSPManager.KillAll(shutdownCtx)
 		}
 	})
 

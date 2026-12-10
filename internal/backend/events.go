@@ -5,10 +5,8 @@ import (
 	"log/slog"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/powernap/pkg/lsp/protocol"
 
 	mcptools "github.com/charmbracelet/crush/internal/agent/tools/mcp"
-	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/proto"
@@ -170,39 +168,6 @@ func (b *Backend) sessionMatches(ctx context.Context, ws *Workspace, eventSessio
 	return root == sessionID
 }
 
-// GetLSPStates returns the state of all LSP clients.
-func (b *Backend) GetLSPStates(workspaceID string) (map[string]app.LSPClientInfo, error) {
-	_, err := b.GetWorkspace(workspaceID)
-	if err != nil {
-		return nil, err
-	}
-
-	return app.GetLSPStates(), nil
-}
-
-// GetLSPDiagnostics returns diagnostics for a specific LSP client in
-// the workspace.
-func (b *Backend) GetLSPDiagnostics(workspaceID, lspName string) (any, error) {
-	ws, err := b.GetWorkspace(workspaceID)
-	if err != nil {
-		return nil, err
-	}
-
-	if client, ok := ws.LSPClient(lspName); ok {
-		return client.GetDiagnostics(), nil
-	}
-
-	// GetLSPStates also lists servers that are no longer running (failed
-	// init, stopped, or started by another workspace), so callers iterate
-	// over names this manager does not hold. Report those as having no
-	// diagnostics, like the local workspace does, instead of a 404.
-	if _, ok := app.GetLSPState(lspName); ok {
-		return map[protocol.DocumentURI][]protocol.Diagnostic{}, nil
-	}
-
-	return nil, ErrLSPClientNotFound
-}
-
 // GetWorkspaceConfig returns the workspace-level configuration.
 func (b *Backend) GetWorkspaceConfig(workspaceID string) (*config.Config, error) {
 	ws, err := b.GetWorkspace(workspaceID)
@@ -223,28 +188,6 @@ func (b *Backend) GetWorkspaceProviders(workspaceID string) (any, error) {
 
 	providers, _ := config.Providers(ws.Cfg.Config())
 	return providers, nil
-}
-
-// LSPStart starts an LSP server for the given path.
-func (b *Backend) LSPStart(ctx context.Context, workspaceID, path string) error {
-	ws, err := b.GetWorkspace(workspaceID)
-	if err != nil {
-		return err
-	}
-
-	ws.LSPStart(ctx, path)
-	return nil
-}
-
-// LSPStopAll stops all LSP servers for a workspace.
-func (b *Backend) LSPStopAll(ctx context.Context, workspaceID string) error {
-	ws, err := b.GetWorkspace(workspaceID)
-	if err != nil {
-		return err
-	}
-
-	ws.LSPStopAll(ctx)
-	return nil
 }
 
 // MCPGetStates returns the current state of the workspace's MCP clients.

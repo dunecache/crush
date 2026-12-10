@@ -14,10 +14,6 @@
 
                                                                                                             None
 
-                                                                                                            LSPs ────────────────────────
-
-                                                                                                            None
-
                                                                                                             MCPs ────────────────────────
 
                                                                                                             None
@@ -27,6 +23,10 @@
                                                                                                             ● crush-config
                                                                                                             ● crush-hooks
                                                                                                             ● jq
+
+
+
+
 
  ┃                                                                                                         
  ┃  ┃                                                                                                      

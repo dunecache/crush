@@ -20,7 +20,7 @@ package model
 //     the memoized state has gone stale, so unrelated churn (typing,
 //     resize storms, spinner ticks) only ever schedules async work.
 //
-// Fresh values arrive as busyStateMsg / promptQueueMsg / lspStatesMsg and
+// Fresh values arrive as busyStateMsg / promptQueueMsg and
 // are applied on the Update goroutine, per the UI guidelines (no IO in
 // Update, no model mutation inside commands).
 
@@ -356,11 +356,6 @@ func (m *UI) staleWorkspaceRefreshCmds() []tea.Cmd {
 	}
 	if m.hasSession() && time.Since(m.promptQueueCheckedAt) >= promptQueueTTL {
 		if cmd := m.dispatchPromptQueueRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	}
-	if time.Since(m.lspCheckedAt) >= lspStatesTTL {
-		if cmd := m.dispatchLSPRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}

@@ -31,7 +31,6 @@ type firstScreenProbeMsg struct{ probe firstScreenProbe }
 // as the user types, the same keys belong to the prompt again.
 var (
 	firstScreenQuickDiffKey = key.NewBinding(key.WithKeys("d"))
-	firstScreenQuickDiagKey = key.NewBinding(key.WithKeys("e"))
 )
 
 // firstScreenProbeCmd reads the few facts the first screen displays. Every
@@ -99,9 +98,6 @@ func (m *UI) firstScreenQuickStarts() []string {
 	var actions []string
 	if status := m.firstScreenProbe.GitStatus; status != "" && status != "clean" {
 		actions = append(actions, "d review diff")
-	}
-	if m.lspErrorCount() > 0 {
-		actions = append(actions, "e fix diagnostics")
 	}
 	return actions
 }

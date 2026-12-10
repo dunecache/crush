@@ -33,7 +33,6 @@ import (
 // Common errors returned by backend operations.
 var (
 	ErrWorkspaceNotFound       = errors.New("workspace not found")
-	ErrLSPClientNotFound       = errors.New("LSP client not found")
 	ErrAgentNotInitialized     = errors.New("agent coordinator not initialized")
 	ErrAgentBusy               = errors.New("agent is busy with a run")
 	ErrPathRequired            = errors.New("path is required")
@@ -306,7 +305,7 @@ func (w *Workspace) invokeShutdown() {
 //  3. Cancel active coordinator work for runs that already
 //     registered their per-session cancel function.
 //  4. Wait for dispatched agent goroutines to return.
-//  5. Run the embedded [app.App.Shutdown] cleanup (DB, LSP, etc).
+//  5. Run the embedded [app.App.Shutdown] cleanup (DB, etc).
 //
 // CancelAll is idempotent, so the second call inside app.App.Shutdown
 // is harmless; the important guarantee is that cancel -> CancelAll ->

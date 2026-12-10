@@ -9,7 +9,6 @@ import (
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/location"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/skills"
 )
@@ -197,13 +196,9 @@ func (app *App) applyPendingMove(ctx context.Context, sessionID string) {
 }
 
 // buildLocationRuntime constructs the cwd-bound services for dir. The base
-// directory reuses app.LSPManager and app.Skills so workspace-level calls keep
-// working; every other directory gets its own LSP and skills manager.
+// directory reuses app.Skills so workspace-level calls keep working;
+// every other directory gets its own skills manager.
 func (app *App) buildLocationRuntime(ctx context.Context, dir string) (*location.Runtime, error) {
-	lspMgr := app.LSPManager
-	if lspMgr == nil || !sameDir(lspMgr.WorkingDir(), dir) {
-		lspMgr = lsp.NewManagerForDir(app.config, dir)
-	}
 
 	skillsMgr := app.skillsForDir(dir)
 
@@ -230,7 +225,7 @@ func (app *App) buildLocationRuntime(ctx context.Context, dir string) (*location
 	if router, ok := app.AgentCoordinator.(*coordinatorRouter); ok {
 		router.applyDefaults(coord)
 	}
-	return &location.Runtime{Dir: dir, Coordinator: coord, LSP: lspMgr, Skills: skillsMgr}, nil
+	return &location.Runtime{Dir: dir, Coordinator: coord, Skills: skillsMgr}, nil
 }
 
 // skillsForDir returns the skills manager for dir. The base directory reuses
@@ -298,67 +293,4 @@ func skillsPathsForLocation(paths []string, baseDir, dir string) []string {
 		add(p)
 	}
 	return out
-}
-
-// LSPStart starts the LSP servers that handle path in every location whose
-// directory contains it.
-func (app *App) LSPStart(ctx context.Context, path string) {
-	if app == nil {
-		return
-	}
-	if app.LSPManager != nil {
-		app.LSPManager.Start(ctx, path)
-	}
-	if app.locations == nil {
-		return
-	}
-	for _, rt := range app.locations.All() {
-		if rt.LSP == nil || rt.LSP == app.LSPManager {
-			continue
-		}
-		rt.LSP.Start(ctx, path)
-	}
-}
-
-// LSPStopAll stops every location's LSP servers.
-func (app *App) LSPStopAll(ctx context.Context) {
-	if app == nil {
-		return
-	}
-	if app.LSPManager != nil {
-		app.LSPManager.StopAll(ctx)
-	}
-	if app.locations == nil {
-		return
-	}
-	for _, rt := range app.locations.All() {
-		if rt.LSP == nil || rt.LSP == app.LSPManager {
-			continue
-		}
-		rt.LSP.StopAll(ctx)
-	}
-}
-
-// LSPClient returns the running LSP client named name in any location.
-func (app *App) LSPClient(name string) (*lsp.Client, bool) {
-	if app == nil {
-		return nil, false
-	}
-	if app.LSPManager != nil {
-		if c, ok := app.LSPManager.Clients().Get(name); ok {
-			return c, true
-		}
-	}
-	if app.locations == nil {
-		return nil, false
-	}
-	for _, rt := range app.locations.All() {
-		if rt.LSP == nil || rt.LSP == app.LSPManager {
-			continue
-		}
-		if c, ok := rt.LSP.Clients().Get(name); ok {
-			return c, true
-		}
-	}
-	return nil, false
 }
