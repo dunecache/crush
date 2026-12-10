@@ -1,12 +1,22 @@
 # Rust Execution Supervisor — Design
 
-Status: P0–P1 implemented (stub provider); P2–P5 pending/follow-on.
+Status: P2 implemented (OpenAI-compat + Anthropic; Bedrock deferred); P3–P5 pending/follow-on.
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
 
-Known P1 limitations / follow-ons (honest status):
+Known limitations / follow-ons (honest status):
 
+- Real providers landed in P2: the retry engine (header-driven,
+  shorten-only 8s cap, auth/overflow exclusions, interruptible waits,
+  `agent_retry` events) plus OpenAI-compatible and Anthropic streaming
+  clients, resolved per run from the synced workspace config snapshot.
+  The stub provider remains only behind `CRUSH_SUPERVISOR_STUB` for
+  tests. Bedrock stays deferred (SigV4/eventstream port), as do the
+  Google-family/Azure/Vercel/OpenRouter clients and the OpenAI
+  Responses API — additive `Provider` impls within the P2 seam. A
+  workspace whose selected provider has no Rust client fails runs fast
+  with a clear not-configured error naming the provider.
 - Provider-key and refresh-oauth endpoints are not implemented in the
   Rust supervisor yet (they fall through to the 501 fallback).
 - Rust config writes are in-memory only: `config/set|remove|model`
