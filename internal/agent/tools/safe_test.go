@@ -242,6 +242,23 @@ func TestFlagDenied(t *testing.T) {
 	assert.False(t, flagDenied("--iso-8601=seconds", deny))
 }
 
+// TestGitGrepAbbreviatedDeniedFlagNotSafe verifies git's parse-options
+// unambiguous-prefix abbreviation cannot smuggle a denied exec-grade
+// flag past the safe-command check (#54). git grep accepts e.g.
+// --open-files-in-pa=cat for --open-files-in-pager.
+func TestGitGrepAbbreviatedDeniedFlagNotSafe(t *testing.T) {
+	t.Parallel()
+
+	assert.False(t, isSafeReadOnly("git grep --open-files-in-pa='cat' pattern", nil),
+		"abbreviated --open-files-in-pager must require a prompt")
+	assert.False(t, isSafeReadOnly("git grep --open-files-in-pager='cat' pattern", nil),
+		"exact --open-files-in-pager must require a prompt")
+	assert.True(t, isSafeReadOnly("git grep pattern", nil),
+		"plain git grep stays auto-approved")
+	assert.True(t, flagDenied("--outpu=/tmp/x", []string{"--output"}),
+		"any unambiguous-or-ambiguous prefix of a denied long flag is denied (fail closed)")
+}
+
 func TestShellGrantKey(t *testing.T) {
 	t.Parallel()
 
