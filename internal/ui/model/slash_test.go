@@ -266,8 +266,8 @@ func TestSlashAliasRunsAction(t *testing.T) {
 	require.Equal(t, "sess-1", summarize.SessionID)
 }
 
-// TestSlashSubmitUnknownFallsThrough verifies an unknown command is sent as a
-// prompt.
+// TestSlashSubmitUnknownFallsThrough verifies an unknown command warns
+// first and is sent as a prompt on a second identical submit (#40).
 func TestSlashSubmitUnknownFallsThrough(t *testing.T) {
 	t.Parallel()
 
@@ -275,8 +275,12 @@ func TestSlashSubmitUnknownFallsThrough(t *testing.T) {
 	u.textarea.SetValue("/does-not-exist")
 
 	cmd := u.handleKeyPressMsg(enterKey())
-	require.Empty(t, u.textarea.Value(), "the prompt is cleared either way")
+	runSlashCmds(cmd)
+	require.Empty(t, ws.runPrompts, "first Enter warns instead of sending")
+	require.Equal(t, "/does-not-exist", u.textarea.Value(), "draft is kept for confirmation")
 
+	cmd = u.handleKeyPressMsg(enterKey())
+	require.Empty(t, u.textarea.Value(), "confirmed submit clears the prompt")
 	runSlashCmds(cmd)
 	require.Equal(t, []string{"/does-not-exist"}, ws.runPrompts)
 }
@@ -296,8 +300,12 @@ func TestSlashSubmitUnknownWithEmptyPopupFallsThrough(t *testing.T) {
 	require.False(t, u.completions.HasItems(), "the popup matched nothing")
 
 	cmd := u.handleKeyPressMsg(enterKey())
-	require.False(t, u.completionsOpen, "submitting closes the popup")
-
+	// First Enter warns and keeps the draft (#40); the popup stays open
+	// for correction, so assert the send happens on confirm instead.
+	runSlashCmds(cmd)
+	require.Empty(t, ws.runPrompts)
+	cmd = u.handleKeyPressMsg(enterKey())
+	require.False(t, u.completionsOpen, "confirmed submit closes the popup")
 	runSlashCmds(cmd)
 	require.Equal(t, []string{"/zzz"}, ws.runPrompts)
 }
@@ -340,6 +348,10 @@ func TestSlashSubmitDisabledFallsThrough(t *testing.T) {
 	u.width = 100
 	u.textarea.SetValue("/sidebar")
 	cmd := u.handleKeyPressMsg(enterKey())
+	runSlashCmds(cmd)
+	require.Empty(t, ws.runPrompts, "disabled/unknown slash warns first (#40)")
+
+	cmd = u.handleKeyPressMsg(enterKey())
 	runSlashCmds(cmd)
 	require.Equal(t, []string{"/sidebar"}, ws.runPrompts)
 }
@@ -672,4 +684,31 @@ func TestSlashMCPPromptWarnsWhileBusy(t *testing.T) {
 	require.Empty(t, ws.runPrompts)
 	require.Contains(t, infoWarns(msgs), "Agent is busy, please wait before running a command...")
 	require.False(t, u.dialog.ContainsDialog(dialog.ArgumentsID))
+}
+
+// TestUnknownSlashWarns verifies an unknown /name at offset 0 warns with
+// the closest command instead of silently spending a turn (#40).
+func TestUnknownSlashWarns(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newSlashTestUI(t, "sess-1")
+	u.textarea.SetValue("/modles")
+	cmd := u.handleKeyPressMsg(enterKey())
+	msgs := slashMsgs(cmd)
+
+	var warned bool
+	for _, msg := range msgs {
+		if info, ok := msg.(util.InfoMsg); ok && info.Msg != "" {
+			warned = true
+		}
+	}
+	// Warning may surface as ReportWarn/ErrorMsg; at minimum nothing was sent.
+	require.Empty(t, ws.runPrompts, "unknown slash must not be sent as a prompt on first Enter")
+	require.True(t, warned, "unknown slash must warn, not silently send")
+
+	// Second Enter sends it as a prompt (user confirmed intent).
+	u.textarea.SetValue("/modles")
+	cmd = u.handleKeyPressMsg(enterKey())
+	_ = slashMsgs(cmd)
+	require.Equal(t, []string{"/modles"}, ws.runPrompts)
 }
