@@ -30,19 +30,29 @@ Known limitations / follow-ons (honest status):
   Limitations: **real-bash deviation** — the core spawns the OS
   `bash -lc` instead of Go's embedded shell interpreter, so the Go
   shell dangerous-command **blocklist** and **turtle** semantics do
-  not apply (blocklist/turtle/`execute` remain deferred, P4); the
-  shell ***tool* dispatch** over this runner is still P4 (only the
+  not apply (blocklist/turtle/`execute` remain deferred, P4);
+  **pinentry/askpass env deferred** — Go's `withNonInteractiveEnv`
+  also forces the integrated pinentry (`GitWrapperEnv`) and ssh
+  askpass (`AskpassEnv`) variables on every shell execution; the
+  Rust core ports only the noninteractive core list plus the Crush
+  markers and `HERDR_*` stripping, so those pinentry/askpass
+  overrides are not applied yet; the shell ***tool* dispatch** over
+  this runner is still P4 (only the
   bang endpoint consumes it so far); first-message titling on the
   shell path is **title-only** (`"$ <command>"` on an untitled
   session) — small-model titling is P5.
 - Trust model: the TCP listener is an **unauthenticated control
   plane** — any local process that can reach the TCP port can push
   config (`config/set` can retarget a provider `base_url` and
-  credentials resolution) and trigger runs. The unix socket
-  (owner-only permissions) is the safe default. An authentication
-  decision is required before any non-loopback TCP exposure or a
-  default flip to TCP (P5); no guardrails for `config/set` exist
-  yet either, deliberately deferred to that decision.
+  credentials resolution), trigger runs, and call the
+  `shell-command` endpoint, which — since P3 — executes arbitrary
+  bash as the supervisor uid: direct remote code execution if the
+  TCP listener is bound, especially on a non-loopback interface.
+  The unix socket (owner-only permissions) is the safe default.
+  Gate: **no non-loopback TCP binding and no default flip to TCP
+  until the P5 authentication decision**; no authentication code
+  lands in P3, and no guardrails for `config/set` exist yet either,
+  deliberately deferred to that decision.
 - Provider-key and refresh-oauth endpoints are not implemented in the
   Rust supervisor yet (they fall through to the 501 fallback).
 - Rust config writes are in-memory only: `config/set|remove|model`
