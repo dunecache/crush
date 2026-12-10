@@ -57,29 +57,53 @@ existing_pkgs() {
 	echo "$pkgs"
 }
 
+# Forbidden dependency patterns per level. Sets are cumulative: each
+# stronger combo drops at least as much as the weaker ones plus its own
+# stack, so pure mode is a superset of plain liteprovider (#48).
+LITE_PLAIN_FORBIDDEN='charmbracelet/openai-go|charm.land/fantasy/providers/(openai|openaicompat|openrouter|vercel|azure|google)|google.golang.org/genai'
+LITE_NOBEDROCK_FORBIDDEN='charm.land/fantasy/providers/anthropic|anthropics/anthropic-sdk-go'
+LITE_NOGOOGLE_FORBIDDEN='charm.land/fantasy/providers/google|google.golang.org/genai'
+
 # check_lite_deps asserts the lite provider stack really drops the generated
 # SDK providers instead of merely not calling them. Always use the `./...`
 # pattern: a bare `go list -deps` only walks the main package.
 check_lite_deps() {
-	local deps
+	local deps pat
+
+	# Negative self-test: the matcher must catch a forbidden dep, so a
+	# broken grep cannot silently pass (#48).
+	if ! echo "charm.land/fantasy/providers/openai" | grep -E "$LITE_PLAIN_FORBIDDEN" >/dev/null; then
+		echo "check-build-tags self-test failed: forbidden-pattern matcher did not fire" >&2
+		exit 1
+	fi
 
 	echo "== go list -deps -tags liteprovider ./..."
 	deps="$(go list -deps -tags liteprovider ./...)"
-	if echo "$deps" | grep -E 'charmbracelet/openai-go|charm.land/fantasy/providers/(openai|openaicompat|openrouter|vercel|azure|google)|google.golang.org/genai'; then
+	if echo "$deps" | grep -E "$LITE_PLAIN_FORBIDDEN"; then
 		echo "liteprovider still links the OpenAI/Google SDK stack" >&2
 		exit 1
 	fi
 
+	pat="$LITE_PLAIN_FORBIDDEN|$LITE_NOBEDROCK_FORBIDDEN"
 	echo "== go list -deps -tags liteprovider,nobedrock ./..."
 	deps="$(go list -deps -tags liteprovider,nobedrock ./...)"
-	if echo "$deps" | grep -E 'charm.land/fantasy/providers/(anthropic|google)|anthropics/anthropic-sdk-go|google.golang.org/genai'; then
-		echo "liteprovider,nobedrock still links the Anthropic/Google SDK stack" >&2
+	if echo "$deps" | grep -E "$pat"; then
+		echo "liteprovider,nobedrock still links the Anthropic/Google/OpenAI SDK stack" >&2
 		exit 1
 	fi
 
+	pat="$LITE_PLAIN_FORBIDDEN|$LITE_NOGOOGLE_FORBIDDEN"
+	echo "== go list -deps -tags liteprovider,nogoogle ./..."
+	deps="$(go list -deps -tags liteprovider,nogoogle ./...)"
+	if echo "$deps" | grep -E "$pat"; then
+		echo "liteprovider,nogoogle still links the OpenAI/Google SDK stack" >&2
+		exit 1
+	fi
+
+	pat="$LITE_PLAIN_FORBIDDEN|$LITE_NOBEDROCK_FORBIDDEN|$LITE_NOGOOGLE_FORBIDDEN"
 	echo "== go list -deps -tags liteprovider,nobedrock,nogoogle ./..."
 	deps="$(go list -deps -tags liteprovider,nobedrock,nogoogle ./...)"
-	if echo "$deps" | grep -E 'charm.land/fantasy/providers/(anthropic|google)|anthropics/anthropic-sdk-go|charmbracelet/openai-go'; then
+	if echo "$deps" | grep -E "$pat"; then
 		echo "pure lite mode still links the Anthropic/Google/OpenAI SDK stack" >&2
 		exit 1
 	fi
