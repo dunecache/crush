@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/crush/internal/env"
@@ -11,8 +12,11 @@ import (
 )
 
 // resolveTimeout bounds how long a single ResolveValue call may spend
-// inside shell expansion (including any command substitution).
-const resolveTimeout = 5 * time.Minute
+// inside shell expansion (including any command substitution). It is
+// deliberately short: resolution runs under the config write lock during
+// load, so one slow helper must fail fast instead of wedging startup and
+// every config reader for minutes (#50).
+const resolveTimeout = 10 * time.Second
 
 type VariableResolver interface {
 	ResolveValue(value string) (string, error)
@@ -63,10 +67,21 @@ func WithWorkingDir(dir string) ShellResolverOption {
 	}
 }
 
+type resolveCacheEntry struct {
+	value string
+	err   error
+}
+
 type shellVariableResolver struct {
 	env    env.Env
 	dir    string
 	expand Expander
+
+	// cache memoizes expansions for this resolver's lifetime (one load
+	// cycle), so the same template (e.g. one API key template used by
+	// many headers/fields) shells out once instead of per call (#50).
+	mu    sync.Mutex
+	cache map[string]resolveCacheEntry
 }
 
 // NewShellVariableResolver returns a VariableResolver that delegates to
@@ -101,6 +116,25 @@ func NewShellVariableResolver(e env.Env, opts ...ShellResolverOption) VariableRe
 // strict mode is available via shell.NoUnset for callers that want the
 // old nounset-on behaviour back.
 func (r *shellVariableResolver) ResolveValue(value string) (string, error) {
+	r.mu.Lock()
+	if r.cache == nil {
+		r.cache = map[string]resolveCacheEntry{}
+	}
+	if hit, ok := r.cache[value]; ok {
+		r.mu.Unlock()
+		return hit.value, hit.err
+	}
+	r.mu.Unlock()
+
+	out, err := r.resolveUncached(value)
+
+	r.mu.Lock()
+	r.cache[value] = resolveCacheEntry{value: out, err: err}
+	r.mu.Unlock()
+	return out, err
+}
+
+func (r *shellVariableResolver) resolveUncached(value string) (string, error) {
 	// Preserve the historical backward-compat contract: a lone "$" is a
 	// malformed config value, not a legal literal. The underlying shell
 	// parser would accept it as a literal; we reject it here so existing
