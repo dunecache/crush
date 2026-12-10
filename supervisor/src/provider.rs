@@ -146,10 +146,13 @@ impl std::fmt::Display for ProviderError {
 impl std::error::Error for ProviderError {}
 
 /// Per-run provider context: the run's cancellation token (leaf of
-/// the workspace -> session -> run tree) plus addressing fields.
+/// the workspace -> session -> run tree), the fresh retry-interrupt
+/// token for this attempt's possible backoff wait, plus addressing
+/// fields.
 #[derive(Debug, Clone)]
 pub struct ProviderCtx {
     pub token: CancellationToken,
+    pub retry_interrupt: CancellationToken,
     pub workspace_id: String,
     pub session_id: String,
     pub run_id: String,
@@ -386,6 +389,34 @@ fn parse_script_part(item: &Value) -> Option<ProviderPart> {
     if let Some(error) = obj.get("error").and_then(Value::as_str) {
         return Some(ProviderPart::Error(ProviderError::new(error.to_string())));
     }
+    if let Some(error) = obj.get("error").and_then(Value::as_object) {
+        let status = error.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let title = error
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let headers = error
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.clone(), value.as_str().unwrap_or_default().to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(ProviderPart::Error(ProviderError::http(
+            status, title, message, headers,
+        )));
+    }
     if let Some(call) = obj.get("tool_call") {
         return Some(ProviderPart::ToolCall {
             id: call.get("id").and_then(Value::as_str)?.to_string(),
@@ -465,6 +496,23 @@ mod tests {
             }
         );
         assert_eq!(parts[4], ProviderPart::Error(ProviderError::new("boom")));
+    }
+
+    #[test]
+    fn script_json_parses_object_error_with_status_and_headers() {
+        let parts = parse_script_json(
+            r#"[{"error":{"status":429,"message":"rate limited","headers":{"retry-after-ms":"1"}}}]"#,
+        )
+        .expect("script parses");
+        assert_eq!(
+            parts[0],
+            ProviderPart::Error(ProviderError::http(
+                429,
+                "",
+                "rate limited",
+                vec![("retry-after-ms".to_string(), "1".to_string())],
+            ))
+        );
     }
 
     #[test]

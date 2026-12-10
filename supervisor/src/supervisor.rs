@@ -30,6 +30,7 @@ use futures_util::{FutureExt as _, StreamExt};
 use serde_json::Value;
 
 use crate::broker::Broker;
+use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db};
 use crate::events;
 use crate::proto;
@@ -37,6 +38,7 @@ use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolDispatcher,
     Usage,
 };
+use crate::retry::{RetryPolicy, RetryStatus, retry_reason};
 use crate::workspace::{Registry, RegistryError, new_uuid};
 
 // --- Cancellation token tree -------------------------------------------------
@@ -256,6 +258,11 @@ struct SupervisorState {
     /// within one logical run. Entries are evicted at safe points
     /// (after publish + settle drain, no live/queued holder left).
     terminal_claimed: HashMap<(String, String), u64>,
+    /// Session id -> retry-interrupt token for the wait currently
+    /// in progress, registered fresh at each wait (parity with Go's
+    /// `interruptRetryWait` lookup). Absent while no wait runs, so a
+    /// new prompt for a busy session cancels it only mid-wait.
+    retry_interrupts: HashMap<String, CancellationToken>,
 }
 
 impl SupervisorState {
@@ -325,6 +332,37 @@ impl SupervisorInner {
         let busy = state.is_busy_session(session_id);
         self.registry
             .set_session_busy(&self.workspace_id, session_id, busy);
+    }
+
+    /// Registers `token` as `session_id`'s current retry-interrupt
+    /// token (called at the start of each backoff wait).
+    fn register_retry_interrupt(&self, session_id: &str, token: &CancellationToken) {
+        self.lock()
+            .retry_interrupts
+            .insert(session_id.to_string(), token.clone());
+    }
+
+    /// Removes `session_id`'s retry-interrupt registration if it is
+    /// still `token`'s (a later wait may have replaced it).
+    fn clear_retry_interrupt(&self, session_id: &str, token: &CancellationToken) {
+        let mut state = self.lock();
+        if state
+            .retry_interrupts
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(&current.inner, &token.inner))
+        {
+            state.retry_interrupts.remove(session_id);
+        }
+    }
+
+    /// Ends `session_id`'s current retry wait early, if one is
+    /// running (parity with Go's `interruptRetryWait`). Safe to call
+    /// when nothing is waiting.
+    fn interrupt_retry_wait(&self, session_id: &str) {
+        let token = self.lock().retry_interrupts.get(session_id).cloned();
+        if let Some(token) = token {
+            token.cancel();
+        }
     }
 
     /// Releases one accept reservation (see `AcceptedRun::close`).
@@ -628,6 +666,13 @@ impl Supervisor {
         self.settle_dropped_spawn(dropped);
     }
 
+    /// Ends `session_id`'s current provider-retry wait early, if one
+    /// is running (parity with Go's `interruptRetryWait`, which the
+    /// busy-session accept path calls).
+    pub fn interrupt_retry_wait(&self, session_id: &str) {
+        self.inner.interrupt_retry_wait(session_id);
+    }
+
     /// Cancels every run in the workspace: the workspace token
     /// (poisoning future dispatches as pre-start failures), every
     /// active run token, and every queue (settled). Does not wait
@@ -875,7 +920,13 @@ impl Supervisor {
                 Some(rc)
             }
             Decision::Queued => {
-                // Already enqueued under the dispatch lock above.
+                // Already enqueued under the dispatch lock above. A
+                // new prompt for a busy session supersedes any
+                // backoff countdown: cut the current retry wait
+                // short so the next attempt folds or sequences this
+                // prompt instead of sleeping it away (parity with
+                // Go's `interruptRetryWait` call site).
+                self.inner.interrupt_retry_wait(&session_id);
                 accepted.close();
                 self.inner.sync_busy_flag(&session_id);
                 // The queued call's terminal belongs to its fold /
@@ -1247,13 +1298,6 @@ impl Supervisor {
         hidden_user_message: bool,
         attachments: &[proto::Attachment],
     ) -> proto::RunComplete {
-        let provider_ctx = ProviderCtx {
-            token: run_token.clone(),
-            workspace_id: self.inner.workspace_id.clone(),
-            session_id: session_id.to_string(),
-            run_id: run_id.to_string(),
-        };
-
         // Session must exist; mirror Go's early session-load error
         // (no messages are persisted on this path).
         match self.with_db(|db| db.get_session(session_id)) {
@@ -1301,26 +1345,7 @@ impl Supervisor {
         // run_id calls keep their place for handoff.
         let mut folded_prompts: Vec<String> = Vec::new();
         {
-            let (fold, dropped) = {
-                let mut state = self.inner.lock();
-                let queued = state.queues.remove(session_id).unwrap_or_default();
-                let mark = state.cancel_marks.get(session_id).copied().unwrap_or(0);
-                let (fold, keep, dropped) = partition_queue(queued, |call| {
-                    mark > 0 && (call.seq == 0 || call.seq <= mark)
-                });
-                if !keep.is_empty() {
-                    state.queues.insert(session_id.to_string(), keep);
-                }
-                // Settle claims taken in this same locked section.
-                let dropped: Vec<(QueuedCall, u64)> = dropped
-                    .into_iter()
-                    .filter_map(|call| {
-                        let uid = self.inner.next_turn_uid();
-                        claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
-                    })
-                    .collect();
-                (fold, dropped)
-            };
+            let (fold, dropped) = self.drain_queue_partition(session_id);
             self.settle_dropped_async(dropped).await;
             for call in &fold {
                 let parts =
@@ -1357,80 +1382,200 @@ impl Supervisor {
         self.publish_message(&assistant, true);
         let mut assistant_msg = assistant.clone();
 
-        let request = ProviderRequest {
-            workspace_id: self.inner.workspace_id.clone(),
-            session_id: session_id.to_string(),
-            run_id: run_id.to_string(),
-            prompt: effective_prompt,
-            messages: history,
-            attachments: attachments.to_vec(),
-        };
-
-        let stream_result = self.provider.stream(&provider_ctx, request).await;
-        let mut stream = match stream_result {
-            Ok(stream) => stream,
-            Err(err) => {
-                return self
-                    .finish_with_error(session_id, run_id, &assistant_msg, &err)
-                    .await;
-            }
-        };
+        // The retry policy is read fresh for this run from the synced
+        // config snapshot (config changes apply to the next run).
+        let policy = self.retry_policy();
 
         let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
         let mut finish: Option<(String, Usage)> = None;
         let mut provider_error: Option<ProviderError> = None;
         let mut cancelled = false;
+        let mut attempt: u64 = 0;
 
-        loop {
+        'attempts: loop {
+            attempt += 1;
+            pending_tool_calls.clear();
+            let mut emitted_this_attempt = false;
+
+            if attempt > 1 {
+                // Entering a retry attempt clears the status shown
+                // while waiting (Go's `reportRetry(retryStatus{})` at
+                // the top of attempts after the first).
+                self.publish_retry_status(
+                    session_id,
+                    run_id,
+                    &RetryStatus {
+                        attempt: 0,
+                        message: String::new(),
+                        next_unix_ms: 0,
+                    },
+                );
+                if let Err(err) = self
+                    .fold_queued_prompts(session_id, &mut effective_prompt)
+                    .await
+                {
+                    return error_complete(session_id, run_id, &err);
+                }
+            }
+
             if run_token.is_cancelled() {
                 cancelled = true;
                 break;
             }
-            let next = tokio::select! {
-                biased;
-                _ = run_token.cancelled() => {
-                    cancelled = true;
-                    None
-                }
-                item = stream.next() => item,
+
+            let retry_interrupt = CancellationToken::new();
+            let provider_ctx = ProviderCtx {
+                token: run_token.clone(),
+                retry_interrupt: retry_interrupt.clone(),
+                workspace_id: self.inner.workspace_id.clone(),
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
             };
-            let Some(part) = next else {
+            let request = ProviderRequest {
+                workspace_id: self.inner.workspace_id.clone(),
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                prompt: effective_prompt.clone(),
+                messages: history.clone(),
+                attachments: attachments.to_vec(),
+            };
+
+            // Race provider setup against the run token so a cancel
+            // during setup aborts promptly instead of hanging a
+            // waiter on a slow first byte.
+            let setup = tokio::select! {
+                biased;
+                _ = run_token.cancelled() => None,
+                result = self.provider.stream(&provider_ctx, request) => Some(result),
+            };
+            let Some(stream_result) = setup else {
+                cancelled = true;
                 break;
             };
-            match part {
-                ProviderPart::Text(text) => {
-                    append_text_part(&mut assistant_msg.parts, &text);
-                    self.update_and_publish(&assistant_msg);
+            let mut stream = match stream_result {
+                Ok(stream) => stream,
+                Err(err) => {
+                    match self
+                        .retry_decision(
+                            session_id,
+                            run_id,
+                            &policy,
+                            attempt,
+                            run_token,
+                            &retry_interrupt,
+                            err,
+                            emitted_this_attempt,
+                        )
+                        .await
+                    {
+                        RetryDecision::Retry => continue 'attempts,
+                        RetryDecision::Cancelled => {
+                            cancelled = true;
+                            break 'attempts;
+                        }
+                        RetryDecision::Finish(err) => {
+                            provider_error = Some(err);
+                            break 'attempts;
+                        }
+                    }
                 }
-                ProviderPart::ToolCall { id, name, input } => {
-                    pending_tool_calls.push(ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                    });
-                    assistant_msg
-                        .parts
-                        .push(proto::ContentPart::ToolCall(proto::ToolCall {
-                            id,
-                            name,
-                            input,
-                            call_type: String::new(),
-                            finished: true,
-                            started_at_ms: 0,
-                        }));
-                    self.update_and_publish(&assistant_msg);
-                }
-                ProviderPart::Finish { reason, usage } => {
-                    finish = Some((reason, usage));
+            };
+
+            let mut attempt_error: Option<ProviderError> = None;
+            loop {
+                if run_token.is_cancelled() {
+                    cancelled = true;
                     break;
                 }
-                ProviderPart::Error(err) => {
-                    provider_error = Some(err);
+                let next = tokio::select! {
+                    biased;
+                    _ = run_token.cancelled() => {
+                        cancelled = true;
+                        None
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(part) = next else {
                     break;
+                };
+                match part {
+                    ProviderPart::Text(text) => {
+                        emitted_this_attempt = true;
+                        append_text_part(&mut assistant_msg.parts, &text);
+                        self.update_and_publish(&assistant_msg);
+                    }
+                    ProviderPart::ToolCall { id, name, input } => {
+                        emitted_this_attempt = true;
+                        pending_tool_calls.push(ToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: input.clone(),
+                        });
+                        assistant_msg
+                            .parts
+                            .push(proto::ContentPart::ToolCall(proto::ToolCall {
+                                id,
+                                name,
+                                input,
+                                call_type: String::new(),
+                                finished: true,
+                                started_at_ms: 0,
+                            }));
+                        self.update_and_publish(&assistant_msg);
+                    }
+                    ProviderPart::Finish { reason, usage } => {
+                        finish = Some((reason, usage));
+                        break;
+                    }
+                    ProviderPart::Error(err) => {
+                        attempt_error = Some(err);
+                        break;
+                    }
                 }
             }
+            drop(stream);
+
+            if cancelled || run_token.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+
+            // A stream that ends without a Finish (and without an
+            // explicit error or cancellation) is a provider failure,
+            // not a successful empty turn.
+            if attempt_error.is_none() && finish.is_none() {
+                attempt_error = Some(ProviderError::new("provider stream ended without finish"));
+            }
+
+            if let Some(err) = attempt_error {
+                match self
+                    .retry_decision(
+                        session_id,
+                        run_id,
+                        &policy,
+                        attempt,
+                        run_token,
+                        &retry_interrupt,
+                        err,
+                        emitted_this_attempt,
+                    )
+                    .await
+                {
+                    RetryDecision::Retry => continue 'attempts,
+                    RetryDecision::Cancelled => {
+                        cancelled = true;
+                        break 'attempts;
+                    }
+                    RetryDecision::Finish(err) => {
+                        provider_error = Some(err);
+                        break 'attempts;
+                    }
+                }
+            }
+
+            // Success: a Finish was received this attempt.
+            break 'attempts;
         }
-        drop(stream);
 
         if cancelled || run_token.is_cancelled() {
             append_finish_part(
@@ -1456,7 +1601,18 @@ impl Supervisor {
                 .await;
         }
 
-        let (reason, usage) = finish.unwrap_or_else(|| ("end_turn".to_string(), Usage::default()));
+        let Some((reason, usage)) = finish else {
+            // Unreachable by construction (EOF becomes a provider
+            // error above); surface it as one instead of a success.
+            return self
+                .finish_with_error(
+                    session_id,
+                    run_id,
+                    &assistant_msg,
+                    &ProviderError::new("provider stream ended without finish"),
+                )
+                .await;
+        };
         let mapped = map_finish_reason(&reason);
 
         // Tool dispatch is gated on a tool_use finish: tool calls
@@ -1519,6 +1675,158 @@ impl Supervisor {
             error: err.message.clone(),
             cancelled: false,
         }
+    }
+
+    /// Decides whether a failed attempt schedules another one,
+    /// publishing the `agent_retry` status and waiting out the
+    /// backoff when it does. The run token is checked *before* the
+    /// retry classification, so a token-abort error is never treated
+    /// as retryable and a zero-delay wait cannot slip a retry past a
+    /// cancellation that landed as the attempt failed.
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_decision(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        policy: &RetryPolicy,
+        attempt: u64,
+        run_token: &CancellationToken,
+        retry_interrupt: &CancellationToken,
+        err: ProviderError,
+        emitted_this_attempt: bool,
+    ) -> RetryDecision {
+        if run_token.is_cancelled() {
+            return RetryDecision::Cancelled;
+        }
+        if emitted_this_attempt {
+            // Mid-stream failure: parts already reached the
+            // assistant message, so a fresh attempt cannot replay
+            // cleanly — surface the error instead of retrying.
+            return RetryDecision::Finish(err);
+        }
+        let Some(reason) = retry_reason(&err) else {
+            return RetryDecision::Finish(err);
+        };
+        if policy.exhausted(attempt) {
+            return RetryDecision::Finish(err);
+        }
+        let delay = policy.delay(attempt, &err);
+        let status = RetryStatus::new(attempt, reason, delay);
+        // Register the interrupt token before publishing, so a
+        // prompt queued in reaction to the status event finds it.
+        self.inner
+            .register_retry_interrupt(session_id, retry_interrupt);
+        self.publish_retry_status(session_id, run_id, &status);
+        if run_token.is_cancelled() {
+            self.inner
+                .clear_retry_interrupt(session_id, retry_interrupt);
+            return RetryDecision::Cancelled;
+        }
+        let wait = tokio::select! {
+            biased;
+            _ = run_token.cancelled() => RetryWait::Cancelled,
+            _ = retry_interrupt.cancelled() => RetryWait::Interrupted,
+            _ = tokio::time::sleep(delay) => RetryWait::Elapsed,
+        };
+        self.inner
+            .clear_retry_interrupt(session_id, retry_interrupt);
+        match wait {
+            RetryWait::Cancelled => RetryDecision::Cancelled,
+            RetryWait::Interrupted | RetryWait::Elapsed => {
+                if run_token.is_cancelled() {
+                    RetryDecision::Cancelled
+                } else {
+                    RetryDecision::Retry
+                }
+            }
+        }
+    }
+
+    /// Publishes an `agent_retry` status on the broker (lossy: a
+    /// dropped status event is harmless). Attempt 0 with an empty
+    /// message clears the client's retry indicator.
+    fn publish_retry_status(&self, session_id: &str, run_id: &str, status: &RetryStatus) {
+        let event = proto::AgentEvent {
+            event_type: "agent_retry".to_string(),
+            error: if status.message.is_empty() {
+                None
+            } else {
+                Some(status.message.clone())
+            },
+            run_id: run_id.to_string(),
+            session_id: session_id.to_string(),
+            retry_attempt: i64::try_from(status.attempt).unwrap_or(i64::MAX),
+            retry_next: status.next_unix_ms,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&event).expect("agent_retry serializes");
+        self.inner.broker.publish(
+            &self.inner.workspace_id,
+            events::payload_type::AGENT_EVENT,
+            events::event_type::UPDATED,
+            value,
+        );
+    }
+
+    /// Reads the retry policy fresh from the workspace's synced
+    /// config snapshot (the `selected_model` registry pattern), so
+    /// config changes apply to the next run.
+    fn retry_policy(&self) -> RetryPolicy {
+        let snapshot = self
+            .inner
+            .registry
+            .get(&self.inner.workspace_id)
+            .ok()
+            .and_then(|ws| ws.config)
+            .map(ConfigSnapshot::from_value)
+            .unwrap_or_default();
+        RetryPolicy::from_config(&snapshot)
+    }
+
+    /// Partitions and drains `session_id`'s queue under the state
+    /// lock (cancel-covered calls dropped with settle claims taken
+    /// in the same section), returning the calls to fold into the
+    /// active turn and the dropped calls to settle. Shared by the
+    /// pre-first-step fold and the between-retry-attempts fold.
+    fn drain_queue_partition(&self, session_id: &str) -> (Vec<QueuedCall>, Vec<(QueuedCall, u64)>) {
+        let mut state = self.inner.lock();
+        let queued = state.queues.remove(session_id).unwrap_or_default();
+        let mark = state.cancel_marks.get(session_id).copied().unwrap_or(0);
+        let (fold, keep, dropped) = partition_queue(queued, |call| {
+            mark > 0 && (call.seq == 0 || call.seq <= mark)
+        });
+        if !keep.is_empty() {
+            state.queues.insert(session_id.to_string(), keep);
+        }
+        let dropped: Vec<(QueuedCall, u64)> = dropped
+            .into_iter()
+            .filter_map(|call| {
+                let uid = self.inner.next_turn_uid();
+                claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+            })
+            .collect();
+        (fold, dropped)
+    }
+
+    /// Folds queued follow-ups into `effective_prompt` before a
+    /// retry attempt, persisting and publishing each folded user
+    /// message (existing fold semantics).
+    async fn fold_queued_prompts(
+        &self,
+        session_id: &str,
+        effective_prompt: &mut String,
+    ) -> Result<(), String> {
+        let (fold, dropped) = self.drain_queue_partition(session_id);
+        self.settle_dropped_async(dropped).await;
+        for call in &fold {
+            let parts =
+                user_message_parts(&call.prompt, call.hidden_user_message, &call.attachments);
+            let msg = self.persist_message(session_id, "user", parts, "", "")?;
+            self.publish_message(&msg, true);
+            effective_prompt.push_str("\n\n");
+            effective_prompt.push_str(&call.prompt);
+        }
+        Ok(())
     }
 
     /// Persists a canceled turn that never streamed (cancel-on-
@@ -2141,6 +2449,23 @@ fn is_tool_use_reason(reason: &str) -> bool {
     matches!(reason, "tool_use" | "tool_calls")
 }
 
+/// Outcome of the retry decision for one failed attempt.
+enum RetryDecision {
+    /// Wait (if any) elapsed or was interrupted: start the next attempt.
+    Retry,
+    /// The run token fired: abort the run as cancelled.
+    Cancelled,
+    /// No (further) retry: finish the run with this provider error.
+    Finish(ProviderError),
+}
+
+/// How a retry backoff wait ended.
+enum RetryWait {
+    Elapsed,
+    Interrupted,
+    Cancelled,
+}
+
 /// The persisted finish mapping for a provider finish reason,
 /// mirroring Go's `turnFinish`.
 struct MappedFinish {
@@ -2708,8 +3033,16 @@ mod tests {
         let token = h.supervisor.workspace_token();
         let first = h.supervisor.begin_accepted("s1");
         let first_handle = tokio::spawn(async move {
-            sup.run_accepted(&token, first, "s1", "first prompt", "run-first", false, Vec::new())
-                .await
+            sup.run_accepted(
+                &token,
+                first,
+                "s1",
+                "first prompt",
+                "run-first",
+                false,
+                Vec::new(),
+            )
+            .await
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while h.supervisor.active_started_at("s1").is_none() {
@@ -2739,7 +3072,10 @@ mod tests {
             .expect("first run unwinds")
             .expect("first task joins")
             .expect("first terminal payload");
-        assert!(first_rc.cancelled && first_rc.run_id == "run-first", "{first_rc:?}");
+        assert!(
+            first_rc.cancelled && first_rc.run_id == "run-first",
+            "{first_rc:?}"
+        );
         for handle in storm_handles {
             let rc = tokio::time::timeout(Duration::from_secs(5), handle)
                 .await
@@ -2749,7 +3085,10 @@ mod tests {
             // via the settle on the broker); any returned terminal
             // must be the cancelled one.
             if let Some(rc) = rc {
-                assert!(rc.cancelled, "storm call must not complete uncancelled: {rc:?}");
+                assert!(
+                    rc.cancelled,
+                    "storm call must not complete uncancelled: {rc:?}"
+                );
             }
         }
 
@@ -2863,7 +3202,12 @@ mod tests {
         let order: Vec<String> = events
             .iter()
             .filter(|e| e.payload_type == events::payload_type::RUN_COMPLETE)
-            .map(|e| e.payload["payload"]["run_id"].as_str().unwrap_or_default().to_string())
+            .map(|e| {
+                e.payload["payload"]["run_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect();
         assert_eq!(order, vec!["run-one".to_string(), "run-two".to_string()]);
 
@@ -2984,6 +3328,544 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    // --- Retry loop (Task 2) -------------------------------------------------
+
+    #[derive(Clone)]
+    enum RetryScript {
+        FailThenOk {
+            failures: u64,
+            headers: Vec<(String, String)>,
+        },
+        AlwaysFail {
+            headers: Vec<(String, String)>,
+        },
+        MidStreamError {
+            headers: Vec<(String, String)>,
+        },
+        EofNoFinish,
+        GateSetup {
+            gate: Arc<tokio::sync::Notify>,
+        },
+    }
+
+    struct ScriptedRetryProvider {
+        calls: AtomicU64,
+        call_times: Mutex<Vec<Instant>>,
+        prompts: Mutex<Vec<String>>,
+        script: RetryScript,
+    }
+
+    impl ScriptedRetryProvider {
+        fn new(script: RetryScript) -> Arc<Self> {
+            Arc::new(ScriptedRetryProvider {
+                calls: AtomicU64::new(0),
+                call_times: Mutex::new(Vec::new()),
+                prompts: Mutex::new(Vec::new()),
+                script,
+            })
+        }
+
+        fn call_count(&self) -> u64 {
+            self.calls.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    fn rate_limited_error(headers: &[(&str, &str)]) -> ProviderError {
+        ProviderError::http(
+            429,
+            "",
+            "rate limited",
+            headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    fn boxed_parts(parts: Vec<ProviderPart>) -> ProviderStream {
+        Box::pin(futures_util::stream::iter(parts))
+    }
+
+    impl Provider for ScriptedRetryProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.call_times
+                .lock()
+                .expect("call times mutex")
+                .push(Instant::now());
+            self.prompts
+                .lock()
+                .expect("prompts mutex")
+                .push(req.prompt.clone());
+            match &self.script {
+                RetryScript::FailThenOk { failures, headers } if n <= *failures => {
+                    let err = rate_limited_error(
+                        &headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect::<Vec<_>>(),
+                    );
+                    Box::pin(async move { Err(err) })
+                }
+                RetryScript::FailThenOk { .. } => Box::pin(async move {
+                    Ok(boxed_parts(vec![
+                        text("ok"),
+                        ProviderPart::finish("end_turn"),
+                    ]))
+                }),
+                RetryScript::AlwaysFail { headers } => {
+                    let err = rate_limited_error(
+                        &headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect::<Vec<_>>(),
+                    );
+                    Box::pin(async move { Err(err) })
+                }
+                RetryScript::MidStreamError { headers } => {
+                    let err = rate_limited_error(
+                        &headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect::<Vec<_>>(),
+                    );
+                    Box::pin(async move {
+                        Ok(boxed_parts(vec![text("partial"), ProviderPart::Error(err)]))
+                    })
+                }
+                RetryScript::EofNoFinish => {
+                    Box::pin(async move { Ok(boxed_parts(vec![text("hi")])) })
+                }
+                RetryScript::GateSetup { gate } => {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        gate.notified().await;
+                        Ok(boxed_parts(vec![ProviderPart::finish("end_turn")]))
+                    })
+                }
+            }
+        }
+    }
+
+    async fn wait_provider_calls(provider: &ScriptedRetryProvider, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while provider.call_count() < n {
+            assert!(
+                Instant::now() < deadline,
+                "provider never reached {n} calls (got {})",
+                provider.call_count()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn agent_retry_events(events: &[Payload]) -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|e| {
+                e.payload_type == crate::events::payload_type::AGENT_EVENT
+                    && e.payload["payload"]["type"] == Value::String("agent_retry".to_string())
+            })
+            .map(|e| &e.payload["payload"])
+            .collect()
+    }
+
+    fn retry_attempts(events: &[Payload]) -> Vec<i64> {
+        agent_retry_events(events)
+            .iter()
+            .map(|e| e.get("retry_attempt").and_then(Value::as_i64).unwrap_or(0))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn retry_fails_twice_then_succeeds_once() {
+        let provider = ScriptedRetryProvider::new(RetryScript::FailThenOk {
+            failures: 2,
+            headers: vec![("retry-after-ms".to_string(), "1".to_string())],
+        });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retryok", provider_dyn);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-retry",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("retrying run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "ok", "final text: {rc:?}");
+        assert!(rc.error.is_empty(), "success error empty: {rc:?}");
+        assert!(!rc.cancelled, "not cancelled: {rc:?}");
+        assert_eq!(provider.call_count(), 3, "two failures then success");
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-retry").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        let completes = run_completes(&captured, "run-retry");
+        assert_eq!(completes.len(), 1, "exactly one terminal: {captured:?}");
+        let attempts = retry_attempts(&captured);
+        assert!(
+            attempts.contains(&1),
+            "agent_retry attempt 1 published: {attempts:?} {captured:?}"
+        );
+        assert!(
+            attempts.contains(&0),
+            "clearing agent_retry (attempt 0) published: {attempts:?}"
+        );
+        let retry_event_values = agent_retry_events(&captured);
+        let first_retry = retry_event_values
+            .iter()
+            .find(|e| e.get("retry_attempt").and_then(Value::as_i64) == Some(1))
+            .expect("attempt 1 retry event");
+        assert!(
+            first_retry
+                .get("retry_next")
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v > 0),
+            "retry_next set: {first_retry}"
+        );
+
+        let msgs = messages(&h, "s1");
+        let assistants: Vec<&proto::Message> =
+            msgs.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistants.len(), 1, "one assistant: {msgs:?}");
+        assert_eq!(
+            super::message_text_content(assistants[0]),
+            "ok",
+            "no duplicate text after retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_cancel_during_wait_aborts_promptly() {
+        let provider = ScriptedRetryProvider::new(RetryScript::AlwaysFail {
+            headers: vec![("retry-after".to_string(), "30".to_string())],
+        });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retrycancel", provider_dyn);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let sup = h.supervisor.clone();
+        let token = h.supervisor.workspace_token();
+        let first = h.supervisor.begin_accepted("s1");
+        let handle = tokio::spawn(async move {
+            sup.run_accepted(
+                &token,
+                first,
+                "s1",
+                "hello",
+                "run-cancelwait",
+                false,
+                Vec::new(),
+            )
+            .await
+        });
+        wait_provider_calls(&provider, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cancelled_at = Instant::now();
+        h.supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("cancelled run unwinds within 1s of cancel")
+            .expect("task joins")
+            .expect("terminal payload");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(1),
+            "cancel during wait resolves promptly"
+        );
+        assert!(rc.cancelled, "cancelled terminal: {rc:?}");
+        assert!(
+            provider.call_count() <= 2,
+            "at most 2 provider calls, got {}",
+            provider.call_count()
+        );
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-cancelwait").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        let completes = run_completes(&captured, "run-cancelwait");
+        assert_eq!(completes.len(), 1, "exactly one terminal: {captured:?}");
+        assert_eq!(completes[0]["cancelled"], Value::Bool(true));
+    }
+
+    #[tokio::test]
+    async fn retry_new_prompt_interrupts_wait_and_folds() {
+        let provider = ScriptedRetryProvider::new(RetryScript::AlwaysFail {
+            headers: vec![("retry-after".to_string(), "30".to_string())],
+        });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retryinterrupt", provider_dyn);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let sup = h.supervisor.clone();
+        let token = h.supervisor.workspace_token();
+        let first = h.supervisor.begin_accepted("s1");
+        let handle = tokio::spawn(async move {
+            sup.run_accepted(
+                &token,
+                first,
+                "s1",
+                "first prompt",
+                "run-first",
+                false,
+                Vec::new(),
+            )
+            .await
+        });
+        wait_provider_calls(&provider, 1).await;
+        // Let the supervisor register the wait (it registers right after
+        // the failure returns, before publishing the retry status).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let queued_at = Instant::now();
+        let second = h.supervisor.begin_accepted("s1");
+        let queued_rc = h
+            .supervisor
+            .run_accepted(
+                &h.supervisor.workspace_token(),
+                second,
+                "s1",
+                "second prompt",
+                "",
+                false,
+                Vec::new(),
+            )
+            .await;
+        assert!(
+            queued_rc.is_none(),
+            "second prompt queues behind active run"
+        );
+
+        // The wait (8s capped) must be cut short: next attempt <1s later.
+        let deadline = queued_at + Duration::from_secs(1);
+        while provider.call_count() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "retry wait was not interrupted by the queued prompt"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let second_prompts = provider.prompts.lock().expect("prompts mutex").clone();
+        assert!(
+            second_prompts[1].contains("second prompt"),
+            "queued prompt folds into the retry attempt: {second_prompts:?}"
+        );
+
+        h.supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("first run unwinds after cancel")
+            .expect("task joins")
+            .expect("terminal payload");
+        assert!(rc.cancelled, "first run cancelled: {rc:?}");
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-first").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(
+            run_completes(&captured, "run-first").len(),
+            1,
+            "exactly one terminal for the first run: {captured:?}"
+        );
+        let msgs = messages(&h, "s1");
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == "user" && super::message_text_content(m) == "second prompt"),
+            "folded prompt persisted as a user message: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_mid_stream_error_is_not_retried() {
+        let provider = ScriptedRetryProvider::new(RetryScript::MidStreamError {
+            headers: vec![("retry-after-ms".to_string(), "1".to_string())],
+        });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retrymid", provider_dyn);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-mid",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("mid-stream error run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.error, "rate limited", "error surfaces once: {rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 1, "no retry after a part");
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-mid").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(run_completes(&captured, "run-mid").len(), 1);
+        assert!(
+            !retry_attempts(&captured).contains(&1),
+            "no retry scheduled mid-stream: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_eof_without_finish_is_error_not_success() {
+        let provider = ScriptedRetryProvider::new(RetryScript::EofNoFinish);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retryeof", provider_dyn);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-eof",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("eof run completes")
+        .expect("terminal payload");
+        assert_eq!(
+            rc.error, "provider stream ended without finish",
+            "EOF without finish errors: {rc:?}"
+        );
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 1, "EOF error is not retried");
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-eof").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(200)).await;
+        assert_eq!(run_completes(&captured, "run-eof").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_cancel_during_provider_setup_aborts_promptly() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let provider = ScriptedRetryProvider::new(RetryScript::GateSetup { gate: gate.clone() });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retrysetup", provider_dyn);
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let sup = h.supervisor.clone();
+        let token = h.supervisor.workspace_token();
+        let first = h.supervisor.begin_accepted("s1");
+        let handle = tokio::spawn(async move {
+            sup.run_accepted(&token, first, "s1", "hello", "run-setup", false, Vec::new())
+                .await
+        });
+        wait_provider_calls(&provider, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("setup abort unwinds within 1s")
+            .expect("task joins")
+            .expect("terminal payload");
+        assert!(rc.cancelled, "cancelled during setup: {rc:?}");
+        assert_eq!(provider.call_count(), 1, "no retry after setup abort");
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-setup").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(200)).await;
+        assert_eq!(run_completes(&captured, "run-setup").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_exhausted_attempts_surface_error_once() {
+        let provider = ScriptedRetryProvider::new(RetryScript::AlwaysFail {
+            headers: vec![("retry-after-ms".to_string(), "1".to_string())],
+        });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("retryexhaust", provider_dyn);
+        seed_session(&h, "s1");
+        h.registry
+            .config_apply_set(&h.ws_id, "options.retry_max_attempts", serde_json::json!(2))
+            .expect("set retry_max_attempts");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-exhaust",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("exhausted run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.error, "rate limited", "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "budget of 2 attempts used");
+
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-exhaust").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(run_completes(&captured, "run-exhaust").len(), 1);
+        assert!(
+            retry_attempts(&captured).contains(&1),
+            "first failure scheduled a retry: {captured:?}"
+        );
+        assert!(
+            !retry_attempts(&captured).contains(&2),
+            "exhausted failure schedules no retry: {captured:?}"
+        );
     }
 
     #[tokio::test]

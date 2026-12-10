@@ -525,8 +525,10 @@ fn two_workspaces_at_different_paths_do_not_share_sessions() {
     // <path>/.crush, not the supervisor server's data directory.
     let mut server = Server::spawn();
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let proj_a = std::env::temp_dir().join(format!("crush-sup-e2e-iso-{}-{n}-a", std::process::id()));
-    let proj_b = std::env::temp_dir().join(format!("crush-sup-e2e-iso-{}-{n}-b", std::process::id()));
+    let proj_a =
+        std::env::temp_dir().join(format!("crush-sup-e2e-iso-{}-{n}-a", std::process::id()));
+    let proj_b =
+        std::env::temp_dir().join(format!("crush-sup-e2e-iso-{}-{n}-b", std::process::id()));
     std::fs::create_dir_all(&proj_a).expect("create proj a");
     std::fs::create_dir_all(&proj_b).expect("create proj b");
 
@@ -558,7 +560,10 @@ fn two_workspaces_at_different_paths_do_not_share_sessions() {
     let (status, body) = http(&server, "POST", &sessions_a, Some(r#"{"title":"Alpha"}"#))
         .expect("create session in a");
     assert_eq!(status, 200, "create session in a: {body}");
-    let sid_a = json(&body)["id"].as_str().expect("session a id").to_string();
+    let sid_a = json(&body)["id"]
+        .as_str()
+        .expect("session a id")
+        .to_string();
 
     let (status, body) = http(&server, "GET", &sessions_b, None).expect("list sessions b");
     assert_eq!(status, 200);
@@ -571,7 +576,11 @@ fn two_workspaces_at_different_paths_do_not_share_sessions() {
     let (status, body) = http(&server, "GET", &sessions_a, None).expect("list sessions a");
     assert_eq!(status, 200);
     let list_a = json(&body);
-    assert_eq!(list_a.as_array().unwrap().len(), 1, "one session in a: {body}");
+    assert_eq!(
+        list_a.as_array().unwrap().len(),
+        1,
+        "one session in a: {body}"
+    );
     assert_eq!(list_a[0]["id"], sid_a);
 
     let (status, body) = http(&server, "POST", &sessions_b, Some(r#"{"title":"Beta"}"#))
@@ -622,7 +631,10 @@ fn workspace_create_fails_when_another_process_holds_the_data_dir_lock() {
 
     drop(holder);
     let (status, ws) = create_workspace(&server, &proj.display().to_string(), CLIENT_ID);
-    assert_eq!(status, 200, "create succeeds once the lock is released: {ws}");
+    assert_eq!(
+        status, 200,
+        "create succeeds once the lock is released: {ws}"
+    );
 
     server.shutdown_and_wait();
     let _ = std::fs::remove_dir_all(&proj);
@@ -686,12 +698,9 @@ fn workspace_session_and_messages_round_trip() {
     {
         // The workspace path is `server.data_dir`, so its DB
         // resolves to `<path>/.crush/crush.db` (Go parity).
-        let conn = rusqlite::Connection::open(
-            std::path::Path::new(&path)
-                .join(".crush")
-                .join("crush.db"),
-        )
-        .expect("open db to seed history file");
+        let conn =
+            rusqlite::Connection::open(std::path::Path::new(&path).join(".crush").join("crush.db"))
+                .expect("open db to seed history file");
         conn.execute(
             "INSERT INTO files (id, session_id, path, content, version, created_at, updated_at)              VALUES ('file-1', ?1, 'src/main.go', 'package main', 0, 100, 100)",
             rusqlite::params![sid],
@@ -1753,7 +1762,8 @@ fn run_complete_count(frames: &[serde_json::Value], run_id: &str) -> usize {
     frames
         .iter()
         .filter(|f| {
-            f["type"] == "run_complete" && f["payload"]["payload"]["run_id"] == serde_json::json!(run_id)
+            f["type"] == "run_complete"
+                && f["payload"]["payload"]["run_id"] == serde_json::json!(run_id)
         })
         .count()
 }
@@ -1766,7 +1776,8 @@ fn run_complete_payload<'a>(
     frames
         .iter()
         .find(|f| {
-            f["type"] == "run_complete" && f["payload"]["payload"]["run_id"] == serde_json::json!(run_id)
+            f["type"] == "run_complete"
+                && f["payload"]["payload"]["run_id"] == serde_json::json!(run_id)
         })
         .map(|f| &f["payload"]["payload"])
 }
@@ -1854,7 +1865,8 @@ fn agent_run_stub_script_streams_and_completes_exactly_once() {
     assert!(
         message_frames
             .iter()
-            .any(|f| f["payload"]["payload"]["role"] == "assistant" && message_text(&f["payload"]["payload"]) == "Hello"),
+            .any(|f| f["payload"]["payload"]["role"] == "assistant"
+                && message_text(&f["payload"]["payload"]) == "Hello"),
         "final assistant message event carries Hello: {frames:?}"
     );
     let rc = run_complete_payload(&frames, "run-1").expect("run_complete payload");
@@ -2159,6 +2171,64 @@ fn agent_provider_not_configured_publishes_errored_run_complete() {
 }
 
 #[test]
+fn agent_retry_publishes_agent_retry_event_and_exhausts_once() {
+    // The stub replays a 429 error part on every attempt; with a
+    // retry budget of 2 the supervisor must publish an agent_retry
+    // status for attempt 1, clear it on attempt 2, and surface the
+    // provider error exactly once when the budget is exhausted.
+    let mut server = Server::spawn_stub(
+        r#"[{"error":{"status":429,"message":"rate limited","headers":{"retry-after-ms":"1"}}}]"#,
+        0,
+    );
+    let path = server.data_dir.display().to_string();
+    let body = format!(
+        r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"config":{{"options":{{"retry_max_attempts":2}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    );
+    let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
+    assert_eq!(status, 200, "create workspace: {resp}");
+    let ws_id = json(&resp)["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-retry-e2e","prompt":"hello"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |f| {
+        run_complete_count(f, "run-retry-e2e") == 1
+    });
+    let retry_payloads: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|f| f["type"] == "agent_event" && f["payload"]["payload"]["type"] == "agent_retry")
+        .map(|f| &f["payload"]["payload"])
+        .collect();
+    assert!(
+        retry_payloads.iter().any(|p| p["retry_attempt"] == 1
+            && p["retry_next"].as_i64().is_some_and(|v| v > 0)
+            && p["session_id"] == sid.as_str()),
+        "agent_retry for attempt 1 with retry_next: {retry_payloads:?} {frames:?}"
+    );
+    assert!(
+        retry_payloads
+            .iter()
+            .any(|p| p.get("retry_attempt").is_none() || p["retry_attempt"] == 0),
+        "clearing agent_retry (attempt 0) on the next attempt: {retry_payloads:?}"
+    );
+
+    let rc = run_complete_payload(&frames, "run-retry-e2e").expect("errored run_complete");
+    assert_eq!(rc["error"], "rate limited", "exhausted error: {rc}");
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
 fn session_auto_approve_200_and_unknown_workspace_404() {
     // Mirrors Go's TestE2E_AutoApproveSession contract (the endpoint
     // `crush run` uses to grant its own session's permissions):
@@ -2173,7 +2243,10 @@ fn session_auto_approve_200_and_unknown_workspace_404() {
     let approve_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/auto-approve");
     let (status, body) = http(&server, "POST", &approve_path, None).expect("auto-approve");
     assert_eq!(status, 200, "auto-approve must answer 200: {body}");
-    assert!(body.is_empty(), "auto-approve answers an empty 200: {body:?}");
+    assert!(
+        body.is_empty(),
+        "auto-approve answers an empty 200: {body:?}"
+    );
 
     let missing_path = format!("/v1/workspaces/nope/sessions/{sid}/auto-approve");
     let (status, _) = http(&server, "POST", &missing_path, None).expect("auto-approve missing ws");
