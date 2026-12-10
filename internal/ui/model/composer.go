@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/completions"
 	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -450,4 +451,16 @@ func (m *UI) composerAutocompleteVisible() bool {
 		return false
 	}
 	return m.layout.editor.Dy() >= 14
+}
+
+// shouldRouteCompletions reports whether keystrokes should go to the
+// completions popup. File/mention popups mirror visibility so an undrawn
+// popup never consumes Enter/Tab/arrows invisibly (#37). Command-mode
+// (slash) popups always route: the slash palette is the primary UI for
+// commands and must remain usable on short terminals.
+func (m *UI) shouldRouteCompletions() bool {
+	if m.composerAutocompleteVisible() {
+		return true
+	}
+	return m.completionsOpen && m.completions.HasItems() && m.completions.Mode() == completions.ModeCommand && !m.isHome()
 }

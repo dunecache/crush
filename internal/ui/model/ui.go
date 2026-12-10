@@ -4201,8 +4201,9 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	case uiChat, uiLanding:
 		switch m.focus {
 		case uiFocusEditor:
-			// Handle completions if open.
-			if m.completionsOpen {
+			// Handle completions if open and visible; an undrawn popup
+			// must not consume keys (#37). Esc closes via the editor path.
+			if m.shouldRouteCompletions() {
 				if msg, ok := m.completions.Update(msg); ok {
 					switch msg := msg.(type) {
 					case completions.SelectionMsg[completions.FileCompletionValue]:

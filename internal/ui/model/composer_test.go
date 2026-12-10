@@ -435,3 +435,31 @@ func TestComposerPlaceholderResolvesTargets(t *testing.T) {
 	u.homePrompt = true
 	require.Equal(t, homePlaceholder, u.composerPlaceholder())
 }
+
+// TestInvisibleCompletionsDoNotConsumeKeys verifies that when the popup
+// is not drawn (short terminal), Enter/Tab/arrows fall through to the
+// composer instead of being consumed invisibly (#37).
+func TestInvisibleCompletionsDoNotConsumeKeys(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.completions = completions.New(
+		u.com.Styles.Completions.Normal,
+		u.com.Styles.Completions.Focused,
+		u.com.Styles.Completions.Match,
+	)
+	u.completionsOpen = true
+	u.completions.SetItemsWithMentions([]completions.FileCompletionValue{{Path: "main.go"}}, nil, nil, nil)
+
+	// Short terminal: popup not drawn.
+	u.layout.editor = image.Rect(0, 0, 80, 10)
+	require.False(t, u.composerAutocompleteVisible())
+
+	// Enter must reach the focused editor handler (send), not select.
+	require.False(t, u.shouldRouteCompletions(), "routing predicate must mirror visibility")
+
+	// Tall terminal: visible, keys route to completions.
+	u.layout.editor = image.Rect(0, 0, 80, 20)
+	require.True(t, u.composerAutocompleteVisible())
+	require.True(t, u.shouldRouteCompletions())
+}
