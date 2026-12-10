@@ -45,38 +45,44 @@ type KeyMap struct {
 	}
 
 	Chat struct {
-		NewSession     key.Binding
-		AddAttachment  key.Binding
-		Cancel         key.Binding
-		Background     key.Binding
-		Tab            key.Binding
-		Details        key.Binding
-		TogglePills    key.Binding
-		ToggleSidebar  key.Binding
-		PillLeft       key.Binding
-		PillRight      key.Binding
-		Down           key.Binding
-		Up             key.Binding
-		UpDown         key.Binding
-		DownOneItem    key.Binding
-		UpOneItem      key.Binding
-		UpDownOneItem  key.Binding
-		PageDown       key.Binding
-		PageUp         key.Binding
-		HalfPageDown   key.Binding
-		HalfPageUp     key.Binding
-		Home           key.Binding
-		End            key.Binding
-		EndFollow      key.Binding
-		Copy           key.Binding
-		ClearHighlight key.Binding
-		Expand         key.Binding
-		Open           key.Binding
-		Peek           key.Binding
-		ScrollLeft     key.Binding
-		ScrollRight    key.Binding
-		FocusSidebar   key.Binding
-		FocusChat      key.Binding
+		NewSession         key.Binding
+		AddAttachment      key.Binding
+		Cancel             key.Binding
+		Background         key.Binding
+		Tab                key.Binding
+		Details            key.Binding
+		TogglePills        key.Binding
+		ToggleSidebar      key.Binding
+		PillLeft           key.Binding
+		PillRight          key.Binding
+		Down               key.Binding
+		Up                 key.Binding
+		UpDown             key.Binding
+		DownOneItem        key.Binding
+		UpOneItem          key.Binding
+		UpDownOneItem      key.Binding
+		PageDown           key.Binding
+		PageUp             key.Binding
+		HalfPageDown       key.Binding
+		HalfPageUp         key.Binding
+		Home               key.Binding
+		End                key.Binding
+		EndFollow          key.Binding
+		Copy               key.Binding
+		ClearHighlight     key.Binding
+		Expand             key.Binding
+		Open               key.Binding
+		Peek               key.Binding
+		ParentSession      key.Binding
+		PrevSibling        key.Binding
+		NextSibling        key.Binding
+		OpenChildrenPicker key.Binding
+		BackSession        key.Binding
+		ForwardSession     key.Binding
+		ScrollLeft         key.Binding
+		ScrollRight        key.Binding
+		FocusSidebar       key.Binding
+		FocusChat          key.Binding
 	}
 
 	Initialize struct {
@@ -339,6 +345,30 @@ func DefaultKeyMap() KeyMap {
 		key.WithKeys("alt+p"),
 		key.WithHelp("alt+p", "peek subagent"),
 	)
+	km.Chat.ParentSession = key.NewBinding(
+		key.WithKeys("alt+up"),
+		key.WithHelp("alt+up", "parent session"),
+	)
+	km.Chat.PrevSibling = key.NewBinding(
+		key.WithKeys("alt+left"),
+		key.WithHelp("alt+left", "previous sibling"),
+	)
+	km.Chat.NextSibling = key.NewBinding(
+		key.WithKeys("alt+right"),
+		key.WithHelp("alt+right", "next sibling"),
+	)
+	km.Chat.OpenChildrenPicker = key.NewBinding(
+		key.WithKeys("ctrl+down"),
+		key.WithHelp("ctrl+down", "subagents"),
+	)
+	km.Chat.BackSession = key.NewBinding(
+		key.WithKeys("alt+["),
+		key.WithHelp("alt+[", "previous session"),
+	)
+	km.Chat.ForwardSession = key.NewBinding(
+		key.WithKeys("alt+]"),
+		key.WithHelp("alt+]", "next session"),
+	)
 	km.Chat.ScrollLeft = key.NewBinding(
 		key.WithKeys("shift+left", "H"),
 		key.WithHelp("shift+←/H", "scroll left"),
@@ -422,6 +452,18 @@ func actionBinding(km *KeyMap, action string) *key.Binding {
 		return &km.Chat.Open
 	case "peek":
 		return &km.Chat.Peek
+	case "session_parent":
+		return &km.Chat.ParentSession
+	case "session_sibling_prev":
+		return &km.Chat.PrevSibling
+	case "session_sibling_next":
+		return &km.Chat.NextSibling
+	case "session_children_picker":
+		return &km.Chat.OpenChildrenPicker
+	case "session_back":
+		return &km.Chat.BackSession
+	case "session_forward":
+		return &km.Chat.ForwardSession
 	case "focus_sidebar":
 		return &km.Chat.FocusSidebar
 	case "focus_chat":

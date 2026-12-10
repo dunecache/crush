@@ -518,6 +518,15 @@ type UI struct {
 	customCommands []commands.CustomCommand
 	mcpPrompts     []commands.MCPPrompt
 
+	// Session navigation state (see navigation.go).
+	navStack       []string
+	navPos         int
+	allSessions    []session.Session
+	sessionsLoaded bool
+	pickerOpen     bool
+	pickerShowAll  bool
+	pickerSelected string
+
 	// forceCompactMode tracks whether compact mode is forced by user toggle
 	forceCompactMode bool
 
@@ -1175,6 +1184,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
+		if msg.session.ParentSessionID != "" && !m.sessionsLoaded {
+			cmds = append(cmds, m.loadSessionList())
+		}
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
 		// Session switch: the memoized busy state and queued prompts
@@ -1212,6 +1224,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyReset()
 		cmds = append(cmds, m.loadPromptHistory())
 		m.updateLayoutAndSize()
+
+	case sessionListLoadedMsg:
+		m.allSessions = msg.sessions
+		m.sessionsLoaded = true
 
 	case sessionFilesUpdatesMsg:
 		m.sessionFiles = msg.sessionFiles
@@ -1474,7 +1490,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case DelayedClickMsg:
 		// Handle delayed single-click action (e.g., expansion).
 		if _, sessionID := m.chat.HandleDelayedClick(msg); sessionID != "" {
-			cmds = append(cmds, m.loadSession(sessionID))
+			cmds = append(cmds, m.navigateToSession(sessionID))
 		}
 	case tea.MouseClickMsg:
 		// Pass mouse events to dialogs first if any are open.
@@ -3859,9 +3875,13 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-			return m.loadSession(sessionID)
+			return m.navigateToSession(sessionID)
 		}
 		return nil
+	case "session_parent", "session_sibling_prev",
+		"session_sibling_next", "session_children_picker",
+		"session_back", "session_forward":
+		return m.sessionNavCmd(action)
 	case "editor_open_editor":
 		if m.isAgentBusy() {
 			return util.ReportWarn("Agent is working, please wait...")
@@ -3904,6 +3924,9 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return nil
 	case "editor_escape":
+		if cmd, ok := m.escapeToParentCmd(); ok {
+			return cmd
+		}
 		return m.handleHistoryEscape(nil)
 	case "editor_history_prev":
 		return m.handleHistoryUp(nil)
@@ -4065,7 +4088,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		case key.Matches(msg, m.keyMap.Chat.Open):
 			m.peekOpen = false
 			if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-				cmds = append(cmds, m.loadSession(sessionID))
+				cmds = append(cmds, m.navigateToSession(sessionID))
 			}
 			return tea.Batch(cmds...)
 		}
@@ -4403,8 +4426,36 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				m.bangWasEmpty = false
 				m.setEditorPrompt(m.permModeCached())
 			case key.Matches(msg, m.keyMap.Editor.Escape):
+				if cmd, ok := m.escapeToParentCmd(); ok {
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					break
+				}
 				cmd := m.handleHistoryEscape(msg)
 				if cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.ParentSession):
+				if cmd := m.sessionNavCmd("session_parent"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.PrevSibling):
+				if cmd := m.sessionNavCmd("session_sibling_prev"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.NextSibling):
+				if cmd := m.sessionNavCmd("session_sibling_next"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.OpenChildrenPicker):
+				_ = m.sessionNavCmd("session_children_picker")
+			case key.Matches(msg, m.keyMap.Chat.BackSession):
+				if cmd := m.sessionNavCmd("session_back"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.ForwardSession):
+				if cmd := m.sessionNavCmd("session_forward"); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 			case key.Matches(msg, m.keyMap.Editor.Commands) && m.textarea.Value() == "" && m.state != uiChat:
@@ -4563,7 +4614,29 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			case key.Matches(msg, m.keyMap.Chat.Open):
 				if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-					cmds = append(cmds, m.loadSession(sessionID))
+					cmds = append(cmds, m.navigateToSession(sessionID))
+				}
+			case key.Matches(msg, m.keyMap.Chat.ParentSession):
+				if cmd := m.sessionNavCmd("session_parent"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.PrevSibling):
+				if cmd := m.sessionNavCmd("session_sibling_prev"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.NextSibling):
+				if cmd := m.sessionNavCmd("session_sibling_next"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.OpenChildrenPicker):
+				_ = m.sessionNavCmd("session_children_picker")
+			case key.Matches(msg, m.keyMap.Chat.BackSession):
+				if cmd := m.sessionNavCmd("session_back"); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case key.Matches(msg, m.keyMap.Chat.ForwardSession):
+				if cmd := m.sessionNavCmd("session_forward"); cmd != nil {
+					cmds = append(cmds, cmd)
 				}
 			case key.Matches(msg, m.keyMap.Chat.Peek):
 				if _, ok := m.chat.SelectedChildSessionID(); ok {
