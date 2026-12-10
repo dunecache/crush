@@ -123,7 +123,20 @@ func NewReadTool(
 				return fantasy.ToolResponse{}, fmt.Errorf("error resolving file path: %w", err)
 			}
 
-			relPath, err := filepath.Rel(absWorkingDir, absFilePath)
+			// Compare symlink-resolved paths when both exist so a link
+			// inside the working directory pointing outside it does not
+			// bypass the permission prompt (#52). Fall back to the
+			// lexical paths for nonexistent files (not-found handling
+			// below reports suggestions and reads nothing).
+			checkWorkDir, checkFilePath := absWorkingDir, absFilePath
+			if resolvedFile, err := filepath.EvalSymlinks(absFilePath); err == nil {
+				checkFilePath = resolvedFile
+				if resolvedDir, err := filepath.EvalSymlinks(absWorkingDir); err == nil {
+					checkWorkDir = resolvedDir
+				}
+			}
+
+			relPath, err := filepath.Rel(checkWorkDir, checkFilePath)
 			isOutsideWorkDir := err != nil || strings.HasPrefix(relPath, "..")
 			isSkillFile := isInSkillsPath(absFilePath, skillsPaths)
 
