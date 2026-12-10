@@ -1619,9 +1619,26 @@ func (a *sessionAgent) summarize(ctx context.Context, largeModel Model, sessionI
 
 	aiMsgs, _ := a.preparePrompt(msgs, largeModel.CatwalkCfg.Capabilities.Vision, largeModel.CatwalkCfg.Capabilities.Audio)
 
+	// Claim the active slot atomically under the per-session dispatch
+	// mutex, mirroring Run: a previous TOCTOU HasPendingWork check plus
+	// unconditional Set let concurrent manual summarizes (or a Run
+	// starting in the window) overwrite each other's cancel entry (#18).
+	// Manual callers get ErrSessionBusy; the auto-compaction path runs
+	// sequentially inside its own turn after Del, so it always claims.
 	genCtx, cancel := context.WithCancel(ctx)
 	ac := &activeCancel{cancel: cancel}
+	sessMu := a.sessionMu(sessionID)
+	sessMu.Lock()
+	if _, busy := a.activeRequests.Get(sessionID); busy {
+		sessMu.Unlock()
+		cancel()
+		if trigger == compactTriggerManual {
+			return ErrSessionBusy
+		}
+		return fmt.Errorf("summarize: session %s already active", sessionID)
+	}
 	a.activeRequests.Set(sessionID, ac)
+	sessMu.Unlock()
 	defer a.activeRequests.CompareAndDelete(sessionID, ac)
 	defer cancel()
 	defer func() {
@@ -2309,11 +2326,9 @@ func (a *sessionAgent) Cancel(sessionID string) {
 		ac.cancel()
 	}
 
-	// Also check for summarize requests.
-	if ac, ok := a.activeRequests.Get(sessionID + "-summarize"); ok && ac != nil {
-		slog.Debug("Summarize cancellation initiated", "session_id", sessionID)
-		ac.cancel()
-	}
+	// Summarize registers under the plain session key (atomically, see
+	// summarize), so the cancel above already covers it. There is no
+	// "-summarize" key; that lookup was dead code (#18).
 
 	// Record a pending cancel only when a dispatched-but-not-yet-active
 	// run exists. This catches runs still in the goroutine scheduler or
