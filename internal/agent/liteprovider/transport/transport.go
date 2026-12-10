@@ -10,6 +10,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -194,6 +195,7 @@ func ErrorFromResponse(resp *http.Response) error {
 		ResponseBody:    body,
 		ResponseHeaders: headerMap(resp.Header),
 		ErrorType:       errorType,
+		TransientError:  IsTransientProviderError(resp.StatusCode, errorType),
 	}
 	if resp.Request != nil && resp.Request.URL != nil {
 		providerErr.URL = resp.Request.URL.String()
@@ -202,6 +204,38 @@ func ErrorFromResponse(resp *http.Response) error {
 		providerErr.Message = resp.Status
 	}
 	return providerErr
+}
+
+// IsTransientProviderError is the single retry-classification helper
+// for lite providers (#51): canonical fantasy transient types plus
+// Google's RESOURCE_EXHAUSTED and retryable HTTP statuses. Providers
+// call this (via [ErrorFromResponse]) instead of hand-rolling their own.
+func IsTransientProviderError(statusCode int, errorType string) bool {
+	if fantasy.TransientStreamErrorTypes[errorType] {
+		return true
+	}
+	switch errorType {
+	case "RESOURCE_EXHAUSTED", "resource_exhausted", "rate_limit_exceeded", "too_many_requests":
+		return true
+	}
+	switch statusCode {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// MarkTransient sets TransientError on err if it wraps a
+// *fantasy.ProviderError, using [IsTransientProviderError]. It exists
+// for providers whose error types arrive outside [ErrorFromResponse]
+// (e.g. mid-stream SSE errors) so classification stays in one place.
+func MarkTransient(err error) error {
+	var providerErr *fantasy.ProviderError
+	if errors.As(err, &providerErr) {
+		providerErr.TransientError = IsTransientProviderError(providerErr.StatusCode, providerErr.ErrorType) || providerErr.TransientError
+	}
+	return err
 }
 
 type openAIErrorEnvelope struct {

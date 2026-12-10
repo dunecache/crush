@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -18,6 +19,13 @@ import (
 
 func testCall(prompt fantasy.Prompt) fantasy.Call {
 	return fantasy.Call{Prompt: prompt}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	return u
 }
 
 func userPrompt(text string) fantasy.Prompt {
@@ -359,4 +367,32 @@ func TestToGooglePromptUnsupportedRoleWarns(t *testing.T) {
 	}, false)
 	require.Len(t, contents, 1)
 	require.NotEmpty(t, warnings)
+}
+
+// TestGoogleErrorFromResponseParity verifies google HTTP errors come
+// through transport.ErrorFromResponse: transient marking, headers, and
+// context-too-large enrichment all present (#51).
+func TestGoogleErrorFromResponseParity(t *testing.T) {
+	t.Parallel()
+
+	body := `{"error":{"code":429,"message":"input token count (200000) exceeds the maximum number of tokens (100000)","status":"RESOURCE_EXHAUSTED"}}`
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Status:     "429 Too Many Requests",
+		Header:     http.Header{"Retry-After": {"2"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    &http.Request{URL: mustURL(t, "https://example.com/v1beta/models")},
+	}
+
+	err := errorFromResponse(resp)
+	require.Error(t, err)
+	var providerErr *fantasy.ProviderError
+	require.ErrorAs(t, err, &providerErr)
+	require.Equal(t, http.StatusTooManyRequests, providerErr.StatusCode)
+	require.True(t, providerErr.TransientError, "RESOURCE_EXHAUSTED must classify transient via shared helper")
+	require.Equal(t, "2", providerErr.ResponseHeaders["Retry-After"])
+	require.True(t, providerErr.ContextTooLargeErr)
+	require.Equal(t, 200000, providerErr.ContextUsedTokens)
+	require.Equal(t, 100000, providerErr.ContextMaxTokens)
+	require.Contains(t, providerErr.Message, "input token count")
 }
