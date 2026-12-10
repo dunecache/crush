@@ -285,8 +285,14 @@ pub fn parse_error_body(body: &[u8]) -> (String, String) {
     }
 
     // A flat error object: {"message":"...","type":"...","code":"..."}.
+    // Go gates this branch on message/type only (never on `code`
+    // alone), so a code-only body falls through to the raw text.
     let (message, error_type) = flat_error_fields(object);
-    if !message.is_empty() || !error_type.is_empty() {
+    let type_field = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !message.is_empty() || !type_field.is_empty() {
         return (message, error_type);
     }
 
@@ -464,6 +470,16 @@ mod tests {
             (message.as_str(), error_type.as_str()),
             ("flat msg", "some_code")
         );
+    }
+
+    #[test]
+    fn parse_error_body_code_only_flat_body_is_raw_text() {
+        // Go gates the flat branch on message/type only: a body
+        // carrying just `code` is not an error object there, so
+        // the raw JSON text becomes the message verbatim.
+        let (message, error_type) = parse_error_body(br#"{"code":"some_code"}"#);
+        assert_eq!(message, r#"{"code":"some_code"}"#);
+        assert_eq!(error_type, "");
     }
 
     #[test]

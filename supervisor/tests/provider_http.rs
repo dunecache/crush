@@ -290,6 +290,10 @@ async fn openai_request_carries_transcript_text_and_bearer_auth() {
     );
     let cap = cap.lock().expect("capture mutex");
     assert_eq!(cap.body["model"], "gpt-x");
+    assert_eq!(
+        cap.body["stream_options"]["include_usage"], true,
+        "streaming requests ask the server for a final usage chunk"
+    );
     assert_eq!(cap.body["stream"], true);
     assert_eq!(
         cap.body["messages"],

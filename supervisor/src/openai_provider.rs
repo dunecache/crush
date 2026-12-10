@@ -80,6 +80,7 @@ impl Provider for OpenAiProvider {
         let body = json!({
             "model": self.model,
             "stream": true,
+            "stream_options": {"include_usage": true},
             "messages": build_messages(&req.messages, &req.prompt),
         });
         Box::pin(async move {
