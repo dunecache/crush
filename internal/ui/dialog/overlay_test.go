@@ -42,6 +42,33 @@ func TestOverlay_GracePeriodSwallowsKeys(t *testing.T) {
 	require.Empty(t, d.received, "no keys should reach the dialog during grace period")
 }
 
+// TestOverlay_GracePeriodBuffersKeys verifies keys absorbed during the
+// grace period are replayed to the dialog once it arms, instead of being
+// silently lost (#38).
+func TestOverlay_GracePeriodBuffersKeys(t *testing.T) {
+	t.Parallel()
+
+	d := &stubDialog{id: "test"}
+	o := NewOverlay()
+	o.OpenDialogWithGrace(d)
+
+	// Type during grace: nothing reaches the dialog yet.
+	o.Update(keyMsg('a'))
+	o.Update(keyMsg('b'))
+	require.Empty(t, d.received)
+
+	// Arm the dialog (quiet period elapsed) and send one more key; the
+	// buffered keys must be replayed in order before it.
+	o.graceOpenedAt = time.Now().Add(-graceMaxDelay - time.Millisecond)
+	o.graceLastInputAt = time.Now().Add(-graceQuietPeriod - time.Millisecond)
+	o.Update(keyMsg('c'))
+
+	require.Len(t, d.received, 3, "buffered grace keys must replay on arm")
+	require.Equal(t, 'a', d.received[0].(tea.KeyPressMsg).Code)
+	require.Equal(t, 'b', d.received[1].(tea.KeyPressMsg).Code)
+	require.Equal(t, 'c', d.received[2].(tea.KeyPressMsg).Code)
+}
+
 // TestOverlay_GracePeriodArmsAfterQuiet verifies that once input has been
 // quiet for graceQuietPeriod, subsequent keys are forwarded normally.
 func TestOverlay_GracePeriodArmsAfterQuiet(t *testing.T) {
@@ -82,7 +109,9 @@ func TestOverlay_GracePeriodBurstExtendsQuietWindow(t *testing.T) {
 	o.graceOpenedAt = time.Now().Add(-graceMaxDelay - time.Millisecond)
 	o.graceLastInputAt = time.Now() // just typed, but max delay wins
 	o.Update(keyMsg('b'))
-	require.Len(t, d.received, 1, "key after max delay should reach dialog even during burst")
+	// Buffered burst keys replay first, then the arming key (#38).
+	require.Len(t, d.received, 6, "burst keys replay on arm, then the arming key")
+	require.Equal(t, 'b', d.received[5].(tea.KeyPressMsg).Code)
 }
 
 // TestOverlay_OpenDialogWithoutGraceHasNoGuard verifies that dialogs
