@@ -144,6 +144,14 @@ impl BackgroundShell {
         self.done_token.is_cancelled()
     }
 
+    /// Cancels the job's run token: the shell core escalates
+    /// SIGINT→SIGKILL against the process group. Synchronous —
+    /// safe to call from a drop guard; completion is observed via
+    /// [`done_token`](Self::done_token).
+    pub fn cancel_run(&self) {
+        self.run_token.cancel();
+    }
+
     /// Token cancelled when the job completes (after its output
     /// and exit code are final). Await it in select loops.
     pub fn done_token(&self) -> CancellationToken {

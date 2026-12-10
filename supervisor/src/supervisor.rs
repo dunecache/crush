@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures_util::{FutureExt as _, StreamExt};
 use serde_json::Value;
 
-use crate::background::BackgroundShellManager;
+use crate::background::{BackgroundShell, BackgroundShellManager};
 use crate::broker::Broker;
 use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db};
@@ -557,6 +557,45 @@ fn tail_progress_output(output: &str) -> String {
     tail.to_string()
 }
 
+/// Drop guard for one in-flight [`Supervisor::exec_foreground`]
+/// call. If the exec future is dropped mid-run (client disconnect
+/// drops the handler future holding it), the future is never
+/// polled again, so the loop's cancel path cannot run — this guard
+/// is the only thing that still acts: it unregisters the detach
+/// registration, cancels the job's own run token (the shell core's
+/// escalation kills the process group; the runner task is never
+/// aborted bare), and untracks the job. Disarmed on every normal
+/// exit — crucially on `Backgrounded`, whose job must keep running
+/// after the guard drops at return.
+struct ForegroundDropGuard {
+    manager: Arc<BackgroundShellManager>,
+    shell: Arc<BackgroundShell>,
+    job_id: String,
+    tool_call_id: String,
+    armed: bool,
+}
+
+impl ForegroundDropGuard {
+    /// Stands the guard down: the caller owns the job's fate from
+    /// here (completed/removed, killed, or backgrounded by design).
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForegroundDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.tool_call_id.is_empty() {
+            self.manager.unregister_detach(&self.tool_call_id);
+        }
+        self.shell.cancel_run();
+        let _ = self.manager.remove(&self.job_id);
+    }
+}
+
 /// Per-workspace run supervisor. Cloneable; all clones share one
 /// state (the coordinator the workspace's clients share).
 #[derive(Clone)]
@@ -669,7 +708,11 @@ impl Supervisor {
     /// - completion removes the job from the manager (no kill);
     ///   timer/detach leave it tracked and running. A detach or
     ///   timer landing as the command completes loses to
-    ///   completion (the done re-check after the wait).
+    ///   completion (the done re-check after the wait);
+    /// - dropping this future mid-run (client disconnect) kills
+    ///   the job via `ForegroundDropGuard`, even though the loop
+    ///   never polls again; the guard is disarmed on every normal
+    ///   return, so backgrounded jobs survive it.
     ///
     /// `auto_background_after == Duration::ZERO` disables the timer
     /// (the bang-mode endpoint runs to completion). The working
@@ -716,6 +759,15 @@ impl Supervisor {
             None
         } else {
             Some(self.inner.background.register_detach(tool_call_id))
+        };
+        // Armed before the first await after start: dropping this
+        // future from here on kills the job via the guard above.
+        let mut drop_guard = ForegroundDropGuard {
+            manager: self.inner.background.clone(),
+            shell: shell.clone(),
+            job_id: job_id.clone(),
+            tool_call_id: tool_call_id.to_string(),
+            armed: true,
         };
 
         let timer = async {
@@ -800,12 +852,14 @@ impl Supervisor {
                 .background
                 .kill(&job_id, crate::background::KILL_WAIT_TIMEOUT)
                 .await;
+            drop_guard.disarm();
             return ForegroundOutcome::Cancelled;
         }
 
         if shell.is_done() {
             let (stdout, stderr, _, exit_code) = shell.get_output();
             let _ = self.inner.background.remove(&job_id);
+            drop_guard.disarm();
             return ForegroundOutcome::Completed {
                 stdout,
                 stderr,
@@ -813,6 +867,7 @@ impl Supervisor {
             };
         }
 
+        drop_guard.disarm();
         ForegroundOutcome::Backgrounded { job_id, detached }
     }
 
@@ -5870,6 +5925,70 @@ mod tests {
             }
         }
         assert!(gone, "grandchild {pid} survived foreground cancel");
+    }
+
+    /// (C1) Dropping the `exec_foreground` future mid-run (client
+    /// disconnect) kills the job: the future is never polled again,
+    /// so only a drop guard acting on the job's own run token can
+    /// stop it. The caller's token is never cancelled here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_foreground_drop_kills_group_removes_entry_and_detach() {
+        let h = harness("fg-drop", stub(vec![]));
+        seed_session(&h, "s1");
+        let ws_path = h.registry.get(&h.ws_id).expect("workspace").path;
+        let dir = PathBuf::from(&ws_path);
+        let pidfile = dir.join("grandchild.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let manager = h.supervisor.background_manager();
+        let token = CancellationToken::new();
+        let run_token = token.clone();
+        let run = h.supervisor.clone();
+        let cmd_for_task = command.clone();
+        let handle = tokio::spawn(async move {
+            run.exec_foreground(
+                "s1",
+                "call-drop",
+                &cmd_for_task,
+                "drop test",
+                &run_token,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        let pid = read_pid_file(&pidfile).await.expect("grandchild pid file");
+        assert!(pid_alive(pid), "grandchild {pid} should be running");
+        // Registration lands synchronously in the exec task's first
+        // poll, which precedes the child writing the pid file; a
+        // brief settle makes that ordering explicit.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let job_id = manager
+            .list()
+            .into_iter()
+            .find(|id| manager.get(id).is_some_and(|job| job.command() == command))
+            .expect("foreground job tracked in manager");
+
+        // Drop the exec future without cancelling the caller token.
+        handle.abort();
+        let _ = handle.await;
+        assert!(!token.is_cancelled(), "premise: caller token untouched");
+
+        assert!(
+            manager.get(&job_id).is_none(),
+            "manager entry removed on drop"
+        );
+        assert!(
+            !manager.request_detach("call-drop"),
+            "detach registration gone on drop"
+        );
+        let gone = wait_pid_gone(pid, Duration::from_secs(7)).await;
+        if !gone {
+            // SAFETY: signalling an int pid; no memory is dereferenced.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "grandchild {pid} survived exec future drop");
     }
 
     /// Progress ticks publish session-scoped `tool_progress` events

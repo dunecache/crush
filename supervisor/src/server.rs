@@ -29,7 +29,7 @@ use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
-use crush_supervisor::supervisor::{CancellationToken, Supervisor, validate_call};
+use crush_supervisor::supervisor::{Supervisor, validate_call};
 use crush_supervisor::workspace::{Registry, RegistryError};
 
 /// Message carried by every 501 fallback response.
@@ -1460,17 +1460,6 @@ async fn post_agent_background(
     )
 }
 
-/// Cancels its token on drop. Held across the shell-command
-/// handler's await: a client disconnect drops the handler future,
-/// which kills the running command (Go request-context parity).
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// `POST .../agent/sessions/{sid}/shell`: runs a bang-mode shell
 /// command in the workspace, persists its result as a user message,
 /// and answers `{output, exit_code}` (Go `RunShellCommand`).
@@ -1478,6 +1467,12 @@ impl Drop for CancelOnDrop {
 /// `bash -lc` without a PTY. First-message titling sets the
 /// `"$ <command>"` title only; Go's small-model title generation is
 /// deferred (P5).
+///
+/// Client disconnect needs no handler-side guard: dropping this
+/// handler future drops the `exec_foreground` future inside it,
+/// whose own drop guard cancels the job's run token directly
+/// (cancelling the token passed here would never be observed —
+/// the dropped future is not polled again).
 async fn post_agent_shell_command(
     State(state): State<AppState>,
     AxumPath((id, session_id)): AxumPath<(String, String)>,
@@ -1495,7 +1490,6 @@ async fn post_agent_shell_command(
     }
     let supervisor = state.supervisor_for(&id);
     let token = supervisor.workspace_token().child();
-    let _disconnect_guard = CancelOnDrop(token.clone());
     let outcome = supervisor
         .exec_foreground(
             &session_id,
