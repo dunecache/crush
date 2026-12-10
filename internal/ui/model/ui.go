@@ -4822,6 +4822,12 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		} else {
 			m.chat.Draw(scr, layout.main)
 		}
+		// Draw the breadcrumb outside the partial guard so
+		// scroll-only frames never blank its row.
+		if layout.breadcrumb.Dy() > 0 {
+			uv.NewStyledString(m.renderBreadcrumb(layout.breadcrumb.Dx())).
+				Draw(scr, layout.breadcrumb)
+		}
 		if !partial {
 			if layout.pills.Dy() > 0 && m.pillsView != "" {
 				uv.NewStyledString(m.pillsView).Draw(scr, layout.pills)
@@ -5792,6 +5798,19 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
+			// Carve the breadcrumb row off the top of the main
+			// pane in child sessions. Root sessions never carve.
+			if m.breadcrumbLabel() != "" &&
+				uiLayout.main.Dx() >= breadcrumbMinWidth &&
+				uiLayout.main.Dy() > 1 {
+				uiLayout.breadcrumb = image.Rect(
+					uiLayout.main.Min.X,
+					uiLayout.main.Min.Y,
+					uiLayout.main.Max.X,
+					uiLayout.main.Min.Y+1,
+				)
+				uiLayout.main.Min.Y++
+			}
 			// Add bottom margin to main
 			uiLayout.main.Max.Y -= 1
 			uiLayout.editor = editorRect
@@ -5812,6 +5831,9 @@ type uiLayout struct {
 
 	// main is the area for the main pane. (e.x chat, configure, landing)
 	main uv.Rectangle
+
+	// breadcrumb is the area for the session breadcrumb row.
+	breadcrumb uv.Rectangle
 
 	// pills is the area for the pills panel.
 	pills uv.Rectangle
