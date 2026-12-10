@@ -129,3 +129,40 @@ func TestCoordinatorIsSessionBusy_NeedsNoSessionService(t *testing.T) {
 	require.True(t, coord.IsSessionBusy("child"))
 	require.False(t, coord.IsSessionBusy("unrelated"))
 }
+
+// TestCoordinatorQueueOpsFanOutAfterSwap verifies ClearQueue/AddNote/
+// QueuedPrompts reach the agent instance holding the session's queue
+// even after the main agent was swapped (#19).
+func TestCoordinatorQueueOpsFanOutAfterSwap(t *testing.T) {
+	t.Parallel()
+
+	saCoder, _ := newCancelTestAgent(t)
+	saPlan, _ := newCancelTestAgent(t)
+
+	coord := &coordinator{
+		mainAgent:     saCoder,
+		mainAgentName: "coder",
+		agents:        map[string]SessionAgent{"coder": saCoder, "plan": saPlan},
+	}
+
+	// Queue a prompt + note on the coder instance.
+	saCoder.enqueueCall(SessionAgentCall{SessionID: "sid", Prompt: "q1"})
+	saCoder.AddNote("sid", "note-1")
+	require.Equal(t, 1, coord.QueuedPrompts("sid"))
+
+	// Swap main agent to plan mid-flight.
+	require.NoError(t, coord.SetMainAgent("plan"))
+
+	// Queue reads must still see coder's queue.
+	require.Equal(t, 1, coord.QueuedPrompts("sid"), "queued count must come from the holding instance")
+	require.Equal(t, []string{"q1"}, coord.QueuedPromptsList("sid"))
+
+	// AddNote must land where the run will read it (the holding
+	// instance), not vanish into the new main agent.
+	coord.AddNote("sid", "note-2")
+	require.Equal(t, []string{"note-1", "note-2"}, saCoder.takeNotes("sid"))
+
+	// ClearQueue must clear the holding instance's queue.
+	coord.ClearQueue("sid")
+	require.Equal(t, 0, saCoder.QueuedPrompts("sid"))
+}

@@ -1073,7 +1073,9 @@ func (c *coordinator) Cancel(sessionID string) {
 			entry.stop("cancelled by the user")
 		}
 	}
-	c.currentAgent().Cancel(sessionID)
+	for _, agent := range c.agentsHoldingSession(sessionID) {
+		agent.Cancel(sessionID)
+	}
 }
 
 // BackgroundShell moves a foreground shell tool call to a background job.
@@ -1090,12 +1092,55 @@ func (c *coordinator) CancelAll() {
 	c.stopAllDispatched(stopForShutdown, 5*time.Second)
 }
 
+// allAgents snapshots every registered agent instance. Runs live on the
+// instance that was main when they started, so queue/cancel operations
+// must fan out over all of them, not just the current main (#19).
+func (c *coordinator) allAgents() []SessionAgent {
+	c.agentMu.RLock()
+	defer c.agentMu.RUnlock()
+	agents := make([]SessionAgent, 0, len(c.agents))
+	seen := make(map[SessionAgent]struct{}, len(c.agents))
+	for _, agent := range c.agents {
+		if _, dup := seen[agent]; dup {
+			continue
+		}
+		seen[agent] = struct{}{}
+		agents = append(agents, agent)
+	}
+	if c.mainAgent != nil {
+		if _, dup := seen[c.mainAgent]; !dup {
+			agents = append(agents, c.mainAgent)
+		}
+	}
+	return agents
+}
+
+// agentsHoldingSession returns agents with pending/queued work for the
+// session (active, accepted, or queued), falling back to all agents when
+// none report holding it (e.g. AddNote before any run starts).
+func (c *coordinator) agentsHoldingSession(sessionID string) []SessionAgent {
+	var holding []SessionAgent
+	for _, agent := range c.allAgents() {
+		if agent.HasPendingWork(sessionID) || agent.QueuedPrompts(sessionID) > 0 {
+			holding = append(holding, agent)
+		}
+	}
+	if len(holding) > 0 {
+		return holding
+	}
+	return c.allAgents()
+}
+
 func (c *coordinator) ClearQueue(sessionID string) {
-	c.currentAgent().ClearQueue(sessionID)
+	for _, agent := range c.agentsHoldingSession(sessionID) {
+		agent.ClearQueue(sessionID)
+	}
 }
 
 func (c *coordinator) AddNote(sessionID, text string) {
-	c.currentAgent().AddNote(sessionID, text)
+	for _, agent := range c.agentsHoldingSession(sessionID) {
+		agent.AddNote(sessionID, text)
+	}
 }
 
 func (c *coordinator) IsBusy() bool {
@@ -1281,11 +1326,19 @@ func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent,
 }
 
 func (c *coordinator) QueuedPrompts(sessionID string) int {
-	return c.currentAgent().QueuedPrompts(sessionID)
+	total := 0
+	for _, agent := range c.allAgents() {
+		total += agent.QueuedPrompts(sessionID)
+	}
+	return total
 }
 
 func (c *coordinator) QueuedPromptsList(sessionID string) []string {
-	return c.currentAgent().QueuedPromptsList(sessionID)
+	var out []string
+	for _, agent := range c.allAgents() {
+		out = append(out, agent.QueuedPromptsList(sessionID)...)
+	}
+	return out
 }
 
 func (c *coordinator) Summarize(ctx context.Context, sessionID string) error {
