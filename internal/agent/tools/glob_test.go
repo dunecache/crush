@@ -2,11 +2,17 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/permission/testutil"
+	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,4 +123,24 @@ func TestGlobFilesHidden(t *testing.T) {
 		},
 		included,
 	)
+}
+
+func TestGlobOutsideWorkdirRequiresPermission(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	outsideDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("x"), 0o644))
+
+	perms := &denyOutsidePermissions{MockPermissionService: testutil.MockPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest]()}}
+	tool := NewGlobTool(perms, workingDir, config.ToolGlob{})
+
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+	input, err := json.Marshal(GlobParams{Pattern: "**/*.txt", Path: outsideDir})
+	require.NoError(t, err)
+	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "test-call", Name: GlobToolName, Input: string(input)})
+	require.NoError(t, err)
+	require.Len(t, perms.requests, 1, "outside-workdir glob must request permission")
+	require.True(t, resp.IsError)
+	require.NotContains(t, resp.Content, "secret.txt")
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -138,7 +139,12 @@ func escapeRegexPattern(pattern string) string {
 	return escaped
 }
 
-func NewGrepTool(workingDir string, config config.ToolGrep) fantasy.AgentTool {
+type GrepPermissionsParams struct {
+	Pattern string `json:"pattern"`
+	Path    string `json:"path,omitempty"`
+}
+
+func NewGrepTool(permissions permission.Service, workingDir string, config config.ToolGrep) fantasy.AgentTool {
 	return fantasy.NewAgentTool(
 		GrepToolName,
 		grepDescription(),
@@ -152,7 +158,14 @@ func NewGrepTool(workingDir string, config config.ToolGrep) fantasy.AgentTool {
 				searchPattern = escapeRegexPattern(params.Pattern)
 			}
 
-			searchPath := cmp.Or(params.Path, workingDir)
+			rawSearchPath := cmp.Or(params.Path, workingDir)
+			searchPath, proceed, err := requestOutsidePermission(ctx, permissions, workingDir, rawSearchPath, GrepToolName, call.ID, GrepPermissionsParams{Pattern: params.Pattern, Path: rawSearchPath})
+			if err != nil {
+				return fantasy.ToolResponse{}, err
+			}
+			if !proceed {
+				return NewPermissionDeniedResponse(), nil
+			}
 
 			limit := params.Limit
 			if limit <= 0 {
