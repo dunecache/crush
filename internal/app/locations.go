@@ -203,8 +203,6 @@ func (app *App) buildLocationRuntime(ctx context.Context, dir string) (*location
 	lspMgr := app.LSPManager
 	if lspMgr == nil || !sameDir(lspMgr.WorkingDir(), dir) {
 		lspMgr = lsp.NewManagerForDir(app.config, dir)
-		lspMgr.SetCallback(app.lspCallback)
-		go lspMgr.TrackConfigured(ctx)
 	}
 
 	skillsMgr := app.skillsForDir(dir)
@@ -218,7 +216,6 @@ func (app *App) buildLocationRuntime(ctx context.Context, dir string) (*location
 		Questions:    app.Questions,
 		History:      app.History,
 		FileTracker:  app.FileTracker,
-		LSPManager:   lspMgr,
 		Notify:       app.agentNotifications,
 		RunComplete:  app.runCompletions,
 		ToolProgress: app.toolProgress,
@@ -301,16 +298,6 @@ func skillsPathsForLocation(paths []string, baseDir, dir string) []string {
 		add(p)
 	}
 	return out
-}
-
-// lspCallback forwards LSP state changes to the UI.
-func (app *App) lspCallback(name string, client *lsp.Client) {
-	if client == nil {
-		updateLSPState(name, lsp.StateUnstarted, nil, nil, 0)
-		return
-	}
-	client.SetDiagnosticsCallback(updateLSPDiagnostics)
-	updateLSPState(name, client.GetServerState(), nil, client, 0)
 }
 
 // LSPStart starts the LSP servers that handle path in every location whose

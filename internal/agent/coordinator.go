@@ -28,7 +28,6 @@ import (
 	"github.com/charmbracelet/crush/internal/filetracker"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/hooks"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
@@ -99,7 +98,6 @@ type coordinator struct {
 	questions    question.Service
 	history      history.Service
 	filetracker  filetracker.Service
-	lspManager   *lsp.Manager
 	notify       pubsub.Publisher[notify.Notification]
 	runComplete  pubsub.Publisher[notify.RunComplete]
 	toolProgress pubsub.Publisher[tools.ToolProgress]
@@ -197,7 +195,6 @@ type CoordinatorOptions struct {
 	Questions    question.Service
 	History      history.Service
 	FileTracker  filetracker.Service
-	LSPManager   *lsp.Manager
 	Notify       pubsub.Publisher[notify.Notification]
 	RunComplete  pubsub.Publisher[notify.RunComplete]
 	ToolProgress pubsub.Publisher[tools.ToolProgress]
@@ -245,7 +242,6 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		questions:       opts.Questions,
 		history:         opts.History,
 		filetracker:     opts.FileTracker,
-		lspManager:      opts.LSPManager,
 		notify:          opts.Notify,
 		runComplete:     opts.RunComplete,
 		toolProgress:    opts.ToolProgress,
@@ -861,11 +857,11 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 	allTools = append(
 		allTools,
 		tools.NewShellTool(c.permissions, c.workDir(), c.cfg.Config().Options.DataDirectory, c.cfg.Config().Options.Attribution, modelID, c.cfg.Config().Options.GetMaxBackgroundJobs(), c.cfg.Config().Options.GetCoreutils(), c.cfg.Config().Permissions, c.shellOwner, c.toolProgress),
-		tools.NewEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.workDir()),
+		tools.NewEditTool(c.permissions, c.history, c.filetracker, c.workDir()),
 		tools.NewGlobTool(c.workDir(), c.cfg.Config().Tools.Glob),
 		tools.NewGrepTool(c.workDir(), c.cfg.Config().Tools.Grep),
-		tools.NewReadTool(c.lspManager, c.permissions, c.filetracker, c.skillTracker, c.workDir(), c.skillPaths...),
-		tools.NewWriteTool(c.lspManager, c.permissions, c.history, c.filetracker, c.workDir()),
+		tools.NewReadTool(c.permissions, c.filetracker, c.skillTracker, c.workDir(), c.skillPaths...),
+		tools.NewWriteTool(c.permissions, c.history, c.filetracker, c.workDir()),
 		tools.NewSkillTool(c.activeSkills, c.skillTracker),
 	)
 

@@ -42,19 +42,19 @@ func TestMigratedToolSchemas(t *testing.T) {
 		},
 		{
 			name:         "read",
-			tool:         NewReadTool(nil, perms, mockFileTracker{}, nil, wd),
+			tool:         NewReadTool(perms, mockFileTracker{}, nil, wd),
 			wantParams:   []string{"limit", "offset", "path"},
 			wantRequired: []string{"path"},
 		},
 		{
 			name:         "write",
-			tool:         NewWriteTool(nil, perms, &mockHistoryService{}, mockFileTrackerService{}, wd),
+			tool:         NewWriteTool(perms, &mockHistoryService{}, mockFileTrackerService{}, wd),
 			wantParams:   []string{"content", "path"},
 			wantRequired: []string{"content", "path"},
 		},
 		{
 			name:         "edit",
-			tool:         NewEditTool(nil, perms, &mockHistoryService{}, mockFileTrackerService{}, wd),
+			tool:         NewEditTool(perms, &mockHistoryService{}, mockFileTrackerService{}, wd),
 			wantParams:   []string{"newString", "oldString", "path", "replaceAll"},
 			wantRequired: []string{"newString", "oldString", "path"},
 		},
