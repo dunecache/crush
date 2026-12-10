@@ -1,6 +1,7 @@
 package session
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/db"
@@ -253,4 +254,38 @@ func TestSessionDirectoryRoundTrip(t *testing.T) {
 	child, err := sessions.CreateTaskSession(t.Context(), "tool-call-directory", created.ID, "child")
 	require.NoError(t, err)
 	require.Equal(t, "/repo/other", child.Directory)
+}
+
+// TestToggleAtomicityNeverBothLists verifies toggles never leave a name
+// in both disabled and enabled lists, even under concurrent toggles (#31).
+func TestToggleAtomicityNeverBothLists(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Cleanup(func() { require.NoError(t, db.Release(dataDir)) })
+
+	conn, err := db.Connect(t.Context(), dataDir)
+	require.NoError(t, err)
+	sessions := NewService(db.New(conn), conn)
+
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			disabled := n%2 == 0
+			require.NoError(t, sessions.SetMCPServerDisabled(t.Context(), "docker", disabled))
+			require.NoError(t, sessions.SetSkillDisabled(t.Context(), "skill", disabled, true))
+		}(i)
+	}
+	wg.Wait()
+
+	disabledMCP, _ := sessions.MCPDisabledServers(t.Context())
+	enabledMCP, _ := sessions.MCPServersEnabled(t.Context())
+	for _, name := range disabledMCP {
+		require.NotContains(t, enabledMCP, name, "MCP %q in both lists", name)
+	}
+	disabledSkills, _ := sessions.SkillsDisabled(t.Context())
+	enabledSkills, _ := sessions.SkillsEnabled(t.Context())
+	for _, name := range disabledSkills {
+		require.NotContains(t, enabledSkills, name, "skill %q in both lists", name)
+	}
 }

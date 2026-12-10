@@ -358,19 +358,30 @@ func (s *service) MCPDisabledServers(ctx context.Context) ([]string, error) {
 // runtime start survives a restart; the override is removed when the server
 // is disabled again.
 func (s *service) SetMCPServerDisabled(ctx context.Context, name string, disabled bool) error {
-	var err error
-	if disabled {
-		err = s.q.InsertMCPDisabledServer(ctx, name)
-	} else {
-		err = s.q.DeleteMCPDisabledServer(ctx, name)
-	}
+	// Single transaction across both tables (#31): a crash between the
+	// two writes previously could leave the server in both lists.
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("beginning transaction: %w", err)
 	}
+	defer tx.Rollback() //nolint:errcheck
+	qtx := s.q.WithTx(tx)
 	if disabled {
-		return s.q.DeleteMCPEnabledServer(ctx, name)
+		if err := qtx.InsertMCPDisabledServer(ctx, name); err != nil {
+			return err
+		}
+		if err := qtx.DeleteMCPEnabledServer(ctx, name); err != nil {
+			return err
+		}
+	} else {
+		if err := qtx.DeleteMCPDisabledServer(ctx, name); err != nil {
+			return err
+		}
+		if err := qtx.InsertMCPEnabledServer(ctx, name); err != nil {
+			return err
+		}
 	}
-	return s.q.InsertMCPEnabledServer(ctx, name)
+	return tx.Commit()
 }
 
 // MCPServersEnabled returns the MCP servers with a repository-scoped
@@ -406,19 +417,28 @@ func (s *service) SkillsDisabled(ctx context.Context) ([]string, error) {
 // stays enabled across restarts. Enabling a skill the config does not
 // disable records none, so a later config disable still applies here.
 func (s *service) SetSkillDisabled(ctx context.Context, name string, disabled, configDisabled bool) error {
-	var err error
-	if disabled {
-		err = s.q.InsertSkillsDisabled(ctx, name)
-	} else {
-		err = s.q.DeleteSkillsDisabled(ctx, name)
-	}
+	// Single transaction across both tables (#31).
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	qtx := s.q.WithTx(tx)
+	if disabled {
+		if err := qtx.InsertSkillsDisabled(ctx, name); err != nil {
+			return err
+		}
+	} else if err := qtx.DeleteSkillsDisabled(ctx, name); err != nil {
 		return err
 	}
 	if !disabled && configDisabled {
-		return s.q.InsertSkillsEnabled(ctx, name)
+		if err := qtx.InsertSkillsEnabled(ctx, name); err != nil {
+			return err
+		}
+	} else if err := qtx.DeleteSkillsEnabled(ctx, name); err != nil {
+		return err
 	}
-	return s.q.DeleteSkillsEnabled(ctx, name)
+	return tx.Commit()
 }
 
 // SkillsEnabled returns the skills with a repository-scoped enabled
