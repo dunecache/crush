@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::oneshot;
 
 use crate::cli::Host;
+use crush_supervisor::background::BackgroundShellManager;
 use crush_supervisor::broker::{Broker, Subscription};
 use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
@@ -227,6 +228,16 @@ impl AppState {
     #[allow(dead_code)]
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// Returns the process-shared background shell manager for
+    /// `workspace_id`'s supervisor, for server handlers that start
+    /// or inspect background jobs. Jobs stay owner-tagged with the
+    /// workspace id, and the teardown hook registered with the
+    /// supervisor stops them on workspace close.
+    #[allow(dead_code)]
+    pub fn background_manager_for(&self, workspace_id: &str) -> Arc<BackgroundShellManager> {
+        self.supervisor_for(workspace_id).background_manager()
     }
 
     /// Snapshots the listener binding (network, addr) this state

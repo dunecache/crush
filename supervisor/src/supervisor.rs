@@ -29,6 +29,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use futures_util::{FutureExt as _, StreamExt};
 use serde_json::Value;
 
+use crate::background::BackgroundShellManager;
 use crate::broker::Broker;
 use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db};
@@ -300,6 +301,9 @@ struct SupervisorInner {
     broker: Broker,
     /// Monotonic turn-uid source for terminal-claim ownership.
     turn_uids: AtomicU64,
+    /// Process-shared background shell manager (one per supervisor
+    /// process, Go singleton parity), keyed by workspace owner.
+    background: Arc<BackgroundShellManager>,
 }
 
 impl SupervisorInner {
@@ -493,6 +497,7 @@ impl Supervisor {
             registry,
             broker,
             turn_uids: AtomicU64::new(0),
+            background: BackgroundShellManager::global(),
         });
         Supervisor {
             inner,
@@ -526,6 +531,14 @@ impl Supervisor {
     /// The workspace cancellation-tree root token.
     pub fn workspace_token(&self) -> CancellationToken {
         self.inner.lock().workspace_token()
+    }
+
+    /// The process-shared background shell manager (one per
+    /// supervisor process). Server handlers and tools reach it
+    /// through here; jobs are owner-tagged with this workspace's
+    /// id, and `cancel_all` tears them down with the runs.
+    pub fn background_manager(&self) -> Arc<BackgroundShellManager> {
+        self.inner.background.clone()
     }
 
     /// Takes an accept reservation for `session_id` (mirrors
@@ -733,6 +746,25 @@ impl Supervisor {
         };
         for session_id in &sessions {
             self.inner.sync_busy_flag(session_id);
+        }
+        // Workspace teardown also stops this workspace's
+        // background shells (owner-tagged). The bounded wait runs
+        // on the runtime when one is present; the synchronous
+        // fallback cancels tokens and lets each shell core's
+        // escalation finish the kill.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let manager = self.inner.background.clone();
+                let owner = self.inner.workspace_id.clone();
+                handle.spawn(async move {
+                    manager
+                        .kill_owned(&owner, crate::background::KILL_WAIT_TIMEOUT)
+                        .await;
+                });
+            }
+            Err(_) => {
+                self.inner.background.cancel_owned(&self.inner.workspace_id);
+            }
         }
         self.settle_dropped_spawn(dropped);
     }
