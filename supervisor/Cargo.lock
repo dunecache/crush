@@ -119,6 +119,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "httpdate",
  "libc",
  "rusqlite",
  "serde",

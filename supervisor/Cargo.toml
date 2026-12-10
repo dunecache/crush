@@ -18,6 +18,7 @@ futures-core = "0.3"
 futures-util = "0.3"
 bytes = "1"
 async-stream = "0.3"
+httpdate = "1.0.3"
 
 [dev-dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }

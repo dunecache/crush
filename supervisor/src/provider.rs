@@ -65,11 +65,18 @@ impl ProviderPart {
 /// Provider failure. `message` is the wire-facing error string (the
 /// one stamped onto `RunComplete.error`); `title` is the short banner
 /// title recorded on the assistant finish part, mirroring Go's
-/// fantasy `ProviderError` title/message split.
+/// fantasy `ProviderError` title/message split. `status` is the HTTP
+/// status code, or 0 when the failure carried no HTTP status
+/// (transport or stream error); `headers` holds the response headers
+/// with lowercased names; `transport_retryable` marks failures a
+/// fresh attempt may fix (see the crate's retry policy).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub title: String,
     pub message: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub transport_retryable: bool,
 }
 
 impl ProviderError {
@@ -78,7 +85,43 @@ impl ProviderError {
         ProviderError {
             title: String::new(),
             message: message.into(),
+            status: 0,
+            headers: Vec::new(),
+            transport_retryable: false,
         }
+    }
+
+    /// Builds an HTTP failure from its status, title, message, and
+    /// response headers. Header names are stored lowercased.
+    pub fn http(
+        status: u16,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        ProviderError {
+            title: title.into(),
+            message: message.into(),
+            status,
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                .collect(),
+            transport_retryable: false,
+        }
+    }
+
+    /// Looks up a response header by name, case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether this is an authentication failure (HTTP 401).
+    pub fn is_auth(&self) -> bool {
+        self.status == 401
     }
 
     /// The error a run produces when no provider is configured
@@ -87,6 +130,9 @@ impl ProviderError {
         ProviderError {
             title: "Provider not configured".to_string(),
             message: "model provider not configured".to_string(),
+            status: 0,
+            headers: Vec::new(),
+            transport_retryable: false,
         }
     }
 }

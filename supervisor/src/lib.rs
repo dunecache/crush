@@ -4,5 +4,6 @@ pub mod db;
 pub mod events;
 pub mod proto;
 pub mod provider;
+pub mod retry;
 pub mod supervisor;
 pub mod workspace;
