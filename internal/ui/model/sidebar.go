@@ -71,14 +71,13 @@ func (m *UI) updateSidebarScrollState() {
 	contentHeight := m.layout.sidebar.Dy()
 
 	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(m.session.Title)
-	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
 
-	// The chat rail is deliberately quiet: title, path, and model context
-	// only. The catalog lives in the Details overlay (ctrl+d).
+	// The chat rail is deliberately quiet: title and model context only.
+	// The path lives under the composer; keeping it here too only repeats
+	// the same long string and wraps mid-word in a 32-col rail. The catalog
+	// (files/LSP/MCP/skills/subagents) lives in the Details overlay (ctrl+d).
 	sections := []string{
 		title,
-		"",
-		cwd,
 		"",
 		m.modelInfo(contentWidth),
 	}

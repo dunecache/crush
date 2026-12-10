@@ -2008,6 +2008,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.ensureAnimating(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		if m.isAgentBusy() || m.subAgentsRunning > 0 {
+			m.homeFrame++
+		}
 	}
 	if m.isHome() {
 		// The home screen animates its own ensō arc, connect fill and
@@ -6559,7 +6562,6 @@ func (m *UI) renderEditorView(width int) string {
 		meta := m.composerMetadataRow(contentWidth)
 		metaBox := m.com.Styles.Editor.ComposerBody.
 			Width(contentWidth).
-			PaddingTop(1).
 			Render(meta)
 		rows = append(rows, metaBox)
 	}

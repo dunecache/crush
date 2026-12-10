@@ -73,16 +73,14 @@ func (m *UserMessageItem) Message() *message.Message {
 	return m.message
 }
 
-// blockChrome returns the plain prompt chrome for the current state. The
-// left rule carries the parent agent's identity hue, brightens on hover or
-// focus, and dims to the separator while pending. The surface fill is dropped
-// so a prompt reads as text with a margin bar, not a raised card; the single
-// row of vertical padding gives even a one-line prompt a three-row footprint,
-// matching the OpenCode message box.
+// blockChrome returns the prompt chrome for the current state. The surface
+// fill uses the theme's selected background so a sent prompt reads as a
+// raised block, not bare text; the left rule carries the parent agent's
+// identity hue, brightens on hover or focus, and dims to the separator
+// while pending. A single row of vertical padding gives even a one-line
+// prompt a three-row footprint, matching the OpenCode message box.
 func (m *UserMessageItem) blockChrome() lipgloss.Style {
-	chrome := m.sty.Messages.Block.
-		UnsetBackground().
-		Padding(1, 2)
+	chrome := m.sty.Messages.Block.Padding(1, 2)
 	if m.pending {
 		return chrome.BorderForeground(m.sty.Identity.Separator)
 	}

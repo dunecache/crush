@@ -962,9 +962,10 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Button.Negative = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.error)
 
 	// Editor
-	// The composer frame: a heavy left rule with a bottom edge that reads as
-	// a raised input surface. Focused uses the accent, blurred the hairline.
-	composerBorder := lipgloss.Border{Left: "┃", Bottom: "▀", BottomLeft: "╹"}
+	// The composer frame: a hairline left rule only, no bottom edge. The
+	// raised surface carries the input; a heavy bottom bar was the noise
+	// OpenCode drops. Focused uses the accent, blurred the hairline.
+	composerBorder := lipgloss.Border{Left: "│"}
 	s.Editor.Frame = lipgloss.NewStyle().
 		Border(composerBorder, false, false, true, true).
 		BorderForeground(o.primary)
@@ -1173,7 +1174,8 @@ func quickStyle(o quickStyleOpts) Styles {
 		BorderForeground(o.separator).BorderStyle(lipgloss.NormalBorder())
 	s.Messages.UserFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.primary).BorderStyle(messageFocussedBorder)
-	s.Messages.AssistantBlurred = s.Messages.NoContent.PaddingLeft(2)
+	s.Messages.AssistantBlurred = s.Messages.NoContent.PaddingLeft(2).BorderLeft(true).
+		BorderForeground(o.separator).BorderStyle(lipgloss.NormalBorder())
 	s.Messages.AssistantFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.successMostSubtle).BorderStyle(messageFocussedBorder)
 	s.Messages.Thinking = lipgloss.NewStyle().MaxHeight(10)

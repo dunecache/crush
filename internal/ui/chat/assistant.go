@@ -196,6 +196,7 @@ type AssistantMessageItem struct {
 	anim              *anim.Anim
 	thinkingViewMode  thinkingViewMode
 	thinkingBoxHeight int  // Tracks the rendered thinking box height for click detection.
+	thinkingHeaderRow int  // Row (from the top of the item) of the header when expanded body sits above it.
 	hideThinking      bool // Collapse reasoning to a one-line header until toggled.
 
 	// planAgent marks this item as plan-agent output. While the plan
@@ -958,7 +959,8 @@ func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width 
 	rendered := a.streamingThinking.Render(thinking, innerWidth, renderer)
 	body := bodyStyle.Width(max(1, width)).Render(strings.TrimSpace(rendered))
 
-	result := header + "\n" + body
+	a.thinkingHeaderRow = lipgloss.Height(body)
+	result := body + "\n" + header
 	a.thinkingBoxHeight = lipgloss.Height(result)
 	return result
 }
@@ -1198,8 +1200,15 @@ func (a *AssistantMessageItem) HandleMouseClick(btn ansi.MouseButton, x, y int) 
 		return false
 	}
 	// Only the thinking box is clickable; other regions of the assistant
-	// message should not trigger expansion.
-	return a.thinkingBoxHeight > 0 && y < a.thinkingBoxHeight
+	// message should not trigger expansion. When expanded, the body sits
+	// above the header, so the click lands on the header row at the bottom.
+	if a.thinkingBoxHeight <= 0 {
+		return false
+	}
+	if a.thinkingViewMode == thinkingCollapsed {
+		return y < a.thinkingBoxHeight
+	}
+	return y == a.thinkingHeaderRow
 }
 
 // HandleKeyEvent implements KeyEventHandler.

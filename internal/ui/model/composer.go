@@ -18,9 +18,9 @@ import (
 const composerFrameWidth = 1
 
 // composerChromeHeight is the number of extra rows the composer adds around
-// the textarea: a top padding row, the metadata row with its own padding row,
-// the bottom edge, and the footer below the frame.
-const composerChromeHeight = 5
+// the textarea: a top padding row, the metadata row, and the footer below
+// the frame. The frame itself is a hairline left rule with no bottom edge.
+const composerChromeHeight = 3
 
 // composerBodyPadding is the left and right inset of the composer body. The
 // prompt tightens on narrow terminals so the text keeps enough room.
@@ -247,16 +247,13 @@ func (m *UI) composerFooterRow(width int) string {
 	subagents := m.subAgentsRunning
 	mainBusy := m.isAgentBusy()
 	if mainBusy || subagents > 0 {
-		spinner := t.Editor.MetadataAgent.Render("[⋯]")
-		if m.bangMode {
-			spinner = t.Editor.MetadataAgentShell.Render("[⋯]")
-		}
+		spinner := m.footerSpinner()
 		var parts []string
 		if mainBusy {
 			key := t.Editor.MetadataModel.Render("esc ")
 			label := t.Editor.Footer.Render("interrupt")
 			if m.isCanceling {
-				spinner = t.Editor.FooterWarn.Render("[⋯]")
+				spinner = t.Editor.FooterWarn.Render(m.footerScannerFrame())
 				key = t.Editor.FooterWarn.Render("esc ")
 				label = t.Editor.FooterWarn.Render("again to interrupt")
 			}
@@ -279,6 +276,59 @@ func (m *UI) composerFooterRow(width int) string {
 	return t.Editor.Footer.Render(m.alignFooterPath("", width))
 }
 
+// footerSpinner renders the Knight-Rider scanner OpenCode shows next to
+// the interrupt hint while work runs. Reduced motion (or animations off)
+// keeps the static [⋯] fallback so the state still reads without moving.
+func (m *UI) footerSpinner() string {
+	t := m.com.Styles
+	style := t.Editor.MetadataAgent
+	if m.bangMode {
+		style = t.Editor.MetadataAgentShell
+	}
+	if m.reduceMotion {
+		return style.Render("[⋯]")
+	}
+	return style.Render(m.footerScannerFrame())
+}
+
+// footerScannerFrame returns the current Knight-Rider frame: an 8-cell
+// bidirectional scanner with a 6-cell trail, holds at both ends (30 start,
+// 9 end), inactive cells dimmed to dots. Frames advance with homeFrame,
+// which ticks only while something is animating, so the scanner is still
+// whenever the clock is idle.
+func (m *UI) footerScannerFrame() string {
+	const width, trail, holdStart, holdEnd = 8, 6, 30, 9
+	total := width + holdEnd + (width - 1) + holdStart
+	frame := m.homeFrame % total
+	var pos int
+	var forward bool
+	switch {
+	case frame < width:
+		pos, forward = frame, true
+	case frame < width+holdEnd:
+		pos, forward = width-1, true
+	case frame < width+holdEnd+width-1:
+		pos, forward = width-2-(frame-width-holdEnd), false
+	default:
+		pos, forward = 0, false
+	}
+	var b strings.Builder
+	for i := range width {
+		var dist int
+		if forward {
+			dist = pos - i
+		} else {
+			dist = i - pos
+		}
+		if dist >= 0 && dist < trail {
+			b.WriteString("■")
+		} else {
+			b.WriteString("⬝")
+		}
+	}
+	return b.String()
+}
+
 // alignFooterPath pins the cwd:branch label to the right edge of the footer
 // row, keeping any left-hand content (the run state) where it is. When both
 // cannot fit, the left content wins and the path is dropped.
@@ -294,7 +344,13 @@ func (m *UI) alignFooterPath(left string, width int) string {
 		}
 	}
 	if left == "" {
-		return ansi.Truncate(strings.Repeat(" ", max(0, width-ansi.StringWidth(label)))+label, width, "…")
+		if ansi.StringWidth(label) <= width {
+			return strings.Repeat(" ", max(0, width-ansi.StringWidth(label))) + label
+		}
+		if ansi.StringWidth(label) > 1 {
+			return ansi.TruncateLeft(label, ansi.StringWidth(label)-(width-1), "…")
+		}
+		return label
 	}
 	gap := width - ansi.StringWidth(left) - ansi.StringWidth(label)
 	if gap < 2 {
