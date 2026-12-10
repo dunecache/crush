@@ -300,13 +300,14 @@ func (c *coordinator) agentTool(ctx context.Context, parentAgentID string) (fant
 			}
 
 			return c.runSubAgentMaybeBackground(ctx, SubagentToolName, access, subAgentParams{
-				Agent:          sessionAgent,
-				SessionID:      sessionID,
-				AgentMessageID: agentMessageID,
-				ToolCallID:     call.ID,
-				Prompt:         params.Prompt,
-				SessionTitle:   title,
-				Background:     params.Background,
+				Agent:           sessionAgent,
+				SessionID:       sessionID,
+				AgentMessageID:  agentMessageID,
+				ToolCallID:      call.ID,
+				Prompt:          params.Prompt,
+				SessionTitle:    title,
+				Background:      params.Background,
+				ResumeSessionID: params.SessionID,
 			})
 		},
 	), nil
