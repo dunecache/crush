@@ -11,12 +11,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crush_supervisor::anthropic_provider::AnthropicProvider;
+use crush_supervisor::broker::Broker;
+use crush_supervisor::db::{CreateSessionParams, Db};
+use crush_supervisor::events;
 use crush_supervisor::openai_provider::OpenAiProvider;
-use crush_supervisor::proto::{ContentPart, Message, ReasoningContent, TextContent};
+use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, Usage,
 };
-use crush_supervisor::supervisor::CancellationToken;
+use crush_supervisor::retry::retry_reason;
+use crush_supervisor::supervisor::{CancellationToken, Supervisor};
+use crush_supervisor::transport::{MAX_SSE_LINE_BYTES, TimeoutBudgets, Transport};
+use crush_supervisor::workspace::{Registry, RegistryError};
 
 #[derive(Default)]
 struct Captured {
@@ -33,6 +39,53 @@ async fn spawn_mock(
     status: u16,
     headers: Vec<(String, String)>,
     body_writes: Vec<Vec<u8>>,
+) -> (String, Arc<Mutex<Captured>>) {
+    spawn_mock_impl(
+        status,
+        headers,
+        body_writes,
+        Duration::from_millis(15),
+        Duration::ZERO,
+    )
+    .await
+}
+
+/// Like [`spawn_mock`] but pauses `pause` between body writes
+/// (timeout and keepalive watchdog tests).
+async fn spawn_mock_with_pause(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_writes: Vec<Vec<u8>>,
+    pause: Duration,
+) -> (String, Arc<Mutex<Captured>>) {
+    spawn_mock_impl(status, headers, body_writes, pause, Duration::ZERO).await
+}
+
+/// Like [`spawn_mock`] but stalls `head_delay` after reading the
+/// request and before writing any response head (first-byte
+/// watchdog tests).
+async fn spawn_mock_slow_head(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_writes: Vec<Vec<u8>>,
+    head_delay: Duration,
+) -> (String, Arc<Mutex<Captured>>) {
+    spawn_mock_impl(
+        status,
+        headers,
+        body_writes,
+        Duration::from_millis(15),
+        head_delay,
+    )
+    .await
+}
+
+async fn spawn_mock_impl(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_writes: Vec<Vec<u8>>,
+    pause: Duration,
+    head_delay: Duration,
 ) -> (String, Arc<Mutex<Captured>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -89,12 +142,18 @@ async fn spawn_mock(
             resp.push_str(&format!("{name}: {value}\r\n"));
         }
         resp.push_str("\r\n");
-        sock.write_all(resp.as_bytes()).await.expect("write head");
+        if !head_delay.is_zero() {
+            tokio::time::sleep(head_delay).await;
+        }
+        // Write failures are ignored: watchdog/cap tests drop the
+        // connection mid-response on purpose, and the mock task
+        // must not panic noisily for the client's exit.
+        let _ = sock.write_all(resp.as_bytes()).await;
         for (i, write) in body_writes.iter().enumerate() {
             if i > 0 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(pause).await;
             }
-            sock.write_all(write).await.expect("write body");
+            let _ = sock.write_all(write).await;
             let _ = sock.flush().await;
         }
         let _ = sock.shutdown().await;
@@ -524,4 +583,343 @@ async fn anthropic_request_carries_headers_transcript_and_max_tokens() {
     assert_eq!(header("x-api-key").as_deref(), Some("sekrit"));
     assert_eq!(header("anthropic-version").as_deref(), Some("2023-06-01"));
     assert_eq!(header("content-type").as_deref(), Some("application/json"));
+}
+
+#[tokio::test]
+async fn openai_truncated_stream_ends_with_error_and_no_finish() {
+    // Text chunks, then [DONE] with no finish_reason anywhere:
+    // the step ends as an error part, never a synthesized finish.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string());
+    let parts = collect(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+            ProviderPart::Error(ProviderError::new("provider stream ended without finish")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_missing_finish_with_valid_tool_calls_synthesizes_tool_use() {
+    // The Go exception: no finish_reason, but the accumulated
+    // tool call's arguments are valid JSON, so [DONE] closes the
+    // step with the tool call and a synthesized tool_use finish.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+        "\"type\":\"function\",\"function\":{\"name\":\"shell\",",
+        "\"arguments\":\"{\\\"command\\\": \\\"ls\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string());
+    let parts = collect(&provider, request("run ls")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::ToolCall {
+                id: "call_1".to_string(),
+                name: "shell".to_string(),
+                input: "{\"command\": \"ls\"}".to_string(),
+            },
+            ProviderPart::finish("tool_use"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_truncated_stream_supervisor_run_errors_once() {
+    // The truncated mock stream above, driven through a real
+    // supervisor run: the run errors with the ended-without-finish
+    // message and publishes exactly one RunComplete.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string());
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let dir = std::env::temp_dir().join(format!(
+        "crush-sup-provider-http-trunc-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create data dir");
+    let registry = Registry::new(dir.clone());
+    let ws = registry
+        .create(proto::Workspace {
+            path: dir.display().to_string(),
+            client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            ..Default::default()
+        })
+        .expect("create workspace");
+    registry
+        .with_db(&ws.id, |db: &Db| {
+            db.create_session(&CreateSessionParams::new("s1", "S"))
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+            Ok(())
+        })
+        .expect("seed session");
+    let broker = Broker::new();
+    let mut sub = broker.subscribe(&ws.id);
+    let provider_dyn: Arc<dyn crush_supervisor::provider::Provider> = Arc::new(provider);
+    let supervisor =
+        Supervisor::new(ws.id.clone(), registry, broker, provider_dyn).with_fixed_provider();
+    let token = supervisor.workspace_token();
+    let rc = tokio::time::timeout(
+        Duration::from_secs(10),
+        supervisor.run(&token, "s1", "hello", "run-trunc"),
+    )
+    .await
+    .expect("run completes within bound")
+    .expect("terminal payload");
+    assert_eq!(rc.error, "provider stream ended without finish", "{rc:?}");
+    assert!(!rc.cancelled, "{rc:?}");
+    assert_eq!(rc.run_id, "run-trunc");
+
+    // Exactly one RunComplete is published for the run: collect
+    // the first, then keep draining briefly for a duplicate.
+    let is_trunc_complete = |payload: &crush_supervisor::events::Payload| {
+        payload.payload_type == events::payload_type::RUN_COMPLETE
+            && payload.payload["payload"]["run_id"] == "run-trunc"
+    };
+    let mut completes = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while completes == 0 && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), sub.recv()).await {
+            Ok(Some(payload)) if is_trunc_complete(&payload) => completes += 1,
+            Ok(Some(_)) | Ok(None) | Err(_) => {}
+        }
+    }
+    assert_eq!(completes, 1, "the run's terminal arrives");
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < drain_deadline {
+        match tokio::time::timeout(Duration::from_millis(100), sub.recv()).await {
+            Ok(Some(payload)) if is_trunc_complete(&payload) => completes += 1,
+            Ok(Some(_)) | Ok(None) | Err(_) => {}
+        }
+    }
+    assert_eq!(completes, 1, "run publishes exactly one terminal");
+}
+
+#[tokio::test]
+async fn anthropic_open_tool_block_flushes_on_message_stop() {
+    // No content_block_stop for the tool block: message_stop
+    // flushes the still-open block before the finish, and the
+    // usage comes from the latest message_delta.
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_6\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"shell\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": \\\"ls\\\"}\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":6}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("run ls")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::ToolCall {
+                id: "toolu_9".to_string(),
+                name: "shell".to_string(),
+                input: "{\"command\": \"ls\"}".to_string(),
+            },
+            ProviderPart::Finish {
+                reason: "tool_use".to_string(),
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 6,
+                    total_tokens: 9,
+                },
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_idle_timeout_after_first_chunk_is_a_bounded_retryable_error() {
+    // The mock sends one text chunk, then sleeps well past the
+    // short configured idle timeout: the transport watchdog ends
+    // the stream with a retryable error inside the bound instead
+    // of hanging on the silent connection.
+    let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n".to_vec();
+    let second =
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
+    let (base, _cap) = spawn_mock_with_pause(
+        200,
+        vec![],
+        vec![first, second],
+        Duration::from_millis(1500),
+    )
+    .await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string())
+        .with_request_timeout(Some(Duration::from_millis(200)));
+    let parts = tokio::time::timeout(Duration::from_secs(5), collect(&provider, request("hello")))
+        .await
+        .expect("stream ends within bound");
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    assert_eq!(parts[0], ProviderPart::Text("Hel".to_string()));
+    let ProviderPart::Error(err) = &parts[1] else {
+        panic!("expected timeout error part, got: {:?}", parts[1]);
+    };
+    assert!(
+        err.transport_retryable,
+        "watchdog expiry must be transport-retryable: {err:?}"
+    );
+    assert!(
+        err.message.contains("no data"),
+        "message was: {}",
+        err.message
+    );
+    assert!(
+        retry_reason(err).is_some(),
+        "existing retry loop must see this as retryable"
+    );
+}
+
+#[tokio::test]
+async fn openai_keepalive_chunks_reset_the_idle_watchdog() {
+    // Ping comments carry no provider parts, but they are chunk
+    // activity: with pings arriving inside the idle window for
+    // longer (in total) than the idle timeout itself, the stream
+    // completes instead of timing out.
+    let ping = b": ping\n\n".to_vec();
+    let mut writes: Vec<Vec<u8>> = (0..5).map(|_| ping.clone()).collect();
+    writes.push(
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),
+    );
+    let (base, _cap) = spawn_mock_with_pause(200, vec![], writes, Duration::from_millis(200)).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string())
+        .with_request_timeout(Some(Duration::from_millis(800)));
+    let parts = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect(&provider, request("hello")),
+    )
+    .await
+    .expect("stream completes within bound");
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn transport_first_byte_timeout_is_retryable_and_bounded() {
+    // The mock accepts the connection and then sleeps before
+    // sending anything: the first-byte budget fires, the open
+    // fails with a retryable error well inside the bound.
+    let body = b"data: [DONE]\n\n".to_vec();
+    let (base, _cap) = spawn_mock_slow_head(200, vec![], vec![body], Duration::from_secs(3)).await;
+    let transport = Transport::new();
+    let token = CancellationToken::new();
+    let budgets = TimeoutBudgets {
+        idle: Duration::from_millis(200),
+        first_byte: Duration::from_millis(200),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.post_sse(
+            format!("{base}/chat/completions"),
+            vec![],
+            serde_json::json!({"model": "gpt-x", "stream": true, "messages": []}),
+            &token,
+            Some(budgets),
+        ),
+    )
+    .await
+    .expect("request resolves within bound");
+    let err = match result {
+        Ok(_) => panic!("silent server must fail the open"),
+        Err(err) => err,
+    };
+    assert!(
+        err.transport_retryable,
+        "first-byte expiry retries: {err:?}"
+    );
+    assert!(
+        err.message.contains("no first part"),
+        "message was: {}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn sse_line_over_the_cap_ends_the_stream_with_an_error() {
+    // More than the 16 MiB line cap and no newline anywhere: the
+    // stream ends with a non-retryable error part as soon as the
+    // cap is crossed, rather than buffering without bound.
+    let body = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
+    let (base, _cap) = spawn_mock(200, vec![], vec![body]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string());
+    let parts = tokio::time::timeout(
+        Duration::from_secs(15),
+        collect(&provider, request("hello")),
+    )
+    .await
+    .expect("stream ends within bound");
+    assert_eq!(parts.len(), 1, "parts were: {}", parts.len());
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected cap error part, got: {:?}", parts[0]);
+    };
+    assert!(
+        !err.transport_retryable,
+        "cap failures must not retry: {err:?}"
+    );
+    assert!(err.message.contains("line"), "message was: {}", err.message);
+}
+
+#[tokio::test]
+async fn invalid_base_urls_fail_cleanly_and_send_no_request() {
+    // Resolution layer (userinfo / ftp) is covered by unit tests;
+    // here a directly-constructed provider with a retargeted base
+    // URL must fail at the transport with the clean validation
+    // error and never reach the mock server.
+    let (base, cap) = spawn_mock(200, vec![], vec![b"data: [DONE]\n\n".to_vec()]).await;
+    let addr = base.strip_prefix("http://").expect("mock base shape");
+    for bad_base in [
+        format!("http://user:pass@{addr}"),
+        "ftp://127.0.0.1:9/v1".to_string(),
+    ] {
+        let provider = OpenAiProvider::new(bad_base.clone(), "k".to_string(), "gpt-x".to_string());
+        let err = match provider.stream(&ctx(), request("hello")).await {
+            Ok(_) => panic!("base {bad_base} must fail before sending"),
+            Err(err) => err,
+        };
+        assert!(!err.transport_retryable, "{bad_base}: {err:?}");
+        assert!(
+            err.message.contains("base_url"),
+            "{bad_base}: message was {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("pass"),
+            "userinfo must not be echoed: {}",
+            err.message
+        );
+    }
+    // Give any erroneous connection a chance to register, then
+    // prove the mock never saw a request.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert!(
+        cap.headers.is_empty(),
+        "no request may be sent for invalid bases, got: {:?}",
+        cap.headers
+    );
 }

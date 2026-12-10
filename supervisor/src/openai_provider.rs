@@ -9,15 +9,17 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
 };
-use crate::transport::{Transport, parse_error_body};
+use crate::transport::{TimeoutBudgets, Transport, parse_error_body};
 
 /// OpenAI-compatible chat-completions streaming client.
 pub struct OpenAiProvider {
@@ -25,6 +27,10 @@ pub struct OpenAiProvider {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// Per-request idle timeout for the transport watchdog;
+    /// `None` disables it. Constructors default to the 120s Go
+    /// default; resolution from the config snapshot overrides.
+    pub request_timeout: Option<Duration>,
 }
 
 impl OpenAiProvider {
@@ -35,6 +41,7 @@ impl OpenAiProvider {
             base_url,
             api_key,
             model,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
     }
 
@@ -51,7 +58,15 @@ impl OpenAiProvider {
             base_url,
             api_key,
             model,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
+    }
+
+    /// Overrides the per-request timeout (`None` disables the
+    /// transport watchdog; see [`TimeoutBudgets::from_timeout`]).
+    pub fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 }
 
@@ -83,8 +98,11 @@ impl Provider for OpenAiProvider {
             "stream_options": {"include_usage": true},
             "messages": build_messages(&req.messages, &req.prompt),
         });
+        let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {
-            let mut sse = transport.post_sse(url, headers, body, &token).await?;
+            let mut sse = transport
+                .post_sse(url, headers, body, &token, budgets)
+                .await?;
             let stream: ProviderStream = Box::pin(async_stream::stream! {
                 let mut state = ChunkState::default();
                 while let Some(item) = sse.next().await {
@@ -265,9 +283,31 @@ impl ChunkState {
         }
     }
 
-    /// The closing parts: every accumulated tool call (first-seen
-    /// order), then the finish with the mapped reason and usage.
+    /// The closing parts for a stream that reached EOF/`[DONE]`.
+    ///
+    /// With a finish reason: every accumulated tool call
+    /// (first-seen order), then the finish with the mapped reason
+    /// and usage.
+    ///
+    /// Without one the stream was truncated, which is an error —
+    /// never a synthesized success. The one Go exception
+    /// (`chat.go`'s missing-finish handling): when tool calls were
+    /// accumulated and every call's arguments are valid non-empty
+    /// JSON, the finish is synthesized as `tool_use`; a missing
+    /// finish with no tool calls, or with any empty/invalid-JSON
+    /// arguments, ends the step with an error part instead.
     fn finish_parts(&self) -> Vec<ProviderPart> {
+        if self.finish_reason.is_none() {
+            let valid_tool_calls = !self.order.is_empty()
+                && self.calls.iter().all(|call| {
+                    !call.input.is_empty() && serde_json::from_str::<Value>(&call.input).is_ok()
+                });
+            if !valid_tool_calls {
+                return vec![ProviderPart::Error(ProviderError::new(
+                    "provider stream ended without finish",
+                ))];
+            }
+        }
         let mut parts = Vec::new();
         for index in &self.order {
             if let Some(call) = self.calls.iter().find(|call| call.index == *index) {
@@ -286,8 +326,9 @@ impl ChunkState {
             // Unknown reasons pass through verbatim; the
             // supervisor owns the "provider stopped" mapping.
             Some(other) => other.to_string(),
-            None if !self.order.is_empty() => "tool_use".to_string(),
-            None => "unknown".to_string(),
+            // Only reachable with valid-JSON tool calls (the
+            // truncation guard above returned otherwise).
+            None => "tool_use".to_string(),
         };
         parts.push(ProviderPart::Finish {
             reason,
@@ -359,13 +400,68 @@ mod tests {
     }
 
     #[test]
-    fn finish_reason_mapping_matches_the_supervisor_contract() {
-        let mut state = ChunkState::default();
+    fn missing_finish_without_valid_tool_calls_is_an_error_not_a_finish() {
+        // A truncated stream (EOF/[DONE] with no finish_reason and
+        // no tool calls) must not synthesize a successful finish.
+        let state = ChunkState::default();
         assert_eq!(
-            state.finish_parts().last(),
-            Some(&ProviderPart::finish("unknown"))
+            state.finish_parts(),
+            vec![ProviderPart::Error(ProviderError::new(
+                "provider stream ended without finish"
+            ))]
         );
-        state.finish_reason = Some("stop".to_string());
+    }
+
+    #[test]
+    fn missing_finish_with_valid_json_tool_calls_synthesizes_tool_use() {
+        // The Go exception: accumulated tool calls whose arguments
+        // are all valid JSON synthesize a tool_use finish.
+        let mut state = ChunkState::default();
+        state.consume(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}}]}}]}"#,
+        );
+        let parts = state.finish_parts();
+        assert_eq!(
+            parts,
+            vec![
+                ProviderPart::ToolCall {
+                    id: "c1".to_string(),
+                    name: "shell".to_string(),
+                    input: "{\"command\":\"ls\"}".to_string(),
+                },
+                ProviderPart::finish("tool_use"),
+            ]
+        );
+
+        // Any empty or invalid-JSON arguments poison the exception:
+        // the truncated stream is an error with no tool-call parts.
+        for bad_args in ["", "{", "not json"] {
+            let mut state = ChunkState::default();
+            let payload = json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "c1",
+                    "function": {"name": "shell", "arguments": bad_args},
+                }]}}],
+            })
+            .to_string();
+            state.consume(&payload);
+            assert_eq!(
+                state.finish_parts(),
+                vec![ProviderPart::Error(ProviderError::new(
+                    "provider stream ended without finish"
+                ))],
+                "args {bad_args:?} must not synthesize a finish"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_reason_mapping_matches_the_supervisor_contract() {
+        let mut state = ChunkState {
+            finish_reason: Some("stop".to_string()),
+            ..Default::default()
+        };
         assert_eq!(
             state.finish_parts().last(),
             Some(&ProviderPart::finish("end_turn"))

@@ -21,6 +21,10 @@ pub const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
 /// Default maximum background jobs when the snapshot carries none or
 /// a non-positive value, mirroring Go's `DefaultMaxBackgroundJobs`.
 pub const DEFAULT_MAX_BACKGROUND_JOBS: i64 = 50;
+/// Default per-request timeout when the snapshot carries none,
+/// mirroring Go's `DefaultRequestTimeout` (2 minutes). A configured
+/// zero (or negative) value disables the timeout instead.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The synced config snapshot for one workspace.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +195,29 @@ impl ConfigSnapshot {
     /// [`ConfigSnapshot::max_background_jobs`].
     pub fn get_max_background_jobs(&self) -> i64 {
         self.max_background_jobs()
+    }
+
+    /// Per-request timeout for LLM API calls, mirroring Go's
+    /// `GetRequestTimeout`: unset (or a non-integer value) yields the
+    /// 120s default, a configured value of zero or less disables the
+    /// timeout (`Duration::ZERO`), and a positive integer is that
+    /// many seconds. Stored as integer seconds (`*int`) like the
+    /// retry delays.
+    pub fn request_timeout(&self) -> Duration {
+        match self.lookup("request_timeout") {
+            Some(v) => match as_go_int(&v) {
+                Some(n) if n > 0 => Duration::from_secs(n as u64),
+                Some(_) => Duration::ZERO,
+                None => DEFAULT_REQUEST_TIMEOUT,
+            },
+            None => DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+
+    /// Go `GetRequestTimeout` equivalent; see
+    /// [`ConfigSnapshot::request_timeout`].
+    pub fn get_request_timeout(&self) -> Duration {
+        self.request_timeout()
     }
 }
 
@@ -446,6 +473,45 @@ mod tests {
         assert_eq!(snap.retry_max_delay(), Duration::from_secs(8));
         assert_eq!(snap.max_background_jobs(), 50);
         assert_eq!(snap.get_max_background_jobs(), 50);
+        assert_eq!(snap.request_timeout(), Duration::from_secs(120));
+        assert_eq!(snap.get_request_timeout(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn request_timeout_matches_go_unset_zero_and_positive_rules() {
+        // Unset means the 120s default; an explicit positive integer
+        // is that many seconds; zero or negative disables (Go's
+        // `*o.RequestTimeout <= 0` branch); a non-integer value is
+        // not a Go `*int` and falls back to the default.
+        let snap = ConfigSnapshot::from_value(json!({
+            "options": {"request_timeout": 300}
+        }));
+        assert_eq!(snap.get_request_timeout(), Duration::from_secs(300));
+
+        let snap = ConfigSnapshot::from_value(json!({"request_timeout": 45}));
+        assert_eq!(snap.get_request_timeout(), Duration::from_secs(45));
+
+        for disabled in [0, -1, -300] {
+            let snap = ConfigSnapshot::from_value(json!({
+                "options": {"request_timeout": disabled}
+            }));
+            assert_eq!(
+                snap.get_request_timeout(),
+                Duration::ZERO,
+                "{disabled} disables the timeout"
+            );
+        }
+
+        for bogus in [json!("120"), json!(1.5), json!(true), json!(null)] {
+            let snap = ConfigSnapshot::from_value(json!({
+                "options": {"request_timeout": bogus}
+            }));
+            assert_eq!(
+                snap.get_request_timeout(),
+                Duration::from_secs(120),
+                "non-integer {bogus} falls back to the default"
+            );
+        }
     }
 
     #[test]

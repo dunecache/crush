@@ -18,9 +18,11 @@ use futures_core::Stream;
 use serde_json::Value;
 
 use crate::anthropic_provider::AnthropicProvider;
+use crate::config_sync::ConfigSnapshot;
 use crate::openai_provider::OpenAiProvider;
 use crate::proto;
 use crate::supervisor::CancellationToken;
+use crate::transport::validate_provider_url;
 
 /// Token usage carried by a [`ProviderPart::Finish`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,9 +131,21 @@ impl ProviderError {
     /// The error a run produces when no provider is configured
     /// (mirrors Go's `errModelProviderNotConfigured`).
     pub fn provider_not_configured() -> Self {
+        ProviderError::provider_not_configured_for("")
+    }
+
+    /// The not-configured error naming `provider_id` when one is
+    /// known, so a run failure says which provider is missing
+    /// instead of only that something is unconfigured.
+    pub fn provider_not_configured_for(provider_id: &str) -> Self {
+        let message = if provider_id.is_empty() {
+            "model provider not configured".to_string()
+        } else {
+            format!("model provider not configured: {provider_id}")
+        };
         ProviderError {
             title: "Provider not configured".to_string(),
-            message: "model provider not configured".to_string(),
+            message,
             status: 0,
             headers: Vec::new(),
             transport_retryable: false,
@@ -355,7 +369,7 @@ pub fn provider_from_env() -> Arc<dyn Provider> {
 /// entry plus the selected model. [`resolve_provider`] turns this
 /// into a concrete client; tests assert on the parameters directly
 /// because a trait object carries no fields to inspect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProviderConfig {
     /// True for the Anthropic Messages client, false for the
     /// OpenAI-compatible chat-completions client.
@@ -365,6 +379,36 @@ pub struct ResolvedProviderConfig {
     pub model: String,
     /// Anthropic only; the OpenAI-compatible client ignores this.
     pub max_tokens: i64,
+    /// Per-request idle timeout from the snapshot's
+    /// `options.request_timeout`: `Some` bounds each request,
+    /// `None` disables the watchdog (configured zero). Unset in
+    /// the snapshot resolves to the 120s Go default, never `None`.
+    pub request_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for ResolvedProviderConfig {
+    /// Manual Debug: the expanded API key is a secret and must
+    /// never be printed (the struct is routinely formatted into
+    /// test failures and logs).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProviderConfig")
+            .field("anthropic", &self.anthropic)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    // Empty stays visibly empty; a set key is
+                    // redacted without leaking its length.
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 
 /// Default Anthropic API base (the client appends `/v1/messages`).
@@ -441,10 +485,15 @@ pub fn expand_env(template: &str) -> String {
 /// `disable: true`, oauth-only entry (oauth present, no `api_key`
 /// template; deferred), or an unknown provider type with no
 /// `base_url` — is the existing not-configured error, never a hang
-/// or panic. The unknown-type error names the provider. An
-/// unresolved `$VAR` in `api_key` expands to empty and still
-/// resolves (pinned choice: the server's 401 surfaces through the
-/// normal provider error path; resolution never refreshes tokens).
+/// or panic. The error names the provider whenever a provider id
+/// is known (only the empty-id case stays generic). An invalid
+/// resolved `base_url` (non-http(s) scheme, userinfo, or control
+/// characters) is a clean non-retryable error. An unresolved
+/// `$VAR` in `api_key` expands to empty and still resolves
+/// (pinned choice: the server's 401 surfaces through the normal
+/// provider error path; resolution never refreshes tokens). The
+/// snapshot's `options.request_timeout` resolves onto the config
+/// (120s default, zero disables).
 pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
@@ -462,10 +511,10 @@ pub fn resolve_provider_config(
         .and_then(|providers| providers.get(provider_id))
         .and_then(Value::as_object)
     else {
-        return Err(ProviderError::provider_not_configured());
+        return Err(ProviderError::provider_not_configured_for(provider_id));
     };
     if entry.get("disable").and_then(Value::as_bool) == Some(true) {
-        return Err(ProviderError::provider_not_configured());
+        return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     let raw_api_key = entry
         .get("api_key")
@@ -475,7 +524,7 @@ pub fn resolve_provider_config(
     if oauth_present && raw_api_key.is_empty() {
         // OAuth-only entries are deferred: no token refresh exists
         // in the supervisor yet, so fail fast as not-configured.
-        return Err(ProviderError::provider_not_configured());
+        return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     // ProviderConfig.Type defaults to openai when empty/missing;
     // only "anthropic" selects the Messages client, everything else
@@ -497,14 +546,13 @@ pub fn resolve_provider_config(
     } else if kind.is_empty() || kind == "openai" {
         OPENAI_DEFAULT_BASE_URL.to_string()
     } else {
-        return Err(ProviderError {
-            title: "Provider not configured".to_string(),
-            message: format!("model provider not configured: {provider_id}"),
-            status: 0,
-            headers: Vec::new(),
-            transport_retryable: false,
-        });
+        return Err(ProviderError::provider_not_configured_for(provider_id));
     };
+    // The resolved base URL must be a plain http(s) URL with no
+    // userinfo or control characters: anything else is a clean
+    // non-retryable error here, before any request could be sent
+    // (the transport re-validates the full request URL as well).
+    validate_provider_url(&base_url)?;
     let model = selected
         .get("model")
         .and_then(Value::as_str)
@@ -515,12 +563,24 @@ pub fn resolve_provider_config(
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+    // The request timeout rides along from the snapshot's
+    // `options.request_timeout` (Go `GetRequestTimeout` semantics
+    // via the config getter): unset is the 120s default, zero
+    // disables. The transport turns the idle value into its
+    // first-byte/idle budgets per request.
+    let configured_timeout = ConfigSnapshot::from_value(snapshot.clone()).get_request_timeout();
+    let request_timeout = if configured_timeout.is_zero() {
+        None
+    } else {
+        Some(configured_timeout)
+    };
     Ok(ResolvedProviderConfig {
         anthropic,
         base_url,
         api_key: expand_env(raw_api_key),
         model,
         max_tokens,
+        request_timeout,
     })
 }
 
@@ -534,18 +594,15 @@ pub fn resolve_provider(
 ) -> Result<Arc<dyn Provider>, ProviderError> {
     let cfg = resolve_provider_config(snapshot, selected)?;
     if cfg.anthropic {
-        Ok(Arc::new(AnthropicProvider::new(
-            cfg.base_url,
-            cfg.api_key,
-            cfg.model,
-            cfg.max_tokens,
-        )))
+        Ok(Arc::new(
+            AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
+                .with_request_timeout(cfg.request_timeout),
+        ))
     } else {
-        Ok(Arc::new(OpenAiProvider::new(
-            cfg.base_url,
-            cfg.api_key,
-            cfg.model,
-        )))
+        Ok(Arc::new(
+            OpenAiProvider::new(cfg.base_url, cfg.api_key, cfg.model)
+                .with_request_timeout(cfg.request_timeout),
+        ))
     }
 }
 
@@ -727,6 +784,37 @@ mod tests {
         let err = ProviderError::provider_not_configured();
         assert_eq!(err.message, "model provider not configured");
         assert!(err.message.contains("provider not configured"));
+        // With a known provider id the message names it; the
+        // empty-id form stays generic.
+        let named = ProviderError::provider_not_configured_for("ghost");
+        assert_eq!(named.title, "Provider not configured");
+        assert_eq!(named.message, "model provider not configured: ghost");
+        assert!(!named.transport_retryable);
+        assert_eq!(
+            ProviderError::provider_not_configured_for(""),
+            ProviderError::provider_not_configured()
+        );
+    }
+
+    #[test]
+    fn resolved_config_debug_redacts_the_api_key() {
+        let cfg = ResolvedProviderConfig {
+            anthropic: false,
+            base_url: "http://localhost:9/v1".to_string(),
+            api_key: "super-secret-key".to_string(),
+            model: "m".to_string(),
+            max_tokens: 8192,
+            request_timeout: Some(Duration::from_secs(120)),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("super-secret-key"),
+            "expanded key must never print: {rendered}"
+        );
+        assert!(
+            rendered.contains("[redacted]"),
+            "redaction marker expected: {rendered}"
+        );
     }
 
     fn snapshot(providers: serde_json::Value) -> Value {
@@ -801,13 +889,15 @@ mod tests {
         let snap = snapshot(serde_json::json!({}));
         let err = resolve_provider_config(&snap, &selected("ghost", "m"))
             .expect_err("missing provider entry must fail");
-        assert_eq!(err, ProviderError::provider_not_configured());
+        assert_eq!(err, ProviderError::provider_not_configured_for("ghost"));
         let err = resolve_provider_config(&snap, &selected("", "m"))
             .expect_err("empty selected provider must fail");
         assert_eq!(err, ProviderError::provider_not_configured());
         match resolve_provider(&snap, &selected("ghost", "m")) {
             Ok(_) => panic!("public fn must fail for a missing entry"),
-            Err(err) => assert_eq!(err, ProviderError::provider_not_configured()),
+            Err(err) => {
+                assert_eq!(err, ProviderError::provider_not_configured_for("ghost"))
+            }
         }
     }
 
@@ -818,7 +908,7 @@ mod tests {
         }));
         let err = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
             .expect_err("disabled provider must fail");
-        assert_eq!(err, ProviderError::provider_not_configured());
+        assert_eq!(err, ProviderError::provider_not_configured_for("openai"));
     }
 
     #[test]
@@ -843,7 +933,7 @@ mod tests {
         }));
         let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
             .expect_err("oauth-only entry is deferred");
-        assert_eq!(err, ProviderError::provider_not_configured());
+        assert_eq!(err, ProviderError::provider_not_configured_for("copilot"));
 
         // An oauth entry that also carries an api_key template resolves
         // through the key (the raw template is non-empty).
@@ -900,6 +990,72 @@ mod tests {
                 "non-positive {bad} falls back to 8192"
             );
         }
+    }
+
+    #[test]
+    fn resolve_provider_rejects_invalid_base_urls_without_resolving() {
+        // Userinfo (credential retargeting), non-http(s) schemes,
+        // and control characters are clean non-retryable errors at
+        // resolution time — before any request could be sent.
+        for bad in [
+            "http://user:pass@localhost:9/v1",
+            "http://user@localhost:9/v1",
+            "ftp://localhost:9/v1",
+            "ws://localhost:9/v1",
+            "http://local\thost:9/v1",
+        ] {
+            let snap = snapshot(serde_json::json!({
+                "p": {"type": "openai", "api_key": "k", "base_url": bad}
+            }));
+            let err = resolve_provider_config(&snap, &selected("p", "m"))
+                .expect_err("invalid base_url must fail resolution");
+            assert!(
+                !err.transport_retryable,
+                "invalid base_url {bad:?} must not retry"
+            );
+            assert!(
+                err.message.contains("base_url"),
+                "message must name the field: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("pass"),
+                "userinfo must not be echoed: {}",
+                err.message
+            );
+            assert!(resolve_provider(&snap, &selected("p", "m")).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_provider_carries_the_snapshot_request_timeout() {
+        // Unset resolves to the 120s Go default.
+        let snap = snapshot(serde_json::json!({
+            "p": {"type": "openai", "api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("p", "m")).expect("resolves");
+        assert_eq!(cfg.request_timeout, Some(Duration::from_secs(120)));
+
+        // options.request_timeout overrides; zero disables.
+        let snap = serde_json::json!({
+            "providers": {
+                "p": {"type": "openai", "api_key": "k",
+                      "base_url": "http://localhost:9/v1"}
+            },
+            "options": {"request_timeout": 300}
+        });
+        let cfg = resolve_provider_config(&snap, &selected("p", "m")).expect("resolves");
+        assert_eq!(cfg.request_timeout, Some(Duration::from_secs(300)));
+
+        let snap = serde_json::json!({
+            "providers": {
+                "p": {"type": "openai", "api_key": "k",
+                      "base_url": "http://localhost:9/v1"}
+            },
+            "options": {"request_timeout": 0}
+        });
+        let cfg = resolve_provider_config(&snap, &selected("p", "m")).expect("resolves");
+        assert_eq!(cfg.request_timeout, None, "zero disables the watchdog");
     }
 
     #[test]

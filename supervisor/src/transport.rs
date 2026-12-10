@@ -10,9 +10,19 @@
 //! error bodies are capped at 64 KiB. Sends (and stream reads) race
 //! the run's cancellation token; a cancellation failure is never
 //! marked transport-retryable.
+//!
+//! Request timeouts live here, at the transport level (Go wraps
+//! models with a request guard): any received chunk — ping,
+//! thinking, or payload bytes — resets the idle watchdog, expiry
+//! yields a transport-retryable error, and the wait for the first
+//! byte gets the larger first-byte budget. SSE lines and events
+//! are capped so a hostile or broken peer cannot buffer without
+//! bound.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -24,6 +34,84 @@ use crate::supervisor::CancellationToken;
 /// Cap on error response bodies read into a [`ProviderError`]
 /// (mirrors the 64 KiB drain limit in Go's transport helpers).
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Cap on one SSE line awaiting or completing a newline.
+pub const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Cap on one accumulated SSE event (its joined `data:` payload).
+pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Floor for the wait for the first response byte (Go's
+/// first-part budget): prompt prefill and thinking can take far
+/// longer than the between-bytes idle window.
+pub const FIRST_BYTE_TIMEOUT_FLOOR: Duration = Duration::from_secs(300);
+
+/// The two watchdog budgets for one provider request: `idle` is
+/// the inactivity window between received chunks, `first_byte`
+/// bounds the wait until the first chunk arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutBudgets {
+    pub idle: Duration,
+    pub first_byte: Duration,
+}
+
+impl TimeoutBudgets {
+    /// Budgets for a configured idle timeout: the first-byte wait
+    /// is floored at [`FIRST_BYTE_TIMEOUT_FLOOR`]. A zero idle
+    /// timeout disables the watchdog (callers pass `None` instead).
+    pub fn new(idle: Duration) -> Self {
+        TimeoutBudgets {
+            idle,
+            first_byte: idle.max(FIRST_BYTE_TIMEOUT_FLOOR),
+        }
+    }
+
+    /// Budgets from an optional configured timeout: `None` (the
+    /// configured-zero/disabled case) and `Some(ZERO)` both disable
+    /// the watchdog.
+    pub fn from_timeout(timeout: Option<Duration>) -> Option<Self> {
+        timeout
+            .filter(|idle| !idle.is_zero())
+            .map(TimeoutBudgets::new)
+    }
+}
+
+/// Builds the clean, non-retryable error for a rejected provider
+/// URL. The offending URL is deliberately not echoed: a userinfo
+/// component may carry a password that must not land in logs or
+/// run errors.
+fn invalid_url_error() -> ProviderError {
+    ProviderError {
+        title: "Invalid provider URL".to_string(),
+        message: "invalid provider base_url: must be an http(s) URL without userinfo".to_string(),
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: false,
+    }
+}
+
+/// Validates a provider base URL (or a full request URL built from
+/// one): the scheme must be `http` or `https`, the authority must
+/// be present with no userinfo (`@`), and the string must carry no
+/// control characters or spaces. Anything else is a clean
+/// non-retryable [`ProviderError`], never reqwest noise — and no
+/// request is sent for a rejected URL.
+pub fn validate_provider_url(url: &str) -> Result<(), ProviderError> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(invalid_url_error());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(invalid_url_error());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid_url_error());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid_url_error());
+    }
+    Ok(())
+}
 
 /// One decoded SSE stream: each item is one event's `data:`
 /// payload (multi-line data joined with `\n`), or the failure
@@ -56,13 +144,25 @@ impl Transport {
     /// `data:` payloads. A non-2xx response becomes a
     /// [`ProviderError::http`] built from the (capped) body, the
     /// status title, and the response headers (lowercased).
+    ///
+    /// `budgets` arms the request watchdog: the send (and the wait
+    /// for the first body chunk) is bounded by the first-byte
+    /// budget, then every received chunk — any bytes at all, ping
+    /// comments included — resets the idle budget for the next
+    /// chunk. Expiry is a transport-retryable error, so the
+    /// caller's retry loop retries a failure that produced no
+    /// parts yet. `None` disables the watchdog entirely.
     pub async fn post_sse(
         &self,
         url: String,
         headers: Vec<(String, String)>,
         body: Value,
         token: &CancellationToken,
+        budgets: Option<TimeoutBudgets>,
     ) -> Result<SseStream, ProviderError> {
+        // Rejected URLs never reach reqwest: the error is the
+        // clean validation failure, not a builder complaint.
+        validate_provider_url(&url)?;
         // Serialized by hand: the brief's reqwest feature set
         // (`stream`, `rustls-tls`) excludes the `json` feature.
         let body_text = serde_json::to_string(&body)
@@ -77,9 +177,21 @@ impl Transport {
         }
         let send = request.send();
         tokio::pin!(send);
+        // The first-byte timer races the send; when the watchdog
+        // is disabled it is a pending future that never fires.
+        let mut first_byte_timer: Pin<Box<dyn Future<Output = ()> + Send>> = match budgets {
+            Some(budgets) => Box::pin(tokio::time::sleep(budgets.first_byte)),
+            None => Box::pin(std::future::pending()),
+        };
         let response = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(cancelled_error()),
+            _ = &mut first_byte_timer => {
+                return Err(timeout_error(
+                    budgets.map(|b| b.first_byte).unwrap_or(Duration::ZERO),
+                    true,
+                ));
+            }
             result = &mut send => match result {
                 Ok(response) => response,
                 Err(err) => return Err(send_error(err, token)),
@@ -88,40 +200,84 @@ impl Transport {
 
         let status = response.status();
         if !status.is_success() {
-            return Err(self.read_error(response, token).await);
+            return Err(self.read_error(response, token, budgets).await);
         }
 
         let token = token.clone();
         let stream: SseStream = Box::pin(async_stream::stream! {
             let mut byte_stream = response.bytes_stream();
             let mut parser = SseParser::default();
+            let mut first_byte_seen = false;
             loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => None,
-                    item = byte_stream.next() => Some(item),
-                };
-                let Some(item) = next else {
-                    if token.is_cancelled() {
-                        yield Err(cancelled_error());
+                // Any chunk resets the watchdog: the budget for
+                // this wait is the first-byte budget until the
+                // first non-empty chunk arrives, the idle budget
+                // between chunks afterwards. A fresh timer per
+                // wait is what "reset on any chunk" means here.
+                let budget = budgets.map(|budgets| {
+                    if first_byte_seen {
+                        budgets.idle
+                    } else {
+                        budgets.first_byte
                     }
-                    break;
+                });
+                let mut timer: Pin<Box<dyn Future<Output = ()> + Send>> = match budget {
+                    Some(budget) => Box::pin(tokio::time::sleep(budget)),
+                    None => Box::pin(std::future::pending()),
                 };
-                match item {
-                    Some(Ok(chunk)) => {
-                        for payload in parser.push_chunk(&chunk) {
-                            yield Ok(payload);
+                enum Wait {
+                    Cancelled,
+                    TimedOut,
+                    Item(Option<Result<bytes::Bytes, reqwest::Error>>),
+                }
+                let wait = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Wait::Cancelled,
+                    _ = &mut timer => Wait::TimedOut,
+                    item = byte_stream.next() => Wait::Item(item),
+                };
+                match wait {
+                    Wait::Cancelled => {
+                        yield Err(cancelled_error());
+                        break;
+                    }
+                    Wait::TimedOut => {
+                        yield Err(timeout_error(
+                            budget.unwrap_or(Duration::ZERO),
+                            !first_byte_seen,
+                        ));
+                        return;
+                    }
+                    Wait::Item(Some(Ok(chunk))) => {
+                        if !chunk.is_empty() {
+                            first_byte_seen = true;
+                        }
+                        match parser.push_chunk(&chunk) {
+                            Ok(payloads) => {
+                                for payload in payloads {
+                                    yield Ok(payload);
+                                }
+                            }
+                            Err(err) => {
+                                yield Err(err);
+                                return;
+                            }
                         }
                     }
-                    Some(Err(err)) => {
+                    Wait::Item(Some(Err(err))) => {
                         yield Err(stream_error(err, &token));
                         break;
                     }
-                    None => break,
+                    Wait::Item(None) => break,
                 }
             }
-            for payload in parser.finish() {
-                yield Ok(payload);
+            match parser.finish() {
+                Ok(payloads) => {
+                    for payload in payloads {
+                        yield Ok(payload);
+                    }
+                }
+                Err(err) => yield Err(err),
             }
         });
         Ok(stream)
@@ -133,6 +289,7 @@ impl Transport {
         &self,
         mut response: reqwest::Response,
         token: &CancellationToken,
+        budgets: Option<TimeoutBudgets>,
     ) -> ProviderError {
         let status = response.status();
         let status_code = status.as_u16();
@@ -151,10 +308,30 @@ impl Transport {
             if body.len() >= MAX_ERROR_BODY_BYTES {
                 break;
             }
-            let chunk = tokio::select! {
+            // The error body is bounded by the idle watchdog too:
+            // headers already arrived, so a stall here is the
+            // between-bytes budget, reset by every chunk read.
+            let mut timer: Pin<Box<dyn Future<Output = ()> + Send>> = match budgets {
+                Some(budgets) => Box::pin(tokio::time::sleep(budgets.idle)),
+                None => Box::pin(std::future::pending()),
+            };
+            enum ReadWait {
+                Cancelled,
+                TimedOut,
+                Chunk(Result<Option<bytes::Bytes>, reqwest::Error>),
+            }
+            let wait = tokio::select! {
                 biased;
-                _ = token.cancelled() => return cancelled_error(),
-                chunk = response.chunk() => chunk,
+                _ = token.cancelled() => ReadWait::Cancelled,
+                _ = &mut timer => ReadWait::TimedOut,
+                chunk = response.chunk() => ReadWait::Chunk(chunk),
+            };
+            let chunk = match wait {
+                ReadWait::Cancelled => return cancelled_error(),
+                ReadWait::TimedOut => {
+                    return timeout_error(budgets.map(|b| b.idle).unwrap_or(Duration::ZERO), false);
+                }
+                ReadWait::Chunk(chunk) => chunk,
             };
             match chunk {
                 Ok(Some(bytes)) => {
@@ -191,6 +368,28 @@ impl Default for Transport {
 /// aborted on purpose (Task 1 review carry-forward).
 fn cancelled_error() -> ProviderError {
     ProviderError::new("request canceled")
+}
+
+/// The watchdog expiry failure. Always transport-retryable:
+/// silence usually means the network dropped, and a failure that
+/// produced no parts yet replays cleanly on the next attempt
+/// (Go's `requestTimeoutError` is likewise retryable).
+fn timeout_error(budget: Duration, first_byte: bool) -> ProviderError {
+    let message = if first_byte {
+        format!(
+            "LLM stream sent no first part within {}s",
+            budget.as_secs_f64()
+        )
+    } else {
+        format!("LLM stream received no data for {}s", budget.as_secs_f64())
+    };
+    ProviderError {
+        title: String::new(),
+        message,
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: true,
+    }
 }
 
 /// Maps a failed send. Cancellation wins over the underlying error
@@ -339,80 +538,119 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+/// The non-retryable failure for an over-cap SSE line or event.
+fn sse_too_large_error(what: &str, cap: usize) -> ProviderError {
+    ProviderError::new(format!("provider SSE {what} exceeds {cap} byte limit"))
+}
+
 /// Incremental SSE decoder (Go `sse.Decoder`): buffers bytes until
 /// a `\n` arrives (so a line split across TCP writes, even mid-
 /// UTF-8, still parses), joins multi-line `data:` with `\n`, and
-/// skips comment keepalives. Only data payloads surface.
+/// skips comment keepalives. Only data payloads surface. Lines
+/// and accumulated events are capped ([`MAX_SSE_LINE_BYTES`] /
+/// [`MAX_SSE_EVENT_BYTES`]): exceeding either ends the stream
+/// with a non-retryable error instead of buffering without bound.
 #[derive(Default)]
 struct SseParser {
     buffer: Vec<u8>,
+    /// Bytes at the front of `buffer` already scanned and known
+    /// to contain no `\n` (so a long line is scanned once, not
+    /// once per chunk).
+    scan_pos: usize,
     data_lines: Vec<String>,
+    data_bytes: usize,
     has_data: bool,
 }
 
 impl SseParser {
     /// Feeds one network chunk; returns the payloads of every
     /// event the chunk completed.
-    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+        while let Some(rel) = self.buffer[self.scan_pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+        {
+            let pos = self.scan_pos + rel;
+            if pos > MAX_SSE_LINE_BYTES {
+                return Err(sse_too_large_error("line", MAX_SSE_LINE_BYTES));
+            }
             let mut line: Vec<u8> = self.buffer.drain(..=pos).collect();
             line.pop(); // the '\n'
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            if let Some(payload) = self.consume_line(&line) {
+            // The remainder past the drained line is unscanned.
+            self.scan_pos = 0;
+            if let Some(payload) = self.consume_line(&line)? {
                 events.push(payload);
             }
         }
-        events
+        self.scan_pos = self.buffer.len();
+        // The still-incomplete line may not grow past the cap
+        // either: a peer that never sends a newline is stopped
+        // here, not at some unbounded buffer size.
+        if self.buffer.len() > MAX_SSE_LINE_BYTES {
+            return Err(sse_too_large_error("line", MAX_SSE_LINE_BYTES));
+        }
+        Ok(events)
     }
 
     /// Flushes at stream end: a final unterminated line still
     /// counts (Go's `readLine` EOF rule), and a pending event
     /// without its blank-line terminator still flushes.
-    fn finish(&mut self) -> Vec<String> {
+    fn finish(&mut self) -> Result<Vec<String>, ProviderError> {
         let mut events = Vec::new();
         if !self.buffer.is_empty() {
+            if self.buffer.len() > MAX_SSE_LINE_BYTES {
+                return Err(sse_too_large_error("line", MAX_SSE_LINE_BYTES));
+            }
             let line: Vec<u8> = std::mem::take(&mut self.buffer);
-            if let Some(payload) = self.consume_line(&line) {
+            self.scan_pos = 0;
+            if let Some(payload) = self.consume_line(&line)? {
                 events.push(payload);
             }
         }
         if let Some(payload) = self.flush_event() {
             events.push(payload);
         }
-        events
+        Ok(events)
     }
 
     /// Consumes one line; returns the flushed payload when the
     /// line is the blank event terminator.
-    fn consume_line(&mut self, line: &[u8]) -> Option<String> {
+    fn consume_line(&mut self, line: &[u8]) -> Result<Option<String>, ProviderError> {
         if line.is_empty() {
-            return self.flush_event();
+            return Ok(self.flush_event());
         }
         let text = String::from_utf8_lossy(line);
         if text.starts_with(':') {
             // Comment keepalive: ignored per the SSE spec.
-            return None;
+            return Ok(None);
         }
         let (field, value) = match text.split_once(':') {
             Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
             None => (text.as_ref(), ""),
         };
         if field == "data" {
+            let added = value.len() + usize::from(self.has_data);
+            if self.data_bytes.saturating_add(added) > MAX_SSE_EVENT_BYTES {
+                return Err(sse_too_large_error("event", MAX_SSE_EVENT_BYTES));
+            }
+            self.data_bytes += added;
             self.data_lines.push(value.to_string());
             self.has_data = true;
         }
         // event/id/retry and unknown fields never surface payloads.
-        None
+        Ok(None)
     }
 
     fn flush_event(&mut self) -> Option<String> {
         if self.has_data {
             let payload = self.data_lines.join("\n");
             self.data_lines.clear();
+            self.data_bytes = 0;
             self.has_data = false;
             Some(payload)
         } else {
@@ -498,8 +736,9 @@ mod tests {
     #[test]
     fn sse_parser_joins_multiline_data_and_skips_comments() {
         let mut parser = SseParser::default();
-        let events =
-            parser.push_chunk(b": keepalive\ndata: first\ndata: second\n\ndata: [DONE]\n\n");
+        let events = parser
+            .push_chunk(b": keepalive\ndata: first\ndata: second\n\ndata: [DONE]\n\n")
+            .expect("chunk parses");
         assert_eq!(
             events,
             vec!["first\nsecond".to_string(), "[DONE]".to_string()]
@@ -509,15 +748,119 @@ mod tests {
     #[test]
     fn sse_parser_handles_crlf_and_split_lines() {
         let mut parser = SseParser::default();
-        assert!(parser.push_chunk(b"data: {\"a\"").is_empty());
-        let events = parser.push_chunk(b":1}\r\n\r\n");
+        assert!(
+            parser
+                .push_chunk(b"data: {\"a\"")
+                .expect("chunk parses")
+                .is_empty()
+        );
+        let events = parser.push_chunk(b":1}\r\n\r\n").expect("chunk parses");
         assert_eq!(events, vec!["{\"a\":1}".to_string()]);
     }
 
     #[test]
     fn sse_parser_flushes_unterminated_final_event() {
         let mut parser = SseParser::default();
-        assert!(parser.push_chunk(b"data: tail").is_empty());
-        assert_eq!(parser.finish(), vec!["tail".to_string()]);
+        assert!(
+            parser
+                .push_chunk(b"data: tail")
+                .expect("chunk parses")
+                .is_empty()
+        );
+        assert_eq!(
+            parser.finish().expect("finish parses"),
+            vec!["tail".to_string()]
+        );
+    }
+
+    #[test]
+    fn sse_parser_rejects_a_line_past_the_cap_without_a_newline() {
+        let mut parser = SseParser::default();
+        let chunk = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
+        let err = parser
+            .push_chunk(&chunk)
+            .expect_err("over-cap line must fail");
+        assert!(!err.transport_retryable, "cap failures never retry");
+        assert!(err.message.contains("line"), "message was: {}", err.message);
+    }
+
+    #[test]
+    fn sse_parser_rejects_an_event_past_the_cap_across_lines() {
+        // Each line stays under the line cap, but the joined
+        // event payload crosses the event cap on the second line.
+        let mut parser = SseParser::default();
+        let half = MAX_SSE_EVENT_BYTES / 2 + 1;
+        let mut first = b"data: ".to_vec();
+        first.extend(std::iter::repeat_n(b'a', half));
+        first.push(b'\n');
+        parser.push_chunk(&first).expect("first line is in cap");
+        let mut second = b"data: ".to_vec();
+        second.extend(std::iter::repeat_n(b'b', half));
+        second.push(b'\n');
+        let err = parser
+            .push_chunk(&second)
+            .expect_err("over-cap event must fail");
+        assert!(!err.transport_retryable);
+        assert!(
+            err.message.contains("event"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn timeout_budgets_floor_the_first_byte_wait() {
+        let budgets = TimeoutBudgets::new(Duration::from_secs(120));
+        assert_eq!(budgets.idle, Duration::from_secs(120));
+        assert_eq!(
+            budgets.first_byte,
+            Duration::from_secs(300),
+            "first-byte wait floors at 5 minutes"
+        );
+        let long = TimeoutBudgets::new(Duration::from_secs(600));
+        assert_eq!(long.first_byte, Duration::from_secs(600));
+        assert!(TimeoutBudgets::from_timeout(None).is_none());
+        assert!(TimeoutBudgets::from_timeout(Some(Duration::ZERO)).is_none());
+    }
+
+    #[test]
+    fn timeout_error_is_transport_retryable() {
+        let idle = timeout_error(Duration::from_secs(120), false);
+        assert!(idle.transport_retryable);
+        assert!(idle.message.contains("no data"), "{}", idle.message);
+        let first = timeout_error(Duration::from_secs(300), true);
+        assert!(first.transport_retryable);
+        assert!(first.message.contains("no first part"), "{}", first.message);
+    }
+
+    #[test]
+    fn provider_url_validation_accepts_http_and_https_only() {
+        for good in [
+            "http://localhost:9/v1",
+            "https://api.example.com/v1/chat",
+            "http://127.0.0.1:8080",
+            "HTTPS://api.example.com",
+        ] {
+            assert!(validate_provider_url(good).is_ok(), "{good} must validate");
+        }
+        for bad in [
+            "",
+            "ftp://127.0.0.1/v1",
+            "ws://127.0.0.1/v1",
+            "localhost:9/v1",
+            "//127.0.0.1/v1",
+            "http://user@127.0.0.1/v1",
+            "http://user:pass@127.0.0.1/v1",
+            "https://user:pass@api.example.com/v1",
+            "http:///v1",
+            "http://127.0.0.1/v1\ninjected",
+            "http://127.0.0.1/v 1",
+        ] {
+            let err = validate_provider_url(bad).expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                !err.transport_retryable,
+                "rejected URL {bad:?} must not retry"
+            );
+        }
     }
 }

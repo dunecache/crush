@@ -10,22 +10,27 @@
 //! `internal/agent/liteprovider/anthropic/stream.go`, narrowed to
 //! the P2 contract: thinking/server-tool blocks are ignored,
 //! unknown events and delta types are skipped silently, and a
-//! stream that ends without `message_delta` simply ends (the
-//! supervisor's EOF rule turns that into a failure).
+//! stream that ends without `message_stop` simply ends (the
+//! supervisor's EOF rule turns that into a failure). The finish
+//! part is emitted on `message_stop` — `message_delta` only
+//! records the stop reason and usage — and tool blocks still open
+//! at that point are flushed first, as in Go.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
 };
-use crate::transport::Transport;
+use crate::transport::{TimeoutBudgets, Transport};
 
 /// Anthropic Messages streaming client.
 pub struct AnthropicProvider {
@@ -34,6 +39,10 @@ pub struct AnthropicProvider {
     pub api_key: String,
     pub model: String,
     pub max_tokens: i64,
+    /// Per-request idle timeout for the transport watchdog;
+    /// `None` disables it. Constructors default to the 120s Go
+    /// default; resolution from the config snapshot overrides.
+    pub request_timeout: Option<Duration>,
 }
 
 impl AnthropicProvider {
@@ -45,6 +54,7 @@ impl AnthropicProvider {
             api_key,
             model,
             max_tokens,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
     }
 
@@ -63,7 +73,15 @@ impl AnthropicProvider {
             api_key,
             model,
             max_tokens,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
+    }
+
+    /// Overrides the per-request timeout (`None` disables the
+    /// transport watchdog; see [`TimeoutBudgets::from_timeout`]).
+    pub fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 }
 
@@ -92,8 +110,11 @@ impl Provider for AnthropicProvider {
             "stream": true,
             "messages": build_messages(&req.messages, &req.prompt),
         });
+        let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {
-            let mut sse = transport.post_sse(url, headers, body, &token).await?;
+            let mut sse = transport
+                .post_sse(url, headers, body, &token, budgets)
+                .await?;
             let stream: ProviderStream = Box::pin(async_stream::stream! {
                 let mut state = EventState::default();
                 while let Some(item) = sse.next().await {
@@ -114,6 +135,14 @@ impl Provider for AnthropicProvider {
                             }
                         },
                     }
+                }
+                // Stream end after `message_stop`: emit the
+                // finish (or the incomplete-stream error) for a
+                // stop whose stop reason arrived only after the
+                // stop event itself. The common path already
+                // emitted at `message_stop` and yields nothing.
+                for part in state.end_parts() {
+                    yield part;
                 }
             });
             Ok(stream)
@@ -160,6 +189,10 @@ struct EventState {
     input_tokens: i64,
     output_tokens: i64,
     blocks: HashMap<i64, AccumulatingBlock>,
+    /// Latest non-empty `stop_reason` from `message_delta`,
+    /// retained until `message_stop` emits the finish.
+    stop_reason: Option<String>,
+    saw_message_stop: bool,
     finish_emitted: bool,
 }
 
@@ -246,6 +279,10 @@ impl EventState {
                 }
             }
             "message_delta" => {
+                // Record only: the latest output-token usage and
+                // the stop reason are retained for the finish
+                // `message_stop` emits (Go treats `message_delta`
+                // as unhandled and emits no finish for it).
                 if let Some(output_tokens) = event
                     .get("usage")
                     .and_then(|usage| usage.get("output_tokens"))
@@ -253,31 +290,83 @@ impl EventState {
                 {
                     self.output_tokens = output_tokens;
                 }
-                let stop_reason = event
+                if let Some(stop_reason) = event
                     .get("delta")
                     .and_then(|delta| delta.get("stop_reason"))
                     .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !stop_reason.is_empty() && !self.finish_emitted {
-                    self.finish_emitted = true;
-                    parts.push(ProviderPart::Finish {
-                        reason: map_stop_reason(stop_reason),
-                        usage: Usage {
-                            input_tokens: self.input_tokens,
-                            output_tokens: self.output_tokens,
-                            total_tokens: self.input_tokens + self.output_tokens,
-                        },
-                    });
+                    .filter(|reason| !reason.is_empty())
+                {
+                    self.stop_reason = Some(stop_reason.to_string());
                 }
+            }
+            "message_stop" => {
+                self.saw_message_stop = true;
+                parts.extend(self.take_finish_parts());
             }
             "error" => {
                 return Consume::Error(stream_error_part(&event));
             }
-            // "ping", "message_stop", and every unknown event type
-            // are ignored.
+            // "ping" and every unknown event type are ignored.
             _ => {}
         }
         Consume::Parts(parts)
+    }
+
+    /// The finish parts, emitted once when the stop reason is
+    /// known (at `message_stop` in the normal event order):
+    /// every still-open tool block first (index order — a turn
+    /// stopped at max_tokens may never send `content_block_stop`
+    /// for the block it was writing), then the finish with the
+    /// retained usage. Empty until a stop reason has arrived.
+    fn take_finish_parts(&mut self) -> Vec<ProviderPart> {
+        if self.finish_emitted {
+            return Vec::new();
+        }
+        let Some(stop_reason) = self.stop_reason.clone() else {
+            return Vec::new();
+        };
+        self.finish_emitted = true;
+        let mut indices: Vec<i64> = self.blocks.keys().copied().collect();
+        indices.sort_unstable();
+        let mut parts = Vec::new();
+        for index in indices {
+            if let Some(block) = self.blocks.remove(&index) {
+                parts.push(ProviderPart::ToolCall {
+                    id: block.id,
+                    name: block.name,
+                    input: block.input,
+                });
+            }
+        }
+        parts.push(ProviderPart::Finish {
+            reason: map_stop_reason(&stop_reason),
+            usage: Usage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                total_tokens: self.input_tokens + self.output_tokens,
+            },
+        });
+        parts
+    }
+
+    /// Parts for a stream that ended: the finish for a
+    /// `message_stop` whose stop reason arrived after it, or the
+    /// incomplete-stream error when `message_stop` arrived with
+    /// no stop reason at all (Go's `!sawMessageStop ||
+    /// stopReason == ""` branch, narrowed: a stream with no
+    /// `message_stop` at all still simply ends and the
+    /// supervisor's EOF rule reports it).
+    fn end_parts(&mut self) -> Vec<ProviderPart> {
+        if self.finish_emitted || !self.saw_message_stop {
+            return Vec::new();
+        }
+        let parts = self.take_finish_parts();
+        if !parts.is_empty() {
+            return parts;
+        }
+        vec![ProviderPart::Error(ProviderError::new(
+            "provider stream ended without finish",
+        ))]
     }
 }
 
@@ -421,6 +510,79 @@ mod tests {
             "error": {"type": "authentication_error", "message": "no key"},
         }));
         assert!(!auth.transport_retryable, "auth failures never retry");
+    }
+
+    fn consume_parts(state: &mut EventState, payload: &str) -> Vec<ProviderPart> {
+        match state.consume(payload) {
+            Consume::Parts(parts) => parts,
+            Consume::Error(err) => panic!("unexpected stream error: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_is_emitted_on_message_stop_not_message_delta() {
+        let mut state = EventState::default();
+        assert!(consume_parts(
+            &mut state,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
+        )
+        .is_empty());
+        // A still-open tool block (no content_block_stop) and two
+        // message_deltas: the latest usage wins, nothing emits.
+        consume_parts(
+            &mut state,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"shell"}}"#,
+        );
+        consume_parts(
+            &mut state,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+        );
+        assert!(consume_parts(
+            &mut state,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+        )
+        .is_empty());
+        assert!(consume_parts(
+            &mut state,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#,
+        )
+        .is_empty());
+        // message_stop flushes the open block, then finishes with
+        // the latest message_delta usage retained.
+        let parts = consume_parts(&mut state, r#"{"type":"message_stop"}"#);
+        assert_eq!(
+            parts,
+            vec![
+                ProviderPart::ToolCall {
+                    id: "t1".to_string(),
+                    name: "shell".to_string(),
+                    input: "{}".to_string(),
+                },
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 7,
+                        output_tokens: 9,
+                        total_tokens: 16,
+                    },
+                },
+            ]
+        );
+        // A second message_stop emits nothing further.
+        assert!(consume_parts(&mut state, r#"{"type":"message_stop"}"#).is_empty());
+        assert!(state.end_parts().is_empty());
+    }
+
+    #[test]
+    fn message_stop_without_a_stop_reason_ends_as_an_error() {
+        let mut state = EventState::default();
+        assert!(consume_parts(&mut state, r#"{"type":"message_stop"}"#).is_empty());
+        assert_eq!(
+            state.end_parts(),
+            vec![ProviderPart::Error(ProviderError::new(
+                "provider stream ended without finish"
+            ))]
+        );
     }
 
     #[test]
