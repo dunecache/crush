@@ -1,3 +1,4 @@
+pub mod anthropic_provider;
 pub mod broker;
 pub mod config_sync;
 pub mod db;

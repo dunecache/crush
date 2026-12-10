@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crush_supervisor::anthropic_provider::AnthropicProvider;
 use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
@@ -122,6 +123,19 @@ fn request(prompt: &str) -> ProviderRequest {
         prompt: prompt.to_string(),
         ..Default::default()
     }
+}
+
+async fn collect_anthropic(
+    provider: &AnthropicProvider,
+    req: ProviderRequest,
+) -> Vec<ProviderPart> {
+    let stream = provider.stream(&ctx(), req).await.expect("stream opens");
+    let mut stream = Box::pin(stream);
+    let mut parts = Vec::new();
+    while let Some(part) = stream.next().await {
+        parts.push(part);
+    }
+    parts
 }
 
 async fn collect(provider: &OpenAiProvider, req: ProviderRequest) -> Vec<ProviderPart> {
@@ -325,4 +339,189 @@ async fn openai_empty_api_key_omits_authorization_header() {
         "empty api key must omit Authorization, got: {:?}",
         cap.headers
     );
+}
+
+#[tokio::test]
+async fn anthropic_text_events_stream_text_then_finish_with_usage() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 7,
+                    output_tokens: 5,
+                    total_tokens: 12,
+                },
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_tool_use_block_flushes_joined_input_before_finish() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"shell\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"comm\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"and\\\": \\\"ls\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("run ls")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::ToolCall {
+                id: "toolu_1".to_string(),
+                name: "shell".to_string(),
+                input: "{\"command\": \"ls\"}".to_string(),
+            },
+            ProviderPart::Finish {
+                reason: "tool_use".to_string(),
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 4,
+                    total_tokens: 7,
+                },
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_error_event_overloaded_is_error_part_without_finish() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Partial".to_string()),
+            ProviderPart::Error(ProviderError {
+                title: "Provider is overloaded".to_string(),
+                message: "Overloaded".to_string(),
+                status: 0,
+                headers: Vec::new(),
+                transport_retryable: true,
+            }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_http_429_envelope_surfaces_status_and_message() {
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+    let (base, _cap) = spawn_mock(429, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let err: ProviderError = match provider.stream(&ctx(), request("hello")).await {
+        Ok(_) => panic!("429 must fail the stream open"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, 429);
+    assert_eq!(err.message, "slow down");
+    assert_eq!(err.title, "Too Many Requests");
+    assert!(!err.transport_retryable, "http() never marks retryable");
+}
+
+#[tokio::test]
+async fn anthropic_stream_ending_without_message_delta_emits_no_finish() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_4\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts, vec![ProviderPart::Text("Hel".to_string())]);
+}
+
+#[tokio::test]
+async fn anthropic_request_carries_headers_transcript_and_max_tokens() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = AnthropicProvider::new(base, "sekrit".to_string(), "claude-x".to_string(), 4096);
+    let mut req = request("current prompt");
+    req.messages = vec![Message {
+        role: "user".to_string(),
+        parts: vec![ContentPart::Text(TextContent {
+            text: "earlier question".to_string(),
+            hidden: false,
+        })],
+        ..Default::default()
+    }];
+    let parts = collect_anthropic(&provider, req).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    total_tokens: 2,
+                },
+            },
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.body["model"], "claude-x");
+    assert_eq!(cap.body["max_tokens"], 4096);
+    assert_eq!(cap.body["stream"], true);
+    assert!(
+        cap.body.get("system").is_none(),
+        "P2 sends no system field, got: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": "earlier question"},
+            {"role": "user", "content": "current prompt"},
+        ])
+    );
+    let header = |name: &str| {
+        cap.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(header("x-api-key").as_deref(), Some("sekrit"));
+    assert_eq!(header("anthropic-version").as_deref(), Some("2023-06-01"));
+    assert_eq!(header("content-type").as_deref(), Some("application/json"));
 }
