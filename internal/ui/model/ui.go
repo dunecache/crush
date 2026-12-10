@@ -3698,9 +3698,31 @@ func (m *UI) openAuthenticationDialogWithMethod(provider catwalk.Provider, model
 const leaderStatusKey = "leader-pending"
 
 // leaderPendingMsg builds the status message shown while a leader
-// chord is pending.
+// chord is pending (no chords bound).
 func leaderPendingMsg() util.InfoMsg {
 	return util.InfoMsg{Type: util.InfoTypeInfo, Msg: "leader…"}
+}
+
+// leaderPendingMessage builds the pending-leader status listing the
+// available chords, e.g. "ctrl+x: m models · h help" (#44).
+func (m *UI) leaderPendingMessage() util.InfoMsg {
+	leaderKey := "leader"
+	if keys := m.keyMap.Leader.Key.Keys(); len(keys) > 0 {
+		leaderKey = keys[0]
+	}
+	if len(m.keyMap.Leader.Chords) == 0 {
+		return util.InfoMsg{Type: util.InfoTypeInfo, Msg: leaderKey + "…"}
+	}
+	parts := make([]string, 0, len(m.keyMap.Leader.Chords)+1)
+	parts = append(parts, leaderKey)
+	for _, action := range keybind.Actions {
+		if binding, ok := m.keyMap.Leader.Chords[action]; ok {
+			if ks := binding.Keys(); len(ks) > 0 {
+				parts = append(parts, ks[0]+" "+action)
+			}
+		}
+	}
+	return util.InfoMsg{Type: util.InfoTypeInfo, Msg: strings.Join(parts, " · ")}
 }
 
 // handleLeaderChord runs the action bound behind the leader key.
@@ -4050,7 +4072,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	// chord is configured, so an unused leader key is never swallowed.
 	if key.Matches(msg, m.keyMap.Leader.Key) && len(m.keyMap.Leader.Chords) > 0 {
 		m.leaderPending = true
-		cmds = append(cmds, m.status.ShowKeyed(leaderStatusKey, leaderPendingMsg()))
+		cmds = append(cmds, m.status.ShowKeyed(leaderStatusKey, m.leaderPendingMessage()))
 		return tea.Batch(cmds...)
 	}
 

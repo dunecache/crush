@@ -205,3 +205,43 @@ func TestDirectOverrideHelpReflectsOverride(t *testing.T) {
 	}
 	require.True(t, found)
 }
+
+// TestLeaderPendingListsChords verifies arming the leader shows the
+// available chords in the status line (#44).
+func TestLeaderPendingListsChords(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.keyMap = DefaultKeyMap()
+	require.NoError(t, ApplyKeybindings(&u.keyMap, "", map[string]string{
+		"models":   "leader m",
+		"help":     "leader h",
+		"sessions": "leader s",
+	}))
+
+	msg := u.leaderPendingMessage()
+	require.Contains(t, msg.Msg, "ctrl+x")
+	require.Contains(t, msg.Msg, "m models")
+	require.Contains(t, msg.Msg, "h help")
+}
+
+// TestApplyKeybindingsDuplicateErrors verifies binding the same direct
+// key to two actions is rejected at load (#44).
+func TestApplyKeybindingsDuplicateErrors(t *testing.T) {
+	t.Parallel()
+
+	km := DefaultKeyMap()
+	err := ApplyKeybindings(&km, "", map[string]string{"models": "ctrl+q", "help": "ctrl+q"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ctrl+q")
+}
+
+// TestApplyKeybindingsDuplicateLeaderChordErrors verifies two actions
+// behind the same leader chord are rejected (#44).
+func TestApplyKeybindingsDuplicateLeaderChordErrors(t *testing.T) {
+	t.Parallel()
+
+	km := DefaultKeyMap()
+	err := ApplyKeybindings(&km, "", map[string]string{"models": "leader m", "help": "leader m"})
+	require.Error(t, err)
+}
