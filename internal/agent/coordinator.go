@@ -716,6 +716,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 		SystemPrompt:         "",
 		IsSubAgent:           isSubAgent,
 		DisableAutoSummarize: c.cfg.Config().Options.DisableAutoSummarize,
+		AutoContinue:         !isSubAgent,
 		Sessions:             c.sessions,
 		Messages:             c.messages,
 		Permissions:          c.permissions,

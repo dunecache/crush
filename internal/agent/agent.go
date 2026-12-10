@@ -62,6 +62,18 @@ var userAgent = fmt.Sprintf("Charm-Crush/%s (https://charm.land/crush)", version
 // reasons) instead of completing it. Details are filled in per turn.
 const providerStoppedTurnMessage = "Provider stopped the response"
 
+// Auto-continue: some models end a turn on a short narration ("now writing
+// the fix", "continuing…") without calling a tool, which looks like the
+// generation stopped mid-task. When enabled, the agent re-drives such a turn
+// with a hidden nudge, bounded so a genuinely finished turn can never loop.
+const (
+	maxAutoContinues            = 2
+	autoContinueMaxOutputTokens = 80
+	autoContinueMaxChars        = 320
+	autoContinuePromptMarker    = "you ended the previous turn"
+	autoContinuePrompt          = "You ended the previous turn before the task was complete: you described your next step but did not call a tool. Do not restate the plan. Continue the task now by calling the next tool in this same turn. Only stop when the task is genuinely complete."
+)
+
 // Used to remove <think> tags from generated titles.
 var (
 	thinkTagRegex       = regexp.MustCompile(`(?s)<think>.*?</think>`)
@@ -102,6 +114,9 @@ type SessionAgentCall struct {
 	FrequencyPenalty *float64
 	PresencePenalty  *float64
 	NonInteractive   bool
+	// autoContinueCount counts hidden continuations already issued for this
+	// call so the auto-continue guard cannot loop.
+	autoContinueCount int
 
 	// HostContext is what the host application had in view when the
 	// prompt was sent. The model sees it with this prompt only; it is
@@ -238,6 +253,9 @@ type sessionAgent struct {
 	// turns; sendChannelReply treats nil as "routing disabled".
 	cfg                  *config.ConfigStore
 	disableAutoSummarize bool
+	// autoContinue re-drives an interactive turn that stops on a short
+	// narration instead of acting. Disabled for subagents and tests.
+	autoContinue bool
 	// prompts is every prompt's text as read at startup; summarize and
 	// generateTitle take theirs from it. Nil falls back to the built-ins.
 	prompts map[string]string
@@ -302,10 +320,13 @@ type SessionAgentOptions struct {
 	SystemPrompt         string
 	IsSubAgent           bool
 	DisableAutoSummarize bool
-	Sessions             session.Service
-	Messages             message.Service
-	Permissions          permission.Service
-	Cfg                  *config.ConfigStore
+	// AutoContinue re-drives a turn that ends on a short narration without
+	// calling a tool (a common "stops mid-task" behaviour in some models).
+	AutoContinue bool
+	Sessions     session.Service
+	Messages     message.Service
+	Permissions  permission.Service
+	Cfg          *config.ConfigStore
 	// Prompts is every prompt's text, read once at startup. Nil uses the
 	// built-ins.
 	Prompts     map[string]string
@@ -331,6 +352,7 @@ func NewSessionAgent(
 		cfg:                  opts.Cfg,
 		prompts:              opts.Prompts,
 		disableAutoSummarize: opts.DisableAutoSummarize,
+		autoContinue:         opts.AutoContinue,
 		permissions:          opts.Permissions,
 		tools:                csync.NewSliceFrom(opts.Tools),
 		notify:               opts.Notify,
@@ -1456,6 +1478,19 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			continued = true
 		}
 	}
+	// The model stopped on a short narration instead of acting. Re-drive the
+	// turn with a hidden nudge so the task actually continues, bounded by
+	// autoContinueCount so a genuinely finished turn can never loop.
+	if !continued && a.shouldAutoContinue(call, currentAssistant, result) {
+		call.Prompt = autoContinuePrompt
+		call.Report = nil
+		call.Attachments = nil
+		call.HiddenUserMessage = true
+		call.autoContinueCount++
+		existing, _ := a.messageQueue.Get(call.SessionID)
+		a.messageQueue.Set(call.SessionID, append(existing, call))
+		continued = true
+	}
 	finished := currentAssistant != nil && !continued
 
 	// Route the finished turn's response back to the channel it came
@@ -1583,6 +1618,77 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		a.publishRunComplete(ctx, call, complete)
 	}
 	return a.Run(ctx, firstQueuedMessage)
+}
+
+// shouldAutoContinue reports whether a finished turn looks like the model
+// stopped on a short narration ("now writing the fix") instead of acting. It
+// only fires for interactive, non-subagent turns that did real tool work (or
+// are already a continuation nudge), that ended on end_turn with no tool
+// calls, and whose response was short. Together with the autoContinueCount
+// bound this re-drives mid-task stops without looping genuine answers.
+func (a *sessionAgent) shouldAutoContinue(call SessionAgentCall, assistant *message.Message, result *fantasy.AgentResult) bool {
+	if !a.autoContinue || a.isSubAgent {
+		return false
+	}
+	// Channel turns reply through sendChannelReply and headless runs are
+	// driven by their caller; neither has an interactive user to nudge.
+	if call.Channel != "" || call.NonInteractive {
+		return false
+	}
+	if assistant == nil || assistant.FinishReason() != message.FinishReasonEndTurn {
+		return false
+	}
+	if len(assistant.ToolCalls()) > 0 {
+		return false
+	}
+	if call.autoContinueCount >= maxAutoContinues {
+		return false
+	}
+	finish := assistant.FinishPart()
+	if finish == nil {
+		return false
+	}
+	var short bool
+	if finish.OutputTokens > 0 {
+		short = finish.OutputTokens <= autoContinueMaxOutputTokens
+	} else {
+		// Some providers omit usage; fall back to the visible length.
+		short = len([]rune(assistant.Content().String())) <= autoContinueMaxChars
+	}
+	if !short {
+		return false
+	}
+	return turnHadToolCalls(result) || isContinuationPrompt(call.Prompt)
+}
+
+// turnHadToolCalls reports whether any step of the just-finished run called a
+// tool. A one-step reply to a fresh question is a genuine answer, so it must
+// not be auto-continued; real work followed by a narration is a mid-task stop.
+func turnHadToolCalls(result *fantasy.AgentResult) bool {
+	if result == nil {
+		return false
+	}
+	for _, step := range result.Steps {
+		if len(step.Content.ToolCalls()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// isContinuationPrompt reports whether prompt is a user "continue" or the
+// hidden auto-continue nudge, so a single-step reply to it can also be
+// re-driven.
+func isContinuationPrompt(prompt string) bool {
+	p := strings.ToLower(strings.TrimSpace(prompt))
+	if strings.HasPrefix(p, autoContinuePromptMarker) {
+		return true
+	}
+	switch p {
+	case "continue", "continue.", "go on", "go on.", "keep going", "proceed", "resume":
+		return true
+	}
+	return false
 }
 
 // Summarize compacts the session on the user's request with model, which
