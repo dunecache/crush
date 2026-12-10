@@ -170,6 +170,35 @@ impl BackgroundShell {
     }
 }
 
+/// Drop guard for the runner task: if the job never recorded
+/// completion (panic inside `exec_stream`, or the runner future is
+/// dropped/aborted), completing the job here — `completed_at` set,
+/// exit code `-1` when none was recorded, `done_token` fired —
+/// guarantees no job can wedge forever with waiters (e.g. the bang
+/// handler) blocked on a token that never fires. On the normal path
+/// the runner sets `completed_at` first, so dropping the guard is a
+/// no-op.
+struct JobCompletionGuard {
+    shell: Arc<BackgroundShell>,
+}
+
+impl Drop for JobCompletionGuard {
+    fn drop(&mut self) {
+        if self.shell.completed_at.load(Ordering::SeqCst) == 0 {
+            {
+                let mut exit_code = BackgroundShell::buffer_lock(&self.shell.exit_code);
+                if *exit_code == 0 {
+                    *exit_code = -1;
+                }
+            }
+            self.shell
+                .completed_at
+                .store(unix_now_secs(), Ordering::SeqCst);
+            self.shell.done_token.cancel();
+        }
+    }
+}
+
 struct ManagerState {
     shells: HashMap<String, Arc<BackgroundShell>>,
     detach: HashMap<String, CancellationToken>,
@@ -284,6 +313,11 @@ impl BackgroundShellManager {
         let runner = shell.clone();
         let env: Vec<(String, String)> = env.to_vec();
         let handle = tokio::spawn(async move {
+            // Armed first so a panic (or abort) anywhere below still
+            // completes the job instead of wedging its waiters.
+            let _completion = JobCompletionGuard {
+                shell: runner.clone(),
+            };
             let outcome = Shell::new()
                 .exec_stream(
                     &runner.run_token,
@@ -875,5 +909,96 @@ mod tests {
             .await
             .expect("kill");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I2: a NUL byte in the command must complete the job promptly
+    /// with exit -1 (spawn-failure surfacing), not panic the runner
+    /// and wedge `done_token` forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_with_nul_in_command_completes_promptly_with_minus_one() {
+        let dir = temp_dir("nulcmd");
+        let manager = BackgroundShellManager::new();
+        let shell = manager
+            .start("ws-a", &dir, "echo hi\u{0}there", "", 50)
+            .expect("start");
+        assert!(
+            wait_done(&shell, Duration::from_secs(2)).await,
+            "NUL command job wedged: done never fired"
+        );
+        let (_, stderr, done, exit_code) = shell.get_output();
+        assert!(done);
+        assert_eq!(exit_code, -1, "stderr: {stderr}");
+        assert!(stderr.contains("NUL"), "stderr: {stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I2: a NUL byte in an env entry (value, then key) likewise
+    /// completes promptly with exit -1 instead of wedging the job.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_with_nul_in_env_completes_promptly_with_minus_one() {
+        let dir = temp_dir("nulenv");
+        let manager = BackgroundShellManager::new();
+
+        let env_value = vec![("CRUSH_NUL_VALUE".to_string(), "a\u{0}b".to_string())];
+        let shell = manager
+            .start_with_env("ws-a", &dir, "echo hi", "", 50, &env_value)
+            .expect("start with NUL env value");
+        assert!(
+            wait_done(&shell, Duration::from_secs(2)).await,
+            "NUL env value job wedged: done never fired"
+        );
+        let (_, stderr, done, exit_code) = shell.get_output();
+        assert!(done);
+        assert_eq!(exit_code, -1, "stderr: {stderr}");
+        assert!(stderr.contains("NUL"), "stderr: {stderr}");
+
+        let env_key = vec![("CRUSH_NUL\u{0}KEY".to_string(), "value".to_string())];
+        let shell = manager
+            .start_with_env("ws-a", &dir, "echo hi", "", 50, &env_key)
+            .expect("start with NUL env key");
+        assert!(
+            wait_done(&shell, Duration::from_secs(2)).await,
+            "NUL env key job wedged: done never fired"
+        );
+        let (_, stderr, done, exit_code) = shell.get_output();
+        assert!(done);
+        assert_eq!(exit_code, -1, "stderr: {stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I2 guard: dropping the completion guard without a recorded
+    /// completion (the panic/abort path) completes the job — sets
+    /// `completed_at`, marks exit -1, fires `done_token`.
+    #[test]
+    fn completion_guard_drop_completes_unfinished_job() {
+        let shell = Arc::new(BackgroundShell {
+            id: "guard-1".to_string(),
+            command: String::new(),
+            description: String::new(),
+            working_dir: PathBuf::new(),
+            owner: String::new(),
+            run_token: CancellationToken::new(),
+            done_token: CancellationToken::new(),
+            stdout: Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT)),
+            stderr: Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT)),
+            exit_code: Mutex::new(0),
+            completed_at: AtomicI64::new(0),
+            task: Mutex::new(None),
+        });
+        assert!(!shell.is_done());
+        assert_eq!(shell.completed_at.load(Ordering::SeqCst), 0);
+        drop(JobCompletionGuard {
+            shell: shell.clone(),
+        });
+        assert!(shell.is_done(), "done_token must fire on guard drop");
+        assert!(
+            shell.completed_at.load(Ordering::SeqCst) > 0,
+            "completed_at must be set on guard drop"
+        );
+        let (_, _, done, exit_code) = shell.get_output();
+        assert!(done);
+        assert_eq!(exit_code, -1, "unrecorded exit must become -1");
     }
 }

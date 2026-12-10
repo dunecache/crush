@@ -1,12 +1,16 @@
-//! Shell process core: spawn `bash -lc` children in their own process
-//! groups, stream output into capped buffers, and escalate kills.
+//! Shell process core: spawn `bash -lc` children in their own
+//! sessions, stream output into capped buffers, and escalate kills.
 //!
 //! Port of the Go `internal/shell` execution path (`ExecStream`,
 //! `exec_unix.go` escalation, `truncate.go` persist bounding):
 //!
 //! - The child runs under `bash -lc` with stdin null and piped stdio in
-//!   its own process group (`process_group(0)`), so the whole group can
-//!   be signalled by negative PID.
+//!   its own session (`pre_exec` `setsid`, Go `Setsid=true` parity in
+//!   `exec_unix.go`): the new session drops the supervisor's
+//!   controlling terminal, so tty-reading commands (`sudo`, `ssh`,
+//!   interactive shells) cannot stop on SIGTTIN, and the child leads
+//!   its own process group (`pgid == pid`), so the whole group can be
+//!   signalled by negative PID.
 //! - Two reader tasks stream 64KiB chunks into capped buffers.
 //! - Cancellation sends SIGINT to the group, waits a 5s grace (even if
 //!   the leader exits first, while group members survive), then SIGKILLs
@@ -15,8 +19,8 @@
 //! - After the leader exits, reader tasks are joined with a 6s timeout
 //!   (Go `WaitDelay = killTimeout + 1s` parity) and aborted, so a
 //!   descendant holding a stdio pipe open cannot hang completion.
-//! - The group SIGINT retries briefly on ESRCH: `process_group(0)` is
-//!   applied pre-exec, so a group signal can race group formation when
+//! - The group SIGINT retries briefly on ESRCH: `setsid` runs
+//!   pre-exec, so a group signal can race session/group formation when
 //!   the token is already cancelled. During the retry window the leader
 //!   pid is signalled directly as a fallback.
 //! - Dropping the `exec_stream` future does not orphan the kill path:
@@ -77,6 +81,63 @@ pub const SPILL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Cap on the spill directory; oldest files go first past this size.
 pub const SPILL_DIR_LIMIT: u64 = 256 << 20;
 
+/// Env markers forced on every child (Go `CrushEnvMarkers`,
+/// `internal/shell/shell.go`): tools can detect "am I being invoked by
+/// an AI agent?" via any of these. They always win over the inherited
+/// environment and over caller-supplied entries.
+pub const CRUSH_ENV_MARKERS: [(&str, &str); 3] =
+    [("CRUSH", "1"), ("AGENT", "crush"), ("AI_AGENT", "crush")];
+
+/// Noninteractive env forced on every child (Go
+/// `nonInteractiveEnvVars`, `internal/shell/run.go`): Crush shells are
+/// never interactive, so editors/pagers are neutralised instead of
+/// hanging on a nonexistent TTY. Always wins over inherited and
+/// caller-supplied values. Go also forces pinentry/ssh-askpass vars
+/// here (`withNonInteractiveEnv`); that part is deferred in P3 — see
+/// the limitations in `docs/plans/rust-execution-supervisor.md`.
+pub const NONINTERACTIVE_ENV: [(&str, &str); 8] = [
+    ("TERM", "xterm-256color"),
+    ("GIT_EDITOR", "false"),
+    ("EDITOR", "false"),
+    ("VISUAL", "false"),
+    ("JJ_EDITOR", "false"),
+    ("JJ_PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+];
+
+/// True for `HERDR_*` keys, stripped from every child environment.
+/// Go strips its three known herdr keys (`HERDR_ENV`,
+/// `HERDR_SOCKET_PATH`, `HERDR_PANE_ID`, `withoutHerdrEnv`); stripping
+/// the prefix also covers any current or future herdr vars (e.g.
+/// `HERDR_FOO`), so a child process can never attach to — or release —
+/// the parent pane's agent authority.
+#[cfg(unix)]
+fn is_herdr_key(key: &str) -> bool {
+    key.starts_with("HERDR_")
+}
+
+/// Validates `command` and `env` for NUL bytes. `Command::arg` and
+/// `Command::env` panic on NUL, and a panic inside the background
+/// runner would wedge the job forever, so invalid input is rejected
+/// here with an error string instead. `None` means valid.
+fn nul_validation_error(command: &str, env: &[(String, String)]) -> Option<String> {
+    if command.contains('\0') {
+        return Some("command contains a NUL byte".to_string());
+    }
+    for (key, value) in env {
+        if key.contains('\0') {
+            return Some("environment variable key contains a NUL byte".to_string());
+        }
+        if value.contains('\0') {
+            return Some(format!(
+                "environment variable {key} contains a NUL byte in its value"
+            ));
+        }
+    }
+    None
+}
+
 /// Outcome of one shell execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShellOutcome {
@@ -111,6 +172,14 @@ impl Shell {
         stdout: Arc<CappedBuffer>,
         stderr: Arc<CappedBuffer>,
     ) -> ShellOutcome {
+        // Reject NUL bytes up front: `Command::arg`/`env` would panic
+        // on them below, and a panic inside the background runner
+        // wedges the job forever. Surface like a spawn failure.
+        if let Some(err) = nul_validation_error(command, env) {
+            stderr.write(format!("failed to start shell: {err}\n").as_bytes());
+            return ShellOutcome { exit_code: -1 };
+        }
+
         let mut cmd = Command::new("bash");
         cmd.arg("-lc")
             .arg(command)
@@ -118,16 +187,34 @@ impl Shell {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Own process group (pgid == leader pid) so `kill(-pid, ...)`
-            // reaches every descendant, Go `Setsid` parity for signalling.
-            .process_group(0)
             // If the exec future is dropped, SIGKILL the leader instead
             // of orphaning it; the token-driven escalation task (which
             // outlives this future) handles the rest of the group.
             .kill_on_drop(true);
-        for (key, value) in env {
-            cmd.env(key, value);
+        // Own session (Go `Setsid=true`, `exec_unix.go`): `setsid` in
+        // the child pre-exec makes the leader a session leader
+        // (`sid == pid`) detached from the supervisor's controlling
+        // terminal, so tty-reading commands cannot stop on SIGTTIN.
+        // A new session also leads a new process group
+        // (`pgid == pid`), so `kill(-pid, ...)` reaches every
+        // descendant exactly as with `process_group(0)`.
+        //
+        // SAFETY: `pre_exec` registers the closure to run in the child
+        // after fork, before exec. `setsid` is async-signal-safe and
+        // touches no memory, satisfying the pre-exec constraints.
+        unsafe {
+            cmd.pre_exec(|| {
+                // `setsid` takes no memory arguments and is
+                // async-signal-safe; the enclosing `unsafe` block
+                // covers this call.
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
         }
+        apply_child_env(&mut cmd, env);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -225,14 +312,41 @@ impl Shell {
     pub async fn exec_stream(
         &self,
         _token: &CancellationToken,
-        _command: &str,
+        command: &str,
         _cwd: &Path,
-        _env: &[(String, String)],
+        env: &[(String, String)],
         _stdout: Arc<CappedBuffer>,
         stderr: Arc<CappedBuffer>,
     ) -> ShellOutcome {
+        if let Some(err) = nul_validation_error(command, env) {
+            stderr.write(format!("failed to start shell: {err}\n").as_bytes());
+            return ShellOutcome { exit_code: -1 };
+        }
         stderr.write(b"shell unavailable on this platform\n");
         ShellOutcome { exit_code: -1 }
+    }
+}
+
+/// Applies the child environment: inherited env minus `HERDR_*` keys,
+/// then caller entries (also minus `HERDR_*`), then the forced Crush
+/// markers and noninteractive vars (which always win). Go parity:
+/// `withoutHerdrEnv` + `CrushEnvMarkers` (`shell.go`) and
+/// `withNonInteractiveEnv`'s core list (`run.go`); the pinentry /
+/// ssh-askpass part of the latter is deferred in P3.
+#[cfg(unix)]
+fn apply_child_env(cmd: &mut Command, env: &[(String, String)]) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("HERDR_") {
+            cmd.env_remove(&key);
+        }
+    }
+    for (key, value) in env {
+        if !is_herdr_key(key) {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in CRUSH_ENV_MARKERS.iter().chain(NONINTERACTIVE_ENV.iter()) {
+        cmd.env(key, value);
     }
 }
 
@@ -327,11 +441,11 @@ fn is_esrch(err: &io::Error) -> bool {
 }
 
 /// SIGINTs the process group, retrying briefly on ESRCH. ESRCH right
-/// after spawn usually means `process_group(0)` has not been applied
-/// yet (pre-exec) rather than that the group is gone: while the leader
-/// still exists but its pgid is not set, signal the leader pid directly
-/// and retry the group signal until the group forms. Returns `true`
-/// when the leader process itself is gone (nothing left to signal).
+/// after spawn usually means the pre-exec `setsid` has not run yet
+/// rather than that the group is gone: while the leader still exists
+/// but its pgid is not set, signal the leader pid directly and retry
+/// the group signal until the group forms. Returns `true` when the
+/// leader process itself is gone (nothing left to signal).
 #[cfg(unix)]
 async fn sigint_group_with_retry(pid: i32) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -803,6 +917,169 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// I1: the child must lead its own session (`setsid`, Go
+    /// `Setsid=true`), so `sid == pid` — and, as a new session leader,
+    /// `pgrp == pid` too, which is what `kill(-pid)` signalling relies
+    /// on. Deterministic without a ctty: `$$` is the `bash -lc` leader.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_child_leads_own_session() {
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("setsid");
+        let outcome = Shell::new()
+            .exec_stream(
+                &token,
+                "ps -o pid=,sid=,pgrp= -p $$",
+                &dir,
+                &[],
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        let printed = out.string();
+        let fields: Vec<&str> = printed.split_whitespace().collect();
+        assert_eq!(fields.len(), 3, "ps output: {printed}");
+        assert_eq!(
+            fields[1], fields[0],
+            "child sid {} must equal pid {} (own session): {printed}",
+            fields[1], fields[0]
+        );
+        assert_eq!(
+            fields[2], fields[0],
+            "child pgrp {} must equal pid {} (own group): {printed}",
+            fields[2], fields[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I2: a NUL byte in the command must fail fast with exit -1 and
+    /// stderr text (spawn-failure surfacing), never panic.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_rejects_nul_in_command() {
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("nulcmd");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            Shell::new().exec_stream(&token, "echo hi\u{0}there", &dir, &[], out, err.clone()),
+        )
+        .await
+        .expect("NUL command must fail promptly, not hang");
+        assert_eq!(outcome.exit_code, -1);
+        assert!(
+            err.string().contains("NUL"),
+            "stderr names the problem: {}",
+            err.string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I2: a NUL byte in an env entry (value or key) must likewise
+    /// fail fast with exit -1 instead of panicking in `Command::env`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_rejects_nul_in_env() {
+        let token = CancellationToken::new();
+        let dir = temp_dir("nulenv");
+
+        let (out, err) = buffers();
+        let env_value = vec![("CRUSH_NUL_VALUE".to_string(), "a\u{0}b".to_string())];
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            Shell::new().exec_stream(&token, "echo hi", &dir, &env_value, out, err.clone()),
+        )
+        .await
+        .expect("NUL env value must fail promptly, not hang");
+        assert_eq!(outcome.exit_code, -1);
+        assert!(
+            err.string().contains("NUL"),
+            "stderr names the problem: {}",
+            err.string()
+        );
+
+        let (out, err) = buffers();
+        let env_key = vec![("CRUSH_NUL\u{0}KEY".to_string(), "value".to_string())];
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            Shell::new().exec_stream(&token, "echo hi", &dir, &env_key, out, err.clone()),
+        )
+        .await
+        .expect("NUL env key must fail promptly, not hang");
+        assert_eq!(outcome.exit_code, -1);
+        assert!(
+            err.string().contains("NUL"),
+            "stderr names the problem: {}",
+            err.string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I3: forced markers + noninteractive vars win over parent and
+    /// caller env; `HERDR_*` keys from the parent (and caller) env
+    /// never reach the child; unrelated caller vars survive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_forces_env_hygiene_and_strips_herdr() {
+        // SAFETY: this test binary's other tests do not read
+        // `HERDR_FOO`, and every shell child strips `HERDR_*` anyway,
+        // so mutating it for the duration of this one spawn is safe.
+        unsafe { std::env::set_var("HERDR_FOO", "leaked") };
+
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("envhygiene");
+        let env = vec![
+            ("GIT_EDITOR".to_string(), "nvim".to_string()),
+            ("CRUSH".to_string(), "nope".to_string()),
+            ("HERDR_BAR".to_string(), "caller-leaked".to_string()),
+            ("CRUSH_KEEP_ME".to_string(), "keep".to_string()),
+        ];
+        let outcome = Shell::new()
+            .exec_stream(&token, "printenv", &dir, &env, out.clone(), err.clone())
+            .await;
+
+        // SAFETY: see the set above; restore the original absence.
+        unsafe { std::env::remove_var("HERDR_FOO") };
+
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        let printed = out.string();
+        for want in [
+            "CRUSH=1\n",
+            "AGENT=crush\n",
+            "AI_AGENT=crush\n",
+            "TERM=xterm-256color\n",
+            "GIT_EDITOR=false\n",
+            "EDITOR=false\n",
+            "VISUAL=false\n",
+            "JJ_EDITOR=false\n",
+            "JJ_PAGER=cat\n",
+            "GIT_PAGER=cat\n",
+            "PAGER=cat\n",
+            "CRUSH_KEEP_ME=keep\n",
+        ] {
+            assert!(
+                printed.contains(want),
+                "child env missing {want:?}: {printed}"
+            );
+        }
+        assert!(
+            !printed.contains("HERDR_FOO"),
+            "parent HERDR_FOO leaked to child: {printed}"
+        );
+        assert!(
+            !printed.contains("HERDR_BAR"),
+            "caller HERDR_BAR leaked to child: {printed}"
+        );
+        assert!(
+            !printed.contains("GIT_EDITOR=nvim"),
+            "caller GIT_EDITOR must be overridden: {printed}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_kills_grandchild_within_grace() {
@@ -889,9 +1166,10 @@ mod tests {
     #[tokio::test]
     async fn precancelled_token_kills_sleep_promptly() {
         // Regression: with the token already cancelled before the call,
-        // the escalation SIGINT can race `process_group(0)` formation
-        // (ESRCH). It must retry/fall back, not give up and let
-        // `sleep 30` run to natural exit.
+        // the escalation SIGINT can race the pre-exec `setsid` (the
+        // child's own group does not exist yet, ESRCH). It must
+        // retry/fall back, not give up and let `sleep 30` run to
+        // natural exit.
         let (out, err) = buffers();
         let token = CancellationToken::new();
         token.cancel();

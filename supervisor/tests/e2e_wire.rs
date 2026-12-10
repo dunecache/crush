@@ -2427,6 +2427,41 @@ fn shell_command_echo_exit_code_persisted_and_stderr_combined() {
     server.shutdown_and_wait();
 }
 
+/// Cheap fold-in: over the wire, the shell endpoint runs in the
+/// workspace cwd (`pwd` reports it) with the forced Crush markers and
+/// noninteractive env present (I3 at HTTP level).
+#[test]
+fn shell_command_runs_in_workspace_cwd_with_forced_env() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_untitled_session(&server, &ws_id);
+
+    let command = "pwd; printf 'CRUSH=%s AGENT=%s AI_AGENT=%s GIT_EDITOR=%s TERM=%s\\n' \
+                   \"$CRUSH\" \"$AGENT\" \"$AI_AGENT\" \"$GIT_EDITOR\" \"$TERM\"";
+    let body = format!(r#"{{"session_id":"{sid}","command":{command:?}}}"#);
+    let (status, resp) = post_shell_command(&server, &ws_id, &sid, &body);
+    assert_eq!(status, 200, "shell command answers 200: {resp}");
+    assert_eq!(resp["exit_code"], 0, "pwd command succeeds: {resp}");
+    let output = resp["output"].as_str().expect("output string");
+    let expected_cwd = std::fs::canonicalize(&path)
+        .unwrap_or_else(|_| PathBuf::from(&path))
+        .display()
+        .to_string();
+    assert!(
+        output.contains(&expected_cwd) || output.contains(&path),
+        "pwd must report the workspace cwd {expected_cwd}: {output:?}"
+    );
+    assert!(
+        output.contains("CRUSH=1 AGENT=crush AI_AGENT=crush GIT_EDITOR=false TERM=xterm-256color"),
+        "forced env markers/noninteractive present over HTTP: {output:?}"
+    );
+
+    server.shutdown_and_wait();
+}
+
 #[test]
 fn shell_command_oversized_spills_and_spares_junk() {
     let mut server = Server::spawn();
