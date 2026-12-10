@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"image"
 	"time"
 
 	"charm.land/lipgloss/v2"
@@ -110,6 +111,28 @@ func (m *UI) subAgentRow(status chat.DispatchStatus, width int) string {
 		DescriptionColor: t.Resource.DefaultTitleFg,
 		ExtraContent:     extra,
 	}, width)
+}
+
+// sidebarSubagentRow binds one rendered sidebar content line to the
+// child session it opens on click/Enter (#35).
+type sidebarSubagentRow struct {
+	SessionID string
+	Line      int // 0-based line in sidebarContent
+}
+
+// sidebarSubagentAt resolves a screen point to a child session when it
+// lands on a subagent row (#35).
+func (m *UI) sidebarSubagentAt(pt image.Point) (string, bool) {
+	if !pt.In(m.layout.sidebar) {
+		return "", false
+	}
+	line := m.sidebarOffset + (pt.Y - m.sidebarContentTop)
+	for _, row := range m.sidebarSubagentRows {
+		if row.Line == line && row.SessionID != "" {
+			return row.SessionID, true
+		}
+	}
+	return "", false
 }
 
 // subAgentsInfo renders the dispatched subagent section. It renders empty

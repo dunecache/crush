@@ -1,6 +1,7 @@
 package model
 
 import (
+	"image"
 	"strings"
 	"testing"
 	"time"
@@ -59,4 +60,26 @@ func lastWord(s string) string {
 		return ""
 	}
 	return fields[len(fields)-1]
+}
+
+// TestSidebarSubagentHitTest verifies a click on a sidebar subagent row
+// resolves to that child's session (#35).
+func TestSidebarSubagentHitTest(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.updateLayoutAndSize()
+	// One running dispatch with a child session.
+	u.sidebarSubagentRows = []sidebarSubagentRow{{SessionID: "child-1", Line: 5}}
+	u.sidebarContentTop = u.layout.sidebar.Min.Y + 10
+
+	id, ok := u.sidebarSubagentAt(image.Pt(u.layout.sidebar.Min.X+2, u.sidebarContentTop+5))
+	require.True(t, ok)
+	require.Equal(t, "child-1", id)
+
+	_, ok = u.sidebarSubagentAt(image.Pt(u.layout.sidebar.Min.X+2, u.sidebarContentTop+2))
+	require.False(t, ok, "non-row line must not resolve")
+
+	_, ok = u.sidebarSubagentAt(image.Pt(0, 0))
+	require.False(t, ok)
 }
