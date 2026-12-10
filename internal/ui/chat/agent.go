@@ -49,6 +49,8 @@ type AgentToolMessageItem struct {
 	dispatchReportedAt time.Time
 	report             *message.SubAgentReport
 	childSessionID     string
+	// waitingTool names a nested tool blocked on permission, or "".
+	waitingTool string
 }
 
 var (
@@ -135,6 +137,26 @@ func (a *AgentToolMessageItem) SetToolCall(tc message.ToolCall) {
 // DispatchLabel returns the label of the subagent this item dispatched, or
 // the empty string for a synchronous agent call.
 func (a *AgentToolMessageItem) DispatchLabel() string { return a.dispatchLabel }
+
+// MarkNestedToolAwaitingPermission records that a nested tool in this
+// subagent is blocked on a permission prompt (#36).
+func (a *AgentToolMessageItem) MarkNestedToolAwaitingPermission(toolName string) {
+	a.waitingTool = toolName
+	a.clearCache()
+	a.Bump()
+}
+
+// MarkNestedToolRunning clears the permission-wait state for toolName.
+func (a *AgentToolMessageItem) MarkNestedToolRunning(toolName string) {
+	if a.waitingTool == toolName {
+		a.waitingTool = ""
+		a.clearCache()
+		a.Bump()
+	}
+}
+
+// WaitingTool returns the nested tool awaiting permission, if any.
+func (a *AgentToolMessageItem) WaitingTool() string { return a.waitingTool }
 
 // MarkDispatchRunning puts the item back into its working state after its
 // subagent was reopened with a follow-up.
@@ -251,6 +273,11 @@ func (a *AgentToolMessageItem) DispatchStatus() (DispatchStatus, bool) {
 		Started:  a.dispatchStarted,
 		Finished: a.dispatchReportedAt,
 	}
+	if status.Running && a.waitingTool != "" {
+		status.WaitingPermission = true
+		status.WaitingTool = a.waitingTool
+	}
+	status.SessionID = a.childSessionID
 	return status, true
 }
 
@@ -260,6 +287,12 @@ type DispatchStatus struct {
 	Running  bool
 	Started  time.Time
 	Finished time.Time // When its report landed; zero while running.
+	// WaitingPermission is true while a nested tool in this subagent is
+	// blocked on a permission prompt; WaitingTool names that tool (#36).
+	WaitingPermission bool
+	WaitingTool       string
+	// SessionID is the child session this dispatch runs in, when known.
+	SessionID string
 }
 
 // AgentToolRenderContext renders agent tool messages.

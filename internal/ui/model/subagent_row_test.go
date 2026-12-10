@@ -60,3 +60,20 @@ func lastWord(s string) string {
 	}
 	return fields[len(fields)-1]
 }
+
+// TestSubAgentRowShowsWaitingForPermission verifies the sidebar row
+// names the permission wait instead of plain elapsed time (#36).
+func TestSubAgentRowShowsWaitingForPermission(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	plain := ansi.Strip(u.subAgentRow(chat.DispatchStatus{
+		Label:             "porky",
+		Running:           true,
+		Started:           time.Now().Add(-2 * time.Second),
+		WaitingPermission: true,
+		WaitingTool:       "shell",
+	}, 60))
+	require.Contains(t, plain, "waiting for permission")
+	require.Contains(t, plain, "shell")
+}

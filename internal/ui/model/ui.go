@@ -7474,6 +7474,51 @@ func (m *UI) openFilesDialog() tea.Cmd {
 	return cmd
 }
 
+// waitingSubagentLabel returns the dispatched subagent label whose child
+// session is permSessionID, or "" when the request is not from a
+// dispatched child in this transcript (#36).
+func (m *UI) waitingSubagentLabel(permSessionID string) string {
+	if permSessionID == "" || m.chat == nil {
+		return ""
+	}
+	for _, status := range m.subAgentStatuses() {
+		if status.Running && status.SessionID != "" && status.SessionID == permSessionID {
+			return status.Label
+		}
+	}
+	return ""
+}
+
+// markSubagentPermissionWait updates dispatch waiting state for the child
+// session in notification. Granted/denied/cancelled clears it (#36).
+func (m *UI) markSubagentPermissionWait(notification permission.PermissionNotification, waiting bool) {
+	if m.chat == nil {
+		return
+	}
+	for i := range m.chat.Len() {
+		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
+		if !ok {
+			continue
+		}
+		status, ok := item.DispatchStatus()
+		if !ok || !status.Running || status.SessionID == "" || status.SessionID != notification.SessionID {
+			continue
+		}
+		if waiting {
+			toolName := ""
+			if permItem := m.chat.ToolItem(notification.ToolCallID); permItem != nil {
+				toolName = permItem.ToolCall().Name
+			}
+			item.MarkNestedToolAwaitingPermission(toolName)
+		} else {
+			// Clear any waiting tool on this dispatch.
+			if status.WaitingTool != "" {
+				item.MarkNestedToolRunning(status.WaitingTool)
+			}
+		}
+	}
+}
+
 // openPermissionsDialog opens the permissions dialog for a permission request.
 func (m *UI) openPermissionsDialog(perm permission.PermissionRequest) tea.Cmd {
 	// CRUSH_PERMISSIONS_PIPED=1: another client (an editor Crush runs in)
@@ -7488,6 +7533,10 @@ func (m *UI) openPermissionsDialog(perm permission.PermissionRequest) tea.Cmd {
 	var opts []dialog.PermissionsOption
 	if diffMode := m.com.Config().Options.TUI.DiffMode; diffMode != "" {
 		opts = append(opts, dialog.WithDiffMode(diffMode == "split"))
+	}
+
+	if label := m.waitingSubagentLabel(perm.SessionID); label != "" {
+		opts = append(opts, dialog.WithWaitingOn(label))
 	}
 
 	permDialog := dialog.NewPermissions(m.com, perm, opts...)
@@ -7582,6 +7631,12 @@ func (m *UI) collapsedInlineEditor() (dialog.CollapsibleInlineEditor, bool) {
 
 // handlePermissionNotification updates tool items when permission state changes.
 func (m *UI) handlePermissionNotification(notification permission.PermissionNotification) {
+	// Attribute waits to the blocked subagent, and clear on resolution (#36).
+	if notification.Granted || notification.Denied || notification.Cancelled {
+		m.markSubagentPermissionWait(notification, false)
+	} else {
+		m.markSubagentPermissionWait(notification, true)
+	}
 	if permItem := m.chat.ToolItem(notification.ToolCallID); permItem != nil {
 		if notification.Granted {
 			permItem.SetStatus(chat.ToolStatusRunning)
