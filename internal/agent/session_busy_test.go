@@ -129,3 +129,60 @@ func TestCoordinatorIsSessionBusy_NeedsNoSessionService(t *testing.T) {
 	require.True(t, coord.IsSessionBusy("child"))
 	require.False(t, coord.IsSessionBusy("unrelated"))
 }
+
+// TestDequeueOneForHandoffSkipsCanceled verifies the summarize-tail
+// handoff honors a pending cancel instead of running the cancelled
+// queued prompt, and settles its RunComplete (#21).
+func TestDequeueOneForHandoffSkipsCanceled(t *testing.T) {
+	t.Parallel()
+	sa, _ := newCancelTestAgent(t)
+
+	sess := "sid"
+	accept := sa.BeginAccepted(sess)
+	sa.messageQueue.Set(sess, []SessionAgentCall{{
+		SessionID: sess,
+		Prompt:    "should not run",
+		RunID:     "run-cancelled",
+		acceptSeq: accept.seq,
+		Accepted:  accept,
+	}})
+
+	mu := sa.sessionMu(sess)
+	mu.Lock()
+	sa.cancelMark.Set(sess, accept.seq)
+	mu.Unlock()
+
+	first, ok := sa.dequeueOneForHandoff(sess)
+	require.False(t, ok, "cancelled queued prompt must not be handed off")
+	require.Empty(t, first.Prompt)
+	require.Empty(t, queuedCallPrompts(sa, sess))
+	accept.Close()
+}
+
+func TestDequeueOneForHandoffRunsUncanceled(t *testing.T) {
+	t.Parallel()
+	sa, _ := newCancelTestAgent(t)
+
+	sess := "sid2"
+	sa.messageQueue.Set(sess, []SessionAgentCall{{
+		SessionID: sess,
+		Prompt:    "run me",
+		RunID:     "run-ok",
+	}})
+
+	first, ok := sa.dequeueOneForHandoff(sess)
+	require.True(t, ok)
+	require.Equal(t, "run me", first.Prompt)
+	require.NotNil(t, first.Accepted, "handoff must reserve a fresh accept")
+	first.Accepted.Close()
+	require.Empty(t, queuedCallPrompts(sa, sess))
+}
+
+func queuedCallPrompts(a *sessionAgent, sessionID string) []string {
+	q, _ := a.messageQueue.Get(sessionID)
+	prompts := make([]string, 0, len(q))
+	for _, c := range q {
+		prompts = append(prompts, c.Prompt)
+	}
+	return prompts
+}

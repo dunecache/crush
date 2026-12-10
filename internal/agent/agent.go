@@ -478,6 +478,59 @@ func insertQueued(queue []SessionAgentCall, call SessionAgentCall) []SessionAgen
 	return slices.Insert(queue, at, call)
 }
 
+// dequeueOneForHandoff atomically (under the per-session dispatch
+// mutex) pops the first queued call, filtering out calls covered by a
+// pending cancel, and reserves a fresh accept for it so acceptedRuns
+// stays > 0 across the recursive Run (#21). It mirrors the locked
+// handoff in Run's tail. Returns ok=false when nothing runnable remains.
+func (a *sessionAgent) dequeueOneForHandoff(sessionID string) (SessionAgentCall, bool) {
+	mu := a.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	queued, _ := a.messageQueue.Get(sessionID)
+	var kept, dropped []SessionAgentCall
+	for _, q := range queued {
+		if a.canceledBySeq(sessionID, q.acceptSeq) {
+			dropped = append(dropped, q)
+			continue
+		}
+		kept = append(kept, q)
+	}
+	if len(dropped) > 0 {
+		a.settleDroppedCalls(dropped)
+	}
+	if len(kept) == 0 {
+		a.messageQueue.Del(sessionID)
+		a.acceptedMu.Lock()
+		inFlight, _ := a.acceptedRuns.Get(sessionID)
+		a.acceptedMu.Unlock()
+		if inFlight == 0 {
+			a.cancelMark.Del(sessionID)
+		}
+		return SessionAgentCall{}, false
+	}
+	first := kept[0]
+	if len(kept) == 1 {
+		a.messageQueue.Del(sessionID)
+	} else {
+		a.messageQueue.Set(sessionID, kept[1:])
+	}
+	first.Accepted = a.BeginAccepted(sessionID)
+	return first, true
+}
+
+// enqueueContinuation appends a summarize-continuation call under the
+// dispatch mutex so it cannot race a concurrent enqueueCall into a lost
+// update (#21).
+func (a *sessionAgent) enqueueContinuation(call SessionAgentCall) {
+	mu := a.sessionMu(call.SessionID)
+	mu.Lock()
+	defer mu.Unlock()
+	existing, _ := a.messageQueue.Get(call.SessionID)
+	a.messageQueue.Set(call.SessionID, append(existing, call))
+}
+
 // drainQueueForStep partitions the session's queued calls for the current
 // streaming step under the per-session dispatch mutex so the filtering is
 // atomic against a concurrent Cancel: canceledBySeq requires the caller to
@@ -1448,11 +1501,10 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		case summarizeErr != nil:
 			return nil, summarizeErr
 		case len(currentAssistant.ToolCalls()) > 0:
-			existing, _ := a.messageQueue.Get(call.SessionID)
 			call.Prompt = fmt.Sprintf("The previous session was interrupted because it got too long, the initial user request was: `%s`", call.Prompt)
 			// The rewritten prompt is a new message, not the report.
 			call.Report = nil
-			a.messageQueue.Set(call.SessionID, append(existing, call))
+			a.enqueueContinuation(call)
 			continued = true
 		}
 	}
@@ -1756,13 +1808,12 @@ func (a *sessionAgent) summarize(ctx context.Context, largeModel Model, sessionI
 	a.activeRequests.Del(sessionID)
 	cancel()
 
-	// Process any messages that were queued while summarizing.
-	queuedMessages, ok := a.messageQueue.Get(sessionID)
-	if !ok || len(queuedMessages) == 0 {
+	// Process any messages that were queued while summarizing, through
+	// the same locked, cancel-aware handoff Run uses (#21).
+	firstQueuedMessage, ok := a.dequeueOneForHandoff(sessionID)
+	if !ok {
 		return nil
 	}
-	firstQueuedMessage := queuedMessages[0]
-	a.messageQueue.Set(sessionID, queuedMessages[1:])
 	_, qErr := a.Run(ctx, firstQueuedMessage)
 	return qErr
 }
