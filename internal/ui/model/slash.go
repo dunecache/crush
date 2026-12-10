@@ -78,6 +78,53 @@ func (m *UI) lookupSlashCommand(name string) (dialog.Command, bool) {
 	return dialog.LookupSlash(m.slashCatalog(), name)
 }
 
+// closestSlashName returns the catalog name closest to name by edit
+// distance (prefix matches win), or "" when nothing is close (#40).
+func (m *UI) closestSlashName(name string) string {
+	lower := strings.ToLower(name)
+	best := ""
+	bestScore := 1 << 30
+	for _, item := range m.commandCompletionValues() {
+		for _, candidate := range append([]string{item.Name}, item.Aliases...) {
+			c := strings.ToLower(candidate)
+			score := editDistance(lower, c)
+			if strings.HasPrefix(c, lower) || strings.HasPrefix(lower, c) {
+				score -= 1000 // prefix bonus: definitely the intended match
+			}
+			if score < bestScore {
+				bestScore = score
+				best = candidate
+			}
+		}
+	}
+	if bestScore > 4 && !strings.HasPrefix(strings.ToLower(best), lower) {
+		return ""
+	}
+	return best
+}
+
+// editDistance is the Levenshtein distance between a and b.
+func editDistance(a, b string) int {
+	ar, br := []rune(a), []rune(b)
+	prev := make([]int, len(br)+1)
+	cur := make([]int, len(br)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ar); i++ {
+		cur[0] = i
+		for j := 1; j <= len(br); j++ {
+			cost := 1
+			if ar[i-1] == br[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		copy(prev, cur)
+	}
+	return prev[len(br)]
+}
+
 // slashCommandByID resolves a selected completion row back to its command.
 func (m *UI) slashCommandByID(id string) (dialog.Command, bool) {
 	return dialog.CommandByID(m.slashCatalog(), id)

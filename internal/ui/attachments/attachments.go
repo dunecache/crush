@@ -44,6 +44,15 @@ type Attachments struct {
 }
 
 func (m *Attachments) List() []message.Attachment { return m.list }
+
+// Add appends attachments, pruning stale previews like Update does.
+func (m *Attachments) Add(atts ...message.Attachment) {
+	if len(atts) == 0 {
+		return
+	}
+	m.list = append(m.list, atts...)
+	m.preview.Prune(m.list)
+}
 func (m *Attachments) Reset() {
 	m.list = nil
 	m.preview.Reset()

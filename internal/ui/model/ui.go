@@ -511,6 +511,10 @@ type UI struct {
 	sidebarContentWidth     int    // available width for sidebar content
 	sidebarDrawLogo         string // logo to render (may differ from sidebarLogo for short heights)
 
+	// pendingUnknownSlash is the unknown /name warned about on the last
+	// Enter; submitting it again with the same text sends it as a prompt (#40).
+	pendingUnknownSlash string
+
 	// Notification state
 	notifyBackend       notification.Backend
 	notifyWindowFocused bool
@@ -4315,9 +4319,12 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 
 				// A slash command runs its action instead of reaching the
 				// agent, so it is never queued. Text after a no-argument
-				// command, and anything unknown, is sent as a prompt.
+				// command is sent as a prompt. An unknown /name warns
+				// once (naming the closest command) and sends as a
+				// prompt only on a second identical submit (#40).
 				if name, rest, ok := ParseSlashHead(value); ok && slashAtOffsetZero {
 					if cmd, found := m.lookupSlashCommand(name); found {
+						m.pendingUnknownSlash = ""
 						if cmd.Slash.Arguments || !slashHasTrailingText(value, name) {
 							m.closeCompletions()
 							m.randomizePlaceholders()
@@ -4326,9 +4333,24 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 								return dispatch
 							}
 						}
+					} else if m.pendingUnknownSlash != strings.ToLower(name) {
+						m.pendingUnknownSlash = strings.ToLower(name)
+						// The submit path already cleared the draft and
+						// attachments above; restore them so the user
+						// can correct or confirm with a second Enter (#40).
+						m.textarea.SetValue(value)
+						if m.attachments != nil {
+							m.attachments.Add(attachments...)
+						}
+						msg := fmt.Sprintf("Unknown command /%s — press Enter again to send as a prompt.", name)
+						if closest := m.closestSlashName(name); closest != "" {
+							msg = fmt.Sprintf("Unknown command /%s — did you mean /%s? Press Enter again to send as a prompt.", name, closest)
+						}
+						return tea.Batch(util.ReportWarn(msg), m.handleTextareaHeightChange(prevHeight))
 					}
 				}
 
+				m.pendingUnknownSlash = ""
 				m.closeCompletions()
 				m.randomizePlaceholders()
 				m.historyReset()
