@@ -260,7 +260,7 @@ type sessionAgent struct {
 	// accepted -> (cancel-on-entry | queued | active) transition in
 	// Run against a concurrent Cancel. The lock is held only during
 	// the brief handoff (no DB or LLM I/O under the lock).
-	dispatchMu *csync.Map[string, *sync.Mutex]
+	dispatchMu *csync.Map[string, *sessionDispatchMutex]
 	// acceptedRuns counts dispatched-but-not-yet-active runs per
 	// session. A counter > 0 means a dispatched prompt is in flight
 	// and has not yet completed the dispatch handoff in Run. Only
@@ -340,7 +340,7 @@ func NewSessionAgent(
 		notes:                csync.NewMap[string, []string](),
 		activeRequests:       csync.NewMap[string, *activeCancel](),
 		titles:               cmp.Or(opts.titles, new(titleTracker)),
-		dispatchMu:           csync.NewMap[string, *sync.Mutex](),
+		dispatchMu:           csync.NewMap[string, *sessionDispatchMutex](),
 		acceptedRuns:         csync.NewMap[string, int](),
 		cancelMark:           csync.NewMap[string, uint64](),
 	}
@@ -421,21 +421,72 @@ func (a *sessionAgent) endAccepted(sessionID string) {
 	a.acceptedRuns.Set(sessionID, count-1)
 }
 
+// sessionDispatchMutex bundles a per-session mutex with a reference
+// count so idle entries can be reclaimed safely (#27): callers acquire a
+// reference via sessionMu and release it via releaseSessionMu (directly
+// or through unlockSessionMu). Reclaim only deletes entries at zero
+// refs under dispatchMuCreate, which also guards creation.
+type sessionDispatchMutex struct {
+	mu   sync.Mutex
+	refs atomic.Int32
+}
+
+func (e *sessionDispatchMutex) Lock()   { e.mu.Lock() }
+func (e *sessionDispatchMutex) Unlock() { e.mu.Unlock() }
+
 // sessionMu returns the per-session dispatch mutex, creating it on first
-// use. Creation is guarded so concurrent callers always observe the same
-// mutex instance for a given session.
-func (a *sessionAgent) sessionMu(sessionID string) *sync.Mutex {
-	if mu, ok := a.dispatchMu.Get(sessionID); ok {
-		return mu
+// use and taking a reference the caller must release with
+// releaseSessionMu/unlockSessionMu. Creation is guarded so concurrent
+// callers always observe the same mutex instance for a given session.
+func (a *sessionAgent) sessionMu(sessionID string) *sessionDispatchMutex {
+	if e, ok := a.dispatchMu.Get(sessionID); ok {
+		e.refs.Add(1)
+		return e
 	}
 	a.dispatchMuCreate.Lock()
 	defer a.dispatchMuCreate.Unlock()
-	if mu, ok := a.dispatchMu.Get(sessionID); ok {
-		return mu
+	if e, ok := a.dispatchMu.Get(sessionID); ok {
+		e.refs.Add(1)
+		return e
 	}
-	mu := &sync.Mutex{}
-	a.dispatchMu.Set(sessionID, mu)
-	return mu
+	e := &sessionDispatchMutex{}
+	e.refs.Store(1)
+	a.dispatchMu.Set(sessionID, e)
+	return e
+}
+
+// releaseSessionMu drops a sessionMu reference, reclaiming the entry
+// when the last reference goes away (#27).
+func (a *sessionAgent) releaseSessionMu(sessionID string, e *sessionDispatchMutex) {
+	if e == nil {
+		return
+	}
+	if e.refs.Add(-1) == 0 {
+		a.dispatchMuCreate.Lock()
+		if cur, ok := a.dispatchMu.Get(sessionID); ok && cur == e && e.refs.Load() == 0 {
+			a.dispatchMu.Del(sessionID)
+		}
+		a.dispatchMuCreate.Unlock()
+	}
+}
+
+// unlockSessionMu unlocks and releases a sessionMu reference.
+func (a *sessionAgent) unlockSessionMu(sessionID string, e *sessionDispatchMutex) {
+	if e == nil {
+		return
+	}
+	e.Unlock()
+	a.releaseSessionMu(sessionID, e)
+}
+
+// reclaimIdleDispatchMus drops zero-reference entries (#27). Entries
+// with live references (a holder between sessionMu and release) stay.
+func (a *sessionAgent) reclaimIdleDispatchMus() {
+	for id, e := range a.dispatchMu.Copy() {
+		if e.refs.Load() == 0 {
+			a.releaseSessionMu(id, e)
+		}
+	}
 }
 
 // enqueueCall appends call to the session's message queue. The
@@ -497,7 +548,7 @@ func insertQueued(queue []SessionAgentCall, call SessionAgentCall) []SessionAgen
 func (a *sessionAgent) drainQueueForStep(sessionID string) (fold, canceled []SessionAgentCall) {
 	dispatchLock := a.sessionMu(sessionID)
 	dispatchLock.Lock()
-	defer dispatchLock.Unlock()
+	defer a.unlockSessionMu(sessionID, dispatchLock)
 	queuedCalls, _ := a.messageQueue.Get(sessionID)
 	var keep []SessionAgentCall
 	for _, queued := range queuedCalls {
@@ -602,7 +653,7 @@ func (a *sessionAgent) clearQueueAndNotify(sessionID string) {
 func (a *sessionAgent) clearPendingCancel(sessionID string) {
 	mu := a.sessionMu(sessionID)
 	mu.Lock()
-	defer mu.Unlock()
+	defer a.unlockSessionMu(sessionID, mu)
 	a.cancelMark.Del(sessionID)
 }
 
@@ -820,7 +871,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		// `crush run`, which ignores message events and blocks on
 		// RunComplete) would hang on an immediately-canceled accepted run.
 		call.Accepted.Close()
-		sessMu.Unlock()
+		a.unlockSessionMu(call.SessionID, sessMu)
 		complete := notify.RunComplete{
 			SessionID: call.SessionID,
 			RunID:     call.RunID,
@@ -858,7 +909,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		if call.Accepted != nil {
 			call.Accepted.Close()
 		}
-		sessMu.Unlock()
+		a.unlockSessionMu(call.SessionID, sessMu)
 		return nil, nil
 	}
 
@@ -866,7 +917,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		if call.Accepted != nil {
 			call.Accepted.Close()
 		}
-		sessMu.Unlock()
+		a.unlockSessionMu(call.SessionID, sessMu)
 		return nil, ErrSessionIdle
 	}
 
@@ -882,7 +933,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	if call.Accepted != nil {
 		call.Accepted.Close()
 	}
-	sessMu.Unlock()
+	a.unlockSessionMu(call.SessionID, sessMu)
 
 	defer cancel()
 	// Conditional cleanup: only remove our entry if it hasn't been replaced
@@ -1535,7 +1586,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		if inFlight == 0 {
 			a.cancelMark.Del(call.SessionID)
 		}
-		mu.Unlock()
+		a.unlockSessionMu(call.SessionID, mu)
 		return result, err
 	}
 	// There are queued messages, restart the loop. Suppress the outer
@@ -1570,7 +1621,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	// that window now records a pending cancel (acceptedRuns > 0) that
 	// the recursive Run's accepted path observes as cancel-on-entry.
 	firstQueuedMessage.Accepted = a.BeginAccepted(call.SessionID)
-	mu.Unlock()
+	a.unlockSessionMu(call.SessionID, mu)
 	if outerOwesRunComplete {
 		complete := notify.RunComplete{SessionID: call.SessionID, RunID: call.RunID}
 		if currentAssistant != nil {
@@ -2298,7 +2349,7 @@ func (a *sessionAgent) Cancel(sessionID string) {
 	// is a true no-op and must not poison the next prompt.
 	mu := a.sessionMu(sessionID)
 	mu.Lock()
-	defer mu.Unlock()
+	defer a.unlockSessionMu(sessionID, mu)
 
 	// Cancel regular requests. Don't use Take() here - we need the entry to
 	// remain in activeRequests so IsBusy() returns true until the goroutine
