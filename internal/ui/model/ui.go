@@ -4578,12 +4578,16 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				// Any text modification becomes the current draft.
 				m.updateHistoryDraft(curValue)
 
-				// Typing "/" on an empty session prompt opens command
-				// completion. The slash itself goes through the normal edit
-				// path (height, history, cursor) so nothing is bypassed.
+				// Typing "/" after start-of-text or whitespace in the session
+				// composer opens command completion at the trigger. The slash
+				// itself goes through the normal edit path (height, history,
+				// cursor) so nothing is bypassed. Dispatch stays offset-0
+				// (submit path); mid-prompt selection inserts text only.
 				if msg.String() == "/" && m.state == uiChat && m.homeDock == nil &&
-					!m.bangMode && m.textarea.Value() == "/" {
-					m.openSlashCompletions()
+					!m.bangMode {
+					if idx, ok := slashTriggerIndex(m.textarea.Value(), textareaCursorOffset(m.textarea)); ok {
+						m.openSlashCompletionsAt(idx)
+					}
 				}
 
 				// After updating textarea, check if we need to filter completions.
@@ -4592,16 +4596,18 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					newValue := m.textarea.Value()
 					newIdx := len(newValue)
 
-					// Command mode filters on the leading slash: any
-					// whitespace after it ends the command, whether the
+					// Command mode filters on the slash at the trigger index:
+					// any whitespace after it ends the command, whether the
 					// user accepted an argument or is writing prose.
 					if m.completions.Mode() == completions.ModeCommand {
-						head := ""
-						if strings.HasPrefix(newValue, "/") {
-							head = newValue[1:]
+						start := m.completionsStartIndex
+						if len(newValue) == 0 || start < 0 || start >= len(newValue) ||
+							newValue[start] != '/' {
+							m.closeCompletions()
+							return tea.Batch(cmds...)
 						}
-						if len(newValue) == 0 || !strings.HasPrefix(newValue, "/") ||
-							strings.IndexFunc(head, unicode.IsSpace) >= 0 {
+						head := newValue[start+1:]
+						if strings.IndexFunc(head, unicode.IsSpace) >= 0 {
 							m.closeCompletions()
 							return tea.Batch(cmds...)
 						}
