@@ -32,7 +32,8 @@ type Permissions struct {
 	fullscreen   bool // true when dialog is fullscreen
 
 	permission     permission.PermissionRequest
-	selectedOption int // 0: Allow, 1: Allow for session, 2: Deny
+	waitingOn      string // subagent label blocked on this request, if any (#36)
+	selectedOption int    // 0: Allow, 1: Allow for session, 2: Deny
 
 	viewport      viewport.Model
 	viewportDirty bool // true when viewport content needs to be re-rendered
@@ -180,6 +181,12 @@ var _ Dialog = (*Permissions)(nil)
 type PermissionsOption func(*Permissions)
 
 // WithDiffMode sets the initial diff mode (split or unified).
+// WithWaitingOn names the subagent blocked on this request, so the
+// dialog attributes the wait instead of leaving it anonymous (#36).
+func WithWaitingOn(label string) PermissionsOption {
+	return func(p *Permissions) { p.waitingOn = label }
+}
+
 func WithDiffMode(split bool) PermissionsOption {
 	return func(p *Permissions) {
 		p.diffSplitMode = &split

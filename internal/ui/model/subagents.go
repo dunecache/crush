@@ -89,6 +89,13 @@ func (m *UI) subAgentRow(status chat.DispatchStatus, width int) string {
 	switch {
 	case !status.Running:
 		icon, state = t.Resource.OfflineIcon.String(), ""
+	case status.WaitingPermission:
+		// Name the blocked wait so the user need not leave the parent
+		// session to discover which child is stuck (#36).
+		state = "waiting for permission"
+		if status.WaitingTool != "" {
+			state += " (" + status.WaitingTool + ")"
+		}
 	case !status.Started.IsZero():
 		state = common.FormatDuration(common.ElapsedSince(status.Started, now))
 	}

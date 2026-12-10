@@ -165,6 +165,9 @@ func (p *Permissions) renderHeader(contentWidth int) string {
 	// Tool info.
 	toolLine := p.renderToolName(contentWidth)
 	lines = append(lines, toolLine)
+	if p.waitingOn != "" {
+		lines = append(lines, p.renderKeyValue("Subagent", p.waitingOn, contentWidth))
+	}
 
 	// Show generic Path only for tools that don't render their own file/path line.
 	switch p.permission.ToolName {
