@@ -7,7 +7,6 @@ package anthropic
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"net/http"
 	"strings"
@@ -212,12 +211,9 @@ func (a languageModel) send(ctx context.Context, call fantasy.Call, params *mess
 // canonical transient set, matching the SDK providers that mark retryable
 // payload types on an HTTP failure.
 func errorFromResponse(resp *http.Response) error {
-	err := transport.ErrorFromResponse(resp)
-	var providerErr *fantasy.ProviderError
-	if errors.As(err, &providerErr) {
-		providerErr.TransientError = fantasy.TransientStreamErrorTypes[providerErr.ErrorType]
-	}
-	return err
+	// Classification lives in transport (#51); this wrapper only keeps
+	// the name existing call sites use.
+	return transport.ErrorFromResponse(resp)
 }
 
 func callHeaders(call fantasy.Call) http.Header {
