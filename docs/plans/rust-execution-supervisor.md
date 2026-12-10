@@ -1,6 +1,6 @@
 # Rust Execution Supervisor — Design
 
-Status: P2 implemented (OpenAI-compat + Anthropic; Bedrock deferred); P3–P5 pending/follow-on.
+Status: P3 implemented (shell + background jobs; shell *tool* dispatch P4; OpenAI-compat + Anthropic providers, Bedrock deferred); P4–P5 pending/follow-on.
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
@@ -18,6 +18,23 @@ Known limitations / follow-ons (honest status):
   workspace whose selected provider has no Rust client fails runs fast
   with a not-configured error (naming the provider when a provider
   id is known).
+- Shell + background jobs landed in P3: a shell process core (capped
+  per-stream output buffers with spill-to-file under the workspace
+  data dir's `shell-output/`, process-group bounded kills), the
+  background manager (foreground-to-background detach, owner-scoped
+  `KillOwned`, running ceiling, 250-job / 8h finished retention,
+  tail/sequence polling), the foreground runner (auto-background
+  threshold, cancel/detach race resolution, `tool_progress` events),
+  and the bang-mode `shell-command` endpoint (persisted
+  `ShellCommand` part, exit code, stderr combined on failure).
+  Limitations: **real-bash deviation** — the core spawns the OS
+  `bash -lc` instead of Go's embedded shell interpreter, so the Go
+  shell dangerous-command **blocklist** and **turtle** semantics do
+  not apply (blocklist/turtle/`execute` remain deferred, P4); the
+  shell ***tool* dispatch** over this runner is still P4 (only the
+  bang endpoint consumes it so far); first-message titling on the
+  shell path is **title-only** (`"$ <command>"` on an untitled
+  session) — small-model titling is P5.
 - Trust model: the TCP listener is an **unauthenticated control
   plane** — any local process that can reach the TCP port can push
   config (`config/set` can retarget a provider `base_url` and
