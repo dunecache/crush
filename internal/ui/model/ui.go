@@ -3159,6 +3159,9 @@ func (m *UI) applyAction(action dialog.Action) tea.Cmd {
 		m.dialog.CloseFrontDialog()
 	case dialog.ActionAttachSkill:
 		m.dialog.CloseFrontDialog()
+		// The selector may sit above the palette; attaching must not
+		// resurrect it over the composer. No-op when opened via slash.
+		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.attachSkill(msg.ID, msg.Name))
 	case dialog.ActionOpenSkillSelector:
 		cmds = append(cmds, m.openSkillsSelectorDialog())

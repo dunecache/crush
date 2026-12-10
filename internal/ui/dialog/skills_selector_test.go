@@ -52,6 +52,27 @@ func TestSkillSelectorFiltersAsYouType(t *testing.T) {
 	require.Equal(t, "review", attach.Name)
 }
 
+func TestSkillSelectorFilterAcceptsJAndK(t *testing.T) {
+	t.Parallel()
+	cmds := []commands.CustomCommand{
+		{ID: "book", Name: "book", Skill: &skills.Skill{Name: "book", SkillFilePath: "/skills/book/SKILL.md"}},
+		{ID: "journal", Name: "journal", Skill: &skills.Skill{Name: "journal", SkillFilePath: "/skills/journal/SKILL.md"}},
+		{ID: "plan", Name: "plan", Skill: &skills.Skill{Name: "plan", SkillFilePath: "/skills/plan/SKILL.md"}},
+	}
+	for _, query := range []string{"book", "journal"} {
+		d := newSkillsSelectorForTest(t, cmds)
+		for _, r := range query {
+			d.HandleMsg(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		require.Equal(t, query, d.input.Value(), "j and k must reach the filter input, not move the cursor")
+		require.Len(t, d.filtered, 1, "typing %q must filter to its skill", query)
+		action := d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyEnter})
+		attach, ok := action.(ActionAttachSkill)
+		require.True(t, ok)
+		require.Equal(t, query, attach.Name)
+	}
+}
+
 func TestSkillSelectorEmptyState(t *testing.T) {
 	t.Parallel()
 	d := newSkillsSelectorForTest(t, nil)

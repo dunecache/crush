@@ -71,13 +71,14 @@ func NewSkillsSelector(com *common.Common, customCommands []commands.CustomComma
 		key.WithKeys("enter"),
 		key.WithHelp("enter", "attach"),
 	)
+	// Arrows only: j/k must reach the filter input while it is focused.
 	d.keyMap.Up = key.NewBinding(
-		key.WithKeys("up", "k"),
-		key.WithHelp("↑/k", "up"),
+		key.WithKeys("up"),
+		key.WithHelp("↑", "up"),
 	)
 	d.keyMap.Down = key.NewBinding(
-		key.WithKeys("down", "j"),
-		key.WithHelp("↓/j", "down"),
+		key.WithKeys("down"),
+		key.WithHelp("↓", "down"),
 	)
 	d.keyMap.UpDown = upDownKey("choose")
 	d.keyMap.Close = CloseKey
