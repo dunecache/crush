@@ -384,3 +384,26 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	}
 	return u
 }
+
+// TestDebugRedactsURLSecrets verifies debug logging never emits query
+// secrets or request bodies (#45).
+func TestDebugRedactsURLSecrets(t *testing.T) {
+	t.Parallel()
+
+	redacted := redactURLForLog("https://generativelanguage.googleapis.com/v1beta/models?key=SECRET123&alt=json")
+	if strings.Contains(redacted, "SECRET123") {
+		t.Fatalf("secret leaked in redacted URL: %s", redacted)
+	}
+	if !strings.Contains(redacted, "key=REDACTED") || !strings.Contains(redacted, "alt=json") {
+		t.Fatalf("unexpected redaction: %s", redacted)
+	}
+
+	// Body preview is bounded and redacted for credential-looking fields.
+	preview := debugBodyPreview([]byte(`{"model":"m","api_key":"SECRET","prompt":"hello"}`))
+	if strings.Contains(preview, "SECRET") {
+		t.Fatalf("secret leaked in body preview: %s", preview)
+	}
+	if len(preview) > 256 {
+		t.Fatalf("preview too long: %d", len(preview))
+	}
+}
