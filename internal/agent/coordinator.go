@@ -1466,6 +1466,9 @@ type subAgentParams struct {
 	// Background requests that the subagent be detached immediately
 	// rather than after the normal auto-background threshold.
 	Background bool
+	// ResumeSessionID, when set, continues this existing child session
+	// instead of creating a new one. It must belong to SessionID (#24).
+	ResumeSessionID string
 }
 
 // callTopK returns topK for use on fantasy.Call.TopK, suppressing it for
@@ -1518,11 +1521,26 @@ func (c *coordinator) subAgentCall(agent SessionAgent, sessionID, prompt string)
 // It creates a sub-session, runs the agent with the given prompt, and propagates
 // the cost to the parent session.
 func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
-	// Create sub-session
-	agentToolSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
-	session, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, params.SessionID, params.SessionTitle)
-	if err != nil {
-		return fantasy.ToolResponse{}, fmt.Errorf("create session: %w", err)
+	var session session.Session
+	if params.ResumeSessionID != "" {
+		// Resume an existing child session (#24). It must exist and
+		// belong to this parent; never silently mint a fresh session.
+		existing, err := c.sessions.Get(ctx, params.ResumeSessionID)
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("cannot resume subagent session %q: %v", params.ResumeSessionID, err)), nil
+		}
+		if existing.ParentSessionID != params.SessionID {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("subagent session %q does not belong to this session", params.ResumeSessionID)), nil
+		}
+		session = existing
+	} else {
+		// Create sub-session
+		agentToolSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+		created, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, params.SessionID, params.SessionTitle)
+		if err != nil {
+			return fantasy.ToolResponse{}, fmt.Errorf("create session: %w", err)
+		}
+		session = created
 	}
 
 	// A subagent works on its parent's behalf, so it inherits the parent's
