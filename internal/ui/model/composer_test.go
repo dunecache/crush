@@ -315,8 +315,8 @@ func TestComposerRenderIncludesAttachmentChipsInsideFrame(t *testing.T) {
 
 	out := ansi.Strip(u.renderEditorView(u.layout.editor.Dx()))
 	require.Contains(t, out, "test.txt")
-	require.Contains(t, out, "┃")
-	require.Contains(t, out, "▀")
+	require.Contains(t, out, "│")
+	require.NotContains(t, out, "▀")
 }
 
 func TestComposerAutocompleteVisibleGating(t *testing.T) {
