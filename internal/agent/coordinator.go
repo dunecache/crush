@@ -144,6 +144,10 @@ type coordinator struct {
 	// moved to the background. It mirrors the shell tool's threshold and is
 	// a field only so tests can shorten it.
 	backgroundAfter time.Duration
+	// cancelGrace bounds how long a cancelled blocking call waits for a
+	// ctx-ignoring subagent to unwind before returning ctx.Err() (#22).
+	// Zero means subAgentCancelGrace.
+	cancelGrace time.Duration
 	// reconciled records parent sessions already checked for subagents a
 	// previous process left unreported. Keys are session IDs.
 	reconciled sync.Map

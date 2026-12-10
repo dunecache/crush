@@ -14,6 +14,10 @@ import (
 // tool's auto-background threshold.
 const subAgentBackgroundAfter = 60 * time.Second
 
+// subAgentCancelGrace bounds the wait for a cancelled blocking subagent
+// to unwind before the parent returns anyway (#22).
+const subAgentCancelGrace = 5 * time.Second
+
 // AgentBackgroundMetadata marks a blocking subagent tool result as handed
 // off to the background. The parent transcript carries it so the subagent
 // can be replayed as a running dispatch: reported on reconciliation after a
@@ -119,9 +123,16 @@ func (c *coordinator) runSubAgentMaybeBackground(
 	case <-ctx.Done():
 		// Cancelled before the handoff: stop it and surface the
 		// cancellation, as a blocking call would; no report is written.
+		// Wait only a bounded grace: a subagent blocked in a
+		// ctx-ignoring tool must not hang the parent turn forever (#22).
 		entry.stop("the parent turn was cancelled")
-		<-done
-		takeInline()
+		grace := c.cancelGrace
+		if grace <= 0 {
+			grace = subAgentCancelGrace
+		}
+		if entry.awaitSettled(grace) {
+			takeInline()
+		}
 		return fantasy.ToolResponse{}, ctx.Err()
 	}
 }
