@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -128,4 +129,33 @@ func TestCoordinatorIsSessionBusy_NeedsNoSessionService(t *testing.T) {
 	defer forget()
 	require.True(t, coord.IsSessionBusy("child"))
 	require.False(t, coord.IsSessionBusy("unrelated"))
+}
+
+// TestDispatchMuReclaimedWhenIdle verifies per-session dispatch mutexes
+// are freed once a session goes idle instead of accumulating (#27).
+func TestDispatchMuReclaimedWhenIdle(t *testing.T) {
+	t.Parallel()
+
+	sa, _ := newCancelTestAgent(t)
+
+	for i := range 8 {
+		id := fmt.Sprintf("sid-%d", i)
+		sa.releaseSessionMu(id, sa.sessionMu(id))
+	}
+	require.Equal(t, 0, sa.dispatchMu.Len(), "released entries reclaim immediately")
+
+	sa.reclaimIdleDispatchMus()
+	require.Equal(t, 0, sa.dispatchMu.Len(), "idle mutexes must be reclaimed")
+
+	// A mutex still in use (locked elsewhere via sessionMu) survives:
+	// reclaim only drops entries no goroutine could be waiting on by
+	// checking refcount via TryLock-style probe in the implementation.
+	mu := sa.sessionMu("busy-sid")
+	mu.Lock()
+	sa.reclaimIdleDispatchMus()
+	_, present := sa.dispatchMu.Get("busy-sid")
+	require.True(t, present, "locked/in-use mutex must survive reclaim")
+	sa.unlockSessionMu("busy-sid", mu)
+	_, present = sa.dispatchMu.Get("busy-sid")
+	require.False(t, present, "once unlocked and released it is reclaimed")
 }
