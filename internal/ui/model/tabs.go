@@ -275,10 +275,22 @@ func (m *UI) sessionTabTitles() map[string]string {
 	return titles
 }
 
-// renderSessionTabs draws the tab strip on one line. It renders
+// renderSessionTabs draws the chat tab strip on one line. It renders
 // nothing below 44 columns or with no tabs, mirroring the other narrow
 // degradations.
 func (m *UI) renderSessionTabs(width int) string {
+	return m.renderSessionTabsWithAction(width, "")
+}
+
+// renderLandingSessionTabs draws the home tab strip with the new-session
+// affordance pinned to the right edge.
+func (m *UI) renderLandingSessionTabs(width int) string {
+	return m.renderSessionTabsWithAction(width, "+ New session")
+}
+
+// renderSessionTabsWithAction draws the tab strip on one line and, when
+// action is non-empty, reserves the right edge for it.
+func (m *UI) renderSessionTabsWithAction(width int, action string) string {
 	if width < 44 || len(m.sessionTabs) == 0 {
 		return ""
 	}
@@ -286,8 +298,19 @@ func (m *UI) renderSessionTabs(width int) string {
 	if t == nil {
 		return ""
 	}
+	actionText := ""
+	if action != "" {
+		actionText = t.Tool.AgentName.Bold(true).Render(action)
+	}
+	stripWidth := width
+	if actionText != "" {
+		stripWidth -= ansi.StringWidth(actionText) + 1
+	}
+	if stripWidth < 20 {
+		return ""
+	}
 	active := m.activeTabIndex()
-	chosen, overflow := tabSelections(m.sessionTabs, active, width)
+	chosen, overflow := tabSelections(m.sessionTabs, active, stripWidth)
 	titles := m.sessionTabTitles()
 
 	type segment struct {
@@ -306,7 +329,7 @@ func (m *UI) renderSessionTabs(width int) string {
 		segments = append(segments, segment{text: fmt.Sprintf("+%d", overflow)})
 	}
 
-	available := width - (len(segments) + 1)
+	available := stripWidth - (len(segments) + 1)
 	if available < len(segments) {
 		return ""
 	}
@@ -332,6 +355,10 @@ func (m *UI) renderSessionTabs(width int) string {
 		}
 		b.WriteString(style.Render(" " + text + " "))
 		b.WriteString("│")
+	}
+	if actionText != "" {
+		b.WriteString(" ")
+		b.WriteString(actionText)
 	}
 	return b.String()
 }

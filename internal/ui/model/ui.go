@@ -794,7 +794,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	ui.setState(desiredState, desiredFocus)
 	if ui.isHome() {
 		// The home screen asks one question, so keep its input quiet too.
-		ui.textarea.Placeholder = homePlaceholder
+		ui.textarea.Placeholder = ui.composerPlaceholder()
 	}
 
 	opts := com.Config().Options
@@ -836,6 +836,11 @@ func (m *UI) Init() tea.Cmd {
 		}
 		if cmd := m.firstScreenProbeCmd(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		if m.state == uiLanding {
+			// Seed the landing tab strip from this folder's recent
+			// sessions, if any.
+			cmds = append(cmds, m.loadSessionList())
 		}
 	}
 	// load the user commands async
@@ -4829,6 +4834,9 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	switch m.state {
 	case uiOnboarding, uiLanding:
+		if layout.tabs.Dy() > 0 {
+			uv.NewStyledString(m.renderLandingSessionTabs(layout.tabs.Dx())).Draw(scr, layout.tabs)
+		}
 		main := uv.NewStyledString(m.firstScreenView(layout.main.Dx(), layout.main.Dy()))
 		main.Draw(scr, layout.main)
 
@@ -5731,12 +5739,16 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		uiLayout.main = appRect
 
 	case uiOnboarding, uiLanding:
-		// Both home states share one component. The static column sits
-		// above the prompt surface, which rests near the optical centre
-		// instead of being pinned to the bottom of the terminal.
+		// Both home states share one component. A seeded tab strip takes
+		// the very top row, full width. The static column sits above the
+		// prompt surface, which rests just below the optical centre.
+		if len(m.sessionTabs) > 0 && area.Dx() >= 44 && area.Dy() > 3 {
+			uiLayout.tabs = image.Rect(area.Min.X, area.Min.Y, area.Max.X, area.Min.Y+1)
+			appRect.Min.Y = max(appRect.Min.Y, uiLayout.tabs.Max.Y)
+		}
 		homeEditorHeight := max(m.textarea.Height()+firstScreenEditorMargin, editorHeight+1)
 		available := appRect.Dy()
-		top := max(0, available*2/5-homeEditorHeight/2)
+		top := max(0, available*3/5-homeEditorHeight/2)
 		top = min(top, max(0, available-homeEditorHeight))
 		editorTop := appRect.Min.Y + top
 		editorBottom := min(appRect.Max.Y, editorTop+homeEditorHeight)
@@ -6572,7 +6584,7 @@ func (m *UI) clipPlaceholder(text string) string {
 func (m *UI) composerPlaceholder() string {
 	switch {
 	case m.homePrompt:
-		return homePlaceholder
+		return m.clipPlaceholder(fmt.Sprintf("Ask anything… %q", m.askExample))
 	case m.bangMode:
 		return m.clipPlaceholder(fmt.Sprintf("Run a command %q", m.shellExample))
 	default:

@@ -158,3 +158,49 @@ func TestHandleTabKeyCycles(t *testing.T) {
 	require.NotNil(t, cmd)
 	require.Equal(t, []string{"a", "c"}, m.sessionTabs)
 }
+
+func TestSeedLandingTabsOnlyMatchesWorkingDir(t *testing.T) {
+	t.Parallel()
+	ui := newHomeEditorUI()
+	ui.state = uiLanding
+	ui.session = nil
+	ui.com.Workspace = &testWorkspace{dir: "/repo/app"}
+
+	ui.applySessionList([]session.Session{
+		{ID: "old", Title: "Old", Directory: "/repo/app", UpdatedAt: 1},
+		{ID: "new", Title: "New", Directory: "/repo/app", UpdatedAt: 3},
+		{ID: "other", Title: "Other", Directory: "/repo/other", UpdatedAt: 9},
+		{ID: "nodir", Title: "No dir", UpdatedAt: 10},
+		{ID: "child", Title: "Child", ParentSessionID: "new", Directory: "/repo/app", UpdatedAt: 11},
+	})
+
+	require.Equal(t, []string{"new", "old"}, ui.sessionTabs)
+	require.Equal(t, 0, ui.activeSessionTab)
+}
+
+func TestSeedLandingTabsEmptyFromNewFolder(t *testing.T) {
+	t.Parallel()
+	ui := newHomeEditorUI()
+	ui.state = uiLanding
+	ui.session = nil
+	ui.com.Workspace = &testWorkspace{dir: "/repo/fresh"}
+
+	ui.applySessionList([]session.Session{
+		{ID: "a", Title: "A", Directory: "/repo/other", UpdatedAt: 2},
+		{ID: "b", Title: "B", Directory: "/repo/app", UpdatedAt: 3},
+	})
+
+	require.Empty(t, ui.sessionTabs)
+}
+
+func TestLandingTabsShowNewSessionActionRightAligned(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI()
+	m.sessionTabs = []string{"p", "a", "b"}
+	m.activeSessionTab = 0
+
+	plain := ansi.Strip(m.renderLandingSessionTabs(80))
+	require.Contains(t, plain, "+ New session")
+	require.True(t, strings.HasSuffix(plain, "+ New session"), "the action is pinned to the right edge")
+	require.LessOrEqual(t, ansi.StringWidth(plain), 80)
+}
