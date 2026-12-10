@@ -25,6 +25,9 @@ const (
 	MaxNameLength          = 64
 	MaxDescriptionLength   = 1024
 	MaxCompatibilityLength = 500
+	// MaxSkillFileBytes caps SKILL.md size so a huge file in a skills
+	// root cannot be loaded whole into memory during discovery (#58).
+	MaxSkillFileBytes = 1 << 20 // 1 MiB
 )
 
 var (
@@ -146,11 +149,22 @@ func (s *Skill) Validate() error {
 	return errors.Join(errs...)
 }
 
-// Parse parses a SKILL.md file from disk.
+// Parse parses a SKILL.md file from disk, rejecting files over
+// [MaxSkillFileBytes] (#58).
 func Parse(path string) (*Skill, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > MaxSkillFileBytes {
+		return nil, fmt.Errorf("skill file %s is %d bytes, exceeds %d byte limit", path, info.Size(), MaxSkillFileBytes)
+	}
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	if len(content) > MaxSkillFileBytes {
+		return nil, fmt.Errorf("skill file %s exceeds %d byte limit", path, MaxSkillFileBytes)
 	}
 
 	skill, err := ParseContent(content)
@@ -210,6 +224,24 @@ func splitFrontmatter(content string) (frontmatter, body string, err error) {
 	return frontmatter, body, nil
 }
 
+// withinRoot reports whether path (symlink-resolved) lies inside root
+// (also resolved). Unresolvable paths fall back to lexical containment.
+func withinRoot(root, path string) bool {
+	resolvedPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		resolvedPath = path
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		resolvedRoot = root
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolvedPath)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // Discover finds all valid skills in the given paths.
 func Discover(paths []string) []*Skill {
 	skills, _ := DiscoverWithStates(paths)
@@ -260,6 +292,14 @@ func DiscoverWithStates(paths []string) ([]*Skill, []*SkillState) {
 			}
 			seen[path] = true
 			mu.Unlock()
+			// Confine to the configured root (#58): symlinked dirs are
+			// followed for discovery, but a resolved path escaping the
+			// root is untrusted repo content, not a configured skill.
+			if !withinRoot(base, path) {
+				slog.Warn("Skipping skill outside configured root", "base", base, "path", path)
+				addState("", path, StateError, fmt.Errorf("skill path %s resolves outside configured root %s", path, base))
+				return nil
+			}
 			skill, err := Parse(path)
 			if err != nil {
 				slog.Warn("Failed to parse skill file", "path", path, "error", err)

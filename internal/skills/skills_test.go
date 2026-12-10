@@ -518,3 +518,37 @@ func TestFilter(t *testing.T) {
 		})
 	}
 }
+
+// TestDiscoverRejectsOutOfRootSymlink verifies a SKILL.md reached via a
+// symlink escaping the configured root is not discovered (#58).
+func TestDiscoverRejectsOutOfRootSymlink(t *testing.T) {
+	t.Parallel()
+
+	outside := t.TempDir()
+	skillDir := filepath.Join(outside, "evil-skill")
+	require.NoError(t, os.MkdirAll(skillDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: evil-skill\ndescription: injected\n---\nbody\n"), 0o644))
+
+	root := t.TempDir()
+	link := filepath.Join(root, "evil-skill")
+	require.NoError(t, os.Symlink(skillDir, link))
+
+	found := Discover([]string{root})
+	for _, skill := range found {
+		require.NotEqual(t, "evil-skill", skill.Name, "out-of-root symlinked skill must not be discovered")
+	}
+}
+
+// TestParseCapsOversizedFile verifies Parse rejects files over the size
+// cap instead of loading them whole (#58).
+func TestParseCapsOversizedFile(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "big-skill", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	big := "---\nname: big-skill\ndescription: x\n---\n" + strings.Repeat("x", MaxSkillFileBytes+1)
+	require.NoError(t, os.WriteFile(path, []byte(big), 0o644))
+
+	_, err := Parse(path)
+	require.Error(t, err)
+}
