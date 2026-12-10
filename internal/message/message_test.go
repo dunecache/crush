@@ -714,9 +714,9 @@ func TestUpdate_StructuralFlushUsesMustDeliver(t *testing.T) {
 }
 
 // TestPendingStateDoesNotRetainPayload guards the fix for the
-// unbounded heap growth reported in #3162: pending entries live for the
-// life of the service, so once a message is fully flushed they must
-// hold bookkeeping only, never the message parts.
+// unbounded heap growth reported in #3162: once a message is fully
+// flushed its pending entry is evicted entirely (#29), so it retains
+// neither bookkeeping nor message parts.
 func TestPendingStateDoesNotRetainPayload(t *testing.T) {
 	t.Parallel()
 
@@ -737,12 +737,8 @@ func TestPendingStateDoesNotRetainPayload(t *testing.T) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.pending[msg.ID]
-	require.NotNil(t, p)
-	require.False(t, p.dirty)
-	require.Empty(t, p.latest.Parts, "flushed pending state still pins the message parts")
-	require.True(t, p.hasFlushed)
-	require.Equal(t, []bool{true}, p.baseline.toolCallsFinished)
+	_, present := s.pending[msg.ID]
+	require.False(t, present, "flushed pending entry must be evicted, not retained")
 }
 
 // TestShouldFlushNow_AgainstCompactBaseline pins terminal detection to the
@@ -871,4 +867,52 @@ func TestStalledSubscriberHoldsOnlyNewestUpdate(t *testing.T) {
 	require.True(t, got[0].MustDeliver)
 	require.True(t, got[0].Payload.IsFinished())
 	require.Zero(t, svc.(*service).DropCount())
+}
+
+// TestPendingEntryEvictedAfterFlush verifies clean pending entries are
+// removed from the map after flush instead of accumulating forever (#29).
+func TestPendingEntryEvictedAfterFlush(t *testing.T) {
+	t.Parallel()
+
+	svc, sessionID := newTestService(t, WithDebounce(time.Millisecond))
+	s := svc.(*service)
+
+	for range 16 {
+		msg, err := svc.Create(t.Context(), sessionID, CreateMessageParams{Role: Assistant, Parts: []ContentPart{}})
+		require.NoError(t, err)
+		msg.AppendContent("delta")
+		msg.AddFinish(FinishReasonEndTurn, "", "")
+		require.NoError(t, svc.Update(t.Context(), msg))
+		require.NoError(t, svc.Flush(t.Context(), msg.ID))
+	}
+
+	require.NoError(t, svc.FlushAll(t.Context()))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Empty(t, s.pending, "clean pending entries must be evicted after flush")
+}
+
+// TestDeleteSessionMessagesCancelsTimers verifies bulk session-message
+// deletion stops debounce timers so no phantom write/event follows (#28).
+func TestDeleteSessionMessagesCancelsTimers(t *testing.T) {
+	t.Parallel()
+
+	svc, sessionID := newTestService(t, WithDebounce(time.Hour))
+	s := svc.(*service)
+
+	msg, err := svc.Create(t.Context(), sessionID, CreateMessageParams{Role: Assistant})
+	require.NoError(t, err)
+	msg.AppendContent("buffered")
+	require.NoError(t, svc.Update(t.Context(), msg))
+
+	require.NoError(t, svc.DeleteSessionMessages(t.Context(), sessionID))
+
+	s.mu.Lock()
+	p, ok := s.pending[msg.ID]
+	s.mu.Unlock()
+	require.False(t, ok && p != nil && p.timer != nil, "timer must be stopped/removed on session delete")
+	require.NoError(t, svc.FlushAll(t.Context()))
+
+	_, err = svc.Get(t.Context(), msg.ID)
+	require.Error(t, err)
 }
