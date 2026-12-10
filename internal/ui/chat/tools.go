@@ -238,9 +238,6 @@ func newBaseToolMessageItem(
 		result:                   result,
 		status:                   status,
 		hasCappedWidth:           hasCappedWidth,
-		// Tool rows mirror OpenCode: one line by default, expandable on
-		// click or space. Questions stay full because the prompt itself
-		// is the interaction and must never be hidden.
 		isCompact:                toolCall.Name != tools.QuestionToolName,
 	}
 	t.anim = anim.New(anim.Settings{
