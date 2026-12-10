@@ -511,6 +511,11 @@ type UI struct {
 	sidebarContentHeight    int    // available height for sidebar content
 	sidebarContentWidth     int    // available width for sidebar content
 	sidebarDrawLogo         string // logo to render (may differ from sidebarLogo for short heights)
+	// sidebarSubagentRows maps rendered content lines to child sessions
+	// for click/Enter navigation (#35). Populated in updateSidebar.
+	sidebarSubagentRows []sidebarSubagentRow
+	// sidebarContentTop is the screen Y of sidebar content line 0.
+	sidebarContentTop int
 
 	// Notification state
 	notifyBackend       notification.Backend
@@ -1547,6 +1552,14 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if cmd := m.handleClickFocus(msg); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+
+		// Sidebar subagent row click opens the child session (#35).
+		if m.activeInline == nil && msg.Button == uv.MouseLeft && m.state == uiChat {
+			if childID, ok := m.sidebarSubagentAt(image.Pt(msg.X, msg.Y)); ok {
+				cmds = append(cmds, m.loadSession(childID))
+				return m, tea.Batch(cmds...)
+			}
 		}
 
 		// Check if the click landed on an attachment's remove button.
@@ -4744,6 +4757,15 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			case key.Matches(msg, m.keyMap.Chat.End):
 				m.sidebarOffset = m.sidebarMaxOffsetVal
 				m.sidebarScrollbarSeq++
+			case key.Matches(msg, m.keyMap.Chat.Open):
+				// Enter on a focused sidebar opens the first visible
+				// subagent row's child session (#35).
+				for _, row := range m.sidebarSubagentRows {
+					if row.Line >= m.sidebarOffset && row.Line < m.sidebarOffset+m.sidebarContentHeight {
+						cmds = append(cmds, m.loadSession(row.SessionID))
+						break
+					}
+				}
 			case key.Matches(msg, m.keyMap.Chat.FocusChat):
 				m.focus = uiFocusMain
 				m.sidebarScrollbarVisible = false

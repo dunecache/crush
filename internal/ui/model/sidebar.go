@@ -113,9 +113,26 @@ func (m *UI) updateSidebarScrollState() {
 		"",
 	}
 	subAgents := m.subAgentStatuses()
+	// Track content lines for subagent rows (click/Enter nav, #35):
+	// heading=1 line, blank=1, then one row per status (section render
+	// joins with "\n\n" then rows). Compute from the same joins below.
+	subagentRows := []sidebarSubagentRow{}
+	subagentStartLine := 0
+	for _, section := range sections {
+		subagentStartLine += strings.Count(section, "\n") + 1
+	}
 	if subAgentSection := m.subAgentsInfo(subAgents, contentWidth, len(subAgents), true); subAgentSection != "" {
 		sections = append(sections, subAgentSection, "")
+		for i, status := range subAgents {
+			if status.SessionID != "" {
+				subagentRows = append(subagentRows, sidebarSubagentRow{
+					SessionID: status.SessionID,
+					Line:      subagentStartLine + 2 + i,
+				})
+			}
+		}
 	}
+	m.sidebarSubagentRows = subagentRows
 	sections = append(sections,
 		filesSection,
 		"",
@@ -131,6 +148,8 @@ func (m *UI) updateSidebarScrollState() {
 		sections = append(sections, "", m.channelsInfo(channels, contentWidth, len(channels), true))
 	}
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+
+	m.sidebarContentTop = contentRect.Min.Y
 
 	totalLines := strings.Count(content, "\n") + 1
 	m.sidebarContent = content

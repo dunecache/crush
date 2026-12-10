@@ -246,10 +246,11 @@ func (a *AgentToolMessageItem) DispatchStatus() (DispatchStatus, bool) {
 		return DispatchStatus{}, false
 	}
 	status := DispatchStatus{
-		Label:    a.dispatchLabel,
-		Running:  !a.dispatchSettled() && a.Status() != ToolStatusCanceled,
-		Started:  a.dispatchStarted,
-		Finished: a.dispatchReportedAt,
+		Label:     a.dispatchLabel,
+		Running:   !a.dispatchSettled() && a.Status() != ToolStatusCanceled,
+		Started:   a.dispatchStarted,
+		Finished:  a.dispatchReportedAt,
+		SessionID: a.childSessionID,
 	}
 	return status, true
 }
@@ -260,6 +261,8 @@ type DispatchStatus struct {
 	Running  bool
 	Started  time.Time
 	Finished time.Time // When its report landed; zero while running.
+	// SessionID is the child session this dispatch runs in, when known (#35).
+	SessionID string
 }
 
 // AgentToolRenderContext renders agent tool messages.
