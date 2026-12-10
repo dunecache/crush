@@ -1,12 +1,16 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
+	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,6 +108,32 @@ func TestEscInDraftDoesNotReturnToParent(t *testing.T) {
 	require.Equal(t, "a", m.session.ID)
 	require.Equal(t, "draft", m.textarea.Value())
 	require.Equal(t, []string{"a"}, m.navStack)
+}
+
+// failingSessionListWorkspace fails every session-list load.
+type failingSessionListWorkspace struct {
+	workspace.Workspace
+}
+
+func (failingSessionListWorkspace) ListSessions(
+	context.Context,
+) ([]session.Session, error) {
+	return nil, errors.New("session list unavailable")
+}
+
+func TestLoadSessionListErrorSurfacesAsInfoMsg(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI(t)
+	m.com.Workspace = failingSessionListWorkspace{}
+	m.sessionsLoaded = false
+	msg := m.loadSessionList()()
+	info, ok := msg.(util.InfoMsg)
+	require.True(t, ok)
+	require.Equal(t, util.InfoTypeError, info.Type)
+	require.Contains(t, info.Msg, "session list unavailable")
+	require.False(t, m.sessionsLoaded)
+	m.Update(msg)
+	require.False(t, m.sessionsLoaded)
 }
 
 func TestEscEmptyComposerReturnsToParent(t *testing.T) {

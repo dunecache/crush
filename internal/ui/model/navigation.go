@@ -23,7 +23,7 @@ func (m *UI) loadSessionList() tea.Cmd {
 			context.Background(),
 		)
 		if err != nil {
-			return util.ReportError(err)
+			return util.ReportError(err)()
 		}
 		return sessionListLoadedMsg{sessions: sessions}
 	}
