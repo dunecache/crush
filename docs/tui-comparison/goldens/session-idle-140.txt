@@ -1,9 +1,6 @@
 
  │ golden                                                                                              │ +
 
-                                                                                                            main
-                                                                                                            /tmp/crush-test
-
                                                                                                             ◇ Claude Sonnet 4
                                                                                                               0% (0) $0.00
 
@@ -28,12 +25,15 @@
 
 
 
- ┃                                                                                                         
- ┃  ┃                                                                                                      
- ┃  ┃                                                                                                      
- ┃  ┃                                                                                                      
- ┃                                                                                                         
- ┃  Build · Claude Sonnet 4                                                                                
- ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-                                                                                          /tmp/crush-test:m
+
+
+
+
+
+ │                                                                                                         
+ │  ┃                                                                                                      
+ │  ┃                                                                                                      
+ │  ┃                                                                                                      
+ │  Build · Claude Sonnet 4                                                                                
+                                                                                                           
 0 (0%) $0.00   shift+tab mode • / or ctrl+p commands • ctrl+d details • ctrl+g more

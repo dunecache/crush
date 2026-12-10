@@ -1,8 +1,7 @@
-┃                                     
-┃   > Explain this codebase           
-┃ :::                                 
-┃ :::                                 
-┃                                     
-┃ Build · Claude Sonnet 4             
-╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+│                                     
+│   > Explain this codebase           
+│ :::                                 
+│ :::                                 
+│ Build · Claude Sonnet 4             
+                                      
                   /tmp/crush-test:main

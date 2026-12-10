@@ -12,12 +12,12 @@
 
 
 
- ┃                                                                             
- ┃  ┃                                                                          
- ┃  ┃                                                                          
- ┃  ┃                                                                          
- ┃                                                                             
- ┃  Build · Claude Sonnet 4                                                    
- ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-                                                             /tmp/crush-test:ma
+
+
+ │                                                                             
+ │  ┃                                                                          
+ │  ┃                                                                          
+ │  ┃                                                                          
+ │  Build · Claude Sonnet 4                                                    
+                                                                               
  shift+tab mode • / or ctrl+p commands • ctrl+d details • ctrl+g more
