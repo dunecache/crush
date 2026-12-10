@@ -32,7 +32,6 @@ import (
 //	option reset skill-path
 //	option metrics false
 //	option debug true
-//	option auto-lsp false
 //	option request-timeout 300
 //	option request-timeout 0
 //	option max-background-jobs 200
@@ -223,8 +222,6 @@ type optionSpec struct {
 var optionSpecs = map[string]optionSpec{
 	// Boolean fields (stored as-is).
 	"debug":               {jsonKey: "debug", kind: optBool},
-	"debug-lsp":           {jsonKey: "debug_lsp", kind: optBool},
-	"auto-lsp":            {jsonKey: "auto_lsp", kind: optBool},
 	"progress":            {jsonKey: "progress", kind: optBool},
 	"pinentry-integrated": {jsonKey: "pinentry_integrated", kind: optBool},
 

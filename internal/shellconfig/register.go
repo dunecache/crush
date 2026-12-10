@@ -22,7 +22,6 @@ func init() {
 	shell.RegisterBuiltin("provider", handleProvider)
 	shell.RegisterBuiltin("model", handleModel)
 	shell.RegisterBuiltin("mcp", handleMCP)
-	shell.RegisterBuiltin("lsp", handleLSP)
 	shell.RegisterBuiltin("permissions", handlePermissions)
 	shell.RegisterBuiltin("hook", handleHook)
 	shell.RegisterBuiltin("option", handleOption)
