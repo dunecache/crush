@@ -38,6 +38,18 @@ func TestFilterToolsForChannel(t *testing.T) {
 	other := filterToolsForChannel([]fantasy.AgentTool{channelTool, plainTool}, "switchboard", states)
 	require.Len(t, other, 1)
 	require.Equal(t, "plain", other[0].Info().Name)
+
+	// Hooked/aliased wrappers must forward MCP identity so per-step
+	// filtering still sees through them (#16).
+	wrapped := []fantasy.AgentTool{
+		newAliasedTool(channelTool, "alias-send", "send", nil),
+		&hookedTool{inner: plainTool},
+	}
+	wrappedOther := filterToolsForChannel(wrapped, "switchboard", states)
+	require.Len(t, wrappedOther, 1)
+	require.Equal(t, "plain", wrappedOther[0].Info().Name)
+	require.Equal(t, "signal", mcpNameOf(wrapped[0]))
+	require.Equal(t, "", mcpNameOf(wrapped[1]))
 }
 
 type channelTestTool struct {

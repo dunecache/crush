@@ -43,6 +43,23 @@ func (h *hookedTool) Info() fantasy.ToolInfo {
 	return h.inner.Info()
 }
 
+// MCP forwards the inner tool's MCP server name, if any, so tool-list
+// filtering sees through the hook wrapper (#16).
+func (h *hookedTool) MCP() string {
+	if m, ok := h.inner.(interface{ MCP() string }); ok {
+		return m.MCP()
+	}
+	return ""
+}
+
+// MCPToolName forwards the inner tool's MCP tool name, if any.
+func (h *hookedTool) MCPToolName() string {
+	if m, ok := h.inner.(interface{ MCPToolName() string }); ok {
+		return m.MCPToolName()
+	}
+	return ""
+}
+
 func (h *hookedTool) ProviderOptions() fantasy.ProviderOptions {
 	return h.inner.ProviderOptions()
 }
