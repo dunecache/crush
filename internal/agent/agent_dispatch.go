@@ -470,12 +470,7 @@ func (c *coordinator) rollUpDispatchCost(ctx context.Context, entry *dispatchedA
 	}
 	entry.rolledUpCost.Store(math.Float64bits(child.Cost))
 
-	parent, err := c.sessions.Get(ctx, entry.ParentSessionID)
-	if err != nil {
-		return
-	}
-	parent.Cost += delta
-	if _, err := c.sessions.Save(ctx, parent); err != nil {
+	if err := c.sessions.AddCost(ctx, entry.ParentSessionID, delta); err != nil {
 		slog.Warn("Failed to roll up subagent cost", "label", entry.Label, "error", err)
 	}
 }

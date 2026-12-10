@@ -89,3 +89,27 @@ WHERE id = ?;
 -- name: DeleteSession :exec
 DELETE FROM sessions
 WHERE id = ?;
+
+-- name: SetSessionUsageValues :exec
+UPDATE sessions
+SET
+    prompt_tokens = ?,
+    completion_tokens = ?,
+    updated_at = strftime('%s', 'now')
+WHERE id = ?;
+
+-- name: IncrementSessionCost :exec
+UPDATE sessions
+SET
+    cost = cost + ?,
+    updated_at = strftime('%s', 'now')
+WHERE id = ?;
+
+-- name: SetSessionSummary :exec
+UPDATE sessions
+SET
+    summary_message_id = ?,
+    prompt_tokens = ?,
+    completion_tokens = ?,
+    updated_at = strftime('%s', 'now')
+WHERE id = ?;

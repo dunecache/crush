@@ -1610,14 +1610,13 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 		return fmt.Errorf("get child session: %w", err)
 	}
 
-	parentSession, err := c.sessions.Get(ctx, parentSessionID)
-	if err != nil {
+	if _, err := c.sessions.Get(ctx, parentSessionID); err != nil {
 		return fmt.Errorf("get parent session: %w", err)
 	}
 
-	parentSession.Cost += childSession.Cost
-
-	if _, err := c.sessions.Save(ctx, parentSession); err != nil {
+	// Atomic increment (#26): whole-row Save from a fetched snapshot lost
+	// concurrent parent cost/title updates.
+	if err := c.sessions.AddCost(ctx, parentSessionID, childSession.Cost); err != nil {
 		return fmt.Errorf("save parent session: %w", err)
 	}
 
