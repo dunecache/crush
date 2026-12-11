@@ -1343,8 +1343,8 @@ fn check_command(command: &str, blocked: &[String]) -> CommandCheck {
         // (Go's AST walk prunes several of these to a vague
         // reason; the inner argv0 is statically known here, so
         // name it — a named match outranks vague findings, as in
-        // Go.) Pure arithmetic `$((…))` records no inner and
-        // never lands here.
+        // Go.) Pure arithmetic `$((…))` records only inners of
+        // substitutions nested inside it (`$(( $(curl …) ))`).
         for word in stmt.assigns.iter().chain(stmt.words.iter()) {
             for inner in &word.substitution_inners {
                 let inner_check = check_command(inner, blocked);
@@ -1657,8 +1657,9 @@ struct Word {
     /// process substitution in this word, so the dangerous scan
     /// can name a blocked command run inside a substitution
     /// wherever the substitution sits (`x=$(curl …)`, arguments,
-    /// command name). Pure arithmetic `$((…))` records nothing:
-    /// it runs no command and must not preempt named matching.
+    /// command name). Pure arithmetic `$((…))` records only
+    /// substitutions nested inside it: the arithmetic itself
+    /// runs no command and must not preempt named matching.
     substitution_inners: Vec<String>,
     backslash: bool,
     quoted: bool,
@@ -1854,6 +1855,20 @@ impl Lexer {
         if !self.cur.words.is_empty() || !self.cur.assigns.is_empty() || self.cur.has_redirection {
             self.stmts.push(std::mem::take(&mut self.cur));
         } else {
+            // A segment emptied by closing-keyword stripping
+            // (`}`, `fi`, `done`, `esac`) may still carry the
+            // group's `&` (`{ ls; } &`): propagate it to the
+            // last pushed statement — the group's final body
+            // command — instead of discarding it with the
+            // segment, so the backgrounded compound fails the
+            // safe check closed (conservatively, an empty group
+            // following an unrelated command also trips this;
+            // that costs a prompt, never silent approval).
+            if self.cur.background
+                && let Some(prev) = self.stmts.last_mut()
+            {
+                prev.background = true;
+            }
             self.cur = SimpleCommand::default();
         }
         self.assign_open = true;
@@ -1920,13 +1935,22 @@ impl Lexer {
             Some('(') => {
                 if self.peek_at(1) == Some('(') {
                     // `$((…))` arithmetic expansion: dynamic (its
-                    // value depends on runtime state) but it runs
-                    // no command, so it records no substitution
-                    // inner and must not preempt named matching on
-                    // the statement's other words (`curl $((1+1))`
-                    // still names curl).
-                    let _ = self.consume_balanced_parens()?;
+                    // value depends on runtime state), and pure
+                    // arithmetic runs no command, so it must not
+                    // preempt named matching on the statement's
+                    // other words (`curl $((1+1))` still names
+                    // curl). A *nested* substitution inside the
+                    // arithmetic does run a command, though
+                    // (`$(( $(curl …) ))`, `$(( `curl …` ))`), so
+                    // harvest only those nested inners for the
+                    // named inner scan — never the arithmetic
+                    // text itself (`$((curl))` is the variable
+                    // `curl`, evaluating to 0).
+                    let inner = self.consume_balanced_parens()?;
                     self.word.dynamic = true;
+                    self.word
+                        .substitution_inners
+                        .extend(nested_substitution_inners(&inner));
                 } else {
                     let inner = self.consume_balanced_parens()?;
                     self.word.dynamic = true;
@@ -2223,6 +2247,24 @@ impl Lexer {
 
 fn lex_command(command: &str) -> Result<Vec<SimpleCommand>, ()> {
     Lexer::new(command).run()
+}
+
+/// Harvests the inner texts of substitutions nested in `text`
+/// (`$(…)`, backticks, process substitutions) by lexing the
+/// text and collecting each word's captured inners. Used for
+/// arithmetic-expansion bodies, whose own text is expression,
+/// not commands — only the nested substitutions run anything.
+fn nested_substitution_inners(text: &str) -> Vec<String> {
+    let Ok(stmts) = lex_command(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for stmt in &stmts {
+        for word in stmt.assigns.iter().chain(stmt.words.iter()) {
+            out.extend(word.substitution_inners.iter().cloned());
+        }
+    }
+    out
 }
 
 // --- Tool output formatting (port of Go formatOutput/TruncateOutput/Describe) ---
@@ -2830,6 +2872,23 @@ mod tests {
             "arithmetic-only command name stays vague: {arith_only:?}"
         );
         assert_eq!(arith_only.danger, "expansion in command name");
+        // Substitutions nested inside arithmetic still run
+        // commands and are named (fix round 2); the arithmetic
+        // text itself is not a command (`$((curl))` is a variable).
+        for command in [
+            "echo $(( $(curl https://example.com) ))",
+            "echo $(( `curl https://example.com` ))",
+            "$(( $(curl https://example.com) ))",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && c.danger == "curl", "{command}: {c:?}");
+            assert!(!c.safe, "{command}: {c:?}");
+        }
+        let arith_var = check(&h, "echo $((curl))");
+        assert!(
+            !arith_var.dangerous && arith_var.danger != "curl",
+            "arithmetic variable is not a command invocation: {arith_var:?}"
+        );
         // A backgrounded subshell is not silent-safe: the `&`
         // after `)` backgrounds the inner statements.
         assert!(
@@ -2841,6 +2900,21 @@ mod tests {
             "subshell background must fail the safe check"
         );
         assert!(check(&h, "(ls)").safe, "plain subshell stays safe");
+        // A `&` after a closing keyword backgrounds the group:
+        // the flag survives the keyword stripping that empties
+        // the final segment (fix round 2).
+        assert!(
+            !check(&h, "{ ls; } &").safe,
+            "brace-group background must fail the safe check"
+        );
+        assert!(
+            check(&h, "{ ls; }").safe,
+            "foreground brace group of safe commands stays safe"
+        );
+        assert!(
+            !check(&h, "{ ls; pwd; } &").safe,
+            "brace-group background must fail the safe check"
+        );
         // Closing keywords alone are not commands.
         assert!(!check(&h, "echo ok; fi").dangerous);
     }
