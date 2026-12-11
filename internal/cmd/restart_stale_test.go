@@ -324,6 +324,9 @@ func TestCreateWorkspaceOnLiveServer_RetryReachesReplacement(t *testing.T) {
 // no matter how far its version/build differ from this client, and it
 // must never be asked to shut down — when this process selected rust.
 func TestRestartIfStale_AcceptsCompatibleSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rust selection resolves to go on Windows")
+	}
 	// Not parallel: it sets the supervisor selection env.
 	t.Setenv(supervisorEnv, "rust")
 

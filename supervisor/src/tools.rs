@@ -4165,13 +4165,12 @@ fn metadata_string(map: Map<String, Value>) -> String {
 /// Slashes a path the way Go `filepath.ToSlash` does on this
 /// platform (separator → `/`; a no-op on Unix).
 fn to_slash(path: &Path) -> String {
-    let rendered = path.display().to_string();
     #[cfg(windows)]
     {
-        return rendered.replace('\\', "/");
+        return path.display().to_string().replace('\\', "/");
     }
     #[allow(unreachable_code)]
-    rendered
+    path.display().to_string()
 }
 
 /// Go `WritePermissionsParams`/`EditPermissionsParams` JSON:
