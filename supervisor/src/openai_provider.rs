@@ -116,8 +116,9 @@ pub const AZURE_DEFAULT_API_VERSION: &str = "2025-01-01-preview";
 
 /// Normalizes an Azure base URL for the selected deployment and
 /// returns `(base_url, query)` ready for the chat client (which
-/// appends `/chat/completions`) or the Responses client (which
-/// appends `/responses`).
+/// appends `/chat/completions`). The Responses variant uses
+/// [`azure_responses_base_url`] instead (canonical `/openai/v1`
+/// base, no `api-version` query).
 ///
 /// A port of Go's `parseAzureURL` (`liteprovider/azure/azure.go`)
 /// widened to the deployment-shaped endpoint this supervisor
@@ -198,17 +199,8 @@ fn canonical_azure_host(authority: &str, had_scheme: bool) -> String {
         None => (authority, String::new()),
     };
     let lower = host.to_ascii_lowercase();
-    for suffix in [
-        ".openai.azure.com",
-        ".cognitiveservices.azure.com",
-        ".services.ai.azure.com",
-    ] {
-        if let Some(resource) = lower.strip_suffix(suffix)
-            && !resource.is_empty()
-            && !resource.contains('.')
-        {
-            return format!("{resource}.openai.azure.com{port}");
-        }
+    if let Some(resource) = azure_resource_name(&lower) {
+        return format!("{resource}.openai.azure.com{port}");
     }
     if !had_scheme && !lower.is_empty() && !lower.contains('.') {
         // Bare resource name (`myres`): Go would produce a bare
@@ -219,6 +211,68 @@ fn canonical_azure_host(authority: &str, had_scheme: bool) -> String {
         return format!("{lower}.openai.azure.com{port}");
     }
     authority.to_string()
+}
+
+/// The single-label resource name of an Azure host
+/// (`{resource}.openai.azure.com` and friends), when the host
+/// has that shape.
+fn azure_resource_name(lower_host: &str) -> Option<String> {
+    for suffix in [
+        ".openai.azure.com",
+        ".cognitiveservices.azure.com",
+        ".services.ai.azure.com",
+    ] {
+        if let Some(resource) = lower_host.strip_suffix(suffix)
+            && !resource.is_empty()
+            && !resource.contains('.')
+        {
+            return Some(resource.to_string());
+        }
+    }
+    None
+}
+
+/// Base URL for the Azure Responses client: Go's `parseAzureURL`
+/// canonical form `https://{resource}.openai.azure.com/openai/v1`
+/// for Azure-shaped hosts (any port preserved; the client
+/// appends `/responses`, composing exactly one
+/// `/openai/v1/responses`). Non-Azure bases (mock servers,
+/// custom gateways) pass through with scheme and path intact
+/// (Go returns them unchanged); any query string is dropped,
+/// since the Responses variant carries no `api-version`.
+pub fn azure_responses_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or_default();
+    let without_query = without_fragment.split('?').next().unwrap_or_default();
+    let (scheme, rest, had_scheme) = match without_query.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest, true),
+        None => ("https".to_string(), without_query, false),
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    if authority.contains('@') {
+        // Userinfo is rejected at URL validation downstream;
+        // never canonicalize credential-shaped input.
+        return format!("{scheme}://{authority}{}", path.trim_end_matches('/'));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, format!(":{port}")),
+        None => (authority, String::new()),
+    };
+    let lower = host.to_ascii_lowercase();
+    let resource = azure_resource_name(&lower).or_else(|| {
+        if !had_scheme && !lower.is_empty() && !lower.contains('.') {
+            Some(lower.clone())
+        } else {
+            None
+        }
+    });
+    match resource {
+        Some(resource) => format!("https://{resource}.openai.azure.com{port}/openai/v1"),
+        None => format!("{scheme}://{authority}{}", path.trim_end_matches('/')),
+    }
 }
 
 /// The deployment path for an Azure base: passthrough when the

@@ -29,9 +29,10 @@ Known limitations / follow-ons (honest status):
   `o3`, `o4`) select Responses and everything else Chat (Go instead
   negotiates via catalog model type; the supervisor snapshot
   carries no capability data). **Vertex AI auth is deferred** —
-  google entries with oauth-only credentials or a Vertex-shaped
-  (`projects/`) base fail fast as not-configured; only the AI
-  Studio API-key path resolves. **Bedrock is env-creds only** —
+  the `vertexai` provider id always fails fast as not-configured,
+  as do gemini/google entries with oauth-only credentials or a
+  Vertex-shaped (`projects/`) base; only the AI Studio API-key
+  path resolves. **Bedrock is env-creds only** —
   bearer (`AWS_BEARER_TOKEN_BEDROCK`) or SigV4 keys come from the
   process environment, never from snapshot fields; with none set,
   resolution fails not-configured naming the missing AWS

@@ -1556,8 +1556,11 @@ async fn azure_bare_deployments_base_does_not_double_append() {
 
 #[tokio::test]
 async fn azure_responses_model_uses_api_key_header_and_responses_path() {
-    // gpt-5 prefix on the azure kind selects the Responses client,
-    // keeping the azure api-key auth and deployment base.
+    // gpt-5 prefix on the azure kind selects the Responses client.
+    // Per Go's azure wiring the Responses variant rides the
+    // canonical `/openai/v1` base (no deployment segment, no
+    // api-version query) with the azure api-key header: the
+    // composed request is exactly one `/openai/v1/responses`.
     let body = concat!(
         "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
@@ -1565,13 +1568,19 @@ async fn azure_responses_model_uses_api_key_header_and_responses_path() {
     let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
     let snap = serde_json::json!({
         "providers": {
-            "az": {"type": "azure", "api_key": "az-key", "base_url": base}
+            "az": {"type": "azure", "api_key": "az-key", "base_url": format!("{base}/openai/v1")}
         }
     });
     let sel = serde_json::json!({"model": "gpt-5", "provider": "az"});
     let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
     assert!(cfg.azure);
     assert!(cfg.responses, "gpt-5 prefix selects Responses");
+    assert_eq!(cfg.base_url, format!("{base}/openai/v1"));
+    assert!(
+        cfg.query.is_empty(),
+        "azure Responses carries no api-version query: {:?}",
+        cfg.query
+    );
     let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
     let parts = collect_dyn(&provider, request("hello")).await;
     assert_eq!(
@@ -1589,10 +1598,7 @@ async fn azure_responses_model_uses_api_key_header_and_responses_path() {
         ]
     );
     let cap = cap.lock().expect("capture mutex");
-    assert_eq!(
-        cap.request_line,
-        "POST /openai/deployments/gpt-5/responses?api-version=2025-01-01-preview HTTP/1.1"
-    );
+    assert_eq!(cap.request_line, "POST /openai/v1/responses HTTP/1.1");
     assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
     assert!(captured_header(&cap, "authorization").is_none());
 }

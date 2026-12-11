@@ -146,13 +146,16 @@ pub fn region_from_base_url(base_url: &str) -> Option<String> {
     let host = authority.rsplit('@').next().unwrap_or_default();
     let host = host.split(':').next().unwrap_or_default();
     let mut labels = host.split('.');
-    if labels.next() != Some("bedrock-runtime") {
+    if !labels
+        .next()
+        .is_some_and(|label| label.eq_ignore_ascii_case("bedrock-runtime"))
+    {
         return None;
     }
     labels
         .next()
         .filter(|region| !region.is_empty())
-        .map(str::to_string)
+        .map(|region| region.to_ascii_lowercase())
 }
 
 /// Resolves the Bedrock region: the region encoded in
@@ -662,6 +665,12 @@ mod tests {
             )
             .as_deref(),
             Some("ap-southeast-2")
+        );
+        // Host-label matching is case-insensitive (DNS names are);
+        // the extracted region is lowercased.
+        assert_eq!(
+            region_from_base_url("https://BEDROCK-RUNTIME.EU-WEST-1.amazonaws.com").as_deref(),
+            Some("eu-west-1")
         );
         assert_eq!(region_from_base_url("http://127.0.0.1:8080"), None);
         assert_eq!(region_from_base_url("https://api.anthropic.com"), None);
