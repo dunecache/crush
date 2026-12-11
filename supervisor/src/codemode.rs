@@ -13,14 +13,16 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::{EvalOptions, intrinsic};
 use rquickjs::function::{Func, Rest};
 use rquickjs::promise::MaybePromise;
-use rquickjs::{Array, CatchResultExt, CaughtError, Context, Object, Runtime, Type, Value};
+use rquickjs::{
+    Array, CatchResultExt, CaughtError, Context, Object, Persistent, Runtime, Type, Value,
+};
 use serde::{Deserialize, Serialize};
 
 /// Default whole-execution timeout (Go `DefaultTimeout`).
@@ -35,6 +37,17 @@ const TRUNCATED_OUTPUT_MARKER: &str = "\n\n[output truncated]";
 const MEMORY_LIMIT: usize = 64 << 20;
 /// Recursion bound for JSON conversion of cyclic values.
 const MAX_JSON_DEPTH: usize = 100;
+/// Max values visited by one formatting call (ancestor sets + node budget
+/// together bound cyclic and branching-expansion work in both formatters).
+const MAX_FORMAT_NODES: usize = 10_000;
+const CIRCULAR_PLACEHOLDER: &str = "[Circular]";
+
+/// Unhandled-rejection entries: (identity key, rendered reason, strong
+/// JS reference keeping the promise object alive). Thread-local by
+/// design: `Persistent` wraps a raw runtime pointer (!Send/!Sync), and
+/// the tracker, the program run, and cleanup all execute synchronously
+/// on the calling thread, so `Rc<RefCell<_>>` replaces `Arc<Mutex<_>>`.
+type UnhandledRejections = RefCell<Vec<(String, String, Persistent<Value<'static>>)>>;
 
 /// Options configuring one execution. Zero values select the defaults,
 /// mirroring Go `Options.withDefaults`.
@@ -141,17 +154,32 @@ pub fn execute(
     //
     // Identity key: rquickjs Debug for object values prints
     // `Promise(0x<jsobject ptr>)`, stable for a given promise object.
-    let unhandled_rejections: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    // Each entry also holds a Persistent strong reference to the promise:
+    // a discarded floating promise would otherwise be freed and its slot
+    // reused by a later promise, whose handled=true event would then
+    // wrongly clear the stale floating entry. Holding the object alive
+    // prevents slot reuse. Entries are cleared in execute() inside a
+    // final context.with so the strong refs drop while the runtime lives.
+    let unhandled_rejections: Rc<UnhandledRejections> = Rc::new(RefCell::new(Vec::new()));
     {
-        let recorded = Arc::clone(&unhandled_rejections);
+        let recorded = Rc::clone(&unhandled_rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
-            move |_ctx, promise, reason, is_handled| {
+            move |ctx, promise, reason, is_handled| {
                 let key = format!("{promise:?}");
-                if let Ok(mut list) = recorded.try_lock() {
-                    if is_handled {
-                        list.retain(|(k, _)| *k != key);
-                    } else if !list.iter().any(|(k, _)| *k == key) {
-                        list.push((key, value_text(&reason)));
+                if is_handled {
+                    if let Ok(mut list) = recorded.try_borrow_mut() {
+                        list.retain(|(k, _, _)| *k != key);
+                    }
+                } else {
+                    // Render the reason before borrowing the list:
+                    // rendering may run JS getters, which could fire
+                    // this tracker reentrantly.
+                    let reason_text = value_text(&reason);
+                    if let Ok(mut list) = recorded.try_borrow_mut()
+                        && !list.iter().any(|(k, _, _)| *k == key)
+                    {
+                        let held = Persistent::save(&ctx, promise.clone());
+                        list.push((key, reason_text, held));
                     }
                 }
             },
@@ -176,6 +204,10 @@ pub fn execute(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         context.with(|ctx| run_program(&ctx, code, &interrupt, deadline, &unhandled_rejections))
     }));
+    // Release held promise references while runtime/context are alive.
+    context.with(|_ctx| {
+        unhandled_rejections.borrow_mut().clear();
+    });
     let output = match outcome {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => return Err(err),
@@ -204,7 +236,7 @@ fn run_program(
     code: &str,
     interrupt: &AtomicBool,
     deadline: Instant,
-    unhandled_rejections: &Mutex<Vec<(String, String)>>,
+    unhandled_rejections: &UnhandledRejections,
 ) -> Result<String, String> {
     let opts_output_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     install_console(ctx, &opts_output_lines).map_err(|e| format!("codemode: {e}"))?;
@@ -215,10 +247,9 @@ fn run_program(
     let result_out = match promise.finish::<Value>().catch(ctx) {
         Ok(value) => {
             let reason = unhandled_rejections
-                .lock()
-                .map_err(|_| "codemode: internal error".to_string())?
+                .borrow()
                 .first()
-                .map(|(_, reason)| reason.clone());
+                .map(|(_, reason, _)| reason.clone());
             if let Some(reason) = reason {
                 return Err(format!("codemode: unhandled rejection: {reason}"));
             }
@@ -395,12 +426,45 @@ enum JsonConv {
     Omit,
 }
 
+/// Per-call formatting state: ancestor object identities on the current
+/// recursion path (cycle detection; shared non-ancestor refs still expand)
+/// plus a total node budget (bounds branching expansion of shared refs,
+/// which depth caps alone cannot).
+struct FormatState {
+    ancestors: Vec<String>,
+    nodes: usize,
+}
+
+impl FormatState {
+    fn new() -> Self {
+        Self {
+            ancestors: Vec::new(),
+            nodes: 0,
+        }
+    }
+
+    fn visit(&mut self) -> Result<(), ()> {
+        self.nodes += 1;
+        if self.nodes > MAX_FORMAT_NODES {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+/// Identity key for object values: rquickjs Debug prints `Type(0x<ptr>)`.
+fn object_key(v: &Value<'_>) -> String {
+    format!("{v:?}")
+}
+
 /// Convert a JS value to JSON following Go `json.Marshal(v.Export())`
-/// semantics: `Err(())` is a marshal failure (cycle, NaN, throwing getter).
-fn value_to_json(v: &Value<'_>, depth: usize) -> Result<JsonConv, ()> {
+/// semantics: `Err(())` is a marshal failure (cycle, NaN, throwing getter,
+/// or format budget exhausted).
+fn value_to_json(v: &Value<'_>, depth: usize, state: &mut FormatState) -> Result<JsonConv, ()> {
     if depth > MAX_JSON_DEPTH {
         return Err(());
     }
+    state.visit()?;
     match v.type_of() {
         Type::Undefined | Type::Uninitialized => Ok(JsonConv::Omit),
         Type::Null => Ok(JsonConv::Value(serde_json::Value::Null)),
@@ -432,49 +496,68 @@ fn value_to_json(v: &Value<'_>, depth: usize) -> Result<JsonConv, ()> {
         },
         Type::Symbol | Type::Function | Type::Constructor => Ok(JsonConv::Omit),
         Type::Array => {
+            let key = object_key(v);
+            if state.ancestors.contains(&key) {
+                return Err(());
+            }
             let obj = v.clone().into_object().ok_or(())?;
             let array = Array::from_value(Value::from_object(obj)).map_err(|_| ())?;
-            let mut out = Vec::with_capacity(array.len());
-            for i in 0..array.len() {
-                let elem = array.get::<Value<'_>>(i).map_err(|_| {
-                    let _ = v.ctx().catch();
-                })?;
-                match value_to_json(&elem, depth + 1)? {
-                    JsonConv::Value(j) => out.push(j),
-                    JsonConv::Omit => out.push(serde_json::Value::Null),
+            state.ancestors.push(key);
+            let result = (|| {
+                let mut out = Vec::with_capacity(array.len());
+                for i in 0..array.len() {
+                    let elem = array.get::<Value<'_>>(i).map_err(|_| {
+                        let _ = v.ctx().catch();
+                    })?;
+                    match value_to_json(&elem, depth + 1, state)? {
+                        JsonConv::Value(j) => out.push(j),
+                        JsonConv::Omit => out.push(serde_json::Value::Null),
+                    }
                 }
-            }
-            Ok(JsonConv::Value(serde_json::Value::Array(out)))
+                Ok(JsonConv::Value(serde_json::Value::Array(out)))
+            })();
+            state.ancestors.pop();
+            result
         }
         _ => {
-            let obj = v.clone().into_object().ok_or(())?;
-            let mut map = BTreeMap::new();
-            for item in obj.props::<String, Value<'_>>() {
-                let (key, value) = item.map_err(|_| {
-                    let _ = v.ctx().catch();
-                })?;
-                match value_to_json(&value, depth + 1)? {
-                    JsonConv::Value(j) => {
-                        map.insert(key, j);
-                    }
-                    JsonConv::Omit => {}
-                }
+            let key = object_key(v);
+            if state.ancestors.contains(&key) {
+                return Err(());
             }
-            Ok(JsonConv::Value(serde_json::Value::Object(
-                map.into_iter().collect(),
-            )))
+            let obj = v.clone().into_object().ok_or(())?;
+            state.ancestors.push(key);
+            let result = (|| {
+                let mut map = BTreeMap::new();
+                for item in obj.props::<String, Value<'_>>() {
+                    let (key, value) = item.map_err(|_| {
+                        let _ = v.ctx().catch();
+                    })?;
+                    match value_to_json(&value, depth + 1, state)? {
+                        JsonConv::Value(j) => {
+                            map.insert(key, j);
+                        }
+                        JsonConv::Omit => {}
+                    }
+                }
+                Ok(JsonConv::Value(serde_json::Value::Object(
+                    map.into_iter().collect(),
+                )))
+            })();
+            state.ancestors.pop();
+            result
         }
     }
 }
 
 /// JS `String(value)` approximation (Go `v.String()`).
 ///
-/// Depth-bounded: cyclic or deeply nested arrays recurse no deeper than
-/// `MAX_JSON_DEPTH` and render the same `[object Object]` placeholder as
-/// the object fallback, so hostile values terminate with bounded output
-/// instead of overflowing the stack.
-fn value_display(v: &Value<'_>, depth: usize) -> String {
-    if depth > MAX_JSON_DEPTH {
+/// Depth-, ancestor-, and budget-bounded: cyclic arrays render
+/// `[Circular]` at the repeated ancestor (shared non-ancestor refs still
+/// expand), deep nesting stops at `MAX_JSON_DEPTH`, and total work stops
+/// at `MAX_FORMAT_NODES`; hostile values terminate with bounded output
+/// instead of overflowing the stack or expanding exponentially.
+fn value_display(v: &Value<'_>, depth: usize, state: &mut FormatState) -> String {
+    if depth > MAX_JSON_DEPTH || state.visit().is_err() {
         return "[object Object]".to_string();
     }
     match v.type_of() {
@@ -497,12 +580,17 @@ fn value_display(v: &Value<'_>, depth: usize) -> String {
             None => "Symbol()".to_string(),
         },
         Type::Array => {
+            let key = object_key(v);
+            if state.ancestors.contains(&key) {
+                return CIRCULAR_PLACEHOLDER.to_string();
+            }
             let Some(obj) = v.clone().into_object() else {
                 return "[object Object]".to_string();
             };
             let Ok(array) = Array::from_value(Value::from_object(obj)) else {
                 return "[object Object]".to_string();
             };
+            state.ancestors.push(key);
             let mut parts = Vec::with_capacity(array.len());
             for i in 0..array.len() {
                 match array.get::<Value<'_>>(i) {
@@ -510,7 +598,7 @@ fn value_display(v: &Value<'_>, depth: usize) -> String {
                         if elem.is_null() || elem.is_undefined() {
                             parts.push(String::new());
                         } else {
-                            parts.push(value_display(&elem, depth + 1));
+                            parts.push(value_display(&elem, depth + 1, state));
                         }
                     }
                     Err(_) => {
@@ -519,6 +607,7 @@ fn value_display(v: &Value<'_>, depth: usize) -> String {
                     }
                 }
             }
+            state.ancestors.pop();
             parts.join(",")
         }
         _ => {
@@ -542,10 +631,10 @@ fn format_console_arg(v: &Value<'_>) -> String {
     match v.type_of() {
         Type::Undefined | Type::Uninitialized => "undefined".to_string(),
         Type::String => string_value(v).unwrap_or_default(),
-        _ => match value_to_json(v, 0) {
+        _ => match value_to_json(v, 0, &mut FormatState::new()) {
             Ok(JsonConv::Value(j)) => j.to_string(),
-            Ok(JsonConv::Omit) => value_display(v, 0),
-            Err(()) => value_display(v, 0),
+            Ok(JsonConv::Omit) => value_display(v, 0, &mut FormatState::new()),
+            Err(()) => value_display(v, 0, &mut FormatState::new()),
         },
     }
 }
@@ -559,14 +648,13 @@ fn format_result(v: &Value<'_>) -> String {
         | Type::Exception
         | Type::Promise
         | Type::Proxy
-        | Type::Module => match value_to_json(v, 0) {
-            Ok(JsonConv::Value(j)) => {
-                serde_json::to_string_pretty(&j).unwrap_or_else(|_| value_display(v, 0))
-            }
-            Ok(JsonConv::Omit) => value_display(v, 0),
-            Err(()) => value_display(v, 0),
+        | Type::Module => match value_to_json(v, 0, &mut FormatState::new()) {
+            Ok(JsonConv::Value(j)) => serde_json::to_string_pretty(&j)
+                .unwrap_or_else(|_| value_display(v, 0, &mut FormatState::new())),
+            Ok(JsonConv::Omit) => value_display(v, 0, &mut FormatState::new()),
+            Err(()) => value_display(v, 0, &mut FormatState::new()),
         },
-        _ => value_display(v, 0),
+        _ => value_display(v, 0, &mut FormatState::new()),
     }
 }
 
@@ -574,7 +662,7 @@ fn value_text(v: &Value<'_>) -> String {
     match v.type_of() {
         Type::Undefined | Type::Uninitialized => "undefined".to_string(),
         Type::Null => "null".to_string(),
-        _ => value_display(v, 0),
+        _ => value_display(v, 0, &mut FormatState::new()),
     }
 }
 
@@ -781,7 +869,7 @@ mod tests {
             "output unbounded: {:?}",
             exec.output
         );
-        assert_eq!(exec.output, "[object Object]");
+        assert_eq!(exec.output, "[Circular]");
     }
 
     #[test]
@@ -811,6 +899,81 @@ mod tests {
         "#;
         let err = run(code).expect_err("cyclic rejection should surface, not crash");
         assert!(err.starts_with("codemode:"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn floating_plus_caught_discarded_rejection_still_reported() {
+        // Regression: the discarded floating promise must stay tracked
+        // (strong ref prevents slot reuse); catching the second rejection
+        // must not clear the floating entry.
+        let code = r#"
+            Promise.reject(new Error("floating-AAA"));
+            try { await Promise.reject(new Error("caught-BBB")) } catch {}
+            return "ok";
+        "#;
+        let err = run(code).expect_err("floating rejection must still surface");
+        assert!(
+            err.starts_with("codemode: unhandled rejection:"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("floating-AAA"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn branching_cyclic_array_result_terminates() {
+        let code = "const a = [];\na.push(a, a);\nreturn a;";
+        let start = Instant::now();
+        let exec = run(code).expect("branching cyclic result should not hang/crash");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(exec.output, "[Circular],[Circular]");
+    }
+
+    #[test]
+    fn branching_cyclic_console_arg_terminates() {
+        let code = "const a = [];\na.push(a, a);\nconsole.log(a);\nreturn \"done\";";
+        let start = Instant::now();
+        let out = run_ok(code);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(out, "[Circular],[Circular]\ndone");
+    }
+
+    #[test]
+    fn diamond_shared_ref_expands_twice() {
+        // Non-ancestor shared refs are not cycles: expand fully, twice.
+        let code = "const x = [1, 2];\nreturn [x, x];";
+        assert_eq!(
+            run_ok(code),
+            "[\n  [\n    1,\n    2\n  ],\n  [\n    1,\n    2\n  ]\n]"
+        );
+        let code = "const x = [1, 2];\nconsole.log(x, x);\nreturn \"done\";";
+        assert_eq!(run_ok(code), "[1,2] [1,2]\ndone");
+    }
+
+    #[test]
+    fn exponential_diamond_chain_hits_budget_and_terminates() {
+        // Shared-ref doubling chain: 2^25 leaves without a cycle. The
+        // node budget must cut formatting off quickly with bounded output.
+        let code = "let x = [1];\nfor (let i = 0; i < 25; i++) { x = [x, x]; }\nreturn x;";
+        let start = Instant::now();
+        let exec = run(code).expect("exponential diamond should terminate");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            exec.output.len() <= DEFAULT_MAX_OUTPUT,
+            "output unbounded: {} bytes",
+            exec.output.len()
+        );
     }
 
     #[test]
