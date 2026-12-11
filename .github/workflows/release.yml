@@ -153,6 +153,54 @@ jobs:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+      # Fail loudly if goreleaser did not propagate GOFLAGS to its
+      # `go build` invocations: without the tag the Linux builds
+      # silently compile the embed stub and would publish green with
+      # no embedded supervisor. Goreleaser's unpacked build artifacts
+      # live at dist/crush_linux_<arch>[_<variant>]/crush (the
+      # archives use the x86_64 spelling instead of amd64, so accept
+      # both), and `go version -m` records the effective -tags in the
+      # binary's build settings, readable cross-arch without running
+      # the binary. The upload-artifact step below still runs
+      # (always()) so dist/ is preserved for forensics on failure.
+      - name: Verify Linux embeds in goreleaser artifacts
+        shell: bash
+        run: |
+          status=0
+          check_linux_artifact() {
+            label="$1"
+            pattern="$2"
+            candidates="$(find dist -type f -name crush | grep -E "$pattern" || true)"
+            if [ -z "$candidates" ]; then
+              echo "::error::No linux $label crush artifact found under dist/; plain crush artifacts are:"
+              find dist -type f -name crush | sort || true
+              return 1
+            fi
+            if [ "$(printf '%s\n' "$candidates" | wc -l)" -ne 1 ]; then
+              echo "::error::Expected exactly one linux $label crush artifact under dist/, found:"
+              printf '%s\n' "$candidates"
+              return 1
+            fi
+            echo "Checking linux $label artifact: $candidates"
+            info="$(go version -m "$candidates")"
+            printf '%s\n' "$info"
+            case "$info" in
+              *"-tags=embedsupervisor"*)
+                echo "::notice::linux $label artifact carries -tags=embedsupervisor"
+                ;;
+              *)
+                echo "::error::linux $label artifact $candidates was built WITHOUT -tags=embedsupervisor: GOFLAGS did not reach goreleaser's go build, so it silently compiled the embed stub (no embedded supervisor)"
+                return 1
+                ;;
+            esac
+          }
+          check_linux_artifact amd64 'linux.*(amd64|x86_64)' || status=1
+          check_linux_artifact arm64 'linux.*arm64' || status=1
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Linux embed verification failed (see above)"
+            exit 1
+          fi
+          echo "Both linux artifacts carry -tags=embedsupervisor"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:

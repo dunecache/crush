@@ -197,7 +197,9 @@ Known limitations / follow-ons (honest status):
   runs goreleaser with `GOFLAGS=-tags=embedsupervisor` scoped to that
   step only, so the Linux binary embeds the supervisor and resolves
   it at spawn as env (`CRUSH_SUPERVISOR_BIN`) → embed (extracted to
-  the user cache) → sibling. Darwin goreleaser builds compile the
+  the user cache) → sibling, and a post-goreleaser verification step
+  fails the job unless both Linux artifacts report the tag in their
+  `go version -m` build settings. Darwin goreleaser builds compile the
   embed stub (`Available()=false`) and keep the sibling-asset path
   unchanged: the release workflow still defines a sibling
   `crush-supervisor` tarball build/upload
