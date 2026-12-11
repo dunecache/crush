@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package vercel
 
 import (

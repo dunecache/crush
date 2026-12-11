@@ -2,10 +2,11 @@
 # check-build-tags.sh verifies the optional-feature build tags.
 #
 # CI runs the default mode: a build plus targeted tests per tag, the
-# four-combo `liteprovider` matrix, and the lite dependency assertions.
-# The full matrix is the release gate: run with --all for one combined
-# build with every tag (including `liteprovider`, so the combination is
-# pure lite mode) plus the full test suite.
+# feature-tag matrix for the provider gates (nobedrock/nogoogle), and the
+# dependency assertions that the default (lite-only) build drops the
+# generated SDK provider stack. The full matrix is the release gate:
+# run with --all for one combined build with every tag plus the full
+# test suite.
 set -euo pipefail
 
 export CGO_ENABLED=0 GOEXPERIMENT=greenteagc
@@ -15,7 +16,7 @@ export CGO_ENABLED=0 GOEXPERIMENT=greenteagc
 BUILD_OUT="$(mktemp)"
 trap 'rm -f "$BUILD_OUT"' EXIT
 
-ALL_TAGS="liteprovider noq notelemetry noturtle nojs nogoogle nobedrock"
+ALL_TAGS="noq notelemetry noturtle nojs nogoogle nobedrock"
 
 pkgs_for_tag() {
 	case "$1" in
@@ -30,9 +31,6 @@ pkgs_for_tag() {
 		;;
 	nogoogle | nobedrock)
 		echo "./internal/agent ./internal/message"
-		;;
-	liteprovider)
-		echo "./internal/agent ./internal/agent/parity ./internal/message ./internal/agent/hyper ./internal/agent/liteprovider/..."
 		;;
 	*)
 		echo ""
@@ -57,58 +55,68 @@ existing_pkgs() {
 	echo "$pkgs"
 }
 
-# check_lite_deps asserts the lite provider stack really drops the generated
-# SDK providers instead of merely not calling them. Always use the `./...`
-# pattern: a bare `go list -deps` only walks the main package.
-check_lite_deps() {
+# check_no_sdk_deps asserts the provider stack really drops the generated
+# SDK providers instead of merely not calling them. The lite stack is the
+# only/default build now; Bedrock is served from the lite Anthropic
+# provider reusing the AWS config chain, signer and eventstream decoder,
+# so only the nobedrock combos must drop aws-sdk-go-v2/smithy-go. Always
+# use the `./...` pattern: a bare `go list -deps` only walks the main
+# package.
+check_no_sdk_deps() {
 	local deps
 
-	echo "== go list -deps -tags liteprovider ./..."
-	deps="$(go list -deps -tags liteprovider ./...)"
-	if echo "$deps" | grep -E 'charmbracelet/openai-go|charm.land/fantasy/providers/(openai|openaicompat|openrouter|vercel|azure|google)|google.golang.org/genai'; then
-		echo "liteprovider still links the OpenAI/Google SDK stack" >&2
+	echo "== go list -deps ./..."
+	deps="$(go list -deps ./...)"
+	if echo "$deps" | grep -E 'charmbracelet/openai-go|charm.land/fantasy/providers/|anthropics/anthropic-sdk-go|google.golang.org/(genai|grpc|protobuf)'; then
+		echo "default build still links the generated SDK provider stack" >&2
 		exit 1
 	fi
 
-	echo "== go list -deps -tags liteprovider,nobedrock ./..."
-	deps="$(go list -deps -tags liteprovider,nobedrock ./...)"
-	if echo "$deps" | grep -E 'charm.land/fantasy/providers/(anthropic|google)|anthropics/anthropic-sdk-go|google.golang.org/genai'; then
-		echo "liteprovider,nobedrock still links the Anthropic/Google SDK stack" >&2
+	echo "== go list -deps -tags nobedrock ./..."
+	deps="$(go list -deps -tags nobedrock ./...)"
+	if echo "$deps" | grep -E 'charmbracelet/openai-go|charm.land/fantasy/providers/|anthropics/anthropic-sdk-go|google.golang.org/(genai|grpc|protobuf)|aws-sdk-go-v2|smithy-go'; then
+		echo "nobedrock still links the Anthropic/Google/OpenAI/AWS SDK stack" >&2
 		exit 1
 	fi
 
-	echo "== go list -deps -tags liteprovider,nobedrock,nogoogle ./..."
-	deps="$(go list -deps -tags liteprovider,nobedrock,nogoogle ./...)"
-	if echo "$deps" | grep -E 'charm.land/fantasy/providers/(anthropic|google)|anthropics/anthropic-sdk-go|charmbracelet/openai-go'; then
-		echo "pure lite mode still links the Anthropic/Google/OpenAI SDK stack" >&2
+	echo "== go list -deps -tags nobedrock,nogoogle ./..."
+	deps="$(go list -deps -tags nobedrock,nogoogle ./...)"
+	if echo "$deps" | grep -E 'charm.land/fantasy/providers/|anthropics/anthropic-sdk-go|charmbracelet/openai-go|aws-sdk-go-v2|smithy-go'; then
+		echo "nobedrock,nogoogle still links the Anthropic/Google/OpenAI/AWS SDK stack" >&2
 		exit 1
 	fi
 }
 
-# check_lite builds every lite combination, tests the lite packages, and
-# asserts the dependency graph. The SDK Anthropic provider stays linked only
-# for the SDK Bedrock path in plain `liteprovider`; the `nobedrock` combos drop
-# it, and the pure combo drops the Anthropic/Google/OpenAI SDK stack entirely.
-check_lite() {
+# check_features builds every provider feature combination, tests the
+# lite packages, and asserts the dependency graph.
+check_features() {
 	local combo pkgs
 
 	for combo in \
-		liteprovider \
-		liteprovider,nobedrock \
-		liteprovider,nogoogle \
-		liteprovider,nobedrock,nogoogle; do
-		echo "== go build -tags '$combo' ."
-		go build -tags "$combo" -o "$BUILD_OUT" .
-		echo "== go test -tags '$combo' ./internal/agent/parity ./internal/agent/liteprovider/anthropic"
-		go test -tags "$combo" ./internal/agent/parity ./internal/agent/liteprovider/anthropic
+		"" \
+		nobedrock \
+		nogoogle \
+		nobedrock,nogoogle; do
+		if [ -n "$combo" ]; then
+			echo "== go build -tags '$combo' ."
+			go build -tags "$combo" -o "$BUILD_OUT" .
+			echo "== go test -tags '$combo' ./internal/agent/parity ./internal/agent/liteprovider/anthropic"
+			go test -tags "$combo" ./internal/agent/parity ./internal/agent/liteprovider/anthropic
+		else
+			echo "== go build ."
+			go build -o "$BUILD_OUT" .
+			echo "== go test ./internal/agent/parity ./internal/agent/liteprovider/anthropic"
+			go test ./internal/agent/parity ./internal/agent/liteprovider/anthropic
+		fi
 	done
 
-	pkgs="$(existing_pkgs "$(pkgs_for_tag liteprovider)")"
-	echo "== go test -tags liteprovider $pkgs"
+	pkgs="./internal/agent ./internal/agent/parity ./internal/message ./internal/agent/hyper ./internal/agent/liteprovider/..."
+	pkgs="$(existing_pkgs "$pkgs")"
+	echo "== go test $pkgs"
 	# shellcheck disable=SC2086 # $pkgs is an intentional word list.
-	go test -tags liteprovider $pkgs
+	go test $pkgs
 
-	check_lite_deps
+	check_no_sdk_deps
 }
 
 mode="${1:-}"
@@ -118,7 +126,7 @@ if [ "$mode" = "--all" ]; then
 	go build -tags "$ALL_TAGS" -o "$BUILD_OUT" .
 	echo "== go test -tags '$ALL_TAGS' ./..."
 	go test -tags "$ALL_TAGS" ./...
-	check_lite_deps
+	check_no_sdk_deps
 	exit 0
 fi
 
@@ -131,7 +139,7 @@ if [ "$mode" = "--vet-only" ]; then
 	done
 	echo "== go vet -tags '$ALL_TAGS' ./..."
 	go vet -tags "$ALL_TAGS" ./...
-	check_lite_deps
+	check_no_sdk_deps
 	exit 0
 fi
 
@@ -149,6 +157,6 @@ for tag in $ALL_TAGS; do
 	go test -tags "$tag" $pkgs
 done
 
-check_lite
+check_features
 
 echo "all build-tag checks passed"

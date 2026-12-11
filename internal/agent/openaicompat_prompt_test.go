@@ -1,5 +1,3 @@
-//go:build !liteprovider
-
 package agent
 
 import (
@@ -7,14 +5,14 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/openaicompat"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openaicompat"
 	"github.com/stretchr/testify/require"
 )
 
 func openAICompatMessages(t *testing.T, prompt fantasy.Prompt) []json.RawMessage {
 	t.Helper()
 
-	messages, warnings := openaicompat.ToPromptFunc(prompt, "", "")
+	messages, warnings := openaicompat.DefaultToPromptFunc(prompt, "", "")
 	require.Empty(t, warnings)
 	result := make([]json.RawMessage, len(messages))
 	for i, msg := range messages {

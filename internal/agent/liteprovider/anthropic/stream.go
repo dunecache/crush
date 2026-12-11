@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package anthropic
 
 import (
@@ -116,6 +114,8 @@ func (a languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 		return nil, err
 	}
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := a.send(ctx, call, params, true)
 	if err != nil {
 		return nil, err
@@ -428,5 +428,7 @@ func mapKeys[K comparable, V any](m map[K]V) []K {
 	return keys
 }
 
-var _ fantasy.LanguageModel = languageModel{}
-var _ fantasy.Provider = (*provider)(nil)
+var (
+	_ fantasy.LanguageModel = languageModel{}
+	_ fantasy.Provider      = (*provider)(nil)
+)

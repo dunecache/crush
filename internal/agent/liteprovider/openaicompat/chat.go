@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package openaicompat
 
 import (
@@ -309,6 +307,8 @@ func (m *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 	if err != nil {
 		return nil, fmt.Errorf("marshal request body: %w", err)
 	}
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := m.doRequest(ctx, call, body)
 	if err != nil {
 		return nil, err

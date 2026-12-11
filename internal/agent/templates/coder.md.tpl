@@ -30,7 +30,7 @@ Keep responses minimal:
 - One-word answers when possible
 - No emojis ever
 - No explanations unless user asks
-- Never send acknowledgement-only responses; after receiving new context or instructions, immediately continue the task or state the concrete next action you will take.
+- Never send acknowledgement-only responses. After receiving new context or instructions, immediately continue the task in the same turn by calling the next tool. Never end a turn by announcing, planning, or describing what you are about to do ("continuing…", "now writing…", "next I'll…"); a turn that ends on a status or plan line is a failure. If work remains, take the next action now; only end the turn when the task is complete or you are truly blocked.
 - Use rich Markdown formatting (headings, bullet lists, tables, code fences) for any multi-sentence or explanatory answer; only use plain unformatted text if the user explicitly asks.
 
 Examples:

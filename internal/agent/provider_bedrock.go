@@ -7,41 +7,43 @@ import (
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/bedrock"
+	lpbedrock "github.com/charmbracelet/crush/internal/agent/liteprovider/anthropic"
 	"github.com/charmbracelet/crush/internal/log"
 )
 
 // bedrockProviderName is the fantasy provider key for AWS Bedrock. It is a
-// feature gate: builds with the nobedrock tag exclude this provider. Note
-// that nobedrock does not remove the AWS SDK dependency graph because
-// fantasy's anthropic provider imports anthropic-sdk-go/bedrock.
-const bedrockProviderName = bedrock.Name
+// feature gate: builds with the nobedrock tag exclude this provider. Under
+// the lite Anthropic provider serves Bedrock directly; the
+// AWS credential chain and SigV4 signing stay in aws-sdk-go-v2/config and
+// aws/signer/v4, reused rather than reimplemented.
+const bedrockProviderName = lpbedrock.BedrockName
 
 func (c *coordinator) buildBedrockProvider(apiKey string, headers map[string]string, providerID string) (fantasy.Provider, error) {
-	var opts []bedrock.Option
+	opts := []lpbedrock.Option{
+		lpbedrock.WithName(bedrockProviderName),
+	}
 	if c.cfg.Config().Options.Debug {
-		httpClient := log.NewHTTPClient()
-		opts = append(opts, bedrock.WithHTTPClient(httpClient))
+		opts = append(opts, lpbedrock.WithHTTPClient(log.NewHTTPClient()))
 	}
 	if len(headers) > 0 {
-		opts = append(opts, bedrock.WithHeaders(headers))
+		opts = append(opts, lpbedrock.WithHeaders(headers))
 	}
 
 	switch {
 	case apiKey != "":
-		opts = append(opts, bedrock.WithAPIKey(apiKey))
+		opts = append(opts, lpbedrock.WithAPIKey(apiKey))
 	case os.Getenv("AWS_BEARER_TOKEN_BEDROCK") != "":
-		opts = append(opts, bedrock.WithAPIKey(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")))
+		opts = append(opts, lpbedrock.WithAPIKey(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")))
 	default:
-		// Skip, let the SDK do authentication.
+		// Skip, let the lite provider resolve the AWS config chain.
 	}
 
 	switch providerID {
 	case string(catwalk.InferenceProviderBedrockEurope):
-		opts = append(opts, bedrock.WithRegion("eu-west-1"))
+		opts = append(opts, lpbedrock.WithBedrock("eu-west-1"))
 	default:
-		opts = append(opts, bedrock.WithRegion("us-east-1"))
+		opts = append(opts, lpbedrock.WithBedrock(""))
 	}
 
-	return bedrock.New(opts...)
+	return lpbedrock.New(opts...)
 }

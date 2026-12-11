@@ -1,5 +1,3 @@
-//go:build liteprovider && nobedrock
-
 package anthropic
 
 import (

@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package anthropic implements the Anthropic Messages API on top of the lite
 // HTTP+SSE transport. It mirrors the public surface of
 // charm.land/fantasy/providers/anthropic.
@@ -33,6 +31,9 @@ type options struct {
 	vertexLocation string
 	skipAuth       bool
 
+	useBedrock    bool
+	bedrockRegion string
+
 	objectMode fantasy.ObjectMode
 }
 
@@ -54,7 +55,7 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	}
 
 	providerOptions.baseURL = strings.TrimRight(providerOptions.baseURL, "/")
-	if providerOptions.baseURL == "" && !providerOptions.isVertex() {
+	if providerOptions.baseURL == "" && !providerOptions.isVertex() && !providerOptions.useBedrock {
 		providerOptions.baseURL = DefaultURL
 	}
 	if providerOptions.name == "" {
@@ -96,6 +97,20 @@ func WithSkipAuth(skip bool) Option {
 
 func (o options) isVertex() bool {
 	return o.vertexProject != "" && o.vertexLocation != ""
+}
+
+// WithBedrock configures the provider to use AWS Bedrock's InvokeModel API
+// instead of the first-party Messages API. Region may be empty, in which
+// case it is resolved from the AWS config chain at request time.
+func WithBedrock(region string) Option {
+	return func(o *options) {
+		o.useBedrock = true
+		o.bedrockRegion = region
+	}
+}
+
+func (o options) isBedrock() bool {
+	return o.useBedrock
 }
 
 // WithName sets the name for the Anthropic provider.
@@ -149,11 +164,18 @@ func (a *provider) LanguageModel(_ context.Context, modelID string) (fantasy.Lan
 	for key, value := range resolved {
 		headers.Set(key, value)
 	}
-	headers.Set("anthropic-version", anthropicVersion)
+	// Bedrock rejects the first-party anthropic-version header; the
+	// version travels in the body as anthropic_version instead.
+	if !a.options.useBedrock {
+		headers.Set("anthropic-version", anthropicVersion)
+	}
 	if headers.Get("Accept") == "" {
 		headers.Set("Accept", "application/json")
 	}
-	if a.options.apiKey != "" {
+	// Bedrock authenticates with a bearer token or SigV4 at send time,
+	// never the first-party x-api-key header. Matches fantasy's
+	// anthropic provider, which skips WithAPIKey when useBedrock is set.
+	if a.options.apiKey != "" && !a.options.useBedrock {
 		headers.Set("x-api-key", a.options.apiKey)
 	}
 
@@ -191,6 +213,9 @@ func (a languageModel) send(ctx context.Context, call fantasy.Call, params *mess
 	params.Stream = stream
 	if a.options.isVertex() {
 		return a.sendVertex(ctx, call, params, stream)
+	}
+	if a.options.isBedrock() {
+		return a.sendBedrock(ctx, call, params, stream)
 	}
 	resp, err := a.client.Do(ctx, &transport.Request{
 		Method:    http.MethodPost,
@@ -233,6 +258,14 @@ func callHeaders(call fantasy.Call) http.Header {
 
 func callExtraBody(call fantasy.Call) map[string]any {
 	if v, ok := call.ProviderOptions[Name]; ok {
+		if typed, ok := v.(*ProviderOptions); ok {
+			return typed.ExtraBody
+		}
+	}
+	// Bedrock models are keyed under the "bedrock" provider name by the
+	// coordinator (cache-control and reasoning options live there), so
+	// resolve extra body from that key too.
+	if v, ok := call.ProviderOptions[BedrockName]; ok {
 		if typed, ok := v.(*ProviderOptions); ok {
 			return typed.ExtraBody
 		}

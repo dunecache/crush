@@ -1,4 +1,4 @@
-//go:build liteprovider && !nogoogle
+//go:build !nogoogle
 
 package google
 
@@ -207,10 +207,7 @@ func (g *languageModel) prepareParams(call fantasy.Call) (*generateContentReques
 	}
 
 	for _, safetySetting := range providerOptions.SafetySettings {
-		req.SafetySettings = append(req.SafetySettings, wireSafetySetting{
-			Category:  safetySetting.Category,
-			Threshold: safetySetting.Threshold,
-		})
+		req.SafetySettings = append(req.SafetySettings, wireSafetySetting(safetySetting))
 	}
 	if providerOptions.CachedContent != "" {
 		req.CachedContent = providerOptions.CachedContent

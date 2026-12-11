@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package sse implements a minimal Server-Sent Events decoder.
 package sse
 
@@ -78,9 +76,7 @@ func (d *Decoder) parseLine(line string) {
 		// A line without a colon is a field with an empty value.
 		value = ""
 	}
-	if strings.HasPrefix(value, " ") {
-		value = value[1:]
-	}
+	value = strings.TrimPrefix(value, " ")
 
 	switch field {
 	case "event":

@@ -1,5 +1,3 @@
-//go:build !liteprovider
-
 package agent
 
 import (
@@ -8,8 +6,9 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/openaicompat"
 	"charm.land/x/vcr"
+
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openaicompat"
 )
 
 func hyperBuilder(model string) builderFunc {

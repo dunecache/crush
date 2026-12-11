@@ -1,10 +1,10 @@
-//go:build !nogoogle && !liteprovider
+//go:build !nogoogle
 
 package message
 
 import (
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/google"
+	lpgoogle "github.com/charmbracelet/crush/internal/agent/liteprovider/google"
 )
 
 // setGoogleReplayMetadata restores the Google thought signature on a
@@ -13,7 +13,7 @@ func setGoogleReplayMetadata(part *fantasy.ReasoningPart, reasoning ReasoningCon
 	if reasoning.ThoughtSignature == "" {
 		return
 	}
-	part.ProviderOptions[google.Name] = &google.ReasoningMetadata{
+	part.ProviderOptions[lpgoogle.Name] = &lpgoogle.ReasoningMetadata{
 		Signature: reasoning.ThoughtSignature,
 		ToolID:    reasoning.ToolID,
 	}

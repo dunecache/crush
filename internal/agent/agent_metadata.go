@@ -1,5 +1,3 @@
-//go:build !liteprovider
-
 package agent
 
 import (
@@ -7,11 +5,11 @@ import (
 	"strconv"
 
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/anthropic"
-	"charm.land/fantasy/providers/openai"
-	"charm.land/fantasy/providers/openrouter"
-	"charm.land/fantasy/providers/vercel"
 	"github.com/charmbracelet/crush/internal/agent/hyper"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/anthropic"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openai"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/openrouter"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/vercel"
 	"github.com/charmbracelet/crush/internal/message"
 )
 

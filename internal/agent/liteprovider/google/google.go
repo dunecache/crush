@@ -1,4 +1,4 @@
-//go:build liteprovider && !nogoogle
+//go:build !nogoogle
 
 // Package google implements the Gemini and Vertex AI Generative Language API
 // on top of the lite HTTP transport. It mirrors the public surface of
@@ -410,5 +410,7 @@ func GetReasoningMetadata(providerOptions fantasy.ProviderOptions) *ReasoningMet
 	return nil
 }
 
-var _ fantasy.Provider = (*provider)(nil)
-var _ fantasy.LanguageModel = (*languageModel)(nil)
+var (
+	_ fantasy.Provider      = (*provider)(nil)
+	_ fantasy.LanguageModel = (*languageModel)(nil)
+)

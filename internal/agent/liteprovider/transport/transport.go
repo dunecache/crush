@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package transport provides a small HTTP client for the lite provider
 // backends. It handles JSON marshaling, extra-body merging, gzip request
 // bodies, header merging, and provider error decoding.
@@ -54,6 +52,26 @@ func New(opts Options) *Client {
 		headers:    opts.Headers.Clone(),
 		debug:      opts.Debug,
 	}
+}
+
+// Headers returns a clone of the client's default headers merged with
+// extra, with extra winning per key. It lets callers that must inspect or
+// sign the final request (Bedrock) build the wire headers without
+// duplicating transport's merge logic.
+func (c *Client) Headers(extra http.Header) http.Header {
+	headers := c.headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	for key, values := range extra {
+		headers[http.CanonicalHeaderKey(key)] = append([]string(nil), values...)
+	}
+	return headers
+}
+
+// HTTPClient returns the underlying HTTP client.
+func (c *Client) HTTPClient() *http.Client {
+	return c.httpClient
 }
 
 // Do sends req and returns the response with its body still open.
