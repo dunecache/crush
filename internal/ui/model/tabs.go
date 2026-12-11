@@ -359,7 +359,7 @@ func (m *UI) handleTabKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		return true, m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
 	case !editorBusy && key.Matches(msg, m.keyMap.Chat.TabReopen):
 		return true, m.reopenClosedTab()
-	case msg.Mod&(tea.ModCtrl) != 0 && msg.Code >= '1' && msg.Code <= '9':
+	case msg.Mod&tea.ModCtrl != 0 && msg.Code >= '1' && msg.Code <= '9':
 		idx := int(msg.Code - '1')
 		if idx < len(m.sessionTabs) {
 			return true, m.activateSessionTab(idx)

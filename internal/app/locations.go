@@ -199,7 +199,6 @@ func (app *App) applyPendingMove(ctx context.Context, sessionID string) {
 // directory reuses app.Skills so workspace-level calls keep working;
 // every other directory gets its own skills manager.
 func (app *App) buildLocationRuntime(ctx context.Context, dir string) (*location.Runtime, error) {
-
 	skillsMgr := app.skillsForDir(dir)
 
 	coord, err := agent.NewCoordinator(ctx, agent.CoordinatorOptions{

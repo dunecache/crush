@@ -33,8 +33,8 @@ func (m *UI) compactStatusStrip() string {
 	// Mode, mirroring the editor prompt precedence: planning wins over the
 	// permission mode.
 	mode := ""
-	switch {
-	case m.mode == uiInputModePlan:
+	switch m.mode {
+	case uiInputModePlan:
 		mode = "plan"
 	default:
 		switch m.permModeCached() {
