@@ -131,21 +131,28 @@ pub fn execute(
         flag.load(Ordering::SeqCst) || Instant::now() >= deadline
     })));
 
-    // Mirror Go's promise-rejection tracker: record the first rejection
-    // that no handler was attached to, so floating rejections surface as
-    // errors instead of vanishing (or panicking) on drop.
-    let first_rejection: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Mirror Go's promise-rejection tracker, identity-aware: QuickJS
+    // reports is_handled=false when a promise rejects and true when a
+    // handler is attached later (e.g. `await` inside try/catch). Track
+    // (promise, rendered reason) order-preservingly: insert on false,
+    // remove on true. Whatever remains after settlement is genuinely
+    // unhandled (floating rejections must surface as errors, never
+    // vanish or panic on drop).
+    //
+    // Identity key: rquickjs Debug for object values prints
+    // `Promise(0x<jsobject ptr>)`, stable for a given promise object.
+    let unhandled_rejections: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     {
-        let recorded = Arc::clone(&first_rejection);
+        let recorded = Arc::clone(&unhandled_rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
-            move |_ctx, _promise, reason, is_handled| {
-                if is_handled {
-                    return;
-                }
-                if let Ok(mut slot) = recorded.try_lock()
-                    && slot.is_none()
-                {
-                    *slot = Some(value_text(&reason));
+            move |_ctx, promise, reason, is_handled| {
+                let key = format!("{promise:?}");
+                if let Ok(mut list) = recorded.try_lock() {
+                    if is_handled {
+                        list.retain(|(k, _)| *k != key);
+                    } else if !list.iter().any(|(k, _)| *k == key) {
+                        list.push((key, value_text(&reason)));
+                    }
                 }
             },
         )));
@@ -167,7 +174,7 @@ pub fn execute(
 
     // Any engine panic (should not happen) becomes an error, never an abort.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        context.with(|ctx| run_program(&ctx, code, &interrupt, deadline, &first_rejection))
+        context.with(|ctx| run_program(&ctx, code, &interrupt, deadline, &unhandled_rejections))
     }));
     let output = match outcome {
         Ok(Ok(output)) => output,
@@ -197,7 +204,7 @@ fn run_program(
     code: &str,
     interrupt: &AtomicBool,
     deadline: Instant,
-    first_rejection: &Mutex<Option<String>>,
+    unhandled_rejections: &Mutex<Vec<(String, String)>>,
 ) -> Result<String, String> {
     let opts_output_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     install_console(ctx, &opts_output_lines).map_err(|e| format!("codemode: {e}"))?;
@@ -207,11 +214,12 @@ fn run_program(
 
     let result_out = match promise.finish::<Value>().catch(ctx) {
         Ok(value) => {
-            if let Some(reason) = first_rejection
+            let reason = unhandled_rejections
                 .lock()
                 .map_err(|_| "codemode: internal error".to_string())?
-                .take()
-            {
+                .first()
+                .map(|(_, reason)| reason.clone());
+            if let Some(reason) = reason {
                 return Err(format!("codemode: unhandled rejection: {reason}"));
             }
             format_result(&value)
@@ -460,7 +468,15 @@ fn value_to_json(v: &Value<'_>, depth: usize) -> Result<JsonConv, ()> {
 }
 
 /// JS `String(value)` approximation (Go `v.String()`).
-fn value_display(v: &Value<'_>) -> String {
+///
+/// Depth-bounded: cyclic or deeply nested arrays recurse no deeper than
+/// `MAX_JSON_DEPTH` and render the same `[object Object]` placeholder as
+/// the object fallback, so hostile values terminate with bounded output
+/// instead of overflowing the stack.
+fn value_display(v: &Value<'_>, depth: usize) -> String {
+    if depth > MAX_JSON_DEPTH {
+        return "[object Object]".to_string();
+    }
     match v.type_of() {
         Type::Undefined | Type::Uninitialized => "undefined".to_string(),
         Type::Null => "null".to_string(),
@@ -494,7 +510,7 @@ fn value_display(v: &Value<'_>) -> String {
                         if elem.is_null() || elem.is_undefined() {
                             parts.push(String::new());
                         } else {
-                            parts.push(value_display(&elem));
+                            parts.push(value_display(&elem, depth + 1));
                         }
                     }
                     Err(_) => {
@@ -528,8 +544,8 @@ fn format_console_arg(v: &Value<'_>) -> String {
         Type::String => string_value(v).unwrap_or_default(),
         _ => match value_to_json(v, 0) {
             Ok(JsonConv::Value(j)) => j.to_string(),
-            Ok(JsonConv::Omit) => value_display(v),
-            Err(()) => value_display(v),
+            Ok(JsonConv::Omit) => value_display(v, 0),
+            Err(()) => value_display(v, 0),
         },
     }
 }
@@ -545,12 +561,12 @@ fn format_result(v: &Value<'_>) -> String {
         | Type::Proxy
         | Type::Module => match value_to_json(v, 0) {
             Ok(JsonConv::Value(j)) => {
-                serde_json::to_string_pretty(&j).unwrap_or_else(|_| value_display(v))
+                serde_json::to_string_pretty(&j).unwrap_or_else(|_| value_display(v, 0))
             }
-            Ok(JsonConv::Omit) => value_display(v),
-            Err(()) => value_display(v),
+            Ok(JsonConv::Omit) => value_display(v, 0),
+            Err(()) => value_display(v, 0),
         },
-        _ => value_display(v),
+        _ => value_display(v, 0),
     }
 }
 
@@ -558,7 +574,7 @@ fn value_text(v: &Value<'_>) -> String {
     match v.type_of() {
         Type::Undefined | Type::Uninitialized => "undefined".to_string(),
         Type::Null => "null".to_string(),
-        _ => value_display(v),
+        _ => value_display(v, 0),
     }
 }
 
@@ -736,6 +752,77 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(err.contains("floating"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn caught_rejection_returns_value() {
+        // Handler attached via try/catch around await: tracker reports
+        // handled=true for that promise, so no unhandled-rejection error.
+        let code = r#"try { await Promise.reject(new Error("x")) } catch { return "caught" }"#;
+        assert_eq!(run_ok(code), "caught");
+    }
+
+    #[test]
+    fn late_handled_rejection_returns_value() {
+        let code = r#"
+            const p = Promise.reject(new Error("later"));
+            await p.catch(() => {});
+            return "ok";
+        "#;
+        assert_eq!(run_ok(code), "ok");
+    }
+
+    #[test]
+    fn cyclic_array_result_terminates() {
+        let code = "const a = [];\na.push(a);\nreturn a;";
+        let exec = run(code).expect("cyclic result should not crash");
+        assert!(
+            exec.output.len() <= 100,
+            "output unbounded: {:?}",
+            exec.output
+        );
+        assert_eq!(exec.output, "[object Object]");
+    }
+
+    #[test]
+    fn cyclic_object_console_arg_terminates() {
+        let code = "const o = {};\no.self = o;\nconsole.log(o);\nreturn \"done\";";
+        assert_eq!(run_ok(code), "[object Object]\ndone");
+    }
+
+    #[test]
+    fn deeply_nested_array_result_terminates() {
+        let code = "let a = [1];\nfor (let i = 0; i < 500; i++) { a = [a]; }\nreturn a;";
+        let exec = run(code).expect("deeply nested result should not crash");
+        assert!(
+            exec.output.len() <= 100,
+            "output unbounded: {:?}",
+            exec.output
+        );
+        assert_eq!(exec.output, "[object Object]");
+    }
+
+    #[test]
+    fn cyclic_rejection_reason_surfaces_as_error() {
+        let code = r#"
+            const a = [];
+            a.push(a);
+            await Promise.reject(a);
+        "#;
+        let err = run(code).expect_err("cyclic rejection should surface, not crash");
+        assert!(err.starts_with("codemode:"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dynamic_import_rejection_surfaces_as_error() {
+        let start = Instant::now();
+        let err = run(r#"import("std")"#).expect_err("dynamic import should fail");
+        assert!(err.starts_with("codemode:"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "dynamic import took too long: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
