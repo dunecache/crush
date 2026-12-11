@@ -10,7 +10,11 @@ landed (OpenRouter/Vercel serve through the OpenAI-compatible client
 with gateway default bases). Thought-signature replay and the
 Bedrock profile/SSO/IMDS chain remain follow-ups (see limitations).
 CI (`supervisor` cargo/clippy + migration-drift workflow) and release
-packaging (sibling `crush-supervisor` assets) have landed — see the
+packaging (sibling `crush-supervisor` assets) have landed — packaging
+gate closed pending first-tag verification: the packaging workflow is
+unexercised until the first `v*.*.*` tag push (darwin cross, ubuntu arm
+runner, and `gh release upload` unverified live); there is no Windows
+supervisor asset (Windows uses the Go server by design) — see the
 packaging bullet below.
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
@@ -176,13 +180,19 @@ Known limitations / follow-ons (honest status):
   mutate the synced snapshot and are not persisted to a config file.
 - Lifecycle timers landed in P5: workspace create/detach grace
   periods and idle self-shutdown are implemented in Rust.
-- `crush-supervisor` packaging gate **closed**: the release
-  workflow now builds and uploads a sibling `crush-supervisor`
-  tarball (`scripts/build-supervisor.sh`, `supervisor-assets` job in
+- `crush-supervisor` packaging gate
+  **closed pending first-tag verification**: the release workflow
+  defines a sibling `crush-supervisor` tarball build/upload
+  (`scripts/build-supervisor.sh`, `supervisor-assets` job in
   `.github/workflows/release.yml`) for linux/x86_64, linux/aarch64,
-  darwin/x86_64 (cross from the arm64 runner), darwin/aarch64, and
-  windows/x86_64; other goreleaser targets (386, armv7, BSDs,
-  android, …) are omitted until native/cross setup exists. Locally
+  darwin/x86_64 (cross from the arm64 runner), and darwin/aarch64
+  (4 legs). There is no Windows supervisor asset: the crate is
+  unix-only, and Windows uses the Go server by design (the
+  `supervisorMode` windows stub); other goreleaser targets (386,
+  armv7, BSDs, android, …) are omitted until native/cross setup
+  exists. The packaging workflow is unexercised until the first
+  `v*.*.*` tag push (darwin cross, ubuntu arm runner, and
+  `gh release upload` are unverified live). Locally
   the binary still installs manually: the default (unset
   `CRUSH_SUPERVISOR`, off Windows) spawn looks for a
   `crush-supervisor` sibling next to the `crush` executable, or
