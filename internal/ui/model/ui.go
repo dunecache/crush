@@ -59,6 +59,7 @@ import (
 	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/logo"
 	"github.com/charmbracelet/crush/internal/ui/notification"
+	"github.com/charmbracelet/crush/internal/ui/sessionnav"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/version"
@@ -596,10 +597,39 @@ type UI struct {
 	// rather than once per frame.
 	subAgentsRunning int
 
-	// peekOpen reports whether the subagent peek pane is showing. Its
-	// content is re-derived from the current selection every frame, so
-	// only the open state needs remembering.
-	peekOpen bool
+	// allSessions is every session the workspace knows about, loaded once
+	// per session switch so the session family can be derived without a
+	// database read during a render.
+	allSessions    []session.Session
+	sessionsLoaded bool
+
+	// forestCache memoizes sessionForest() until the next session list
+	// lands, so layout and rendering do not rebuild the family per frame.
+	forestCache  sessionnav.Forest
+	forestCached bool
+
+	// navStack is the session navigation history, newest last, and navPos
+	// is the index of the session being viewed. Back and forward history
+	// share the one slice, so navigating anywhere truncates the entries
+	// past the current position.
+	navStack []string
+	navPos   int
+
+	// pickerOpen reports whether the subagent family picker is showing,
+	// pickerSelected is the session its rows highlight, and pickerShowAll
+	// widens it past the running subagents when the user asks for every
+	// one.
+	pickerOpen     bool
+	pickerSelected string
+	pickerShowAll  bool
+
+	// sessionTabs is the open session strip in visit order, and
+	// activeSessionTab is the tab for the session being viewed.
+	// closedSessionTabs remembers recently closed tabs, newest last,
+	// so ctrl+shift+t can restore them.
+	sessionTabs       []string
+	activeSessionTab  int
+	closedSessionTabs []string
 
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
@@ -1151,6 +1181,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
+		m.syncActiveTab()
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
 		// Session switch: the memoized busy state and queued prompts
@@ -1197,6 +1228,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
+
+	case sessionListLoadedMsg:
+		m.applySessionList(msg.sessions)
 
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
@@ -1260,7 +1294,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pubsub.Event[session.Session]:
 		if msg.Type == pubsub.DeletedEvent {
-			if m.session != nil && m.session.ID == msg.Payload.ID {
+			if cmd := m.handleSessionDeletedEvent(msg.Payload.ID); cmd != nil {
+				cmds = append(cmds, cmd)
+			} else if m.session != nil && m.session.ID == msg.Payload.ID {
 				if cmd := m.newSession(); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
@@ -1433,7 +1469,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case DelayedClickMsg:
 		// Handle delayed single-click action (e.g., expansion).
 		if _, sessionID := m.chat.HandleDelayedClick(msg); sessionID != "" {
-			cmds = append(cmds, m.loadSession(sessionID))
+			cmds = append(cmds, m.navigateToSession(sessionID))
 		}
 	case tea.MouseClickMsg:
 		// Pass mouse events to dialogs first if any are open.
@@ -2662,6 +2698,12 @@ func (m *UI) applyAction(action dialog.Action) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 
+	// Skill selector message.
+	case dialog.ActionOpenSkillSelector:
+		if cmd := m.openSkillSelectorDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	// Command dialog messages.
 	case dialog.ActionToggleYoloMode:
 		if m.mode == uiInputModePlan {
@@ -3765,14 +3807,6 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		return m.toggleCompactMode()
-	case "peek":
-		if m.state != uiChat || !m.hasSession() || m.focus != uiFocusMain || m.chat == nil {
-			return nil
-		}
-		if _, ok := m.chat.SelectedChildSessionID(); ok {
-			m.peekOpen = !m.peekOpen
-		}
-		return nil
 	case "focus_sidebar":
 		if m.state == uiChat && !m.isCompact && m.hasSession() && m.sidebarScrollable {
 			m.focus = uiFocusSidebar
@@ -3813,12 +3847,63 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			m.chat.ToggleExpandedSelectedItem()
 		}
 		return nil
+	case "session_parent":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToParent()
+	case "session_sibling_prev":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToSibling(-1)
+	case "session_sibling_next":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToSibling(1)
+	case "session_children_picker":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		m.toggleSubagentPicker()
+		return nil
+	case "session_back":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateBack()
+	case "session_forward":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateForward()
+	case "session_tab_next":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.cycleSessionTab(1)
+	case "session_tab_prev":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.cycleSessionTab(-1)
+	case "session_tab_close":
+		if m.state != uiChat || !m.hasSession() || len(m.sessionTabs) == 0 {
+			return nil
+		}
+		return m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
+	case "session_tab_reopen":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.reopenClosedTab()
 	case "open":
 		if m.chat == nil {
 			return nil
 		}
 		if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-			return m.loadSession(sessionID)
+			return m.navigateToSession(sessionID)
 		}
 		return nil
 	case "editor_open_editor":
@@ -3863,6 +3948,15 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return nil
 	case "editor_escape":
+		// In a subagent session esc returns to the parent, but only on an
+		// empty composer and while nothing is streaming, so a half-typed
+		// prompt and an interrupt are both still reachable.
+		if m.state == uiChat && m.hasSession() && !m.isAgentBusy() &&
+			m.textarea.Value() == "" {
+			if cmd := m.navigateToParent(); cmd != nil {
+				return cmd
+			}
+		}
 		return m.handleHistoryEscape(nil)
 	case "editor_history_prev":
 		return m.handleHistoryUp(nil)
@@ -4013,23 +4107,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 
-	// The peek pane captures esc to close and enter to drill in. It is a
-	// tree surface, so it only does so while the transcript has focus; the
-	// composer keeps enter and esc for sending and interrupting.
-	if m.peekOpen && m.state == uiChat && m.hasSession() && m.focus == uiFocusMain {
-		switch {
-		case key.Matches(msg, m.keyMap.Chat.Cancel):
-			m.peekOpen = false
-			return tea.Batch(cmds...)
-		case key.Matches(msg, m.keyMap.Chat.Open):
-			m.peekOpen = false
-			if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-				cmds = append(cmds, m.loadSession(sessionID))
-			}
-			return tea.Batch(cmds...)
-		}
-	}
-
 	// Tab always toggles focus between editor and chat, even when
 	// an inline editor is active. This lets users collapse the
 	// question form to view chat.
@@ -4063,6 +4140,24 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			if m.activeInline.HeightChanged() {
 				m.updateLayoutAndSize()
 			}
+		}
+		return tea.Batch(cmds...)
+	}
+
+	// The subagent picker captures its keys while open, ahead of the
+	// interrupt and focus handlers below.
+	if handled, cmd := m.handlePickerKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
+	}
+
+	// Session tab keys cycle, close, reopen, and select tabs from either
+	// focus zone.
+	if handled, cmd := m.handleTabKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		return tea.Batch(cmds...)
 	}
@@ -4518,12 +4613,22 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			case key.Matches(msg, m.keyMap.Chat.Open):
 				if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-					cmds = append(cmds, m.loadSession(sessionID))
+					cmds = append(cmds, m.navigateToSession(sessionID))
 				}
-			case key.Matches(msg, m.keyMap.Chat.Peek):
-				if _, ok := m.chat.SelectedChildSessionID(); ok {
-					m.peekOpen = !m.peekOpen
+			case key.Matches(msg, m.keyMap.Chat.ParentSession):
+				cmds = append(cmds, m.navigateToParent())
+			case key.Matches(msg, m.keyMap.Chat.PrevSibling):
+				cmds = append(cmds, m.navigateToSibling(-1))
+			case key.Matches(msg, m.keyMap.Chat.NextSibling):
+				cmds = append(cmds, m.navigateToSibling(1))
+			case key.Matches(msg, m.keyMap.Chat.OpenChildren):
+				if m.state == uiChat && m.hasSession() {
+					m.toggleSubagentPicker()
 				}
+			case key.Matches(msg, m.keyMap.Chat.NavHistoryBack):
+				cmds = append(cmds, m.navigateBack())
+			case key.Matches(msg, m.keyMap.Chat.NavHistoryForward):
+				cmds = append(cmds, m.navigateForward())
 			case key.Matches(msg, m.keyMap.Chat.Expand):
 				m.chat.ToggleExpandedSelectedItem()
 			case key.Matches(msg, m.keyMap.Chat.Up):
@@ -4705,6 +4810,15 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			m.chat.Draw(scr, layout.main)
 		}
 		if !partial {
+			if layout.tabs.Dy() > 0 {
+				uv.NewStyledString(m.renderSessionTabs(layout.tabs.Dx())).Draw(scr, layout.tabs)
+			}
+			if layout.breadcrumb.Dy() > 0 {
+				uv.NewStyledString(m.renderBreadcrumb(layout.breadcrumb.Dx())).Draw(scr, layout.breadcrumb)
+			}
+			if layout.picker.Dy() > 0 {
+				uv.NewStyledString(m.renderSubagentPicker(layout.picker.Dx())).Draw(scr, layout.picker)
+			}
 			if layout.pills.Dy() > 0 && m.pillsView != "" {
 				uv.NewStyledString(m.pillsView).Draw(scr, layout.pills)
 			}
@@ -4806,24 +4920,6 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			Min: image.Pt(4, 1),
 			Max: image.Pt(8, 3),
 		})
-	}
-
-	// The peek pane is a transient surface over the bottom of the
-	// transcript, above the composer. Dialogs still draw over it.
-	if m.state == uiChat && m.peekOpen {
-		if view, ok := m.peekView(layout.main.Dx()); ok {
-			h := lipgloss.Height(view)
-			w := lipgloss.Width(view)
-			x := layout.main.Min.X
-			y := layout.editor.Min.Y - h - 1
-			if y < layout.main.Min.Y {
-				y = layout.main.Min.Y
-			}
-			uv.NewStyledString(view).Draw(scr, image.Rectangle{
-				Min: image.Pt(x, y),
-				Max: image.Pt(x+w, y+h),
-			})
-		}
 	}
 
 	// This needs to come last to overlay on top of everything. We always pass
@@ -5680,6 +5776,44 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		}
 	}
 
+	// Carve the tab strip from the very top of the transcript, above the
+	// breadcrumb, whenever tabs exist and the pane can carry them.
+	if m.state == uiChat && len(m.sessionTabs) > 0 && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
+		var tabsRect, mainRect image.Rectangle
+		layout.Vertical(
+			layout.Len(1),
+			layout.Fill(1),
+		).Split(uiLayout.main).Assign(&tabsRect, &mainRect)
+		uiLayout.tabs = tabsRect
+		uiLayout.main = mainRect
+	}
+
+	// Carve the breadcrumb from the top of the transcript and the picker
+	// from its bottom, so both surfaces shrink the chat instead of
+	// covering it. The breadcrumb only exists outside compact mode.
+	if m.state == uiChat && !m.isCompact {
+		if m.breadcrumbLabel() != "" && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
+			var breadcrumbRect, mainRect image.Rectangle
+			layout.Vertical(
+				layout.Len(1),
+				layout.Fill(1),
+			).Split(uiLayout.main).Assign(&breadcrumbRect, &mainRect)
+			uiLayout.breadcrumb = breadcrumbRect
+			uiLayout.main = mainRect
+		}
+	}
+	if m.state == uiChat && m.pickerOpen {
+		if pickerHeight := m.pickerHeight(); pickerHeight > 0 && uiLayout.main.Dy() > pickerHeight {
+			var mainRect, pickerRect image.Rectangle
+			layout.Vertical(
+				layout.Len(uiLayout.main.Dy()-pickerHeight),
+				layout.Fill(1),
+			).Split(uiLayout.main).Assign(&mainRect, &pickerRect)
+			uiLayout.main = mainRect
+			uiLayout.picker = pickerRect
+		}
+	}
+
 	// While the first send docks, the editor and the transcript interpolate
 	// between their home and chat positions.
 	m.applyHomeDock(&uiLayout)
@@ -5709,6 +5843,17 @@ type uiLayout struct {
 
 	// session details is the area for the session details overlay in compact mode.
 	sessionDetails uv.Rectangle
+
+	// breadcrumb is the one-row parent path carved from the top of main
+	// while viewing a subagent session.
+	breadcrumb uv.Rectangle
+
+	// picker is the subagent family picker rows carved from the bottom of
+	// main while the picker is open.
+	picker uv.Rectangle
+
+	// tabs is the one-row session tab strip carved from the top of main.
+	tabs uv.Rectangle
 }
 
 func (m *UI) openEditor(value string) tea.Cmd {

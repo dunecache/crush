@@ -15,8 +15,9 @@ import (
 )
 
 // TestToolProgressScopesToSessionAndDirectItem verifies that live tool
-// progress updates ignore events from other sessions and do not mutate a
-// parent agent item when a nested subagent tool shares its index entry.
+// progress updates ignore events from other sessions, update only the
+// item that owns the tool call, and never mutate the parent agent item
+// for progress arriving from a child session.
 func TestToolProgressScopesToSessionAndDirectItem(t *testing.T) {
 	t.Parallel()
 
@@ -37,16 +38,7 @@ func TestToolProgressScopesToSessionAndDirectItem(t *testing.T) {
 		Input:    `{"prompt":"do work"}`,
 		Finished: true,
 	}, nil, false, os.TempDir())
-	nestedShell := chat.NewToolMessageItem(sty, "m2", message.ToolCall{
-		ID:       "nested-bash-1",
-		Name:     agenttools.ShellToolName,
-		Input:    `{"command":"echo sub"}`,
-		Finished: true,
-	}, nil, false, os.TempDir())
-	agentItem.(chat.NestedToolContainer).SetNestedTools([]chat.ToolMessageItem{nestedShell})
-
 	u.chat.AppendMessages(shellItem, agentItem)
-	u.chat.UpdateNestedToolIDs("agent-1")
 
 	// Different session must be ignored.
 	u.Update(pubsub.Event[agenttools.ToolProgress]{
@@ -70,8 +62,9 @@ func TestToolProgressScopesToSessionAndDirectItem(t *testing.T) {
 	})
 	require.Contains(t, ansi.Strip(shellItem.Render(100)), "live-line")
 
-	// Nested tool ID aliases to the parent agent item in idInxMap; progress
-	// for the nested call must not mutate or bump the parent agent item.
+	// Progress for a call the parent transcript does not own — here one
+	// from inside the subagent's session — must not mutate or bump the
+	// parent agent item.
 	vBefore := agentItem.Version()
 	u.Update(pubsub.Event[agenttools.ToolProgress]{
 		Type: pubsub.UpdatedEvent,

@@ -31,10 +31,10 @@ type SessionNavigable interface {
 }
 
 // AgentToolMessageItem is a message item that represents an agent tool call.
+// It renders as a single subagent row and no longer renders its subagent's
+// nested tools: a row navigates to the child session instead.
 type AgentToolMessageItem struct {
 	*baseToolMessageItem
-
-	nestedTools []ToolMessageItem
 
 	// dispatchLabel is set for subagent calls that were handed off, which return as soon
 	// as the subagent starts. Such an item keeps spinning until the
@@ -52,9 +52,8 @@ type AgentToolMessageItem struct {
 }
 
 var (
-	_ ToolMessageItem     = (*AgentToolMessageItem)(nil)
-	_ NestedToolContainer = (*AgentToolMessageItem)(nil)
-	_ SessionNavigable    = (*AgentToolMessageItem)(nil)
+	_ ToolMessageItem  = (*AgentToolMessageItem)(nil)
+	_ SessionNavigable = (*AgentToolMessageItem)(nil)
 )
 
 // NewAgentToolMessageItem creates a new [AgentToolMessageItem].
@@ -146,6 +145,10 @@ func (a *AgentToolMessageItem) MarkDispatchRunning() {
 	a.dispatchReported = false
 	a.dispatchStarted = time.Now()
 	a.dispatchReportedAt = time.Time{}
+	// The previous run's report is stale once the subagent is reopened:
+	// keeping it would render the old outcome and description over the
+	// new run. The next report replaces it.
+	a.report = nil
 	a.clearCache()
 	a.Bump()
 }
@@ -202,13 +205,9 @@ func (a *AgentToolMessageItem) dispatchSettled() bool {
 
 // Advance implements [Animatable].
 //
-// Advances the parent's own spinner and every spinning nested tool in
-// one frame, bumping the parent's F6 list-cache version. Nested tools
-// are not list entries of their own — their IDs map to this parent's
-// index in idInxMap and their renders are embedded inline in this
-// parent's output — so the list only checks the parent's version.
-// Without the bump, the list cache would serve the previously rendered
-// frame indefinitely and the spinner would appear frozen.
+// Advances the row's own spinner and bumps the item's list-cache
+// version. Without the bump, the list cache would serve the previously
+// rendered frame indefinitely and the spinner would appear frozen.
 func (a *AgentToolMessageItem) Advance() bool {
 	if a.Status() == ToolStatusCanceled {
 		return false
@@ -222,23 +221,10 @@ func (a *AgentToolMessageItem) Advance() bool {
 		return false
 	}
 	changed := a.anim.Advance()
-	changed = advanceNested(a.nestedTools) || changed
 	if changed {
 		a.Bump()
 	}
 	return changed
-}
-
-// restyleAnim implements [animRestyler]. It also reaches nested tools,
-// which are not list entries of their own and therefore never receive
-// the call directly.
-func (a *AgentToolMessageItem) restyleAnim() {
-	a.baseToolMessageItem.restyleAnim()
-	for _, nested := range a.nestedTools {
-		if ar, ok := nested.(animRestyler); ok {
-			ar.restyleAnim()
-		}
-	}
 }
 
 // advanceNested advances every spinning animatable tool in tools and
@@ -251,42 +237,6 @@ func advanceNested(tools []ToolMessageItem) bool {
 		}
 	}
 	return changed
-}
-
-// NestedTools returns the nested tools.
-func (a *AgentToolMessageItem) NestedTools() []ToolMessageItem {
-	return a.nestedTools
-}
-
-// SetNestedTools sets the nested tools.
-//
-// SetNestedTools always bumps the version. The previous design
-// deduped when the slice's length and element pointers were
-// unchanged, but the live update path in internal/ui/model/ui.go
-// mutates existing children in place (SetToolCall / SetResult on the
-// same pointers) and then calls SetNestedTools with the same slice.
-// Pointer-equality dedupe in that case skips the parent Bump even
-// though the parent's rendered output (which embeds the children
-// inline) has changed, leaving a stale parent entry in the list
-// cache. Always bumping is cheap (one uint64 increment) and called
-// at most once per agent event; in the rare case the slice is
-// truly unchanged the worst case is one extra parent re-render
-// while every child cache hit stays warm.
-func (a *AgentToolMessageItem) SetNestedTools(tools []ToolMessageItem) {
-	a.nestedTools = tools
-	a.clearCache()
-	a.Bump()
-}
-
-// AddNestedTool adds a nested tool.
-func (a *AgentToolMessageItem) AddNestedTool(tool ToolMessageItem) {
-	// Mark nested tools as simple (compact) rendering.
-	if s, ok := tool.(Compactable); ok {
-		s.SetCompact(true)
-	}
-	a.nestedTools = append(a.nestedTools, tool)
-	a.clearCache()
-	a.Bump()
 }
 
 // DispatchStatus reports what a dispatched subagent is up to. The second
@@ -320,91 +270,48 @@ type AgentToolRenderContext struct {
 // RenderTool implements the [ToolRenderer] interface.
 func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *ToolRenderOpts) string {
 	cappedWidth := cappedMessageWidth(width)
-	if !opts.ToolCall.Finished && !opts.IsCanceled() && len(r.agent.nestedTools) == 0 && r.agent.report == nil {
+	if !opts.ToolCall.Finished && !opts.IsCanceled() && r.agent.report == nil {
 		return pendingInlineTool(sty, "Delegating…", opts.Anim)
-	}
-
-	var params agent.AgentParams
-	_ = json.Unmarshal([]byte(opts.ToolCall.Input), &params)
-
-	prompt := params.Prompt
-	if prompt == "" {
-		prompt = backgroundedTask(opts)
-	}
-	if !opts.ExpandedContent {
-		prompt = strings.ReplaceAll(prompt, "\n", " ")
 	}
 
 	status := opts.Status
 	if report := r.agent.report; report != nil {
 		status = reportToolStatus(report)
 	}
-
-	var header string
-	if r.agent.dispatchLabel != "" {
-		header = subagentHeader(sty, status, "Subagent", r.agent.dispatchLabel, dispatchRunModel(opts), cappedWidth, opts)
-	} else {
-		header = toolHeader(sty, status, prettifyToolName(opts.ToolCall.Name), cappedWidth, opts)
-	}
-	if opts.Compact || !opts.ExpandedContent {
-		return header
+	// A dispatched subagent keeps running after its tool result lands,
+	// when the computed tool status already reads success. Until its
+	// report settles the dispatch, the row is a running row.
+	if r.agent.dispatchLabel != "" && !r.agent.dispatchSettled() {
+		status = ToolStatusRunning
 	}
 
-	taskTag := sty.Tool.AgentTaskTag.Render("Task")
-	taskTagWidth := lipgloss.Width(taskTag)
-	remainingWidth := min(cappedWidth-taskTagWidth-3, maxTextWidth-taskTagWidth-3)
-
-	expandedHeader := header
-	if strings.TrimSpace(prompt) != "" {
-		promptText := sty.Tool.AgentPrompt.Width(remainingWidth).Render(prompt)
-		expandedHeader = lipgloss.JoinVertical(
-			lipgloss.Left,
-			header,
-			"",
-			lipgloss.JoinHorizontal(
-				lipgloss.Left,
-				taskTag,
-				" ",
-				promptText,
-			),
-		)
+	label := r.agent.dispatchLabel
+	if label == "" {
+		// Synchronous calls carry no stable label, so the row names the tool.
+		label = prettifyToolName(opts.ToolCall.Name)
 	}
 
-	var parts []string
-	if len(r.agent.nestedTools) > 0 {
-		childTools := tree.Root(expandedHeader)
-		addNestedTools(sty, childTools, r.agent.nestedTools, remainingWidth, true)
-		parts = append(parts, roundedTree(childTools, taskTagWidth-5).String())
-	} else {
-		parts = append(parts, expandedHeader)
-	}
+	description := subagentDispatchDescription(opts, r.agent.report)
+	return SubagentRow(sty, status, label, description, dispatchRunModel(opts), cappedWidth, opts)
+}
 
-	stillRunning := !opts.HasResult()
-	if r.agent.dispatchLabel != "" {
-		stillRunning = !r.agent.dispatchSettled()
+// subagentDispatchDescription derives the row's description in priority
+// order: the report's first output line, the backgrounded task, then the
+// dispatch prompt's first line.
+func subagentDispatchDescription(opts *ToolRenderOpts, report *message.SubAgentReport) string {
+	if report != nil && report.Output != "" {
+		first, _, _ := strings.Cut(report.Output, "\n")
+		return strings.TrimSpace(first)
 	}
-	if stillRunning && !opts.IsCanceled() {
-		parts = append(parts, "", opts.Anim.Render())
+	if task := backgroundedTask(opts); task != "" {
+		return task
 	}
-
-	result := lipgloss.JoinVertical(lipgloss.Left, parts...)
-
-	if report := r.agent.report; report != nil {
-		if report.Output == "" {
-			return result
-		}
-		body := toolOutputMarkdownContent(sty, report.Output, cappedWidth-toolBodyLeftPaddingTotal, true)
-		return joinToolParts(result, body)
+	var params agent.AgentDispatchParams
+	if err := json.Unmarshal([]byte(opts.ToolCall.Input), &params); err == nil {
+		first, _, _ := strings.Cut(params.Prompt, "\n")
+		return strings.TrimSpace(first)
 	}
-	if r.agent.dispatchLabel != "" {
-		return result
-	}
-	if opts.HasResult() && opts.Result.Content != "" {
-		body := toolOutputMarkdownContent(sty, opts.Result.Content, cappedWidth-toolBodyLeftPaddingTotal, true)
-		return joinToolParts(result, body)
-	}
-
-	return result
+	return ""
 }
 
 // -----------------------------------------------------------------------------
@@ -590,6 +497,54 @@ func addNestedTools(sty *styles.Styles, root *tree.Tree, nested []ToolMessageIte
 	for _, tool := range nested {
 		root.Child(tool.Render(width))
 	}
+}
+
+// SubagentRow renders one subagent dispatch as a single line: the status
+// glyph, the subagent's name in its identity hue, its label, the latest
+// action or final summary, and its model. A running dispatch keeps that
+// identity row with the pending glyph; only the streaming-input state
+// renders as "Delegating…", and RenderTool owns that label. Subagent
+// detail belongs in the child session the row navigates to, so the row
+// never grows a body, even when the item is expanded.
+func SubagentRow(sty *styles.Styles, status ToolStatus, label, description, model string, width int, opts *ToolRenderOpts) string {
+	rowOpts := opts
+	if opts != nil {
+		copied := *opts
+		copied.ExpandedContent = false
+		rowOpts = &copied
+	}
+	header := toolHeader(sty, status, RenderSubagentName(sty, label), width, rowOpts, subagentRowDescription(sty, description))
+	return appendSubagentRowModel(sty, header, model, width)
+}
+
+// subagentRowDescription renders "— <description>", the em dash opencode
+// puts between the agent and its description, or nothing when there is
+// no description to show. Runs of whitespace collapse to single spaces,
+// so a multiline description cannot make the row wrap.
+func subagentRowDescription(sty *styles.Styles, description string) string {
+	desc := strings.Join(strings.Fields(description), " ")
+	if desc == "" {
+		return ""
+	}
+	return sty.Tool.ParamMain.Render("— " + desc)
+}
+
+// appendSubagentRowModel appends " · <model>" to a rendered header,
+// truncating the model rather than pushing the row past the width.
+func appendSubagentRowModel(sty *styles.Styles, header, model string, width int) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return header
+	}
+	const minModelWidth = 12
+	// Reserve the leading space and the two-cell "· " separator as well
+	// as the model text, or the appended suffix overflows the row.
+	const separatorWidth = 3
+	room := width - lipgloss.Width(header) - separatorWidth
+	if room < minModelWidth {
+		return header
+	}
+	return header + " " + sty.Tool.ParamMain.Render("· "+ansi.Truncate(model, room, "…"))
 }
 
 // subagentHeader renders "✓ Create Subagent → Betty date-impl (model=hyper/glm-5)", truncating the model rather than dropping it.
