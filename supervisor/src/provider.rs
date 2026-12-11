@@ -227,9 +227,10 @@ pub struct ToolCtx {
 
 /// Executes tool calls for a step that finished with
 /// `reason == "tool_use"`. The supervisor calls this only behind
-/// that gate; no executor is wired yet (the shell tool lands in
-/// the next P4 task), so the supervisor's default is no
-/// dispatcher and a `tool_use` finish simply ends the turn. The
+/// that gate; production wires the tools registry (the shell tool)
+/// as its dispatcher in `Supervisor::new`, and
+/// [`ToolDispatcher::tool_defs`] feeds `ProviderRequest.tools` on
+/// every run (the stub provider ignores them). The
 /// boxed-future return keeps the trait object-safe. Results are
 /// expected one per call, in call order with matching
 /// `tool_call_id`s; the supervisor fills any missing entry with
@@ -253,8 +254,8 @@ pub trait ToolDispatcher: Send + Sync {
     /// flag, and the params default from the call input) and runs
     /// it through the permission broker before dispatch. The
     /// tool's check fn computes `safe`/`dangerous`/`danger`/
-    /// `grant_key` here (the shell classification lands with its
-    /// Task 3 check fn; file tools follow in Task 4).
+    /// `grant_key` here (the shell tool's check fn lives in the
+    /// tools registry; file tools follow in Task 4).
     ///
     /// `None` (the default) means the dispatcher supplied no check
     /// metadata. The gate fails closed on it: the call is refused

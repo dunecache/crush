@@ -2708,3 +2708,133 @@ fn shell_command_first_message_titles_session() {
 
     server.shutdown_and_wait();
 }
+
+/// Finds the first `tool_result` part data satisfying `pred`.
+fn find_tool_result(
+    msgs: &serde_json::Value,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> Option<&serde_json::Value> {
+    msgs.as_array()
+        .iter()
+        .flat_map(|arr| arr.iter())
+        .find_map(|m| {
+            m["parts"]
+                .as_array()
+                .iter()
+                .flat_map(|parts| parts.iter())
+                .find(|p| p["type"] == "tool_result" && pred(&p["data"]))
+                .map(|p| &p["data"])
+        })
+}
+
+#[test]
+fn agent_shell_tool_executes_echo_and_persists_result() {
+    // The stub replays the same script on every step, so after the
+    // first dispatch the loop repeats the call; the test cancels as
+    // soon as the first tool result lands in the transcript.
+    let script = r#"[{"tool_call":{"id":"c1","name":"shell","input":"{\"description\":\"say hi\",\"command\":\"echo hi\"}"}},{"finish":"tool_use"}]"#;
+    let mut server = Server::spawn_stub(script, 0);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-shell","prompt":"say hi"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(10), |v| {
+        find_tool_result(v, |r| {
+            r["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("hi") && c.contains("<cwd>"))
+        })
+        .is_some()
+    });
+    let result = find_tool_result(&msgs, |r| {
+        r["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("hi") && c.contains("<cwd>"))
+    })
+    .expect("shell tool result persisted");
+    assert_eq!(result["tool_call_id"], "c1", "result: {result}");
+    assert!(
+        result.get("is_error").is_none() || result["is_error"] == false,
+        "echo result is not an error: {result}"
+    );
+    let meta_text = result["metadata"].as_str().expect("metadata string");
+    let meta: serde_json::Value = serde_json::from_str(meta_text).expect("metadata parses as JSON");
+    assert!(
+        meta["output"]
+            .as_str()
+            .expect("metadata output")
+            .contains("hi"),
+        "metadata output carries the command stdout: {meta}"
+    );
+    assert_eq!(meta["description"], "say hi", "{meta}");
+    assert!(meta.get("shell_id").is_none(), "foreground: {meta}");
+
+    // Stop the stub's repeating loop and let the run settle.
+    let cancel_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/cancel");
+    let (status, resp) = http(&server, "POST", &cancel_path, None).expect("post cancel");
+    assert_eq!(status, 200, "cancel accepted: {resp}");
+    poll_json_until(&server, &agent_path, Duration::from_secs(5), |v| {
+        v["is_busy"] == false
+    });
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn agent_shell_tool_yolo_dangerous_denied() {
+    let script = r#"[{"tool_call":{"id":"c1","name":"shell","input":"{\"description\":\"fetch\",\"command\":\"curl https://example.com\"}"}},{"finish":"tool_use"}]"#;
+    let mut server = Server::spawn_stub(script, 0);
+    let path = server.data_dir.display().to_string();
+    let body = format!(
+        r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"permission_mode":"yolo","config":{{"options":{{"retry_max_attempts":1}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    );
+    let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
+    assert_eq!(status, 200, "create workspace: {resp}");
+    let ws_id = json(&resp)["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-yolo","prompt":"fetch it"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(10), |v| {
+        find_tool_result(v, |r| {
+            r["content"].as_str().is_some_and(|c| c.contains("yolo"))
+        })
+        .is_some()
+    });
+    let result = find_tool_result(&msgs, |r| {
+        r["content"].as_str().is_some_and(|c| c.contains("yolo"))
+    })
+    .expect("yolo denial persisted as the tool result");
+    assert_eq!(
+        result["is_error"], true,
+        "denial is an error result: {result}"
+    );
+    assert!(
+        result["content"]
+            .as_str()
+            .expect("content")
+            .contains("curl"),
+        "denial names the dangerous command: {result}"
+    );
+
+    let cancel_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/cancel");
+    let (status, resp) = http(&server, "POST", &cancel_path, None).expect("post cancel");
+    assert_eq!(status, 200, "cancel accepted: {resp}");
+    poll_json_until(&server, &agent_path, Duration::from_secs(5), |v| {
+        v["is_busy"] == false
+    });
+
+    server.shutdown_and_wait();
+}

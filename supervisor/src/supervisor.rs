@@ -615,6 +615,14 @@ impl Drop for ForegroundDropGuard {
 /// looping forever.
 pub const MAX_STEPS: usize = 100;
 
+/// Go `interruptedToolCallResult` (`internal/agent/settle.go`): the
+/// reply recorded for a tool call that will never be answered. The
+/// supervisor settles orphaned calls (cancel/error after the call
+/// part persisted but before any result) with this text so the next
+/// run's replay is protocol-valid, mirroring Go's
+/// `repairInterruptedToolCalls` behind `ListSettledMessages`.
+pub const INTERRUPTED_TOOL_CALL_RESULT: &str = "tool call was interrupted and did not produce a result, you may retry this call if the result is still needed";
+
 /// Per-workspace run supervisor. Cloneable; all clones share one
 /// state (the coordinator the workspace's clients share).
 #[derive(Clone)]
@@ -672,20 +680,30 @@ impl Supervisor {
             PermissionBroker::new(workspace_id.clone(), broker.clone(), cwd, initial_mode)
                 .with_registry(registry.clone()),
         );
+        let background = BackgroundShellManager::global();
+        // Production tool dispatch: the tools registry (shell tool)
+        // with its fail-closed permission check. Tests and embeddings
+        // replace it via `with_tool_dispatcher`.
+        let tool_dispatcher: Arc<dyn ToolDispatcher> = Arc::new(crate::tools::ToolRegistry::new(
+            workspace_id.clone(),
+            registry.clone(),
+            background.clone(),
+            broker.clone(),
+        ));
         let inner = Arc::new(SupervisorInner {
             state: Mutex::new(SupervisorState::new(CancellationToken::new())),
             workspace_id,
             registry,
             broker,
             turn_uids: AtomicU64::new(0),
-            background: BackgroundShellManager::global(),
+            background,
             permission_broker,
         });
         Supervisor {
             inner,
             provider,
             provider_fixed: false,
-            tool_dispatcher: None,
+            tool_dispatcher: Some(tool_dispatcher),
             max_steps: MAX_STEPS,
         }
     }
@@ -810,32 +828,62 @@ impl Supervisor {
             }
         };
         let env = self.inner.registry.workspace_env(&self.inner.workspace_id);
-        let shell = match self.inner.background.start_with_env(
+        Self::exec_foreground_in(
+            &self.inner.background,
+            &self.inner.broker,
             &self.inner.workspace_id,
             &cwd,
+            &env,
+            self.max_background_jobs(),
+            session_id,
+            tool_call_id,
             command,
             description,
-            self.max_background_jobs(),
-            &env,
-        ) {
-            Ok(shell) => shell,
-            Err(err) => {
-                return ForegroundOutcome::Failed {
-                    error: format!("Failed to start shell: {err}"),
-                };
-            }
-        };
+            token,
+            auto_background_after,
+        )
+        .await
+    }
+
+    /// Foreground execution core shared by [`Supervisor::exec_foreground`]
+    /// (workspace-resolved cwd/env) and the shell tool (caller-resolved
+    /// `workdir`), mirroring Go's `executeShellCommand` wait loop. See
+    /// `exec_foreground` for the outcome contract.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_foreground_in(
+        manager: &Arc<BackgroundShellManager>,
+        broker: &Broker,
+        workspace_id: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+        max_jobs: usize,
+        session_id: &str,
+        tool_call_id: &str,
+        command: &str,
+        description: &str,
+        token: &CancellationToken,
+        auto_background_after: Duration,
+    ) -> ForegroundOutcome {
+        let shell =
+            match manager.start_with_env(workspace_id, cwd, command, description, max_jobs, env) {
+                Ok(shell) => shell,
+                Err(err) => {
+                    return ForegroundOutcome::Failed {
+                        error: format!("Failed to start shell: {err}"),
+                    };
+                }
+            };
         let job_id = shell.id().to_string();
         let done_token = shell.done_token();
         let detach_token = if tool_call_id.is_empty() {
             None
         } else {
-            Some(self.inner.background.register_detach(tool_call_id))
+            Some(manager.register_detach(tool_call_id))
         };
         // Armed before the first await after start: dropping this
         // future from here on kills the job via the guard above.
         let mut drop_guard = ForegroundDropGuard {
-            manager: self.inner.background.clone(),
+            manager: manager.clone(),
             shell: shell.clone(),
             job_id: job_id.clone(),
             tool_call_id: tool_call_id.to_string(),
@@ -898,8 +946,8 @@ impl Supervisor {
                                 };
                                 let value = serde_json::to_value(&progress)
                                     .expect("tool_progress serializes");
-                                self.inner.broker.publish(
-                                    &self.inner.workspace_id,
+                                broker.publish(
+                                    workspace_id,
                                     events::payload_type::TOOL_PROGRESS,
                                     events::event_type::UPDATED,
                                     value,
@@ -915,13 +963,11 @@ impl Supervisor {
         }
 
         if !tool_call_id.is_empty() {
-            self.inner.background.unregister_detach(tool_call_id);
+            manager.unregister_detach(tool_call_id);
         }
 
         if cancelled && !shell.is_done() {
-            let _ = self
-                .inner
-                .background
+            let _ = manager
                 .kill(&job_id, crate::background::KILL_WAIT_TIMEOUT)
                 .await;
             drop_guard.disarm();
@@ -930,7 +976,7 @@ impl Supervisor {
 
         if shell.is_done() {
             let (stdout, stderr, _, exit_code) = shell.get_output();
-            let _ = self.inner.background.remove(&job_id);
+            let _ = manager.remove(&job_id);
             drop_guard.disarm();
             return ForegroundOutcome::Completed {
                 stdout,
@@ -1116,6 +1162,48 @@ impl Supervisor {
             halt_text,
             stop_turn,
             cancelled: false,
+        }
+    }
+
+    /// Settles every tool call on `assistant_msg` that has no result
+    /// yet by persisting an interrupted error `ToolResult` for each
+    /// (Go `settleToolCalls` / `repairInterruptedToolCalls`): one
+    /// `role: tool` message per call, published created, deduplicated
+    /// by call id (a retry attempt re-streams the same call part).
+    /// Best-effort like Go's deferred settle: a persist failure is
+    /// logged and settling continues with the remaining calls.
+    fn settle_unanswered_tool_calls(&self, session_id: &str, assistant_msg: &proto::Message) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for part in &assistant_msg.parts {
+            let proto::ContentPart::ToolCall(tc) = part else {
+                continue;
+            };
+            if !seen.insert(tc.id.clone()) {
+                continue;
+            }
+            let result = proto::ToolResult {
+                tool_call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                content: INTERRUPTED_TOOL_CALL_RESULT.to_string(),
+                data: String::new(),
+                mime_type: String::new(),
+                metadata: String::new(),
+                is_error: true,
+                finished_at_ms: now_millis(),
+            };
+            match self.persist_message(
+                session_id,
+                "tool",
+                vec![proto::ContentPart::ToolResult(result)],
+                "",
+                "",
+            ) {
+                Ok(msg) => self.publish_message(&msg, true),
+                Err(err) => eprintln!(
+                    "Failed to settle unanswered tool call {} for session {session_id}: {err}",
+                    tc.id
+                ),
+            }
         }
     }
 
@@ -2367,6 +2455,10 @@ impl Supervisor {
             }
 
             if cancelled || run_token.is_cancelled() {
+                // Calls streamed before the cancel have no results:
+                // settle them interrupted so the persisted transcript
+                // replays protocol-valid on the next run.
+                self.settle_unanswered_tool_calls(session_id, &assistant_msg);
                 append_finish_part(
                     &mut assistant_msg.parts,
                     "canceled",
@@ -2385,6 +2477,7 @@ impl Supervisor {
             }
 
             if let Some(err) = provider_error {
+                self.settle_unanswered_tool_calls(session_id, &assistant_msg);
                 return self
                     .finish_with_error(session_id, run_id, &assistant_msg, &err)
                     .await;
@@ -2439,6 +2532,10 @@ impl Supervisor {
                     )
                     .await;
                 if gated.cancelled {
+                    // Dispatch was cut off mid-batch: the results are
+                    // discarded, so settle the calls interrupted
+                    // instead of leaving them orphaned.
+                    self.settle_unanswered_tool_calls(session_id, &assistant_msg);
                     append_finish_part(
                         &mut assistant_msg.parts,
                         "canceled",
@@ -5290,6 +5387,249 @@ mod tests {
             "hook deny reason reaches the result: {}",
             results[0].content
         );
+    }
+
+    // --- Shell tool (Task 3, P4): production dispatcher + settle ---
+
+    fn shell_call(id: &str, input: &str) -> ProviderPart {
+        ProviderPart::ToolCall {
+            id: id.to_string(),
+            name: "shell".to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    fn shell_scripts(input: &str) -> Vec<Vec<ProviderPart>> {
+        vec![
+            vec![shell_call("c1", input), ProviderPart::finish("tool_use")],
+            vec![text("done"), ProviderPart::finish("end_turn")],
+        ]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_tool_production_echo_safe_no_prompt() {
+        let provider = StepProvider::new(
+            shell_scripts(r#"{"description":"say hi","command":"echo hi"}"#),
+            false,
+        );
+        let h = harness_gated(
+            "shellprod",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "normal",
+        );
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        // No `with_tool_dispatcher` override: `Supervisor::new` wires
+        // the production tools registry.
+        let supervisor = h.supervisor.clone();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-shellprod"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(results[0].content.contains("hi"), "{}", results[0].content);
+        assert!(
+            results[0].content.contains("<cwd>"),
+            "cwd suffix: {}",
+            results[0].content
+        );
+        let meta: Value = serde_json::from_str(&results[0].metadata).expect("metadata parses");
+        assert!(
+            meta["output"].as_str().expect("output").contains("hi"),
+            "{meta}"
+        );
+        // Safe `echo` in normal mode publishes no permission request.
+        let events = collect_until(&mut sub, Duration::from_millis(200), |_| false).await;
+        assert!(
+            permission_requests(&events).is_empty(),
+            "safe shell call must not prompt: {events:?}"
+        );
+        // The registry feeds ToolDefs on the step request.
+        let requests = provider.requests();
+        assert_eq!(
+            requests[0]
+                .tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["shell".to_string()],
+            "step-1 tools from the production registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_tool_yolo_dangerous_denied() {
+        let provider = StepProvider::new(
+            shell_scripts(r#"{"description":"fetch","command":"curl https://example.com"}"#),
+            false,
+        );
+        let h = harness_gated(
+            "shellyolo",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "yolo",
+        );
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let supervisor = h.supervisor.clone();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-shellyolo"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("yolo"),
+            "yolo refusal reaches the result: {}",
+            results[0].content
+        );
+        assert!(
+            results[0].content.contains("curl"),
+            "refusal names the command: {}",
+            results[0].content
+        );
+        let events = collect_until(&mut sub, Duration::from_millis(200), |_| false).await;
+        assert!(
+            permission_requests(&events).is_empty(),
+            "yolo must not prompt: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_tool_cancel_mid_dispatch_settles_orphaned_call() {
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    shell_call("c1", r#"{"description":"sleep","command":"sleep 30"}"#),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("recovered"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated(
+            "shellsettle",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "sysadmin",
+        );
+        seed_session(&h, "s1");
+        let supervisor = h.supervisor.clone();
+        let task = spawn_run(supervisor.clone(), "s1", "run-settle");
+        // Wait until the call part is persisted, then cancel while
+        // the shell dispatch is running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = messages(&h, "s1").iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, proto::ContentPart::ToolCall(c) if c.id == "c1"))
+            });
+            if found {
+                break;
+            }
+            assert!(Instant::now() < deadline, "tool call never persisted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancelled run finishes")
+            .expect("task ok")
+            .expect("terminal");
+        assert!(rc.cancelled, "{rc:?}");
+        // The orphaned call was settled with an interrupted result.
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].tool_call_id, "c1");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, INTERRUPTED_TOOL_CALL_RESULT);
+
+        // The next run replays a protocol-valid transcript: every
+        // persisted tool call has a matching tool result.
+        let supervisor = h.supervisor.clone();
+        let rc2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-settle2"),
+        )
+        .await
+        .expect("second run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc2.text, "recovered", "{rc2:?}");
+        let requests = provider.requests();
+        let replay = requests.last().expect("step requests recorded");
+        let mut call_ids = Vec::new();
+        let mut result_ids = Vec::new();
+        for msg in &replay.messages {
+            for part in &msg.parts {
+                match part {
+                    proto::ContentPart::ToolCall(c) => call_ids.push(c.id.clone()),
+                    proto::ContentPart::ToolResult(r) => result_ids.push(r.tool_call_id.clone()),
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            call_ids.contains(&"c1".to_string()),
+            "call in replay: {call_ids:?}"
+        );
+        for id in &call_ids {
+            assert!(
+                result_ids.contains(id),
+                "every replayed call has a result (orphan {id} settled)"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_tool_provider_error_settles_orphaned_call() {
+        let provider = StepProvider::new(
+            vec![vec![
+                shell_call("c1", r#"{"description":"say hi","command":"echo hi"}"#),
+                ProviderPart::Error(ProviderError::new("boom")),
+            ]],
+            false,
+        );
+        let h = harness_gated(
+            "shellerrsettle",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "sysadmin",
+        );
+        seed_session(&h, "s1");
+        let supervisor = h.supervisor.clone();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-errsettle"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.error, "boom", "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, INTERRUPTED_TOOL_CALL_RESULT);
     }
 
     #[tokio::test]

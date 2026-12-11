@@ -691,7 +691,7 @@ fn is_rune_start(b: u8) -> bool {
 /// OSC sequences (`ESC]` ... terminated by BEL or `ESC\`), ESC followed by
 /// a charset designator (`ESC(` / `ESC)` / `ESC*` / `ESC+` plus one byte),
 /// and any other two-byte escape. This is not a full VT parser.
-fn strip_ansi(input: &str) -> String {
+pub(crate) fn strip_ansi(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

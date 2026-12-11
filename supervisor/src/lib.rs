@@ -12,5 +12,6 @@ pub mod provider;
 pub mod retry;
 pub mod shell;
 pub mod supervisor;
+pub mod tools;
 pub mod transport;
 pub mod workspace;
