@@ -410,5 +410,7 @@ func GetReasoningMetadata(providerOptions fantasy.ProviderOptions) *ReasoningMet
 	return nil
 }
 
-var _ fantasy.Provider = (*provider)(nil)
-var _ fantasy.LanguageModel = (*languageModel)(nil)
+var (
+	_ fantasy.Provider      = (*provider)(nil)
+	_ fantasy.LanguageModel = (*languageModel)(nil)
+)

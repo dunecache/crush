@@ -26,6 +26,8 @@ func (g *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 		return nil, fmt.Errorf("no messages to send")
 	}
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := g.send(ctx, call, req, true)
 	if err != nil {
 		return nil, err

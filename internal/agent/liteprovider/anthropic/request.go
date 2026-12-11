@@ -865,8 +865,10 @@ func anyToUserLocation(v any) *userLocation {
 	}
 }
 
-var anthropicDocumentTitleDisallowed = regexp.MustCompile(`[^a-zA-Z0-9\s\-()\[\]]`)
-var anthropicDocumentTitleWhitespace = regexp.MustCompile(`\s+`)
+var (
+	anthropicDocumentTitleDisallowed = regexp.MustCompile(`[^a-zA-Z0-9\s\-()\[\]]`)
+	anthropicDocumentTitleWhitespace = regexp.MustCompile(`\s+`)
+)
 
 func sanitizeAnthropicDocumentTitle(filename string) string {
 	replaced := anthropicDocumentTitleDisallowed.ReplaceAllString(filename, " ")

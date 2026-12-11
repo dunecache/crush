@@ -393,6 +393,8 @@ func (o languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.S
 	params.Stream = true
 	params.StreamOptions = &chatStreamOptions{IncludeUsage: true}
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := o.do(ctx, params, o.requestHeaders(call), o.extraBody)
 	if err != nil {
 		return nil, fantasy.WrapTransportError(err)
@@ -889,6 +891,8 @@ func (o languageModel) streamObjectWithJSONMode(ctx context.Context, call fantas
 	params.Stream = true
 	params.StreamOptions = &chatStreamOptions{IncludeUsage: true}
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := o.do(ctx, params, objectCallHeaders(call), o.extraBody)
 	if err != nil {
 		return nil, fantasy.WrapTransportError(err)

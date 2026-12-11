@@ -253,10 +253,10 @@ func (m *UI) handlePickerKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	case msg.Code == tea.KeyUp:
 		m.pickerMove(-1)
 		return true, nil
-	case msg.Mod&(tea.ModCtrl) != 0 && msg.Code == 'a':
+	case msg.Mod&tea.ModCtrl != 0 && msg.Code == 'a':
 		m.pickerToggleActivity()
 		return true, nil
-	case msg.Mod&(tea.ModCtrl) != 0 && msg.Code == 'd':
+	case msg.Mod&tea.ModCtrl != 0 && msg.Code == 'd':
 		m.interruptPickerSelection()
 		return true, nil
 	}

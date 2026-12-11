@@ -449,6 +449,8 @@ func (o responsesLanguageModel) Stream(ctx context.Context, call fantasy.Call) (
 	}
 	params.Stream = true
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := o.do(ctx, params, o.requestHeaders(call))
 	if err != nil {
 		return nil, fantasy.WrapTransportError(err)
@@ -935,6 +937,8 @@ func (o responsesLanguageModel) streamObjectWithJSONMode(ctx context.Context, ca
 	}
 	params.Stream = true
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := o.do(ctx, params, objectCallHeaders(call))
 	if err != nil {
 		return nil, fantasy.WrapTransportError(err)

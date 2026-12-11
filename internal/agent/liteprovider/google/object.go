@@ -121,6 +121,8 @@ func (g *languageModel) streamObjectWithJSONMode(ctx context.Context, call fanta
 	req.GenerationConfig.ResponseMIMEType = "application/json"
 	req.GenerationConfig.ResponseJSONSchema = jsonSchemaMap
 
+	// The returned stream function owns the body and closes it.
+	//nolint:bodyclose
 	resp, err := g.send(ctx, fantasyCall, req, true)
 	if err != nil {
 		return nil, err
