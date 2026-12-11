@@ -1181,30 +1181,116 @@ impl Supervisor {
             if !seen.insert(tc.id.clone()) {
                 continue;
             }
-            let result = proto::ToolResult {
-                tool_call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                content: INTERRUPTED_TOOL_CALL_RESULT.to_string(),
-                data: String::new(),
-                mime_type: String::new(),
-                metadata: String::new(),
-                is_error: true,
-                finished_at_ms: now_millis(),
-            };
-            match self.persist_message(
-                session_id,
-                "tool",
-                vec![proto::ContentPart::ToolResult(result)],
-                "",
-                "",
-            ) {
-                Ok(msg) => self.publish_message(&msg, true),
-                Err(err) => eprintln!(
+            self.persist_interrupted_tool_result(session_id, tc);
+        }
+    }
+
+    /// Persists one interrupted error `ToolResult` for `tc` (its
+    /// own `role: tool` message, published created) and returns
+    /// the persisted message. Best-effort like Go's deferred
+    /// settle: a persist failure is logged and yields `None`.
+    fn persist_interrupted_tool_result(
+        &self,
+        session_id: &str,
+        tc: &proto::ToolCall,
+    ) -> Option<proto::Message> {
+        let result = proto::ToolResult {
+            tool_call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            content: INTERRUPTED_TOOL_CALL_RESULT.to_string(),
+            data: String::new(),
+            mime_type: String::new(),
+            metadata: String::new(),
+            is_error: true,
+            finished_at_ms: now_millis(),
+        };
+        match self.persist_message(
+            session_id,
+            "tool",
+            vec![proto::ContentPart::ToolResult(result)],
+            "",
+            "",
+        ) {
+            Ok(msg) => {
+                self.publish_message(&msg, true);
+                Some(msg)
+            }
+            Err(err) => {
+                eprintln!(
                     "Failed to settle unanswered tool call {} for session {session_id}: {err}",
                     tc.id
-                ),
+                );
+                None
             }
         }
+    }
+
+    /// Settles every tool call in `msgs` that has no result
+    /// anywhere in `msgs` (Go `repairInterruptedToolCalls`
+    /// behind `ListSettledMessages`): one persisted interrupted
+    /// result per orphaned call, deduplicated by call id.
+    /// Returns `(index, settled message)` pairs — the index of
+    /// the assistant message the call belongs to — so a caller
+    /// rebuilding an in-memory history can splice each result
+    /// back after its call. Settling is persisted, not just
+    /// in-memory, so later loads and readers see a
+    /// protocol-valid transcript too.
+    fn settle_orphaned_tool_calls(
+        &self,
+        session_id: &str,
+        msgs: &[proto::Message],
+    ) -> Vec<(usize, proto::Message)> {
+        let answered: HashSet<&str> = msgs
+            .iter()
+            .flat_map(|msg| msg.parts.iter())
+            .filter_map(|part| match part {
+                proto::ContentPart::ToolResult(result) => Some(result.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut settled: Vec<(usize, proto::Message)> = Vec::new();
+        for (idx, msg) in msgs.iter().enumerate() {
+            for part in &msg.parts {
+                let proto::ContentPart::ToolCall(tc) = part else {
+                    continue;
+                };
+                if !seen.insert(tc.id.clone()) || answered.contains(tc.id.as_str()) {
+                    continue;
+                }
+                if let Some(created) = self.persist_interrupted_tool_result(session_id, tc) {
+                    settled.push((idx, created));
+                }
+            }
+        }
+        settled
+    }
+
+    /// Settles orphaned calls left in the persisted transcript
+    /// (the panic path: the panicking step's `ToolCall` parts
+    /// were persisted by `update_and_publish` before the panic,
+    /// but no results were). Best-effort during unwind — a
+    /// failed load just leaves the repair to the next load's
+    /// repair-on-load pass.
+    fn settle_orphans_from_db(&self, session_id: &str) {
+        let msgs = match self.with_db(|db| {
+            db.list_messages(session_id)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(db_message_to_proto)
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))
+        }) {
+            Ok(msgs) => msgs,
+            Err(err) => {
+                eprintln!(
+                    "Failed to load messages to settle orphaned tool calls for session {session_id}: {err}"
+                );
+                return;
+            }
+        };
+        self.settle_orphaned_tool_calls(session_id, &msgs);
     }
 
     /// Persists one bang-mode shell command result as a user
@@ -1736,7 +1822,9 @@ impl Supervisor {
     /// terminal-guard catch-unwind wrapper (see `run_accepted`).
     ///
     /// Panic path: the guard publishes this turn's errored terminal,
-    /// then cleanup runs *before* the unwind resumes — the handoff
+    /// unanswered tool calls of the panicking step are settled
+    /// interrupted (persisted), then cleanup runs *before* the
+    /// unwind resumes — the handoff
     /// decision registered successor (stored in `slot` by the inner
     /// future the moment it was decided, or decided fresh here)
     /// settles and executes with its own guard, so a panicking
@@ -1776,6 +1864,13 @@ impl Supervisor {
             Err(payload) => {
                 let message = panic_message(&payload);
                 guard.publish_panic_error(&message).await;
+                // Settle before handoff: the panicking step may
+                // have persisted `ToolCall` parts whose results
+                // will now never be produced, and a queued
+                // successor's history load must already see them
+                // answered (Go `settleTurn` reaches every turn
+                // end, panic included, via its deferred settle).
+                self.settle_orphans_from_db(session_id);
                 self.cleanup_after_panic(
                     ctx_token, &slot, session_id, &run_token, run_id, turn_uid,
                 )
@@ -2087,13 +2182,26 @@ impl Supervisor {
         }
 
         // History is read before this turn's user message lands.
-        let history = match self.with_db(|db| db.list_messages(session_id)) {
+        let mut history = match self.with_db(|db| db.list_messages(session_id)) {
             Ok(rows) => rows
                 .into_iter()
                 .map(db_message_to_proto)
                 .collect::<Vec<_>>(),
             Err(err) => return error_complete(session_id, run_id, &err),
         };
+
+        // Repair-on-load (Go `ListSettledMessages` /
+        // `repairInterruptedToolCalls`): settle tool calls a
+        // dead process left without results before they are
+        // replayed to the provider, so the request is
+        // protocol-valid. Persisted (not just in-memory) so the
+        // transcript stays valid for later loads; each settled
+        // result is spliced after its assistant message in this
+        // run's in-memory history.
+        let settled = self.settle_orphaned_tool_calls(session_id, &history);
+        for (idx, msg) in settled.iter().rev() {
+            history.insert(idx + 1, msg.clone());
+        }
 
         let notes = self.take_notes(session_id);
         let host_context = self
@@ -2636,6 +2744,17 @@ impl Supervisor {
                 continue 'steps;
             }
 
+            // Calls streamed in a step that did not finish
+            // `tool_use` (e.g. `max_tokens` after a streamed call,
+            // or no dispatcher wired) never run — settle them
+            // interrupted before returning, mirroring Go's
+            // `settleTurn` (its per-reason texts collapse to the
+            // interrupted repair text here, as on the other
+            // settle paths) so the persisted transcript replays
+            // protocol-valid next run.
+            if !pending_tool_calls.is_empty() {
+                self.settle_unanswered_tool_calls(session_id, &assistant_msg);
+            }
             append_finish_part(
                 &mut assistant_msg.parts,
                 &mapped.reason,
@@ -5630,6 +5749,281 @@ mod tests {
         assert_eq!(results.len(), 1, "{results:?}");
         assert!(results[0].is_error, "{results:?}");
         assert_eq!(results[0].content, INTERRUPTED_TOOL_CALL_RESULT);
+    }
+
+    /// Every persisted `ToolCall` in a replayed request has a
+    /// matching `ToolResult` (the protocol-validity settle aims
+    /// for).
+    fn assert_replay_protocol_valid(messages: &[proto::Message]) {
+        let mut call_ids = Vec::new();
+        let mut result_ids = Vec::new();
+        for msg in messages {
+            for part in &msg.parts {
+                match part {
+                    proto::ContentPart::ToolCall(c) => call_ids.push(c.id.clone()),
+                    proto::ContentPart::ToolResult(r) => result_ids.push(r.tool_call_id.clone()),
+                    _ => {}
+                }
+            }
+        }
+        for id in &call_ids {
+            assert!(
+                result_ids.contains(id),
+                "every replayed call has a result (orphan {id} settled)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_tool_max_tokens_finish_settles_streamed_call() {
+        // A call streamed in a step that finishes `max_tokens`
+        // (not `tool_use`) never runs; it settles interrupted
+        // before the turn returns.
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    shell_call("c1", r#"{"description":"say hi","command":"echo hi"}"#),
+                    ProviderPart::finish("max_tokens"),
+                ],
+                vec![text("recovered"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated(
+            "shellmaxtokens",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "sysadmin",
+        );
+        seed_session(&h, "s1");
+        let supervisor = h.supervisor.clone();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-maxtokens"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(!rc.cancelled, "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].tool_call_id, "c1");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, INTERRUPTED_TOOL_CALL_RESULT);
+
+        // The next run replays a protocol-valid transcript and
+        // works normally.
+        let supervisor = h.supervisor.clone();
+        let rc2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-maxtokens2"),
+        )
+        .await
+        .expect("second run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc2.text, "recovered", "{rc2:?}");
+        let requests = provider.requests();
+        assert_replay_protocol_valid(&requests.last().expect("requests recorded").messages);
+    }
+
+    #[tokio::test]
+    async fn orphaned_call_from_prior_crash_settles_on_load() {
+        // Repair-on-load: an assistant message a dead process
+        // left with an unanswered tool call (seeded directly,
+        // bypassing every in-process settle path) is settled
+        // persisted before its history is replayed.
+        let provider = StepProvider::new(
+            vec![vec![text("recovered"), ProviderPart::finish("end_turn")]],
+            false,
+        );
+        let h = harness("repairload", provider.clone() as Arc<dyn Provider>);
+        seed_session(&h, "s1");
+        h.supervisor
+            .persist_message(
+                "s1",
+                "assistant",
+                vec![proto::ContentPart::ToolCall(proto::ToolCall {
+                    id: "c-orphan".to_string(),
+                    name: "shell".to_string(),
+                    input: r#"{"description":"say hi","command":"echo hi"}"#.to_string(),
+                    call_type: String::new(),
+                    finished: true,
+                    started_at_ms: 0,
+                })],
+                "",
+                "",
+            )
+            .expect("seed orphaned assistant");
+
+        let supervisor = h.supervisor.clone();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-repairload"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "recovered", "{rc:?}");
+
+        // The settled result was persisted (not just in-memory)…
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].tool_call_id, "c-orphan");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, INTERRUPTED_TOOL_CALL_RESULT);
+        // …and rode the step-1 request spliced after its call.
+        let requests = provider.requests();
+        let messages = &requests[0].messages;
+        assert_replay_protocol_valid(messages);
+        let call_pos = messages.iter().position(|m| {
+            m.parts
+                .iter()
+                .any(|p| matches!(p, proto::ContentPart::ToolCall(c) if c.id == "c-orphan"))
+        });
+        let result_pos = messages.iter().position(|m| {
+            m.parts.iter().any(
+                |p| matches!(p, proto::ContentPart::ToolResult(r) if r.tool_call_id == "c-orphan"),
+            )
+        });
+        assert!(
+            call_pos.is_some()
+                && result_pos.is_some_and(|pos| pos > call_pos.expect("call pos checked")),
+            "settled result spliced after its call: {messages:?}"
+        );
+    }
+
+    struct ToolCallThenPanicProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+        panicked: AtomicBool,
+    }
+
+    impl Provider for ToolCallThenPanicProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            self.requests.lock().expect("requests mutex").push(req);
+            if !self.panicked.swap(true, AtomicOrdering::SeqCst) {
+                let first = shell_call("c1", r#"{"description":"say hi","command":"echo hi"}"#);
+                Box::pin(async move {
+                    let stream = futures_util::stream::unfold(
+                        (false, Some(first)),
+                        |(done, mut part)| async move {
+                            if done {
+                                panic!("provider exploded after tool call");
+                            }
+                            let item = part.take().expect("first part present");
+                            Some((item, (true, part)))
+                        },
+                    );
+                    Ok(Box::pin(stream) as ProviderStream)
+                })
+            } else {
+                Box::pin(async move {
+                    Ok(boxed_parts(vec![
+                        text("recovered"),
+                        ProviderPart::finish("end_turn"),
+                    ]))
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_tool_panic_after_tool_call_settles_and_unwedges() {
+        let provider = Arc::new(ToolCallThenPanicProvider {
+            requests: Mutex::new(Vec::new()),
+            panicked: AtomicBool::new(false),
+        });
+        let h = harness("panicshellsettle", provider.clone() as Arc<dyn Provider>);
+        seed_session(&h, "s1");
+
+        let task = spawn_run(h.supervisor.clone(), "s1", "run-panicshell");
+        let joined = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("panicking run unwinds");
+        assert!(joined.is_err(), "panic resumes after cleanup: {joined:?}");
+
+        // The panicking step's unanswered call was settled
+        // interrupted (persisted) before the unwind resumed,
+        // and the session is not wedged.
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].tool_call_id, "c1");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, INTERRUPTED_TOOL_CALL_RESULT);
+        assert!(!h.supervisor.is_busy("s1"), "no leaked active entry");
+
+        // The next prompt works and replays a valid transcript.
+        let supervisor = h.supervisor.clone();
+        let rc2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-panicshell2"),
+        )
+        .await
+        .expect("second run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc2.text, "recovered", "{rc2:?}");
+        let requests = provider.requests.lock().expect("requests mutex");
+        assert_replay_protocol_valid(&requests.last().expect("requests recorded").messages);
+    }
+
+    #[tokio::test]
+    async fn shell_tool_yolo_denies_keyword_wrapped_and_substituted_curl() {
+        for (tag, command) in [
+            ("yolokw", "if curl https://example.com; then echo ok; fi"),
+            ("yolosubst", "x=$(curl https://example.com)"),
+            ("yoloarith", "curl $((1+1)) https://example.com"),
+        ] {
+            let input = serde_json::json!({"description": "fetch", "command": command}).to_string();
+            let provider = StepProvider::new(
+                vec![
+                    vec![shell_call("c1", &input), ProviderPart::finish("tool_use")],
+                    vec![text("done"), ProviderPart::finish("end_turn")],
+                ],
+                false,
+            );
+            let h = harness_gated(tag, provider.clone() as Arc<dyn Provider>, None, "yolo");
+            seed_session(&h, "s1");
+            let mut sub = h.broker.subscribe(&h.ws_id);
+            let supervisor = h.supervisor.clone();
+            let rc = tokio::time::timeout(
+                Duration::from_secs(10),
+                spawn_run(supervisor, "s1", &format!("run-{tag}")),
+            )
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+            assert_eq!(rc.text, "done", "{command}: {rc:?}");
+            let results = tool_results(&h, "s1");
+            assert_eq!(results.len(), 1, "{command}: {results:?}");
+            assert!(results[0].is_error, "{command}: {results:?}");
+            assert!(
+                results[0].content.contains("yolo"),
+                "{command}: yolo refusal reaches the result: {}",
+                results[0].content
+            );
+            assert!(
+                results[0].content.contains("curl"),
+                "{command}: refusal names curl: {}",
+                results[0].content
+            );
+            let events = collect_until(&mut sub, Duration::from_millis(200), |_| false).await;
+            assert!(
+                permission_requests(&events).is_empty(),
+                "{command}: yolo must not prompt: {events:?}"
+            );
+        }
     }
 
     #[tokio::test]

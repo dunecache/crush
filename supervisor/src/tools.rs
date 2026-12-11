@@ -1015,7 +1015,12 @@ fn is_safe_read_only(command: &str, extra: &[SafeCommand]) -> bool {
     }
     let builtin = builtin_safe_commands();
     stmts.iter().all(|stmt| {
-        if stmt.has_redirection || stmt.background || stmt.negated || !stmt.assigns.is_empty() {
+        if stmt.has_redirection
+            || stmt.background
+            || stmt.negated
+            || stmt.header_only
+            || !stmt.assigns.is_empty()
+        {
             return false;
         }
         if stmt.words.is_empty() {
@@ -1313,8 +1318,11 @@ struct CommandCheck {
 
 /// Static dangerous-command scan (Go `shell.CheckCommand` with
 /// `blockFuncs`): every simple command is expanded with an empty
-/// environment for matching; substitutions and dynamic command
-/// names fail closed as vague reasons, never as named matches.
+/// environment for matching; dynamic command names fail closed as
+/// vague reasons, substitutions fail closed as vague unless a
+/// blocked command is statically named inside them (see the
+/// inner scan below), and pure arithmetic expansions neither
+/// fail closed nor preempt a named match on other words.
 fn check_command(command: &str, blocked: &[String]) -> CommandCheck {
     let Ok(stmts) = lex_command(command) else {
         // Go returns an empty check for unparseable input: the shell
@@ -1326,6 +1334,42 @@ fn check_command(command: &str, blocked: &[String]) -> CommandCheck {
     for stmt in &stmts {
         if stmt.redirect_substitution {
             vague.get_or_insert_with(|| "process substitution in redirect position".to_string());
+        }
+        // Named scan of substitution inners first: a blocked
+        // command run inside `$(…)` / backticks / `<(…)` is named
+        // wherever the substitution sits — assignment values
+        // (`x=$(curl …)`, whose statement has no words at all),
+        // arguments, the command name, and for/case headers.
+        // (Go's AST walk prunes several of these to a vague
+        // reason; the inner argv0 is statically known here, so
+        // name it — a named match outranks vague findings, as in
+        // Go.) Pure arithmetic `$((…))` records no inner and
+        // never lands here.
+        for word in stmt.assigns.iter().chain(stmt.words.iter()) {
+            for inner in &word.substitution_inners {
+                let inner_check = check_command(inner, blocked);
+                if inner_check.matched {
+                    return CommandCheck {
+                        matched: true,
+                        reason: inner_check.reason,
+                    };
+                }
+            }
+        }
+        if stmt.header_only {
+            // `for`/`select`/`case` header: not an invocation, so
+            // no argv0 matching (its substitutions were scanned
+            // above); a real substitution still fails closed as
+            // vague.
+            if stmt
+                .assigns
+                .iter()
+                .chain(stmt.words.iter())
+                .any(|w| w.substitution)
+            {
+                vague.get_or_insert_with(|| "substitution in arguments".to_string());
+            }
+            continue;
         }
         let Some(first) = stmt.words.first() else {
             continue;
@@ -1572,6 +1616,7 @@ fn shell_grant_key(command: &str, dangerous: bool) -> String {
     if stmt.has_redirection
         || stmt.background
         || stmt.negated
+        || stmt.header_only
         || !stmt.assigns.is_empty()
         || stmt.words.is_empty()
         || stmt.words.iter().any(|w| w.dynamic || w.backslash)
@@ -1608,6 +1653,13 @@ struct Word {
     text: String,
     dynamic: bool,
     substitution: bool,
+    /// Raw inner command text of each `$(...)` / backtick /
+    /// process substitution in this word, so the dangerous scan
+    /// can name a blocked command run inside a substitution
+    /// wherever the substitution sits (`x=$(curl …)`, arguments,
+    /// command name). Pure arithmetic `$((…))` records nothing:
+    /// it runs no command and must not preempt named matching.
+    substitution_inners: Vec<String>,
     backslash: bool,
     quoted: bool,
     starts_quoted: bool,
@@ -1621,6 +1673,11 @@ struct SimpleCommand {
     redirect_substitution: bool,
     background: bool,
     negated: bool,
+    /// A `for`/`select`/`case` header: the words are a loop
+    /// variable, subject, and list/pattern items, not a command
+    /// invocation, so argv0 matching skips the statement (its
+    /// substitutions are still scanned).
+    header_only: bool,
 }
 
 fn is_assignment_word(word: &Word) -> bool {
@@ -1648,6 +1705,14 @@ struct Lexer {
     word_active: bool,
     assign_open: bool,
     expect_redirect: bool,
+    /// Statement index at which each open subshell's inner
+    /// statements begin (innermost last).
+    subshell_starts: Vec<usize>,
+    /// `[start, end)` statement range of the subshell most
+    /// recently closed by `)`, pending a following `&` (which
+    /// backgrounds the whole subshell) — cleared by any other
+    /// meaningful token.
+    closed_subshell: Option<(usize, usize)>,
 }
 
 impl Lexer {
@@ -1661,6 +1726,8 @@ impl Lexer {
             word_active: false,
             assign_open: true,
             expect_redirect: false,
+            subshell_starts: Vec::new(),
+            closed_subshell: None,
         }
     }
 
@@ -1711,18 +1778,79 @@ impl Lexer {
         self.cur.words.push(word);
     }
 
-    fn finish_stmt(&mut self) {
-        self.finish_word();
-        if !self.cur.words.is_empty() {
-            // `! cmd` negation, and the `time` keyword wrapping its
-            // command (Go defers to the wrapped statement).
-            if self.cur.words[0].text == "!" && self.cur.words.len() > 1 {
-                self.cur.words.remove(0);
-                self.cur.negated = true;
-            } else if self.cur.words[0].text == "time" && self.cur.words.len() > 1 {
-                self.cur.words.remove(0);
+    /// Strips leading shell keywords so the wrapped command's
+    /// argv0 is what the scans judge: negation (`!`), `time`
+    /// (with its `-p` flag), and the compound-command keywords
+    /// that precede a condition or body (`if`/`elif`/`while`/
+    /// `until` conditions, `then`/`else`/`do` bodies). Closing
+    /// keywords (`fi`/`done`/`esac`/`}`) and `{` likewise unwrap
+    /// (a lone closing keyword leaves an empty statement the
+    /// caller discards). `for`/`select`/`case` headers are not
+    /// invocations: the keyword (plus the loop variable for
+    /// `for`/`select`) is dropped and the statement is marked
+    /// `header_only` so argv0 matching skips it while
+    /// substitution scanning still sees its words. Quoted or
+    /// dynamic first words are never keywords (a quoted `"if"`
+    /// is a program name).
+    fn strip_leading_shell_keywords(&mut self) {
+        loop {
+            let Some(first) = self.cur.words.first() else {
+                return;
+            };
+            if first.quoted || first.dynamic {
+                return;
+            }
+            let keyword = first.text.clone();
+            match keyword.as_str() {
+                "!" => {
+                    if self.cur.words.len() <= 1 {
+                        return;
+                    }
+                    self.cur.words.remove(0);
+                    self.cur.negated = true;
+                }
+                "time" => {
+                    if self.cur.words.len() <= 1 {
+                        return;
+                    }
+                    self.cur.words.remove(0);
+                    if self
+                        .cur
+                        .words
+                        .first()
+                        .is_some_and(|w| w.text == "-p" && !w.quoted && !w.dynamic)
+                    {
+                        self.cur.words.remove(0);
+                    }
+                }
+                "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "}" | "fi"
+                | "done" | "esac" => {
+                    self.cur.words.remove(0);
+                }
+                "for" | "select" => {
+                    self.cur.header_only = true;
+                    self.cur.words.remove(0);
+                    // The loop variable name (`for NAME in …`):
+                    // the remaining words are the in-list (or
+                    // empty), never an argv0.
+                    if !self.cur.words.is_empty() {
+                        self.cur.words.remove(0);
+                    }
+                    return;
+                }
+                "case" => {
+                    self.cur.header_only = true;
+                    self.cur.words.remove(0);
+                    return;
+                }
+                _ => return,
             }
         }
+    }
+
+    fn finish_stmt(&mut self) {
+        self.finish_word();
+        self.strip_leading_shell_keywords();
         if !self.cur.words.is_empty() || !self.cur.assigns.is_empty() || self.cur.has_redirection {
             self.stmts.push(std::mem::take(&mut self.cur));
         } else {
@@ -1733,35 +1861,50 @@ impl Lexer {
     }
 
     /// Consumes a balanced `(...)` group (the opening paren is
-    /// current). Quotes inside are skipped naively.
-    fn consume_balanced_parens(&mut self) -> Result<(), ()> {
+    /// current) and returns its inner text (outer parens
+    /// excluded, nested parens kept). Quotes inside are skipped
+    /// naively for balancing but preserved in the capture.
+    fn consume_balanced_parens(&mut self) -> Result<String, ()> {
         let mut depth = 0usize;
+        let mut inner = String::new();
         while let Some(c) = self.bump() {
             match c {
-                '(' => depth += 1,
+                '(' => {
+                    depth += 1;
+                    if depth > 1 {
+                        inner.push(c);
+                    }
+                }
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(());
+                        return Ok(inner);
                     }
+                    inner.push(c);
                 }
                 '\'' => {
-                    while let Some(inner) = self.bump() {
-                        if inner == '\'' {
+                    inner.push(c);
+                    while let Some(q) = self.bump() {
+                        inner.push(q);
+                        if q == '\'' {
                             break;
                         }
                     }
                 }
                 '"' => {
-                    while let Some(inner) = self.bump() {
-                        if inner == '\\' {
-                            self.bump();
-                        } else if inner == '"' {
+                    inner.push(c);
+                    while let Some(q) = self.bump() {
+                        inner.push(q);
+                        if q == '\\' {
+                            if let Some(next) = self.bump() {
+                                inner.push(next);
+                            }
+                        } else if q == '"' {
                             break;
                         }
                     }
                 }
-                _ => {}
+                _ => inner.push(c),
             }
         }
         Err(())
@@ -1775,9 +1918,21 @@ impl Lexer {
         self.begin_word();
         match self.peek() {
             Some('(') => {
-                self.consume_balanced_parens()?;
-                self.word.dynamic = true;
-                self.word.substitution = true;
+                if self.peek_at(1) == Some('(') {
+                    // `$((…))` arithmetic expansion: dynamic (its
+                    // value depends on runtime state) but it runs
+                    // no command, so it records no substitution
+                    // inner and must not preempt named matching on
+                    // the statement's other words (`curl $((1+1))`
+                    // still names curl).
+                    let _ = self.consume_balanced_parens()?;
+                    self.word.dynamic = true;
+                } else {
+                    let inner = self.consume_balanced_parens()?;
+                    self.word.dynamic = true;
+                    self.word.substitution = true;
+                    self.word.substitution_inners.push(inner);
+                }
             }
             Some('{') => {
                 self.bump();
@@ -1836,17 +1991,22 @@ impl Lexer {
     fn parse_backticks(&mut self) -> Result<(), ()> {
         self.bump();
         self.begin_word();
+        let mut inner = String::new();
         while let Some(c) = self.bump() {
             match c {
                 '\\' => {
-                    self.bump();
+                    inner.push(c);
+                    if let Some(next) = self.bump() {
+                        inner.push(next);
+                    }
                 }
                 '`' => {
                     self.word.dynamic = true;
                     self.word.substitution = true;
+                    self.word.substitution_inners.push(inner);
                     return Ok(());
                 }
-                _ => {}
+                _ => inner.push(c),
             }
         }
         Err(())
@@ -1925,6 +2085,12 @@ impl Lexer {
 
     fn run(mut self) -> Result<Vec<SimpleCommand>, ()> {
         while let Some(c) = self.peek() {
+            // A just-closed subshell only stays backgroundable
+            // across whitespace until its `&`; any other
+            // meaningful token (`;`, `|`, a word, …) spends it.
+            if !matches!(c, ' ' | '\t' | '\r' | '&' | ')') {
+                self.closed_subshell = None;
+            }
             match c {
                 ' ' | '\t' | '\r' => {
                     self.bump();
@@ -1946,25 +2112,55 @@ impl Lexer {
                 '(' => {
                     // Subshell boundary: inner commands lex as their
                     // own statements (Go judges them by their parts).
+                    // Remember where they start so a following `&`
+                    // can background the whole subshell.
                     self.bump();
                     self.finish_stmt();
+                    self.subshell_starts.push(self.stmts.len());
                 }
                 ')' => {
                     self.bump();
                     self.finish_stmt();
+                    let start = self
+                        .subshell_starts
+                        .pop()
+                        .unwrap_or_else(|| self.stmts.len().saturating_sub(1));
+                    let end = self.stmts.len();
+                    self.closed_subshell = (start < end).then_some((start, end));
                 }
                 '&' => {
                     if self.peek_at(1) == Some('&') {
                         self.bump();
                         self.bump();
+                        self.closed_subshell = None;
                         self.finish_stmt();
                     } else if self.peek_at(1) == Some('>') {
                         self.parse_redirection();
                     } else {
                         self.bump();
                         self.finish_word();
-                        self.cur.background = true;
-                        self.finish_stmt();
+                        if !self.cur.words.is_empty()
+                            || !self.cur.assigns.is_empty()
+                            || self.cur.has_redirection
+                        {
+                            self.cur.background = true;
+                            self.closed_subshell = None;
+                            self.finish_stmt();
+                        } else if let Some((start, end)) = self.closed_subshell.take() {
+                            // `(cmd) &`: the `)` already pushed the
+                            // inner statements, so the background
+                            // flag lands on that range instead of
+                            // an empty statement that would be
+                            // discarded (`(ls) &` is not safe).
+                            let end = end.min(self.stmts.len());
+                            for stmt in &mut self.stmts[start..end] {
+                                stmt.background = true;
+                            }
+                            self.finish_stmt();
+                        } else {
+                            self.cur.background = true;
+                            self.finish_stmt();
+                        }
                     }
                 }
                 '|' => {
@@ -1978,9 +2174,10 @@ impl Lexer {
                     // Process substitution segment.
                     self.bump();
                     self.begin_word();
-                    self.consume_balanced_parens()?;
+                    let inner = self.consume_balanced_parens()?;
                     self.word.dynamic = true;
                     self.word.substitution = true;
+                    self.word.substitution_inners.push(inner);
                 }
                 '<' | '>' => {
                     self.parse_redirection();
@@ -2587,6 +2784,65 @@ mod tests {
         let subst = check(&h, "ls $(whoami)");
         assert!(!subst.safe && !subst.dangerous, "{subst:?}");
         assert_eq!(subst.danger, "substitution in arguments");
+    }
+
+    #[test]
+    fn shell_permission_keywords_substitutions_and_arithmetic() {
+        let h = harness("kwgaps");
+        // Leading shell keywords unwrap so the condition/body
+        // command's argv0 is what matches the blocklist.
+        for command in [
+            "if curl https://example.com; then echo ok; fi",
+            "while curl https://example.com; do echo ok; done",
+            "until curl https://example.com; do echo ok; done",
+            "for f in a b; do curl https://example.com; done",
+            "if true; then curl https://example.com; fi",
+            "if true; then echo a; else curl https://example.com; fi",
+            "while true; do curl https://example.com; done",
+            "! curl https://example.com",
+            "time curl https://example.com",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && c.danger == "curl", "{command}: {c:?}");
+            assert!(!c.safe, "{command}: {c:?}");
+        }
+        // A blocked command inside a substitution is named
+        // wherever the substitution sits, including assignment
+        // position (a statement with no words at all).
+        for command in [
+            "x=$(curl https://example.com)",
+            "echo $(curl https://example.com)",
+            "for f in $(curl https://example.com); do echo ok; done",
+            "$(curl https://example.com)",
+            "x=`curl https://example.com`",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && c.danger == "curl", "{command}: {c:?}");
+            assert!(!c.safe, "{command}: {c:?}");
+        }
+        // Pure arithmetic expansions run no command and must not
+        // preempt named matching on the real argv0.
+        let arith = check(&h, "curl $((1+1)) https://example.com");
+        assert!(arith.dangerous && arith.danger == "curl", "{arith:?}");
+        let arith_only = check(&h, "$((1+1))");
+        assert!(
+            !arith_only.safe && !arith_only.dangerous,
+            "arithmetic-only command name stays vague: {arith_only:?}"
+        );
+        assert_eq!(arith_only.danger, "expansion in command name");
+        // A backgrounded subshell is not silent-safe: the `&`
+        // after `)` backgrounds the inner statements.
+        assert!(
+            !check(&h, "(ls) &").safe,
+            "subshell background must fail the safe check"
+        );
+        assert!(
+            !check(&h, "(ls -la) &").safe,
+            "subshell background must fail the safe check"
+        );
+        assert!(check(&h, "(ls)").safe, "plain subshell stays safe");
+        // Closing keywords alone are not commands.
+        assert!(!check(&h, "echo ok; fi").dangerous);
     }
 
     #[test]
