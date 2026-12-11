@@ -26,6 +26,14 @@
 //! hand-rolled doublestar-style matcher (choice recorded in the
 //! Task 4 report). Relative paths resolve against the workspace
 //! directory through one shared helper for every tool.
+//!
+//! The `question` and `skill` tools (`question.go`/`skill.go`)
+//! register always-safe permission checks, mirroring Go: neither
+//! tool calls `permissions.Request` — the question tool *is* the
+//! prompt mechanism (its broker lives in `gate.rs` beside the
+//! permission broker), and the skill tool only reads an already
+//! discovered skill file. Hooks still wrap both, as Go's
+//! `hookedTool` wraps every catalogued tool.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -38,7 +46,7 @@ use serde_json::{Map, Value};
 use crate::background::BackgroundShellManager;
 use crate::broker::Broker;
 use crate::config_sync::ConfigSnapshot;
-use crate::gate::PermissionCheckReq;
+use crate::gate::{MAX_QUESTIONS, PermissionCheckReq, QuestionAskError, QuestionBroker, go_quote};
 use crate::proto;
 use crate::provider::{ToolCall, ToolCtx, ToolDef, ToolDispatcher};
 use crate::supervisor::{ForegroundOutcome, INTERRUPTED_TOOL_CALL_RESULT, Supervisor};
@@ -63,6 +71,10 @@ pub const EDIT_TOOL_NAME: &str = "edit";
 pub const GREP_TOOL_NAME: &str = "grep";
 /// Go `GlobToolName`.
 pub const GLOB_TOOL_NAME: &str = "glob";
+/// Go `QuestionToolName` / `SkillToolName`.
+pub const QUESTION_TOOL_NAME: &str = "question";
+/// Go `SkillToolName`.
+pub const SKILL_TOOL_NAME: &str = "skill";
 /// Go `MaxViewSize` (200KB): read content-section cap.
 const MAX_VIEW_SIZE: usize = 200 * 1024;
 /// Go `DefaultReadLimit`.
@@ -313,6 +325,129 @@ fn parse_glob_params(input: &str) -> Result<GlobParams, String> {
     })
 }
 
+/// One `question` tool option (Go `QuestionChoice` tool input).
+#[derive(Debug, Clone)]
+struct QuestionToolChoice {
+    label: String,
+    description: String,
+}
+
+/// One `question` tool item (Go `tools.QuestionItem`).
+#[derive(Debug, Clone)]
+struct QuestionToolItem {
+    question: String,
+    header: String,
+    options: Vec<QuestionToolChoice>,
+    multiple: bool,
+}
+
+/// Parsed `question` parameters (Go `QuestionParams`). Like Go's
+/// `UnmarshalJSON`, a string-encoded JSON array is accepted for
+/// `questions` (models occasionally double-serialize it); a missing
+/// field parses as an empty batch, which the executor rejects with
+/// Go's count error.
+fn parse_question_params(input: &str) -> Result<Vec<QuestionToolItem>, String> {
+    let obj = parse_file_object(QUESTION_TOOL_NAME, input)?;
+    let raw = match obj.get("questions") {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(encoded)) => {
+            let decoded: Value = serde_json::from_str(encoded.trim())
+                .map_err(|err| format!("questions must be an array: {err}"))?;
+            match decoded {
+                Value::Array(items) => items,
+                _ => {
+                    return Err("questions must be an array: expected a JSON array".to_string());
+                }
+            }
+        }
+        Some(_) => {
+            return Err("questions must be an array: expected a JSON array".to_string());
+        }
+    };
+    let mut items = Vec::with_capacity(raw.len());
+    for (index, raw_item) in raw.iter().enumerate() {
+        let Some(item_obj) = raw_item.as_object() else {
+            return Err(format!(
+                "invalid question parameter: questions[{index}] must be an object"
+            ));
+        };
+        let mut options = Vec::new();
+        match item_obj.get("options") {
+            None => {}
+            Some(Value::Array(raw_options)) => {
+                for (opt_index, raw_option) in raw_options.iter().enumerate() {
+                    let Some(option_obj) = raw_option.as_object() else {
+                        return Err(format!(
+                            "invalid question parameter: options[{opt_index}] must be an object"
+                        ));
+                    };
+                    options.push(QuestionToolChoice {
+                        label: file_string(QUESTION_TOOL_NAME, option_obj, "label")?
+                            .unwrap_or_default(),
+                        description: file_string(QUESTION_TOOL_NAME, option_obj, "description")?
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+            Some(_) => {
+                return Err("invalid question parameter: options must be an array".to_string());
+            }
+        }
+        items.push(QuestionToolItem {
+            question: file_string(QUESTION_TOOL_NAME, item_obj, "question")?.unwrap_or_default(),
+            header: file_string(QUESTION_TOOL_NAME, item_obj, "header")?.unwrap_or_default(),
+            options,
+            multiple: file_bool(QUESTION_TOOL_NAME, item_obj, "multiple", false)?,
+        });
+    }
+    Ok(items)
+}
+
+/// Converts one tool item to the service question (Go
+/// `QuestionItem.toQuestion`): no options means free text,
+/// `multiple` means multi-choice, option labels double as ids.
+/// The error text is Go's, bracketed label included.
+fn question_item_to_proto(item: &QuestionToolItem) -> Result<proto::QuestionItem, String> {
+    let trimmed_header = item.header.trim();
+    let label = if trimmed_header.is_empty() {
+        item.question.clone()
+    } else {
+        trimmed_header.to_string()
+    };
+    let question_type = if item.options.is_empty() {
+        "free_text"
+    } else if item.multiple {
+        "multi_choice"
+    } else {
+        "single_choice"
+    };
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut choices = Vec::with_capacity(item.options.len());
+    for (index, option) in item.options.iter().enumerate() {
+        let id = option.label.trim();
+        if id.is_empty() {
+            return Err(format!("[{label}] option {} must have a label", index + 1));
+        }
+        if !seen.insert(id) {
+            return Err(format!("[{label}] duplicate option label {}", go_quote(id)));
+        }
+        choices.push(proto::QuestionChoice {
+            id: id.to_string(),
+            label: option.label.clone(),
+            description: option.description.clone(),
+        });
+    }
+    Ok(proto::QuestionItem {
+        id: String::new(),
+        question_type: question_type.to_string(),
+        label,
+        question: item.question.clone(),
+        description: String::new(),
+        choices,
+    })
+}
+
 // --- Registry -----------------------------------------------------------------
 
 /// The production tool registry: every tool entry with its schema,
@@ -323,6 +458,10 @@ pub struct ToolRegistry {
     registry: Registry,
     background: Arc<BackgroundShellManager>,
     broker: Broker,
+    /// The workspace's question broker, shared with the supervisor
+    /// so the answer/cancel endpoints resolve the batches this
+    /// registry asks.
+    question_broker: Arc<QuestionBroker>,
     /// Filetracker port: `(session_id, resolved path)` → last read
     /// time, backing Go's must-read-before-write/edit rules. Reads
     /// record on successful text reads; writes and edits record
@@ -347,12 +486,14 @@ impl ToolRegistry {
         registry: Registry,
         background: Arc<BackgroundShellManager>,
         broker: Broker,
+        question_broker: Arc<QuestionBroker>,
     ) -> Self {
         ToolRegistry {
             workspace_id: workspace_id.into(),
             registry,
             background,
             broker,
+            question_broker,
             reads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -437,6 +578,8 @@ impl ToolRegistry {
             EDIT_TOOL_NAME => return self.execute_edit(ctx, call),
             GREP_TOOL_NAME => return self.execute_grep(ctx, call).await,
             GLOB_TOOL_NAME => return self.execute_glob(call).await,
+            QUESTION_TOOL_NAME => return self.execute_question(ctx, call).await,
+            SKILL_TOOL_NAME => return self.execute_skill(call),
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -1147,6 +1290,172 @@ fn gate_existing_content(resolved: &Path) -> GateExisting {
 }
 
 impl ToolRegistry {
+    // --- Question + skill tool executors ------------------------------------
+
+    /// Asks the user a batch of questions and renders the answers
+    /// (Go `NewQuestionTool` over `question.Service.Ask`): count and
+    /// option checks run here with Go's tool-layer texts, the
+    /// service-level validation runs in the broker, a user cancel
+    /// is the `User cancelled this question` error result, and a
+    /// run-token cancel is the context error, as in Go.
+    async fn execute_question(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let items = match parse_question_params(&call.input) {
+            Ok(items) => items,
+            Err(err) => return error_result(call, &err),
+        };
+        if items.is_empty() {
+            return error_result(call, "at least one question is required");
+        }
+        if items.len() > MAX_QUESTIONS {
+            return error_result(
+                call,
+                &format!(
+                    "exceeds maximum of {MAX_QUESTIONS} questions per batch (got {}). Split into multiple batches and tell the user there will be follow-up questions",
+                    items.len()
+                ),
+            );
+        }
+        let mut questions = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            match question_item_to_proto(item) {
+                Ok(mut question) => {
+                    // Go's Ask assigns ids into the shared slice, so
+                    // the result metadata carries them; assign here
+                    // (the broker keeps caller-set ids).
+                    question.id = crate::workspace::new_uuid();
+                    questions.push(question);
+                }
+                Err(err) => {
+                    return error_result(call, &format!("question {}: {err}", index + 1));
+                }
+            }
+        }
+        let request = proto::QuestionRequest {
+            id: String::new(),
+            session_id: ctx.session_id.clone(),
+            tool_call_id: call.id.clone(),
+            questions: questions.clone(),
+            confirm_title: String::new(),
+            confirm_description: String::new(),
+        };
+        match self.question_broker.ask(request, &ctx.run_token).await {
+            Ok(answers) => format_question_answers(call, &questions, &answers),
+            Err(QuestionAskError::Cancelled) => error_result(call, "User cancelled this question"),
+            Err(QuestionAskError::TokenCancelled) => error_result(call, "context canceled"),
+            Err(QuestionAskError::Message(message)) => error_result(call, &message),
+        }
+    }
+
+    /// Loads a discovered skill's instructions into the
+    /// conversation (Go `NewSkillTool`): the id resolves against the
+    /// workspace's active skill states first by path (Go's catalog
+    /// id), then by name (with Go's optional `crush:` prefix). The
+    /// instructions are read from the skill file at dispatch time —
+    /// Go pre-parses them at discovery, but the supervisor's
+    /// snapshot carries only discovery states.
+    fn execute_skill(&self, call: &ToolCall) -> proto::ToolResult {
+        let obj = match parse_file_object(SKILL_TOOL_NAME, &call.input) {
+            Ok(obj) => obj,
+            Err(err) => return error_result(call, &err),
+        };
+        let raw_id = match file_string(SKILL_TOOL_NAME, &obj, "id") {
+            Ok(value) => value.unwrap_or_default(),
+            Err(err) => return error_result(call, &err),
+        };
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return error_result(call, "id is required");
+        }
+        let active = self.active_skills();
+        let stripped = id.strip_prefix("crush:").unwrap_or(id);
+        let found = active.iter().find(|state| state.path == id).or_else(|| {
+            active
+                .iter()
+                .find(|state| state.name == id || state.name == stripped)
+        });
+        let Some(state) = found else {
+            return error_result(
+                call,
+                &format!(
+                    "skill {} not found. Available skills: {}",
+                    go_quote(id),
+                    available_skill_names(&active)
+                ),
+            );
+        };
+        let resolved = self.resolve_path(&state.path);
+        let (file, dir) = if resolved.is_dir() {
+            (resolved.join("SKILL.md"), resolved.clone())
+        } else {
+            let parent = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
+            (resolved.clone(), parent)
+        };
+        let content = match std::fs::read_to_string(&file) {
+            Ok(content) => content,
+            Err(err) => {
+                return error_result(call, &format!("read skill {}: {err}", go_quote(id)));
+            }
+        };
+        let instructions = match skill_instructions(&content) {
+            Ok(instructions) => instructions,
+            Err(err) => return error_result(call, &err),
+        };
+        let directory = dir.display().to_string();
+        let text = format!(
+            "<skill_content name={}>\n# Skill: {}\n\n{}\n\nBase directory for this skill: {}\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\n</skill_content>",
+            go_quote(&state.name),
+            state.name,
+            instructions.trim(),
+            directory
+        );
+        let mut map = Map::new();
+        map.insert("name".to_string(), Value::String(state.name.clone()));
+        map.insert("directory".to_string(), Value::String(directory));
+        text_result(call, text, metadata_string(map))
+    }
+
+    /// The workspace's discovery states as synced on the wire view.
+    fn workspace_skill_states(&self) -> Vec<proto::SkillState> {
+        self.registry
+            .get(&self.workspace_id)
+            .map(|ws| ws.skills)
+            .unwrap_or_default()
+    }
+
+    /// Skills the tool may load: discovery states that parsed
+    /// cleanly (`state == 0`, Go `StateNormal`), minus names in
+    /// `options.disabled_skills`, deduplicated by name with the
+    /// last occurrence winning (Go `Filter` + `Deduplicate` over
+    /// the active set). Error states never became skills in Go, so
+    /// they are neither loadable nor listed as available.
+    fn active_skills(&self) -> Vec<proto::SkillState> {
+        let disabled = self.disabled_skill_names();
+        let mut by_name: HashMap<String, proto::SkillState> = HashMap::new();
+        for state in self.workspace_skill_states() {
+            if state.state != 0 || state.name.is_empty() || disabled.contains(&state.name) {
+                continue;
+            }
+            by_name.insert(state.name.clone(), state);
+        }
+        by_name.into_values().collect()
+    }
+
+    /// `options.disabled_skills` from the config snapshot.
+    fn disabled_skill_names(&self) -> HashSet<String> {
+        let snapshot = self.workspace_snapshot();
+        snapshot
+            .get("options")
+            .and_then(|options| options.get("disabled_skills"))
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Permission classification for the file tools, mirroring
     /// each Go tool's `permissions.Request` calls:
     ///
@@ -1334,6 +1643,128 @@ impl ToolRegistry {
             _ => None,
         }
     }
+}
+
+// --- Question answer rendering (Go formatAnswers/answerText) ------------------
+
+/// Renders the answered batch as Go's tool response: the
+/// OpenCode-shaped text plus structured metadata (Go
+/// `QuestionResponseMetadata`, whose answers use the internal
+/// `question_id` key, not the wire `request_id`).
+fn format_question_answers(
+    call: &ToolCall,
+    questions: &[proto::QuestionItem],
+    answers: &[proto::QuestionResponse],
+) -> proto::ToolResult {
+    let parts: Vec<String> = questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            format!(
+                "{}={}",
+                go_quote(&question.question),
+                go_quote(&answer_text(answers, index))
+            )
+        })
+        .collect();
+    let content = format!(
+        "User has answered your questions: {}. You can now continue with the user's answers in mind.",
+        parts.join(", ")
+    );
+    let mut map = Map::new();
+    map.insert(
+        "questions".to_string(),
+        serde_json::to_value(questions).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "answers".to_string(),
+        Value::Array(answers.iter().map(internal_answer_value).collect()),
+    );
+    text_result(call, content, metadata_string(map))
+}
+
+/// One answer as comma-joined values: yes/no, selected ids, then
+/// free text; `Unanswered` when absent or empty (Go `answerText`).
+fn answer_text(answers: &[proto::QuestionResponse], index: usize) -> String {
+    let Some(answer) = answers.get(index) else {
+        return "Unanswered".to_string();
+    };
+    let mut values: Vec<&str> = Vec::new();
+    if let Some(yes) = answer.yes {
+        values.push(if yes { "Yes" } else { "No" });
+    }
+    values.extend(answer.selected_ids.iter().map(String::as_str));
+    if !answer.fill_in_text.is_empty() {
+        values.push(&answer.fill_in_text);
+    }
+    if values.is_empty() {
+        "Unanswered".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
+/// The internal `question.Answer` JSON for one wire response:
+/// `question_id` key, empty fields omitted (Go `omitempty`).
+fn internal_answer_value(answer: &proto::QuestionResponse) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "question_id".to_string(),
+        Value::String(answer.question_id.clone()),
+    );
+    if !answer.selected_ids.is_empty() {
+        map.insert(
+            "selected_ids".to_string(),
+            serde_json::json!(answer.selected_ids),
+        );
+    }
+    if !answer.fill_in_text.is_empty() {
+        map.insert(
+            "fill_in_text".to_string(),
+            Value::String(answer.fill_in_text.clone()),
+        );
+    }
+    if let Some(yes) = answer.yes {
+        map.insert("yes".to_string(), Value::Bool(yes));
+    }
+    if let Some(notes) = &answer.notes
+        && !notes.is_empty()
+    {
+        map.insert("notes".to_string(), serde_json::json!(notes));
+    }
+    Value::Object(map)
+}
+
+// --- Skill content parsing (Go splitFrontmatter body) -------------------------
+
+/// The sorted names of the active skills, or `none` (Go
+/// `availableSkillNames`).
+fn available_skill_names(active: &[proto::SkillState]) -> String {
+    if active.is_empty() {
+        return "none".to_string();
+    }
+    let mut names: Vec<&str> = active.iter().map(|state| state.name.as_str()).collect();
+    names.sort();
+    names.join(", ")
+}
+
+/// Extracts the instruction body from SKILL.md content (Go
+/// `splitFrontmatter` + trim): YAML frontmatter between `---`
+/// fences is required, matching the discovery parse errors.
+fn skill_instructions(content: &str) -> Result<String, String> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let Some(start) = lines.iter().position(|line| !line.trim().is_empty()) else {
+        return Err("no YAML frontmatter found".to_string());
+    };
+    if lines[start].trim() != "---" {
+        return Err("no YAML frontmatter found".to_string());
+    }
+    let Some(end) = (start + 1..lines.len()).find(|&index| lines[index].trim() == "---") else {
+        return Err("unclosed frontmatter".to_string());
+    };
+    Ok(lines[end + 1..].join("\n").trim().to_string())
 }
 
 /// Filetracker freshness verdict (Go `filetracker.LastReadTime`).
@@ -3373,6 +3804,8 @@ impl ToolDispatcher for ToolRegistry {
             edit_tool_def(),
             grep_tool_def(),
             glob_tool_def(),
+            question_tool_def(),
+            skill_tool_def(),
         ]
     }
 
@@ -3380,6 +3813,31 @@ impl ToolDispatcher for ToolRegistry {
         match call.name.as_str() {
             READ_TOOL_NAME | WRITE_TOOL_NAME | EDIT_TOOL_NAME | GREP_TOOL_NAME | GLOB_TOOL_NAME => {
                 return self.file_permission_check(ctx, call);
+            }
+            // Go registers no permission prompt for either tool: the
+            // question tool is itself the prompt, and the skill tool
+            // only reads an already-discovered skill. The safe check
+            // keeps the fail-closed gate explicit (never `None`).
+            QUESTION_TOOL_NAME | SKILL_TOOL_NAME => {
+                let (action, description) = if call.name == QUESTION_TOOL_NAME {
+                    ("ask", "Ask user questions".to_string())
+                } else {
+                    ("load", "Load skill instructions".to_string())
+                };
+                return Some(PermissionCheckReq {
+                    session_id: ctx.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    description,
+                    action: action.to_string(),
+                    params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
+                    path: String::new(),
+                    danger: String::new(),
+                    grant_key: String::new(),
+                    safe: true,
+                    dangerous: false,
+                    hook_approved: false,
+                });
             }
             SHELL_TOOL_NAME => {}
             _ => return None,
@@ -3854,6 +4312,80 @@ fn glob_tool_def() -> ToolDef {
                 }
             },
             "required": ["pattern"]
+        }),
+    }
+}
+
+/// The `question` entry's model-facing definition (Go
+/// `NewQuestionTool` schema from `QuestionParams` + `question.md`).
+fn question_tool_def() -> ToolDef {
+    ToolDef {
+        name: QUESTION_TOOL_NAME.to_string(),
+        description: "Ask the user one or more questions during execution (at most 5 per batch) and wait for their answers: use choices to gather preferences, clarify ambiguous instructions, or get decisions; omit `options` for an open-ended question answered in free text. Set `multiple: true` to allow selecting more than one choice. A \"Type your own answer\" option is added automatically; if you recommend an option, put it first and end its label with \"(Recommended)\".".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "Questions to ask",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {
+                                "type": "string",
+                                "description": "Complete question"
+                            },
+                            "header": {
+                                "type": "string",
+                                "description": "Very short label (max 30 chars)"
+                            },
+                            "options": {
+                                "type": "array",
+                                "description": "Available choices",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {
+                                            "type": "string",
+                                            "description": "Display text (1-5 words, concise)"
+                                        },
+                                        "description": {
+                                            "type": "string",
+                                            "description": "Explanation of choice"
+                                        }
+                                    },
+                                    "required": ["label", "description"]
+                                }
+                            },
+                            "multiple": {
+                                "type": "boolean",
+                                "description": "Allow selecting multiple choices"
+                            }
+                        },
+                        "required": ["question", "header", "options"]
+                    }
+                }
+            },
+            "required": ["questions"]
+        }),
+    }
+}
+
+/// The `skill` entry's model-facing definition (Go `NewSkillTool`
+/// schema from `SkillParams` + `skill.md`).
+fn skill_tool_def() -> ToolDef {
+    ToolDef {
+        name: SKILL_TOOL_NAME.to_string(),
+        description: "Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description. The skill ID must match an available skill or a skill explicitly referenced by the user.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "The ID of an available skill or a skill explicitly referenced by the user"
+                }
+            },
+            "required": ["id"]
         }),
     }
 }
@@ -6012,11 +6544,22 @@ mod tests {
     struct Harness {
         dispatcher: ToolRegistry,
         manager: Arc<BackgroundShellManager>,
+        question_broker: Arc<QuestionBroker>,
         ws_path: PathBuf,
         ws_id: String,
     }
 
     fn harness(tag: &str) -> Harness {
+        harness_with(tag, Vec::new(), None)
+    }
+
+    /// Harness whose workspace carries the given synced skill
+    /// states and optional config snapshot (skill tool fixtures).
+    fn harness_with(
+        tag: &str,
+        skills: Vec<crate::proto::SkillState>,
+        config: Option<serde_json::Value>,
+    ) -> Harness {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("crush-sup-tools-{}-{tag}-{n}", std::process::id()));
@@ -6026,14 +6569,25 @@ mod tests {
             .create(crate::proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                config,
+                skills,
                 ..Default::default()
             })
             .expect("create workspace");
         let manager = Arc::new(BackgroundShellManager::new());
-        let dispatcher = ToolRegistry::new(ws.id.clone(), registry, manager.clone(), Broker::new());
+        let broker = Broker::new();
+        let question_broker = Arc::new(QuestionBroker::new(ws.id.clone(), broker.clone()));
+        let dispatcher = ToolRegistry::new(
+            ws.id.clone(),
+            registry,
+            manager.clone(),
+            broker,
+            question_broker.clone(),
+        );
         Harness {
             dispatcher,
             manager,
+            question_broker,
             ws_path: dir,
             ws_id: ws.id,
         }
@@ -7198,7 +7752,9 @@ mod tests {
         let h = harness("registry");
         let defs = h.dispatcher.tool_defs();
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        for expected in ["shell", "read", "write", "edit", "grep", "glob"] {
+        for expected in [
+            "shell", "read", "write", "edit", "grep", "glob", "question", "skill",
+        ] {
             assert!(
                 names.contains(&expected),
                 "registry is missing {expected}: {names:?}"
@@ -7225,11 +7781,494 @@ mod tests {
             find("glob").input_schema["required"],
             serde_json::json!(["pattern"])
         );
+        assert_eq!(
+            find("question").input_schema["required"],
+            serde_json::json!(["questions"])
+        );
+        assert_eq!(
+            find("skill").input_schema["required"],
+            serde_json::json!(["id"])
+        );
         assert!(
             find("read").description.contains("Read a file by path"),
             "{}",
             find("read").description
         );
+    }
+
+    // --- Task 5: question + skill tools ---------------------------------------
+
+    fn question_call(id: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: QUESTION_TOOL_NAME.to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    fn skill_call(id: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: SKILL_TOOL_NAME.to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    fn db_question_input() -> serde_json::Value {
+        serde_json::json!({"questions": [{"question": "Which database?", "header": "Database", "options": [{"label": "PostgreSQL", "description": "Relational DB"}, {"label": "SQLite", "description": "Embedded DB"}]}]})
+    }
+
+    /// Dispatches a question call, running `act` once its batch is
+    /// pending at the broker (answer/cancel/token-cancel), then
+    /// returns the tool result.
+    async fn dispatch_question_while_pending(
+        h: &Harness,
+        ctx: &ToolCtx,
+        call: ToolCall,
+        act: impl FnOnce(&QuestionBroker, &crate::proto::QuestionRequest),
+    ) -> crate::proto::ToolResult {
+        let dispatch = h.dispatcher.dispatch(ctx, std::slice::from_ref(&call));
+        tokio::pin!(dispatch);
+        let mut act = Some(act);
+        loop {
+            tokio::select! {
+                biased;
+                results = &mut dispatch => {
+                    assert_eq!(results.len(), 1, "one result: {results:?}");
+                    return results.into_iter().next().expect("one result");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    if act.is_some()
+                        && let Some(request) =
+                            h.question_broker.pending().into_iter().next()
+                    {
+                        let run = act.take().expect("action present");
+                        run(&h.question_broker, &request);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dispatch_question_direct(
+        h: &Harness,
+        input: serde_json::Value,
+    ) -> crate::proto::ToolResult {
+        let results = h
+            .dispatcher
+            .dispatch(&ctx(h), &[question_call("c1", input)])
+            .await;
+        assert_eq!(results.len(), 1, "one result: {results:?}");
+        results.into_iter().next().expect("one result")
+    }
+
+    #[tokio::test]
+    async fn question_tool_answer_flow_and_metadata() {
+        let h = harness("qanswer");
+        let result = dispatch_question_while_pending(
+            &h,
+            &ctx(&h),
+            question_call("c1", db_question_input()),
+            |broker, request| {
+                assert_eq!(request.session_id, "s1", "{request:?}");
+                assert_eq!(request.tool_call_id, "c1", "{request:?}");
+                assert!(!request.id.is_empty(), "{request:?}");
+                assert_eq!(request.questions[0].question_type, "single_choice");
+                assert_eq!(request.questions[0].label, "Database");
+                assert!(!request.questions[0].id.is_empty(), "{request:?}");
+                assert!(
+                    broker.answer(
+                        &request.id,
+                        vec![crate::proto::QuestionResponse {
+                            question_id: request.questions[0].id.clone(),
+                            selected_ids: vec!["PostgreSQL".to_string()],
+                            ..Default::default()
+                        }],
+                    ),
+                    "answer resolves the pending batch"
+                );
+            },
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            result.content,
+            "User has answered your questions: \"Which database?\"=\"PostgreSQL\". You can now continue with the user's answers in mind."
+        );
+        let meta = metadata(&result);
+        assert_eq!(
+            meta["questions"][0]["question"], "Which database?",
+            "{meta}"
+        );
+        assert_eq!(meta["questions"][0]["type"], "single_choice", "{meta}");
+        assert_eq!(
+            meta["answers"][0]["question_id"], meta["questions"][0]["id"],
+            "metadata answers use the internal question_id key: {meta}"
+        );
+        assert_eq!(
+            meta["answers"][0]["selected_ids"],
+            serde_json::json!(["PostgreSQL"]),
+            "{meta}"
+        );
+        assert_eq!(h.question_broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn question_tool_string_encoded_and_free_text() {
+        let h = harness("qstring");
+        // Models sometimes double-encode `questions` as a JSON string
+        // (Go `QuestionParams.UnmarshalJSON` accepts it).
+        let encoded = serde_json::to_string(&serde_json::json!([
+            {"question": "Anything else?", "header": "Notes"}
+        ]))
+        .expect("encode questions");
+        let input = serde_json::json!({"questions": encoded});
+        let result = dispatch_question_while_pending(
+            &h,
+            &ctx(&h),
+            question_call("c1", input),
+            |broker, request| {
+                assert_eq!(
+                    request.questions[0].question_type, "free_text",
+                    "{request:?}"
+                );
+                assert!(
+                    broker.answer(
+                        &request.id,
+                        vec![crate::proto::QuestionResponse {
+                            question_id: request.questions[0].id.clone(),
+                            fill_in_text: "hello free".to_string(),
+                            ..Default::default()
+                        }],
+                    ),
+                    "free-text answer resolves"
+                );
+            },
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result.content.contains("\"Anything else?\"=\"hello free\""),
+            "content: {}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn question_tool_user_cancel_then_second_question_works() {
+        let h = harness("qcancel");
+        let result = dispatch_question_while_pending(
+            &h,
+            &ctx(&h),
+            question_call("c1", db_question_input()),
+            |broker, request| {
+                assert!(broker.cancel(&request.id), "cancel resolves the batch");
+                assert!(!broker.cancel(&request.id), "second cancel finds nothing");
+            },
+        )
+        .await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, "User cancelled this question");
+        assert_eq!(h.question_broker.pending_count(), 0, "pending freed");
+
+        // The broker stays usable: a second question answers normally.
+        let result = dispatch_question_while_pending(
+            &h,
+            &ctx(&h),
+            question_call("c2", db_question_input()),
+            |broker, request| {
+                assert!(broker.answer(
+                    &request.id,
+                    vec![crate::proto::QuestionResponse {
+                        question_id: request.questions[0].id.clone(),
+                        selected_ids: vec!["SQLite".to_string()],
+                        ..Default::default()
+                    }],
+                ));
+            },
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(result.content.contains("=\"SQLite\""), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn question_tool_token_cancel_frees_pending() {
+        let h = harness("qtoken");
+        let token = CancellationToken::new();
+        let run_ctx = ToolCtx {
+            workspace_id: h.ws_id.clone(),
+            session_id: "s1".to_string(),
+            run_token: token.clone(),
+        };
+        let result = dispatch_question_while_pending(
+            &h,
+            &run_ctx,
+            question_call("c1", db_question_input()),
+            |_broker, _request| token.cancel(),
+        )
+        .await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, "context canceled");
+        assert_eq!(
+            h.question_broker.pending_count(),
+            0,
+            "pending freed on cancel"
+        );
+
+        // A later question on a fresh token still answers.
+        let result = dispatch_question_while_pending(
+            &h,
+            &ctx(&h),
+            question_call("c2", db_question_input()),
+            |broker, request| {
+                assert!(broker.answer(
+                    &request.id,
+                    vec![crate::proto::QuestionResponse {
+                        question_id: request.questions[0].id.clone(),
+                        selected_ids: vec!["PostgreSQL".to_string()],
+                        ..Default::default()
+                    }],
+                ));
+            },
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn question_tool_validation_errors_mirror_go() {
+        let h = harness("qvalidate");
+        let six_questions: Vec<serde_json::Value> = (0..6)
+            .map(|i| serde_json::json!({"question": format!("Q{i}?"), "header": format!("H{i}")}))
+            .collect();
+        let long_text = "x".repeat(241);
+        let long_label = "y".repeat(201);
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!({}), "at least one question is required"),
+            (
+                serde_json::json!({"questions": []}),
+                "at least one question is required",
+            ),
+            (
+                serde_json::json!({"questions": six_questions}),
+                "exceeds maximum of 5 questions per batch (got 6). Split into multiple batches and tell the user there will be follow-up questions",
+            ),
+            (
+                serde_json::json!({"questions": [{"question": "Which?", "header": "Database", "options": [{"label": " ", "description": "blank"}]}]}),
+                "question 1: [Database] option 1 must have a label",
+            ),
+            (
+                serde_json::json!({"questions": [{"question": "Which?", "header": "Database", "options": [{"label": "PostgreSQL"}, {"label": "PostgreSQL"}]}]}),
+                "question 1: [Database] duplicate option label \"PostgreSQL\"",
+            ),
+            (
+                serde_json::json!({"questions": [{"question": long_text, "header": "Database", "options": [{"label": "A"}]}]}),
+                "question 1: [Database]: text exceeds 240 characters (got 241)",
+            ),
+            (
+                serde_json::json!({"questions": [{"question": "Which?", "header": "Database", "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}, {"label": "D"}, {"label": "E"}, {"label": "F"}]}]}),
+                "question 1: [Database]: choices exceed maximum of 5 (got 6)",
+            ),
+            (
+                serde_json::json!({"questions": [{"question": "Which?", "header": "Database", "options": [{"label": long_label}]}]}),
+                "question 1: [Database]: choice 1 label exceeds 200 characters (got 201)",
+            ),
+            (
+                serde_json::json!({"questions": 42}),
+                "questions must be an array: expected a JSON array",
+            ),
+        ];
+        for (input, expected) in cases {
+            let result = dispatch_question_direct(&h, input).await;
+            assert!(result.is_error, "expected error, got {result:?}");
+            assert_eq!(result.content, expected);
+            assert_eq!(h.question_broker.pending_count(), 0, "nothing pending");
+        }
+    }
+
+    #[test]
+    fn question_and_skill_register_safe_permission_checks() {
+        let h = harness("qsafe");
+        for name in [QUESTION_TOOL_NAME, SKILL_TOOL_NAME] {
+            let check = h
+                .dispatcher
+                .permission_check(
+                    &ctx(&h),
+                    &ToolCall {
+                        id: "c1".to_string(),
+                        name: name.to_string(),
+                        input: "{}".to_string(),
+                    },
+                )
+                .unwrap_or_else(|| panic!("{name} must register a permission check"));
+            assert!(check.safe && !check.dangerous, "{name}: {check:?}");
+        }
+    }
+
+    /// Writes a SKILL.md fixture under a fresh temp dir; returns
+    /// (file path, dir path).
+    fn skill_fixture(tag: &str, dirname: &str, body: &str) -> (PathBuf, PathBuf) {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .join(format!("crush-sup-skill-{}-{tag}-{n}", std::process::id()))
+            .join(dirname);
+        std::fs::create_dir_all(&dir).expect("create skill fixture dir");
+        let file = dir.join("SKILL.md");
+        std::fs::write(
+            &file,
+            format!("---\nname: {dirname}\ndescription: {dirname} description\n---\n{body}\n"),
+        )
+        .expect("write skill fixture");
+        (file, dir)
+    }
+
+    fn skill_state(name: &str, path: &Path, state: i64) -> crate::proto::SkillState {
+        crate::proto::SkillState {
+            name: name.to_string(),
+            path: path.display().to_string(),
+            state,
+            ..Default::default()
+        }
+    }
+
+    async fn dispatch_skill(h: &Harness, id: &str) -> crate::proto::ToolResult {
+        let results = h
+            .dispatcher
+            .dispatch(&ctx(h), &[skill_call("c1", serde_json::json!({"id": id}))])
+            .await;
+        assert_eq!(results.len(), 1, "one result: {results:?}");
+        results.into_iter().next().expect("one result")
+    }
+
+    #[tokio::test]
+    async fn skill_tool_loads_by_name_path_and_crush_prefix() {
+        let (file, dir) = skill_fixture("load", "demo", "Do the demo thing carefully.");
+        let states = vec![skill_state("demo", &file, 0)];
+        let h = harness_with("skillload", states, None);
+        for id in ["demo", &file.display().to_string(), "crush:demo"] {
+            let result = dispatch_skill(&h, id).await;
+            assert!(!result.is_error, "id={id}: {result:?}");
+            assert!(
+                result.content.starts_with("<skill_content name=\"demo\">"),
+                "id={id}: {}",
+                result.content
+            );
+            assert!(
+                result
+                    .content
+                    .contains("# Skill: demo\n\nDo the demo thing carefully."),
+                "id={id}: {}",
+                result.content
+            );
+            assert!(
+                result
+                    .content
+                    .contains(&format!("Base directory for this skill: {}", dir.display())),
+                "id={id}: {}",
+                result.content
+            );
+            let meta = metadata(&result);
+            assert_eq!(meta["name"], "demo", "{meta}");
+            assert_eq!(meta["directory"], dir.display().to_string(), "{meta}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_tool_dir_state_resolves_skill_md_inside() {
+        let (file, dir) = skill_fixture("dirpath", "demo", "Dir state body.");
+        assert!(file.exists());
+        let h = harness_with("skilldir", vec![skill_state("demo", &dir, 0)], None);
+        let result = dispatch_skill(&h, "demo").await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result.content.contains("Dir state body."),
+            "{}",
+            result.content
+        );
+        let meta = metadata(&result);
+        assert_eq!(meta["directory"], dir.display().to_string(), "{meta}");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_unknown_id_lists_available_sorted() {
+        let (demo_file, _) = skill_fixture("unknown", "demo", "demo body");
+        let (alpha_file, _) = skill_fixture("unknown", "alpha", "alpha body");
+        let h = harness_with(
+            "skillunknown",
+            vec![
+                skill_state("demo", &demo_file, 0),
+                skill_state("alpha", &alpha_file, 0),
+            ],
+            None,
+        );
+        let result = dispatch_skill(&h, "nope").await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            result.content,
+            "skill \"nope\" not found. Available skills: alpha, demo"
+        );
+
+        let empty = harness("skillempty");
+        let result = dispatch_skill(&empty, "nope").await;
+        assert_eq!(
+            result.content,
+            "skill \"nope\" not found. Available skills: none"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_tool_empty_id_is_required() {
+        let h = harness("skillemptyid");
+        let result = dispatch_skill(&h, "  ").await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, "id is required");
+        let missing = h
+            .dispatcher
+            .dispatch(&ctx(&h), &[skill_call("c1", serde_json::json!({}))])
+            .await;
+        assert_eq!(missing[0].content, "id is required");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_disabled_and_error_states_are_not_found() {
+        let (demo_file, _) = skill_fixture("disabled", "demo", "demo body");
+        let (alpha_file, _) = skill_fixture("disabled", "alpha", "alpha body");
+        let (broken_file, _) = skill_fixture("disabled", "broken", "broken body");
+        let h = harness_with(
+            "skilldisabled",
+            vec![
+                skill_state("demo", &demo_file, 0),
+                skill_state("alpha", &alpha_file, 0),
+                skill_state("broken", &broken_file, 1),
+            ],
+            Some(serde_json::json!({"options": {"disabled_skills": ["demo"]}})),
+        );
+        for id in ["demo", "broken"] {
+            let result = dispatch_skill(&h, id).await;
+            assert!(result.is_error, "{id}: {result:?}");
+            assert_eq!(
+                result.content,
+                format!("skill \"{id}\" not found. Available skills: alpha"),
+                "{id}"
+            );
+        }
+        let ok = dispatch_skill(&h, "alpha").await;
+        assert!(!ok.is_error, "{ok:?}");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_missing_frontmatter_errors() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let file = std::env::temp_dir()
+            .join(format!("crush-sup-skill-plain-{}-{n}", std::process::id()))
+            .join("SKILL.md");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("fixture dir");
+        std::fs::write(&file, "no frontmatter here\n").expect("write fixture");
+        let h = harness_with("skillplain", vec![skill_state("plain", &file, 0)], None);
+        let result = dispatch_skill(&h, "plain").await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, "no YAML frontmatter found");
     }
 
     fn grep_tree(h: &Harness) {

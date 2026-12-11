@@ -33,6 +33,13 @@
 //!   One deviation, per the brief: yolo mode refuses dangerous
 //!   calls here (Go refuses them in the shell tool before calling
 //!   `Request`; the brief folds that refusal into the broker).
+//! - The question broker mirrors Go's question service
+//!   (`internal/question`): one pending batch per ask, published as
+//!   `question_batch_request`, resolved by the answer/cancel
+//!   endpoints naming the batch id (an empty id names the only
+//!   pending batch), with a drop guard freeing the pending entry
+//!   when the waiting future is aborted — the same lesson as the
+//!   permission pending guard above.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -701,6 +708,396 @@ impl PermissionBroker {
         let _ = pending.sender.send(granted);
         true
     }
+}
+
+// --- Question broker ----------------------------------------------------------
+
+/// Go `question.MaxQuestions`.
+pub const MAX_QUESTIONS: usize = 5;
+/// Go `question.MaxQuestionLength` (bytes, like Go `len`).
+const MAX_QUESTION_LENGTH: usize = 240;
+/// Go `question.MaxDescriptionLength`.
+const MAX_QUESTION_DESCRIPTION_LENGTH: usize = 600;
+/// Go `question.MaxChoices`.
+const MAX_CHOICES: usize = 5;
+/// Go `question.MaxChoiceLabelLength`.
+const MAX_CHOICE_LABEL_LENGTH: usize = 200;
+/// Go `question.MaxChoiceDescriptionLength`.
+const MAX_CHOICE_DESCRIPTION_LENGTH: usize = 200;
+
+/// How [`QuestionBroker::ask`] failed. Mirrors Go's three `Ask`
+/// outcomes: a validation error, `ErrCancelled` (the user cancelled
+/// via the endpoint), or the context error (the run token fired).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionAskError {
+    /// Validation (or duplicate-batch) failure; the string is the
+    /// exact Go error text.
+    Message(String),
+    /// The user cancelled the batch (Go `question.ErrCancelled`).
+    Cancelled,
+    /// The run token was cancelled while pending (Go `ctx.Err()`).
+    TokenCancelled,
+}
+
+impl std::fmt::Display for QuestionAskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QuestionAskError::Message(message) => write!(f, "{message}"),
+            QuestionAskError::Cancelled => write!(f, "question cancelled by user"),
+            QuestionAskError::TokenCancelled => write!(f, "context canceled"),
+        }
+    }
+}
+
+impl std::error::Error for QuestionAskError {}
+
+/// Resolution delivered to a waiting `ask` by the answer/cancel
+/// endpoints (the first resolver wins; see [`QuestionBroker::take`]).
+enum QuestionResolution {
+    Answers(Vec<proto::QuestionResponse>),
+    Cancelled,
+}
+
+struct PendingQuestionBatch {
+    request: proto::QuestionRequest,
+    sender: tokio::sync::oneshot::Sender<QuestionResolution>,
+}
+
+/// Drop guard for one pending question batch, mirroring Go's
+/// `defer delete(s.pending, req.ID)` in `Ask`: if the waiting future
+/// is aborted or unwinds before a resolution takes the entry, the
+/// guard removes it, so no dead batch stays resolvable. Removal is
+/// conditional on identity (Go compares pointers): an entry since
+/// replaced under the same id is left alone.
+struct QuestionPendingGuard {
+    inner: Arc<Mutex<QuestionBrokerInner>>,
+    id: String,
+}
+
+impl Drop for QuestionPendingGuard {
+    fn drop(&mut self) {
+        match self.inner.lock() {
+            Ok(mut inner) => {
+                inner.pending.remove(&self.id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().pending.remove(&self.id);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct QuestionBrokerInner {
+    pending: HashMap<String, PendingQuestionBatch>,
+}
+
+/// Session-scoped question prompts: the pending-batch map behind
+/// the question tool and the answer/cancel endpoints. One broker
+/// serves one workspace supervisor; several sessions can each have
+/// a batch pending at once.
+pub struct QuestionBroker {
+    inner: Arc<Mutex<QuestionBrokerInner>>,
+    workspace_id: String,
+    broker: Broker,
+}
+
+impl QuestionBroker {
+    pub fn new(workspace_id: impl Into<String>, broker: Broker) -> Self {
+        QuestionBroker {
+            inner: Arc::new(Mutex::new(QuestionBrokerInner::default())),
+            workspace_id: workspace_id.into(),
+            broker,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QuestionBrokerInner> {
+        self.inner.lock().expect("question broker mutex")
+    }
+
+    /// Batches currently awaiting an answer.
+    pub fn pending_count(&self) -> usize {
+        self.lock().pending.len()
+    }
+
+    /// Requests currently awaiting an answer (Go `Pending`).
+    pub fn pending(&self) -> Vec<proto::QuestionRequest> {
+        self.lock()
+            .pending
+            .values()
+            .map(|batch| batch.request.clone())
+            .collect()
+    }
+
+    fn publish_notification(&self, batch_id: &str, session_id: &str) {
+        let value = serde_json::to_value(proto::QuestionNotification {
+            batch_id: batch_id.to_string(),
+            session_id: session_id.to_string(),
+        })
+        .expect("question notification serializes");
+        self.broker.publish(
+            &self.workspace_id,
+            events::payload_type::QUESTION_NOTIFICATION,
+            events::event_type::CREATED,
+            value,
+        );
+    }
+
+    /// Publishes one batch and blocks until the user answers,
+    /// cancels it via the endpoint, or `token` fires — mirroring Go
+    /// `questionService.Ask` (ids and multi-question confirm
+    /// defaults are assigned here, then the request is validated).
+    pub async fn ask(
+        &self,
+        mut request: proto::QuestionRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<proto::QuestionResponse>, QuestionAskError> {
+        if request.id.is_empty() {
+            request.id = new_uuid();
+        }
+        for question in &mut request.questions {
+            if question.id.is_empty() {
+                question.id = new_uuid();
+            }
+        }
+        if request.questions.len() >= 2 {
+            if request.confirm_title.is_empty() {
+                request.confirm_title = "Ready to go?".to_string();
+            }
+            if request.confirm_description.is_empty() {
+                request.confirm_description = "Review your answers above and confirm.".to_string();
+            }
+        }
+        validate_question_request(&request).map_err(QuestionAskError::Message)?;
+
+        let (sender, mut receiver) = tokio::sync::oneshot::channel::<QuestionResolution>();
+        {
+            let mut inner = self.lock();
+            if inner.pending.contains_key(&request.id) {
+                return Err(QuestionAskError::Message(format!(
+                    "question batch {} is already pending",
+                    go_quote(&request.id)
+                )));
+            }
+            inner.pending.insert(
+                request.id.clone(),
+                PendingQuestionBatch {
+                    request: request.clone(),
+                    sender,
+                },
+            );
+        }
+        // Go's deferred delete: an abort or panic unwinding this
+        // future drops the guard and frees the pending entry (see
+        // `QuestionPendingGuard`). Normal paths take the entry
+        // first, so the guard's remove is then a no-op.
+        let _pending_guard = QuestionPendingGuard {
+            inner: self.inner.clone(),
+            id: request.id.clone(),
+        };
+
+        let value = serde_json::to_value(&request).expect("question request serializes");
+        self.broker.publish(
+            &self.workspace_id,
+            events::payload_type::QUESTION_REQUEST,
+            events::event_type::CREATED,
+            value,
+        );
+
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                // Go's ctx.Done arm: free the batch, no notification.
+                self.lock().pending.remove(&request.id);
+                Err(QuestionAskError::TokenCancelled)
+            }
+            resolution = &mut receiver => match resolution {
+                Ok(QuestionResolution::Answers(answers)) => Ok(answers),
+                // A closed channel (sender dropped with the entry)
+                // reads as a user cancellation, never an answer.
+                Ok(QuestionResolution::Cancelled) | Err(_) => {
+                    Err(QuestionAskError::Cancelled)
+                }
+            },
+        }
+    }
+
+    /// Removes the pending batch `batch_id` names and returns it.
+    /// An empty id takes the only pending batch; with several
+    /// pending it is ambiguous and takes none (Go `take`).
+    fn take(&self, batch_id: &str) -> Option<PendingQuestionBatch> {
+        let mut inner = self.lock();
+        let key = if batch_id.is_empty() && inner.pending.len() == 1 {
+            inner.pending.keys().next().cloned()
+        } else {
+            Some(batch_id.to_string())
+        };
+        key.and_then(|key| inner.pending.remove(&key))
+    }
+
+    /// Delivers answers to the pending batch `batch_id` names. The
+    /// first resolver wins; returns false when nothing was pending.
+    pub fn answer(&self, batch_id: &str, answers: Vec<proto::QuestionResponse>) -> bool {
+        let Some(batch) = self.take(batch_id) else {
+            return false;
+        };
+        self.publish_notification(&batch.request.id, &batch.request.session_id);
+        let _ = batch.sender.send(QuestionResolution::Answers(answers));
+        true
+    }
+
+    /// Cancels the pending batch `batch_id` names. The first
+    /// resolver wins; returns false when nothing was pending.
+    pub fn cancel(&self, batch_id: &str) -> bool {
+        let Some(batch) = self.take(batch_id) else {
+            return false;
+        };
+        self.publish_notification(&batch.request.id, &batch.request.session_id);
+        let _ = batch.sender.send(QuestionResolution::Cancelled);
+        true
+    }
+}
+
+/// Validates a question request (Go `question.Request.Validate`).
+fn validate_question_request(request: &proto::QuestionRequest) -> Result<(), String> {
+    if request.questions.is_empty() {
+        return Err("at least one question is required".to_string());
+    }
+    if request.questions.len() > MAX_QUESTIONS {
+        return Err(format!(
+            "questions exceed maximum of {MAX_QUESTIONS} (got {})",
+            request.questions.len()
+        ));
+    }
+    for (index, question) in request.questions.iter().enumerate() {
+        validate_question(question).map_err(|err| format!("question {}: {err}", index + 1))?;
+    }
+    Ok(())
+}
+
+/// Validates one question (Go `question.Question.Validate`); lengths
+/// are byte counts, like Go `len`.
+fn validate_question(question: &proto::QuestionItem) -> Result<(), String> {
+    let label = question_identifier(question);
+    if question.question.is_empty() {
+        return Err(format!("{label}: question text is required"));
+    }
+    if question.question.len() > MAX_QUESTION_LENGTH {
+        return Err(format!(
+            "{label}: text exceeds {MAX_QUESTION_LENGTH} characters (got {})",
+            question.question.len()
+        ));
+    }
+    if question.description.len() > MAX_QUESTION_DESCRIPTION_LENGTH {
+        return Err(format!(
+            "{label}: description exceeds {MAX_QUESTION_DESCRIPTION_LENGTH} characters (got {})",
+            question.description.len()
+        ));
+    }
+    match question.question_type.as_str() {
+        "yes_no" | "free_text" => Ok(()),
+        "single_choice" | "multi_choice" => {
+            if question.choices.is_empty() {
+                return Err(format!(
+                    "{label}: {} requires at least 1 choice in the \"options\" array (got {})",
+                    question.question_type,
+                    question.choices.len()
+                ));
+            }
+            if question.choices.len() > MAX_CHOICES {
+                return Err(format!(
+                    "{label}: choices exceed maximum of {MAX_CHOICES} (got {})",
+                    question.choices.len()
+                ));
+            }
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (index, choice) in question.choices.iter().enumerate() {
+                if choice.id.is_empty() {
+                    return Err(format!(
+                        "{label}: choice {} must have an \"id\" field",
+                        index + 1
+                    ));
+                }
+                if !seen.insert(choice.id.as_str()) {
+                    return Err(format!(
+                        "{label}: choice {} has duplicate id {}",
+                        index + 1,
+                        go_quote(&choice.id)
+                    ));
+                }
+                if choice.label.is_empty() {
+                    return Err(format!(
+                        "{label}: choice {} ({}) must have a \"label\" field",
+                        index + 1,
+                        choice.id
+                    ));
+                }
+                if choice.label.len() > MAX_CHOICE_LABEL_LENGTH {
+                    return Err(format!(
+                        "{label}: choice {} label exceeds {MAX_CHOICE_LABEL_LENGTH} characters (got {})",
+                        index + 1,
+                        choice.label.len()
+                    ));
+                }
+                if choice.description.len() > MAX_CHOICE_DESCRIPTION_LENGTH {
+                    return Err(format!(
+                        "{label}: choice {} description exceeds {MAX_CHOICE_DESCRIPTION_LENGTH} characters (got {})",
+                        index + 1,
+                        choice.description.len()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "{label}: unknown type {} (must be yes_no, single_choice, multi_choice, or free_text)",
+            go_quote(other)
+        )),
+    }
+}
+
+/// The human-readable label for validation errors (Go
+/// `Question.identifier`): the label, else a 40-byte text excerpt
+/// with an ellipsis, else a fallback.
+fn question_identifier(question: &proto::QuestionItem) -> String {
+    if !question.label.is_empty() {
+        return format!("[{}]", question.label);
+    }
+    if !question.question.is_empty() {
+        if question.question.len() > 40 {
+            let excerpt = String::from_utf8_lossy(&question.question.as_bytes()[..40]);
+            return format!("[{excerpt}…]");
+        }
+        return format!("[{}]", question.question);
+    }
+    "[unnamed question]".to_string()
+}
+
+/// Go `%q` quoting for the common cases (printable text passes
+/// through; quotes, backslashes, and control characters escape the
+/// way `strconv.Quote` escapes them).
+pub(crate) fn go_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\u{b}' => out.push_str("\\v"),
+            ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The yolo refusal text, mirroring Go's shell-tool
@@ -2248,5 +2645,243 @@ mod tests {
         assert_eq!(PermissionMode::Yolo.as_str(), "yolo");
         assert_eq!(PermissionMode::Sysadmin.as_str(), "sysadmin");
         assert_eq!(PermissionMode::Normal.as_str(), "normal");
+    }
+
+    // --- Question broker ------------------------------------------------------
+
+    fn question_request(text: &str) -> proto::QuestionRequest {
+        proto::QuestionRequest {
+            id: String::new(),
+            session_id: "s1".to_string(),
+            tool_call_id: "call-1".to_string(),
+            questions: vec![proto::QuestionItem {
+                id: String::new(),
+                question_type: "single_choice".to_string(),
+                label: "Database".to_string(),
+                question: text.to_string(),
+                description: String::new(),
+                choices: vec![proto::QuestionChoice {
+                    id: "PostgreSQL".to_string(),
+                    label: "PostgreSQL".to_string(),
+                    description: String::new(),
+                }],
+            }],
+            confirm_title: String::new(),
+            confirm_description: String::new(),
+        }
+    }
+
+    /// Polls until the broker holds `count` pending batches.
+    async fn wait_pending(qb: &QuestionBroker, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while qb.pending_count() != count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending never reached {count} (at {})",
+                qb.pending_count()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn question_answer_resolves_publishes_and_frees() {
+        let broker = Broker::new();
+        let mut sub = broker.subscribe("ws1");
+        let qb = Arc::new(QuestionBroker::new("ws1", broker));
+        let token = CancellationToken::new();
+        let ask_qb = qb.clone();
+        let ask_token = token.clone();
+        let handle = tokio::spawn(async move {
+            ask_qb
+                .ask(question_request("Which database?"), &ask_token)
+                .await
+        });
+        wait_pending(&qb, 1).await;
+        let pending = qb.pending();
+        assert_eq!(pending.len(), 1);
+        let batch_id = pending[0].id.clone();
+        assert!(!batch_id.is_empty(), "id assigned: {pending:?}");
+        assert!(!pending[0].questions[0].id.is_empty(), "{pending:?}");
+
+        // Wrong id resolves nothing; the batch stays pending.
+        assert!(!qb.answer("no-such-batch", Vec::new()));
+        assert_eq!(qb.pending_count(), 1);
+
+        assert!(qb.answer(
+            &batch_id,
+            vec![proto::QuestionResponse {
+                question_id: pending[0].questions[0].id.clone(),
+                selected_ids: vec!["PostgreSQL".to_string()],
+                ..Default::default()
+            }],
+        ));
+        assert!(!qb.answer(&batch_id, Vec::new()), "first resolver wins");
+        let answers = handle.await.expect("ask task").expect("answered");
+        assert_eq!(answers[0].selected_ids, vec!["PostgreSQL".to_string()]);
+        assert_eq!(qb.pending_count(), 0);
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::QUESTION_REQUEST).is_empty()
+                && !payloads_of(evs, events::payload_type::QUESTION_NOTIFICATION).is_empty()
+        })
+        .await;
+        let requests = payloads_of(&events, events::payload_type::QUESTION_REQUEST);
+        assert_eq!(requests[0]["id"], batch_id, "{requests:?}");
+        assert_eq!(requests[0]["session_id"], "s1", "{requests:?}");
+        let notifs = payloads_of(&events, events::payload_type::QUESTION_NOTIFICATION);
+        assert_eq!(notifs[0]["batch_id"], batch_id, "{notifs:?}");
+        assert_eq!(notifs[0]["session_id"], "s1", "{notifs:?}");
+    }
+
+    #[tokio::test]
+    async fn question_cancel_resolves_cancelled() {
+        let qb = Arc::new(QuestionBroker::new("ws1", Broker::new()));
+        let token = CancellationToken::new();
+        let ask_qb = qb.clone();
+        let handle = tokio::spawn(async move {
+            ask_qb
+                .ask(question_request("Which database?"), &token)
+                .await
+        });
+        wait_pending(&qb, 1).await;
+        let batch_id = qb.pending()[0].id.clone();
+        assert!(qb.cancel(&batch_id));
+        assert!(!qb.cancel(&batch_id));
+        let err = handle.await.expect("ask task").expect_err("cancelled");
+        assert_eq!(err, QuestionAskError::Cancelled);
+        assert_eq!(qb.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn question_token_cancel_frees_pending_and_second_ask_works() {
+        let qb = Arc::new(QuestionBroker::new("ws1", Broker::new()));
+        let token = CancellationToken::new();
+        let ask_qb = qb.clone();
+        let ask_token = token.clone();
+        let handle = tokio::spawn(async move {
+            ask_qb
+                .ask(question_request("Which database?"), &ask_token)
+                .await
+        });
+        wait_pending(&qb, 1).await;
+        token.cancel();
+        let err = handle.await.expect("ask task").expect_err("token");
+        assert_eq!(err, QuestionAskError::TokenCancelled);
+        assert_eq!(err.to_string(), "context canceled");
+        assert_eq!(qb.pending_count(), 0, "pending freed on token cancel");
+
+        let token = CancellationToken::new();
+        let ask_qb = qb.clone();
+        let handle = tokio::spawn(async move {
+            ask_qb
+                .ask(question_request("Which database?"), &token)
+                .await
+        });
+        wait_pending(&qb, 1).await;
+        assert!(qb.answer(&qb.pending()[0].id.clone(), Vec::new()));
+        assert!(handle.await.expect("ask task").is_ok());
+    }
+
+    #[tokio::test]
+    async fn question_aborted_waiter_frees_pending() {
+        let qb = Arc::new(QuestionBroker::new("ws1", Broker::new()));
+        let token = CancellationToken::new();
+        let ask_qb = qb.clone();
+        let handle = tokio::spawn(async move {
+            let _ = ask_qb
+                .ask(question_request("Which database?"), &token)
+                .await;
+        });
+        wait_pending(&qb, 1).await;
+        handle.abort();
+        // The drop guard frees the entry once the task unwinds.
+        wait_pending(&qb, 0).await;
+        assert!(!qb.answer("", Vec::new()), "nothing resolvable after abort");
+    }
+
+    #[tokio::test]
+    async fn question_empty_id_takes_only_sole_pending() {
+        let qb = Arc::new(QuestionBroker::new("ws1", Broker::new()));
+        let token = CancellationToken::new();
+        let mut handles = Vec::new();
+        for text in ["First?", "Second?"] {
+            let ask_qb = qb.clone();
+            let ask_token = token.clone();
+            handles.push(tokio::spawn(async move {
+                ask_qb.ask(question_request(text), &ask_token).await
+            }));
+        }
+        wait_pending(&qb, 2).await;
+        assert!(!qb.answer("", Vec::new()), "ambiguous with two pending");
+        assert!(!qb.cancel(""), "ambiguous cancel takes none");
+        let first_id = qb.pending()[0].id.clone();
+        assert!(qb.cancel(&first_id));
+        // Now sole pending: the empty id resolves it.
+        assert!(qb.answer("", Vec::new()));
+        assert_eq!(qb.pending_count(), 0);
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn question_ask_validation_and_confirm_defaults() {
+        let qb = QuestionBroker::new("ws1", Broker::new());
+        let token = CancellationToken::new();
+
+        // Empty text (and empty label): the unnamed identifier.
+        let mut no_text = question_request("");
+        no_text.questions[0].label.clear();
+        let err = qb.ask(no_text, &token).await.expect_err("empty text");
+        assert_eq!(
+            err,
+            QuestionAskError::Message(
+                "question 1: [unnamed question]: question text is required".to_string()
+            )
+        );
+        assert_eq!(qb.pending_count(), 0);
+
+        // Unknown type.
+        let mut bad_type = question_request("Which database?");
+        bad_type.questions[0].question_type = "bogus".to_string();
+        let err = qb.ask(bad_type, &token).await.expect_err("bad type");
+        assert_eq!(
+            err,
+            QuestionAskError::Message(
+                "question 1: [Database]: unknown type \"bogus\" (must be yes_no, single_choice, multi_choice, or free_text)"
+                    .to_string()
+            )
+        );
+
+        // Two questions: confirm defaults land on the published batch.
+        let qb = Arc::new(qb);
+        let mut two = question_request("First?");
+        let mut second = two.questions[0].clone();
+        second.question = "Second?".to_string();
+        two.questions.push(second);
+        let ask_token = token.clone();
+        let ask_qb = qb.clone();
+        let handle = tokio::spawn(async move {
+            let _ = ask_qb.ask(two, &ask_token).await;
+            Ok::<(), QuestionAskError>(())
+        });
+        wait_pending(&qb, 1).await;
+        let pending = qb.pending();
+        assert_eq!(pending[0].confirm_title, "Ready to go?");
+        assert_eq!(
+            pending[0].confirm_description,
+            "Review your answers above and confirm."
+        );
+        assert!(qb.cancel(&pending[0].id.clone()));
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn go_quote_escapes_like_go() {
+        assert_eq!(go_quote("plain"), "\"plain\"");
+        assert_eq!(go_quote("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(go_quote("a\nb"), "\"a\\nb\"");
+        assert_eq!(go_quote("back\\slash"), "\"back\\\\slash\"");
     }
 }

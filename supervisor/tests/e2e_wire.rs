@@ -2838,3 +2838,311 @@ fn agent_shell_tool_yolo_dangerous_denied() {
 
     server.shutdown_and_wait();
 }
+
+// --- Task 5: question + skill tools over the wire ----------------------------
+
+/// Stub script whose every step asks one question via the question tool.
+fn question_script() -> &'static str {
+    r#"[{"tool_call":{"id":"c1","name":"question","input":"{\"questions\":[{\"question\":\"Which database?\",\"header\":\"Database\",\"options\":[{\"label\":\"PostgreSQL\",\"description\":\"Relational DB\"},{\"label\":\"SQLite\",\"description\":\"Embedded DB\"}]}]}"}},{"finish":"tool_use"}]"#
+}
+
+/// Finds the first `question_batch_request` envelope's inner request.
+fn question_request_frame(frames: &[serde_json::Value]) -> Option<serde_json::Value> {
+    frames
+        .iter()
+        .find(|f| f["type"] == "question_batch_request")
+        .map(|f| f["payload"]["payload"].clone())
+}
+
+/// Spawns a stub server, creates workspace+session, attaches an SSE
+/// client viewing the session, waits for the run's first question, and
+/// returns (server, ws_id, sid, request, agent_path, sse) where
+/// `request` is the inner `QuestionRequest` wire object from the SSE
+/// frame. The stream must stay alive for the whole test: detaching
+/// it drops the workspace's last client claim and reaps it.
+fn question_run_setup() -> (
+    Server,
+    String,
+    String,
+    serde_json::Value,
+    String,
+    UnixStream,
+) {
+    let server = Server::spawn_stub(question_script(), 0);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/current-session?client_id={CLIENT_ID}"),
+        Some(&format!(r#"{{"session_id":"{sid}"}}"#)),
+    )
+    .expect("report current session");
+    assert_eq!(status, 200, "report current session: {body}");
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-q","prompt":"pick a db"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    // The pending question arrives session-scoped on the viewing client.
+    let frames = read_frames_until(&mut sse, Duration::from_secs(10), |frames| {
+        question_request_frame(frames).is_some()
+    });
+    let request = question_request_frame(&frames).expect("question request frame");
+    assert_eq!(request["session_id"], sid, "request: {request}");
+    assert_eq!(request["tool_call_id"], "c1", "request: {request}");
+    assert_eq!(
+        request["questions"][0]["question"], "Which database?",
+        "request: {request}"
+    );
+    assert_eq!(
+        request["questions"][0]["label"], "Database",
+        "request: {request}"
+    );
+    assert_eq!(
+        request["questions"][0]["type"], "single_choice",
+        "request: {request}"
+    );
+    assert_eq!(
+        request["questions"][0]["choices"][0]["label"], "PostgreSQL",
+        "request: {request}"
+    );
+
+    (server, ws_id, sid, request, agent_path, sse)
+}
+
+/// Cancels the run and waits for the session to go idle.
+fn cancel_run_to_idle(server: &Server, ws_id: &str, sid: &str, agent_path: &str) {
+    let cancel_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/cancel");
+    let (status, resp) = http(server, "POST", &cancel_path, None).expect("post cancel");
+    assert_eq!(status, 200, "cancel accepted: {resp}");
+    poll_json_until(server, agent_path, Duration::from_secs(10), |v| {
+        v["is_busy"] == false
+    });
+}
+
+#[test]
+fn question_tool_e2e_answer_over_http() {
+    let (mut server, ws_id, sid, request, agent_path, sse) = question_run_setup();
+    let batch_id = request["id"].as_str().expect("batch id").to_string();
+    let question_id = request["questions"][0]["id"]
+        .as_str()
+        .expect("question id")
+        .to_string();
+    assert!(!batch_id.is_empty(), "batch id assigned: {request}");
+    assert!(!question_id.is_empty(), "question id assigned: {request}");
+
+    let answer_path = format!("/v1/workspaces/{ws_id}/questions/answer");
+
+    // Unknown workspace: 404 (Go backend GetWorkspace error mapping),
+    // never a resolved answer.
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/no-such-ws/questions/answer",
+        Some(r#"{"batch_request_id":"x","responses":[]}"#),
+    )
+    .expect("answer unknown workspace");
+    assert_eq!(status, 404, "unknown workspace answers 404");
+
+    // A wrong batch id resolves nothing (200 + resolved=false, Go
+    // parity) and leaves the real batch pending.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &answer_path,
+        Some(r#"{"batch_request_id":"no-such-batch","responses":[]}"#),
+    )
+    .expect("answer wrong batch");
+    assert_eq!(status, 200, "wrong batch id is not an HTTP error: {resp}");
+    assert_eq!(
+        json(&resp)["resolved"],
+        false,
+        "wrong batch resolves nothing: {resp}"
+    );
+
+    let answer_body = format!(
+        r#"{{"batch_request_id":"{batch_id}","responses":[{{"request_id":"{question_id}","selected_ids":["PostgreSQL"]}}]}}"#
+    );
+    let (status, resp) =
+        http(&server, "POST", &answer_path, Some(&answer_body)).expect("answer batch");
+    assert_eq!(status, 200, "answer accepted: {resp}");
+    assert_eq!(json(&resp)["resolved"], true, "batch resolved: {resp}");
+
+    // A second answer finds nothing pending under that id.
+    let (status, resp) =
+        http(&server, "POST", &answer_path, Some(&answer_body)).expect("re-answer");
+    assert_eq!(status, 200, "re-answer not an HTTP error: {resp}");
+    assert_eq!(json(&resp)["resolved"], false, "already resolved: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(10), |v| {
+        find_tool_result(v, |r| {
+            r["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("User has answered your questions:"))
+        })
+        .is_some()
+    });
+    let result = find_tool_result(&msgs, |r| {
+        r["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("User has answered your questions:"))
+    })
+    .expect("question answer result persisted");
+    assert!(
+        result["is_error"] != true,
+        "answered question is not an error: {result}"
+    );
+    assert_eq!(
+        result["content"],
+        "User has answered your questions: \"Which database?\"=\"PostgreSQL\". You can now continue with the user's answers in mind.",
+        "result: {result}"
+    );
+    let meta_text = result["metadata"].as_str().expect("metadata string");
+    let meta: serde_json::Value = serde_json::from_str(meta_text).expect("metadata parses");
+    assert_eq!(
+        meta["questions"][0]["question"], "Which database?",
+        "{meta}"
+    );
+    assert_eq!(meta["questions"][0]["type"], "single_choice", "{meta}");
+    assert_eq!(
+        meta["answers"][0]["question_id"], question_id,
+        "answers carry question_id (internal Answer shape): {meta}"
+    );
+    assert_eq!(
+        meta["answers"][0]["selected_ids"],
+        serde_json::json!(["PostgreSQL"]),
+        "{meta}"
+    );
+
+    cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
+    drop(sse);
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn question_tool_e2e_cancel_over_http() {
+    let (mut server, ws_id, sid, request, agent_path, sse) = question_run_setup();
+    let batch_id = request["id"].as_str().expect("batch id").to_string();
+
+    let cancel_path = format!("/v1/workspaces/{ws_id}/questions/cancel");
+    // Unknown batch: resolved=false, still pending afterwards.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &cancel_path,
+        Some(r#"{"batch_request_id":"no-such-batch"}"#),
+    )
+    .expect("cancel wrong batch");
+    assert_eq!(
+        status, 200,
+        "wrong batch cancel is not an HTTP error: {resp}"
+    );
+    assert_eq!(json(&resp)["resolved"], false, "nothing cancelled: {resp}");
+
+    let cancel_body = format!(r#"{{"batch_request_id":"{batch_id}"}}"#);
+    let (status, resp) =
+        http(&server, "POST", &cancel_path, Some(&cancel_body)).expect("cancel batch");
+    assert_eq!(status, 200, "cancel accepted: {resp}");
+    assert_eq!(json(&resp)["resolved"], true, "batch cancelled: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(10), |v| {
+        find_tool_result(v, |r| r["is_error"] == true).is_some()
+    });
+    let result = find_tool_result(&msgs, |r| r["is_error"] == true).expect("cancel result");
+    assert_eq!(
+        result["content"], "User cancelled this question",
+        "cancelled question error text (Go): {result}"
+    );
+
+    cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
+    drop(sse);
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn skill_tool_e2e_loads_skill_content() {
+    let script = r#"[{"tool_call":{"id":"c1","name":"skill","input":"{\"id\":\"demo-skill\"}"}},{"finish":"tool_use"}]"#;
+    let mut server = Server::spawn_stub(script, 0);
+
+    // Temp skill fixture: <data_dir>/skills/demo-skill/SKILL.md.
+    let skill_dir = server.data_dir.join("skills").join("demo-skill");
+    std::fs::create_dir_all(&skill_dir).expect("skill dir fixture");
+    let skill_file = skill_dir.join("SKILL.md");
+    std::fs::write(
+        &skill_file,
+        "---\nname: demo-skill\ndescription: Demo skill for tests\n---\nDo the demo thing carefully.\n",
+    )
+    .expect("skill fixture");
+    let ws_path = server.data_dir.display().to_string();
+    let body = format!(
+        r#"{{"path":{ws_path:?},"client_id":"{CLIENT_ID}","skills":[{{"name":"demo-skill","path":{skill_file:?},"state":0}}],"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    );
+    let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
+    assert_eq!(status, 200, "create workspace: {resp}");
+    let ws_id = json(&resp)["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-skill","prompt":"load demo"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(10), |v| {
+        find_tool_result(v, |r| {
+            r["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("<skill_content"))
+        })
+        .is_some()
+    });
+    let result = find_tool_result(&msgs, |r| {
+        r["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("<skill_content"))
+    })
+    .expect("skill result persisted");
+    assert!(
+        result["is_error"] != true,
+        "loaded skill is not an error: {result}"
+    );
+    let content = result["content"].as_str().expect("content");
+    assert!(
+        content.contains("name=\"demo-skill\""),
+        "content: {content}"
+    );
+    assert!(
+        content.contains("# Skill: demo-skill"),
+        "content: {content}"
+    );
+    assert!(
+        content.contains("Do the demo thing carefully."),
+        "content: {content}"
+    );
+    assert!(
+        content.contains(&format!(
+            "Base directory for this skill: {}",
+            skill_dir.display()
+        )),
+        "content: {content}"
+    );
+    let meta_text = result["metadata"].as_str().expect("metadata string");
+    let meta: serde_json::Value = serde_json::from_str(meta_text).expect("metadata parses");
+    assert_eq!(meta["name"], "demo-skill", "{meta}");
+    assert_eq!(meta["directory"], skill_dir.display().to_string(), "{meta}");
+
+    cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
+    server.shutdown_and_wait();
+}

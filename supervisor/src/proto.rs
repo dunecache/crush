@@ -400,6 +400,102 @@ pub struct PermissionModeEvent {
     pub mode: String,
 }
 
+// --- Questions ----------------------------------------------------------------
+
+/// One selectable choice in a batch question. Mirrors Go
+/// `proto.QuestionChoice`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub description: String,
+}
+
+/// One question within a batch, on the wire. Mirrors Go
+/// `proto.QuestionItem` (the internal `question.Question` serializes
+/// identically).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionItem {
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub question_type: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub label: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<QuestionChoice>,
+}
+
+/// A batch question request sent server → client over SSE. Mirrors Go
+/// `proto.QuestionRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub questions: Vec<QuestionItem>,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub confirm_title: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub confirm_description: String,
+}
+
+/// One answer within a batch response, client → server. Mirrors Go
+/// `proto.QuestionResponse`; note the id's wire name is `request_id`
+/// in Go (the internal `question.Answer` uses `question_id` instead —
+/// the tool's result metadata converts).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionResponse {
+    #[serde(rename = "request_id", default)]
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub fill_in_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<BTreeMap<String, String>>,
+}
+
+/// Wire format for answering a batch question via REST. Mirrors Go
+/// `proto.QuestionAnswer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    #[serde(default)]
+    pub batch_request_id: String,
+    #[serde(default)]
+    pub responses: Vec<QuestionResponse>,
+}
+
+/// Wire format for cancelling a batch question via REST. Mirrors Go
+/// `proto.QuestionCancel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionCancel {
+    #[serde(default)]
+    pub batch_request_id: String,
+}
+
+/// Server response to a question answer/cancel call. Mirrors Go
+/// `proto.QuestionAnswerResponse` (`resolved` false is not an error:
+/// another caller resolved the batch first, or none was pending).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswerResponse {
+    pub resolved: bool,
+}
+
+/// Published when a question batch is resolved so non-answering
+/// clients can dismiss their forms. Mirrors Go
+/// `proto.QuestionNotification`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionNotification {
+    pub batch_id: String,
+    pub session_id: String,
+}
+
 /// Authoritative end-of-run signal, emitted exactly once per top-level
 /// turn. Mirrors Go `proto.RunComplete`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

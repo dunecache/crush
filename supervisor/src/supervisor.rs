@@ -35,7 +35,9 @@ use crate::broker::Broker;
 use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db};
 use crate::events;
-use crate::gate::{GateDecision, HookOutcome, HookRunner, PermissionBroker, PermissionMode};
+use crate::gate::{
+    GateDecision, HookOutcome, HookRunner, PermissionBroker, PermissionMode, QuestionBroker,
+};
 use crate::proto;
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
@@ -310,6 +312,10 @@ struct SupervisorInner {
     /// and the pending prompts the grant endpoint resolves. Shared
     /// by every clone of this supervisor.
     permission_broker: Arc<PermissionBroker>,
+    /// The workspace's question broker: pending question batches
+    /// the question tool asks and the answer/cancel endpoints
+    /// resolve. Shared by every clone of this supervisor.
+    question_broker: Arc<QuestionBroker>,
 }
 
 impl SupervisorInner {
@@ -681,6 +687,7 @@ impl Supervisor {
                 .with_registry(registry.clone()),
         );
         let background = BackgroundShellManager::global();
+        let question_broker = Arc::new(QuestionBroker::new(workspace_id.clone(), broker.clone()));
         // Production tool dispatch: the tools registry (shell tool)
         // with its fail-closed permission check. Tests and embeddings
         // replace it via `with_tool_dispatcher`.
@@ -689,6 +696,7 @@ impl Supervisor {
             registry.clone(),
             background.clone(),
             broker.clone(),
+            question_broker.clone(),
         ));
         let inner = Arc::new(SupervisorInner {
             state: Mutex::new(SupervisorState::new(CancellationToken::new())),
@@ -698,6 +706,7 @@ impl Supervisor {
             turn_uids: AtomicU64::new(0),
             background,
             permission_broker,
+            question_broker,
         });
         Supervisor {
             inner,
@@ -756,6 +765,13 @@ impl Supervisor {
     /// The grant/mode/auto-approve endpoints reach it through here.
     pub fn permission_broker(&self) -> Arc<PermissionBroker> {
         self.inner.permission_broker.clone()
+    }
+
+    /// The workspace's question broker (pending question batches),
+    /// shared by every clone of this supervisor. The answer/cancel
+    /// endpoints reach it through here.
+    pub fn question_broker(&self) -> Arc<QuestionBroker> {
+        self.inner.question_broker.clone()
     }
 
     /// The currently enforced permission mode.
@@ -5588,6 +5604,8 @@ mod tests {
                 "edit".to_string(),
                 "grep".to_string(),
                 "glob".to_string(),
+                "question".to_string(),
+                "skill".to_string(),
             ],
             "step-1 tools from the production registry"
         );

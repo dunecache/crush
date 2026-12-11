@@ -389,6 +389,14 @@ pub fn router(state: AppState) -> Router {
             post(post_permissions_grant),
         )
         .route(
+            "/v1/workspaces/{id}/questions/answer",
+            post(post_questions_answer),
+        )
+        .route(
+            "/v1/workspaces/{id}/questions/cancel",
+            post(post_questions_cancel),
+        )
+        .route(
             "/v1/workspaces/{id}/sessions/{session_id}/history",
             get(list_session_history),
         )
@@ -1487,6 +1495,64 @@ async fn post_permissions_grant(
         }
     };
     json_response(StatusCode::OK, &proto::PermissionGrantResponse { resolved })
+}
+
+/// `POST /v1/workspaces/{id}/questions/answer`: submits answers for
+/// a batch question, mirroring Go's
+/// `handlePostWorkspaceQuestionsAnswer`. Resolving an unknown or
+/// already-resolved batch answers `{"resolved": false}`, not an
+/// error; an unknown workspace is a 404 and a malformed body a 400.
+async fn post_questions_answer(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::QuestionAnswer = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let resolved = state
+        .supervisor_for(&id)
+        .question_broker()
+        .answer(&body.batch_request_id, body.responses);
+    json_response(StatusCode::OK, &proto::QuestionAnswerResponse { resolved })
+}
+
+/// `POST /v1/workspaces/{id}/questions/cancel`: cancels a pending
+/// question batch, mirroring Go's
+/// `handlePostWorkspaceQuestionsCancel`. Clients that predate batch
+/// ids send no body; an empty body (or empty id) cancels the only
+/// pending batch, and nothing when several are pending.
+async fn post_questions_cancel(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    let body: proto::QuestionCancel = if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        proto::QuestionCancel::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(body) => body,
+            Err(_) => {
+                return error_response(StatusCode::BAD_REQUEST, "failed to decode request");
+            }
+        }
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let resolved = state
+        .supervisor_for(&id)
+        .question_broker()
+        .cancel(&body.batch_request_id);
+    json_response(StatusCode::OK, &proto::QuestionAnswerResponse { resolved })
 }
 
 /// `POST .../agent/sessions/{sid}/cancel`: cancels the session's
