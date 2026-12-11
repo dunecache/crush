@@ -445,7 +445,7 @@ type Styles struct {
 		ThinkingFooterDuration lipgloss.Style // Duration value
 		ThinkingHeader         lipgloss.Style // Collapsed one-line reasoning header
 		ThinkingHeaderRunning  lipgloss.Style // Header while reasoning streams
-		ThinkingHeaderOpen     lipgloss.Style // Header with the expanded left rule
+		ThinkingHeaderOpen     lipgloss.Style // Header in the expanded state
 		ThinkingBodyOpen       lipgloss.Style // Expanded reasoning body
 		AssistantInfoIcon      lipgloss.Style
 		AssistantInfoModel     lipgloss.Style

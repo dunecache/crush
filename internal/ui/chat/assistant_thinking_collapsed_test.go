@@ -59,6 +59,12 @@ func TestThinkingCollapsedByDefaultHidesBody(t *testing.T) {
 	require.Contains(t, expanded, "▾ Thinking")
 	require.Contains(t, expanded, "secret reasoning text")
 	require.NotContains(t, expanded, "┃", "expanded reasoning must carry no left rule")
+	collapsedFirst := strings.SplitN(strings.TrimPrefix(plain, "\n"), "\n", 2)[0]
+	expandedFirst := strings.SplitN(expanded, "\n", 2)[0]
+	collapsedIndent := len(collapsedFirst) - len(strings.TrimLeft(collapsedFirst, " "))
+	expandedIndent := len(expandedFirst) - len(strings.TrimLeft(expandedFirst, " "))
+	require.Equal(t, collapsedIndent, expandedIndent,
+		"expanding thought must not shift its header right")
 	require.Less(t,
 		strings.Index(expanded, "▾ Thinking"), strings.Index(expanded, "secret reasoning text"),
 		"the thought header must sit above its expanded body")

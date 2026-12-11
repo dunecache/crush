@@ -1247,14 +1247,11 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Messages.ThinkingFooterDuration = subtle
 	s.Messages.ThinkingHeader = subtle
 	s.Messages.ThinkingHeaderRunning = lipgloss.NewStyle().Foreground(o.fgBase)
-	// Expanded reasoning carries no left rule either: the header sits
-	// above an indented, borderless body so the block reads as plain
-	// transcript text rather than a quoted panel.
-	thinkingOpen := lipgloss.NewStyle().
-		Background(o.bgLeastVisible).
-		PaddingLeft(2)
-	s.Messages.ThinkingHeaderOpen = thinkingOpen.Foreground(o.warning)
-	s.Messages.ThinkingBodyOpen = thinkingOpen.Foreground(o.fgSubtle)
+	// Expanded reasoning carries no left rule, background, or indent:
+	// expanding reveals the body below the header in place, so the
+	// header does not shift and the block reads as plain transcript text.
+	s.Messages.ThinkingHeaderOpen = lipgloss.NewStyle().Foreground(o.warning)
+	s.Messages.ThinkingBodyOpen = lipgloss.NewStyle().Foreground(o.fgSubtle)
 
 	// Text selection.
 	s.TextSelection = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.primary)
