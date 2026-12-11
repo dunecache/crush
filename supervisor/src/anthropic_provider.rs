@@ -32,6 +32,20 @@ use crate::provider::{
 };
 use crate::transport::{TimeoutBudgets, Transport};
 
+/// How the API key rides an Anthropic Messages request: an
+/// `x-api-key` header (the default) or an `Authorization: Bearer`
+/// header (MiniMax ids `minimax`/`minimax-china`, mirroring Go's
+/// `buildAnthropicProvider`; a key already carrying the `Bearer `
+/// prefix rides verbatim, as in Go).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnthropicAuthStyle {
+    /// `x-api-key: <key>`.
+    #[default]
+    XApiKey,
+    /// `Authorization: Bearer <key>`.
+    Bearer,
+}
+
 /// Anthropic Messages streaming client.
 pub struct AnthropicProvider {
     pub transport: Arc<Transport>,
@@ -39,6 +53,9 @@ pub struct AnthropicProvider {
     pub api_key: String,
     pub model: String,
     pub max_tokens: i64,
+    /// Auth header style ([`AnthropicAuthStyle::XApiKey`] by
+    /// default; MiniMax rows select Bearer at resolution).
+    pub auth_style: AnthropicAuthStyle,
     /// Per-request idle timeout for the transport watchdog;
     /// `None` disables it. Constructors default to the 120s Go
     /// default; resolution from the config snapshot overrides.
@@ -54,6 +71,7 @@ impl AnthropicProvider {
             api_key,
             model,
             max_tokens,
+            auth_style: AnthropicAuthStyle::XApiKey,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
     }
@@ -73,8 +91,38 @@ impl AnthropicProvider {
             api_key,
             model,
             max_tokens,
+            auth_style: AnthropicAuthStyle::XApiKey,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
+    }
+
+    /// Overrides the auth header style (MiniMax: Bearer).
+    pub fn with_auth_style(mut self, auth_style: AnthropicAuthStyle) -> Self {
+        self.auth_style = auth_style;
+        self
+    }
+
+    /// The request headers: `anthropic-version` always, plus the
+    /// auth header for the configured style (Bearer rides
+    /// verbatim when the key already carries the prefix).
+    pub fn auth_headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+        match self.auth_style {
+            AnthropicAuthStyle::XApiKey => {
+                headers.push(("x-api-key".to_string(), self.api_key.clone()));
+            }
+            AnthropicAuthStyle::Bearer => {
+                if self.api_key.starts_with("Bearer ") {
+                    headers.push(("authorization".to_string(), self.api_key.clone()));
+                } else {
+                    headers.push((
+                        "authorization".to_string(),
+                        format!("Bearer {}", self.api_key),
+                    ));
+                }
+            }
+        }
+        headers
     }
 
     /// Overrides the per-request timeout (`None` disables the
@@ -91,6 +139,18 @@ pub fn new(base_url: String, api_key: String, model: String, max_tokens: i64) ->
     AnthropicProvider::new(base_url, api_key, model, max_tokens)
 }
 
+/// The Messages endpoint for `base_url`: a trailing `/v1` segment
+/// is stripped once before `/v1/messages` is appended (gateway
+/// bases like `https://opencode.ai/zen/v1` serve Messages at the
+/// single-`/v1` path, mirroring Go's `TrimSuffix(baseURL, "/v1")`
+/// for the opencode gateways), so the composed path carries
+/// exactly one `/v1`.
+pub fn endpoint_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{trimmed}/v1/messages")
+}
+
 impl Provider for AnthropicProvider {
     fn stream<'a>(
         &'a self,
@@ -99,11 +159,8 @@ impl Provider for AnthropicProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>> {
         let transport = self.transport.clone();
         let token = ctx.token.clone();
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let headers: Vec<(String, String)> = vec![
-            ("x-api-key".to_string(), self.api_key.clone()),
-            ("anthropic-version".to_string(), "2023-06-01".to_string()),
-        ];
+        let url = endpoint_url(&self.base_url);
+        let headers: Vec<(String, String)> = self.auth_headers();
         let mut body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -707,6 +764,70 @@ mod tests {
             vec![ProviderPart::Error(ProviderError::new(
                 "provider stream ended without finish"
             ))]
+        );
+    }
+
+    #[test]
+    fn endpoint_url_strips_one_trailing_v1_segment() {
+        // Gateway bases ending in /v1 compose a single /v1 (Go
+        // TrimSuffix parity for the opencode gateways).
+        assert_eq!(
+            endpoint_url("https://opencode.ai/zen/v1"),
+            "https://opencode.ai/zen/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://opencode.ai/zen/v1/"),
+            "https://opencode.ai/zen/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // Only one trailing segment is stripped.
+        assert_eq!(
+            endpoint_url("https://example.com/v1/v1"),
+            "https://example.com/v1/v1/messages"
+        );
+    }
+
+    #[test]
+    fn auth_headers_follow_the_configured_style() {
+        let provider = AnthropicProvider::new(
+            "https://api.anthropic.com".to_string(),
+            "key-1".to_string(),
+            "claude-x".to_string(),
+            8192,
+        );
+        assert_eq!(
+            provider.auth_headers(),
+            vec![
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("x-api-key".to_string(), "key-1".to_string()),
+            ]
+        );
+        let bearer = provider.with_auth_style(AnthropicAuthStyle::Bearer);
+        assert_eq!(
+            bearer.auth_headers(),
+            vec![
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("authorization".to_string(), "Bearer key-1".to_string()),
+            ]
+        );
+        // A pre-prefixed key rides verbatim (Go parity).
+        let prefixed = AnthropicProvider::new(
+            "https://api.anthropic.com".to_string(),
+            "Bearer key-2".to_string(),
+            "claude-x".to_string(),
+            8192,
+        )
+        .with_auth_style(AnthropicAuthStyle::Bearer);
+        assert_eq!(
+            prefixed.auth_headers()[1],
+            ("authorization".to_string(), "Bearer key-2".to_string())
         );
     }
 

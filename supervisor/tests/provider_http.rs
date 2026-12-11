@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crush_supervisor::anthropic_provider::AnthropicProvider;
+use crush_supervisor::anthropic_provider::{AnthropicAuthStyle, AnthropicProvider};
 use crush_supervisor::bedrock_provider::{BedrockCredentials, BedrockProvider, SigV4Credentials};
 use crush_supervisor::broker::Broker;
 use crush_supervisor::db::{CreateSessionParams, Db};
@@ -33,6 +33,18 @@ struct Captured {
     request_line: String,
     headers: Vec<(String, String)>,
     body: serde_json::Value,
+}
+
+/// Serializes resolution in the tests that read/mutate the
+/// `AZURE_OPENAI_API_VERSION` process environment (the guard is
+/// dropped before any await: resolution captures the query, so
+/// the HTTP exchange itself needs no env lock).
+static AZURE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_azure_env() -> std::sync::MutexGuard<'static, ()> {
+    AZURE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Spawns a one-shot mock server that captures the request
@@ -1468,11 +1480,13 @@ async fn google_empty_api_key_omits_api_key_header() {
 }
 
 #[tokio::test]
-async fn azure_chat_sends_api_key_deployment_path_and_api_version() {
-    // Bare mock base (no path): resolution normalizes the azure base
-    // to `{base}/openai/deployments/{model}`, the chat client sends
-    // the `api-key` header (no Authorization) and the Go default
-    // `api-version` query.
+async fn azure_chat_sends_api_key_canonical_path_and_no_api_version_without_env() {
+    // Canonical Azure chat composition (Go parseAzureURL form):
+    // a non-Azure mock base passes through unchanged, the
+    // deployment rides as the body's `model` only, and no
+    // `api-version` query is sent while
+    // AZURE_OPENAI_API_VERSION is unset. The Task 2
+    // deployment-path composition is deliberately replaced.
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
     let snap = serde_json::json!({
@@ -1481,21 +1495,74 @@ async fn azure_chat_sends_api_key_deployment_path_and_api_version() {
         }
     });
     let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
-    let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+    let (cfg, provider) = {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+        (cfg, provider)
+    };
     assert!(cfg.azure, "type azure must mark the azure variant");
     assert!(
         !cfg.responses,
         "gpt-4o-mini is not a Responses-prefix model"
     );
-    assert_eq!(
-        cfg.base_url,
-        format!("{base}/openai/deployments/gpt-4o-mini")
+    assert_eq!(cfg.base_url, base, "non-azure mock base passes through");
+    assert!(
+        cfg.query.is_empty(),
+        "no api-version query without the env var: {:?}",
+        cfg.query
     );
+    let parts = collect_dyn(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /chat/completions HTTP/1.1");
+    assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
+    assert!(
+        captured_header(&cap, "authorization").is_none(),
+        "azure must not send Authorization, got: {:?}",
+        cap.headers
+    );
+    assert_eq!(
+        cap.body.get("model").and_then(serde_json::Value::as_str),
+        Some("gpt-4o-mini"),
+        "deployment-as-model rides in the body only"
+    );
+}
+
+#[tokio::test]
+async fn azure_chat_api_version_query_comes_from_env_at_resolution() {
+    // AZURE_OPENAI_API_VERSION set at resolution -> the chat
+    // request carries ?api-version=<value>.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = serde_json::json!({
+        "providers": {
+            "az": {"type": "azure", "api_key": "az-key", "base_url": base}
+        }
+    });
+    let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
+    // Resolution (under the env lock) captures the query on the
+    // provider; the HTTP exchange after the guard drops still
+    // sends it.
+    let (cfg, provider) = {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::set_var("AZURE_OPENAI_API_VERSION", "2024-10-21") }
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        (cfg, provider)
+    };
     assert_eq!(
         cfg.query,
-        vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
+        vec![("api-version".to_string(), "2024-10-21".to_string())]
     );
-    let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
     let parts = collect_dyn(&provider, request("hello")).await;
     assert_eq!(
         parts,
@@ -1507,22 +1574,20 @@ async fn azure_chat_sends_api_key_deployment_path_and_api_version() {
     let cap = cap.lock().expect("capture mutex");
     assert_eq!(
         cap.request_line,
-        "POST /openai/deployments/gpt-4o-mini/chat/completions?api-version=2025-01-01-preview HTTP/1.1"
+        "POST /chat/completions?api-version=2024-10-21 HTTP/1.1"
     );
     assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
-    assert!(
-        captured_header(&cap, "authorization").is_none(),
-        "azure must not send Authorization, got: {:?}",
-        cap.headers
-    );
 }
 
 #[tokio::test]
-async fn azure_bare_deployments_base_does_not_double_append() {
-    // A base already ending in the bare `deployments` segment is
-    // the insertion point: only the deployment name is appended,
-    // so the request path carries exactly one `deployments`
-    // segment (never `deployments/deployments/{model}`).
+async fn azure_bare_deployments_base_passes_through_for_nonazure_mock() {
+    // A non-Azure mock base passes through with its path intact
+    // (Go parseAzureURL passthrough): the client appends
+    // /chat/completions once, with no api-version query (env
+    // unset) and no inserted deployment segment. Replaces the
+    // Task 2 bare-deployments insertion pin deliberately; the
+    // canonicalization of real Azure hosts is pinned in the
+    // unit tests.
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
     let snap = serde_json::json!({
@@ -1531,12 +1596,15 @@ async fn azure_bare_deployments_base_does_not_double_append() {
         }
     });
     let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
-    let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
-    assert_eq!(
-        cfg.base_url,
-        format!("{base}/openai/deployments/gpt-4o-mini")
-    );
-    let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+    let (cfg, provider) = {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+        (cfg, provider)
+    };
+    assert_eq!(cfg.base_url, format!("{base}/openai/deployments"));
+    assert!(cfg.query.is_empty());
     let parts = collect_dyn(&provider, request("hello")).await;
     assert_eq!(
         parts,
@@ -1548,10 +1616,64 @@ async fn azure_bare_deployments_base_does_not_double_append() {
     let cap = cap.lock().expect("capture mutex");
     assert_eq!(
         cap.request_line,
-        "POST /openai/deployments/gpt-4o-mini/chat/completions?api-version=2025-01-01-preview HTTP/1.1"
+        "POST /openai/deployments/chat/completions HTTP/1.1"
     );
     assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
     assert!(captured_header(&cap, "authorization").is_none());
+}
+
+#[tokio::test]
+async fn anthropic_base_ending_v1_posts_single_v1_messages() {
+    // A base ending in /v1 (opencode zen/go shape) composes
+    // exactly one /v1: POST /zen/v1/messages.
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = AnthropicProvider::new(
+        format!("{base}/zen/v1"),
+        "test-key".to_string(),
+        "claude-x".to_string(),
+        8192,
+    );
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 1, "finish only: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /zen/v1/messages HTTP/1.1");
+    assert_eq!(
+        captured_header(&cap, "x-api-key").as_deref(),
+        Some("test-key")
+    );
+}
+
+#[tokio::test]
+async fn anthropic_bearer_style_sends_authorization_not_x_api_key() {
+    // MiniMax rows resolve with Bearer auth style: the key
+    // rides Authorization, never x-api-key (Go parity).
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "mm-key".to_string(), "MiniMax-M2".to_string(), 8192)
+            .with_auth_style(AnthropicAuthStyle::Bearer);
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 1, "finish only: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /v1/messages HTTP/1.1");
+    assert_eq!(
+        captured_header(&cap, "authorization").as_deref(),
+        Some("Bearer mm-key")
+    );
+    assert!(
+        captured_header(&cap, "x-api-key").is_none(),
+        "bearer style must not send x-api-key, got: {:?}",
+        cap.headers
+    );
 }
 
 #[tokio::test]

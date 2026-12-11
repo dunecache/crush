@@ -17,8 +17,10 @@ use std::time::Duration;
 use futures_core::Stream;
 use serde_json::Value;
 
-use crate::anthropic_provider::AnthropicProvider;
-use crate::bedrock_provider::{BedrockCredentials, BedrockProvider, resolve_bedrock_region};
+use crate::anthropic_provider::{AnthropicAuthStyle, AnthropicProvider};
+use crate::bedrock_provider::{
+    BedrockCredentials, BedrockProvider, resolve_bedrock_region_with_default,
+};
 use crate::config_sync::ConfigSnapshot;
 use crate::google_provider::GoogleProvider;
 use crate::openai_provider::{
@@ -467,9 +469,12 @@ pub struct ResolvedProviderConfig {
     /// True for the Google AI Studio client (`type: "google"`).
     pub google: bool,
     /// True for the Azure OpenAI variant (`type: "azure"`):
-    /// `api-key` auth plus the normalized deployment base and
-    /// its `api-version` query (see `query`).
+    /// `api-key` auth plus the canonical `/openai/v1` base (see
+    /// `query` for the env-only `api-version`).
     pub azure: bool,
+    /// Anthropic auth header style: `x-api-key` by default,
+    /// Bearer for the `minimax`/`minimax-china` ids.
+    pub anthropic_auth: AnthropicAuthStyle,
     /// True for the AWS Bedrock InvokeModel client
     /// (`type: "bedrock"`): env-only credentials (bearer or
     /// SigV4), eventstream response (see `bedrock_region`).
@@ -510,6 +515,7 @@ impl std::fmt::Debug for ResolvedProviderConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedProviderConfig")
             .field("anthropic", &self.anthropic)
+            .field("anthropic_auth", &self.anthropic_auth)
             .field("google", &self.google)
             .field("azure", &self.azure)
             .field("bedrock", &self.bedrock)
@@ -616,10 +622,14 @@ pub fn expand_env(template: &str) -> String {
 /// Whether a model id speaks only the Responses API, by the
 /// pinned prefix heuristic: model ids starting with `gpt-5`,
 /// `o1`, `o3`, or `o4` (case-insensitive) select Responses;
-/// everything else selects Chat. A documented deviation from
-/// Go's capability negotiation (`IsResponsesModel`'s wider id
-/// list) — the supervisor snapshot carries no capability data,
-/// so the id prefix is the available signal.
+/// everything else selects Chat. This is the fallback signal
+/// for the openai/azure kinds: an explicit
+/// `provider_options.api` and (for the openai kind) the
+/// per-model wire type from the snapshot's `models[].type`
+/// are consulted first (see [`resolve_provider_config`]);
+/// the id prefix decides only when neither is present. A
+/// documented deviation from Go's wider `IsResponsesModel`
+/// id list.
 pub fn is_responses_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     model.starts_with("gpt-5")
@@ -665,6 +675,57 @@ fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
     }
 }
 
+/// The not-configured error for a documented unsupported
+/// provider id (`copilot` token exchange, `hyper`), naming
+/// the provider and the unsupported reason so the failure is
+/// never a silent misroute.
+fn unsupported_provider_error(provider_id: &str, reason: &str) -> ProviderError {
+    ProviderError {
+        title: "Provider not configured".to_string(),
+        message: format!("model provider not configured: {provider_id} ({reason})"),
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: false,
+    }
+}
+
+/// The per-model effective wire type: the `type` of the
+/// snapshot entry's `models[]` row whose `id` matches the
+/// selected model (the snapshot carries it, mirroring Go's
+/// `Model.EffectiveType`), falling back to the entry's own
+/// `type` when the model is unlisted or its row carries no
+/// type.
+fn effective_wire_type(
+    entry: &serde_json::Map<String, Value>,
+    model: &str,
+    entry_type: &str,
+) -> String {
+    if let Some(models) = entry.get("models").and_then(Value::as_array)
+        && let Some(row) = models
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(model))
+        && let Some(model_type) = row
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|model_type| !model_type.is_empty())
+    {
+        return model_type.to_string();
+    }
+    entry_type.to_string()
+}
+
+/// The Azure chat `api-version` query, read at resolution
+/// time: present only when `AZURE_OPENAI_API_VERSION` is set
+/// (non-empty after trimming) in the process environment.
+fn azure_api_version_query() -> Vec<(String, String)> {
+    match std::env::var("AZURE_OPENAI_API_VERSION") {
+        Ok(value) if !value.trim().is_empty() => {
+            vec![("api-version".to_string(), value.trim().to_string())]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Client kind selected by [`resolve_provider_config`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderKind {
@@ -701,6 +762,9 @@ fn provider_kind(provider_id: &str, entry_id: &str, wire_type: &str) -> Provider
     fn by_id(id: &str) -> Option<ProviderKind> {
         Some(match id {
             "anthropic" => ProviderKind::Anthropic,
+            // MiniMax rows serve the Anthropic Messages API
+            // (Bearer auth at resolution; Go parity).
+            "minimax" | "minimax-china" => ProviderKind::Anthropic,
             "gemini" => ProviderKind::Google,
             "azure" => ProviderKind::Azure,
             "bedrock" | "bedrock-europe" => ProviderKind::Bedrock,
@@ -776,8 +840,11 @@ fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) ->
 /// fails closed as not-configured on a Vertex-shaped base
 /// (contains `projects/`): Vertex OAuth2 is deferred, only the
 /// AI Studio API-key path resolves. An `azure` entry resolves
-/// through the Azure URL normalization (deployment base +
-/// `api-version` query, `api-key` auth downstream); azure
+/// through the Go `parseAzureURL` canonicalization
+/// (`https://{resource}.openai.azure.com/openai/v1`, `api-key`
+/// auth downstream, deployment-as-model in the body only; an
+/// `api-version` query rides only from the
+/// `AZURE_OPENAI_API_VERSION` environment variable); azure
 /// without a `base_url` is not-configured. Dispatch is ID-first
 /// (Go `buildProvider` parity): known provider ids select the
 /// client regardless of `type`; legacy client names in `type`
@@ -786,8 +853,9 @@ fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) ->
 /// `completions`). The openai/azure kinds select the Responses
 /// client per [`use_responses_api`] (the openai kind also honors
 /// a `responses` wire type); an Azure Responses selection uses
-/// the canonical `/openai/v1` base with no `api-version` query,
-/// while Azure chat keeps the deployment composition. A
+/// the canonical `/openai/v1` base with no `api-version` query;
+/// Azure chat uses that same canonical base (with the env-only
+/// `api-version` above). A
 /// `vertexai` id is always not-configured (Vertex deferral),
 /// and the `projects/` guard applies to the google kind by id
 /// too. An `openrouter`/`vercel` entry (by provider id or
@@ -795,7 +863,18 @@ fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) ->
 /// OpenAI-compatible chat against its gateway default base
 /// ([`OPENROUTER_DEFAULT_BASE_URL`] / [`VERCEL_DEFAULT_BASE_URL`]);
 /// an unknown id with an unrecognized `type` and no `base_url`
-/// stays not-configured.
+/// stays not-configured, as does an unknown-id `completions`
+/// entry with no `base_url` (the OpenAI default base serves
+/// only the openai kind and responses-wire cases). The
+/// effective wire type is per-model: the selected model's
+/// `models[].type` row wins over the entry `type`, consulted
+/// for the opencode gateways and custom ids (and the openai
+/// kind's Responses pin); the `minimax`/`minimax-china` ids
+/// resolve as Anthropic with Bearer auth; the `copilot` and
+/// `hyper` ids always fail fast as not-configured naming the
+/// unsupported reason (token exchange / unsupported). A
+/// `bedrock-europe` entry's default region is `eu-west-1`
+/// (a base-host region still wins).
 pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
@@ -807,6 +886,21 @@ pub fn resolve_provider_config(
     if provider_id.is_empty() {
         return Err(ProviderError::provider_not_configured());
     }
+    // Documented unsupported ids fail fast by name, never a
+    // silent misroute: Copilot needs GitHub token exchange
+    // (no Rust client) and Hyper has no Rust client.
+    match provider_id {
+        "copilot" => {
+            return Err(unsupported_provider_error(
+                provider_id,
+                "GitHub Copilot token-exchange unsupported",
+            ));
+        }
+        "hyper" => {
+            return Err(unsupported_provider_error(provider_id, "unsupported"));
+        }
+        _ => {}
+    }
     let Some(entry) = snapshot
         .get("providers")
         .and_then(Value::as_object)
@@ -815,6 +909,21 @@ pub fn resolve_provider_config(
     else {
         return Err(ProviderError::provider_not_configured_for(provider_id));
     };
+    // The entry's own id carries the same fail-fast rule for
+    // entries reached under a custom map key.
+    let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    match entry_id {
+        "copilot" => {
+            return Err(unsupported_provider_error(
+                provider_id,
+                "GitHub Copilot token-exchange unsupported",
+            ));
+        }
+        "hyper" => {
+            return Err(unsupported_provider_error(provider_id, "unsupported"));
+        }
+        _ => {}
+    }
     if entry.get("disable").and_then(Value::as_bool) == Some(true) {
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
@@ -837,29 +946,44 @@ pub fn resolve_provider_config(
     // openai -> Chat/Responses selection, vertexai ->
     // not-configured below); unknown ids fall back to legacy
     // `type` aliases then catwalk wire types.
-    let wire_type = entry
+    let model = selected
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // Per-model effective wire type (Go `EffectiveType`): the
+    // selected model's own `models[].type` row wins over the
+    // entry `type`. ID-first dispatch still decides for the
+    // known ids; the effective type drives the gateways
+    // (opencode-zen/opencode-go), custom ids, and the openai
+    // kind's Responses pin below.
+    let entry_type = entry
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
-    let kind = provider_kind(provider_id, entry_id, wire_type);
+    let wire_type = effective_wire_type(entry, &model, entry_type);
+    let kind = provider_kind(provider_id, entry_id, &wire_type);
     if kind == ProviderKind::VertexDeferred {
         // Vertex OAuth2/service-account auth is deferred: the
         // vertexai id never resolves a client here.
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     let anthropic = kind == ProviderKind::Anthropic;
+    // MiniMax rows authenticate Bearer (Go `buildAnthropicProvider`
+    // minimax ids); every other Anthropic row rides x-api-key.
+    let anthropic_auth = if matches!(provider_id, "minimax" | "minimax-china")
+        || matches!(entry_id, "minimax" | "minimax-china")
+    {
+        AnthropicAuthStyle::Bearer
+    } else {
+        AnthropicAuthStyle::XApiKey
+    };
     let google = kind == ProviderKind::Google;
     let azure = kind == ProviderKind::Azure;
     let bedrock = kind == ProviderKind::Bedrock;
-    let model = selected
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
     let responses = match kind {
         ProviderKind::Azure => use_responses_api(selected, &model),
-        ProviderKind::OpenAi => openai_kind_uses_responses(selected, &model, wire_type),
+        ProviderKind::OpenAi => openai_kind_uses_responses(selected, &model, &wire_type),
         ProviderKind::WireResponses => explicit_api_choice(selected) != Some("chat"),
         _ => false,
     };
@@ -868,10 +992,18 @@ pub fn resolve_provider_config(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    // Bedrock region: the base-URL host's region when present,
-    // else AWS_REGION/AWS_DEFAULT_REGION, else us-east-1.
+    // Bedrock region: the base-URL host's region when present
+    // (it still wins for bedrock-europe), else
+    // AWS_REGION/AWS_DEFAULT_REGION, else the id default
+    // (eu-west-1 for bedrock-europe, else us-east-1).
     let bedrock_region = if bedrock {
-        resolve_bedrock_region(explicit_base)
+        let default_region =
+            if matches!(provider_id, "bedrock-europe") || matches!(entry_id, "bedrock-europe") {
+                "eu-west-1"
+            } else {
+                "us-east-1"
+            };
+        resolve_bedrock_region_with_default(explicit_base, default_region)
     } else {
         String::new()
     };
@@ -883,12 +1015,13 @@ pub fn resolve_provider_config(
             // query; the client appends `/responses` once.
             azure_responses_base_url(explicit_base)
         } else if azure {
-            // Azure chat normalization (Go parseAzureURL port
-            // widened to the deployment endpoint): bare hosts
-            // gain https and a deployment segment; full URLs
-            // pass through.
-            let (normalized, azure_query) = parse_azure_url(explicit_base, &model);
-            query = azure_query;
+            // Azure chat canonicalization (Go parseAzureURL
+            // form, shared with the Responses base): Azure hosts
+            // become https://{resource}.openai.azure.com/openai/v1
+            // and the deployment rides as the body's `model`
+            // only; the `api-version` query is env-only.
+            let (normalized, _) = parse_azure_url(explicit_base, &model);
+            query = azure_api_version_query();
             normalized
         } else {
             explicit_base.to_string()
@@ -903,16 +1036,17 @@ pub fn resolve_provider_config(
         OPENROUTER_DEFAULT_BASE_URL.to_string()
     } else if kind == ProviderKind::Vercel {
         VERCEL_DEFAULT_BASE_URL.to_string()
-    } else if matches!(
-        kind,
-        ProviderKind::OpenAi | ProviderKind::WireResponses | ProviderKind::WireCompletions
-    ) {
+    } else if matches!(kind, ProviderKind::OpenAi | ProviderKind::WireResponses) {
+        // The OpenAI default base serves only the openai kind
+        // and responses-wire cases: an unknown-id completions
+        // entry without a base_url must not silently route to
+        // api.openai.com.
         OPENAI_DEFAULT_BASE_URL.to_string()
     } else {
-        // Azure without a base_url cannot name a resource or
-        // deployment, and unrecognized wire types have no
-        // default: both fail fast as not-configured naming the
-        // provider.
+        // Azure without a base_url cannot name a resource, and
+        // unrecognized wire types (including unknown-id
+        // completions) have no default: both fail fast as
+        // not-configured naming the provider.
         return Err(ProviderError::provider_not_configured_for(provider_id));
     };
     if google && base_url.contains("projects/") {
@@ -954,6 +1088,7 @@ pub fn resolve_provider_config(
     };
     Ok(ResolvedProviderConfig {
         anthropic,
+        anthropic_auth,
         google,
         azure,
         bedrock,
@@ -999,6 +1134,7 @@ pub fn resolve_provider(
     } else if cfg.anthropic {
         Ok(Arc::new(
             AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
+                .with_auth_style(cfg.anthropic_auth)
                 .with_request_timeout(cfg.request_timeout),
         ))
     } else if cfg.google {
@@ -1223,6 +1359,7 @@ mod tests {
     fn resolved_config_debug_redacts_the_api_key() {
         let cfg = ResolvedProviderConfig {
             anthropic: false,
+            anthropic_auth: AnthropicAuthStyle::XApiKey,
             google: false,
             azure: false,
             bedrock: false,
@@ -1431,24 +1568,169 @@ mod tests {
 
     #[test]
     fn resolve_provider_oauth_only_entry_is_not_configured() {
+        // Generic oauth-only entries defer (no token refresh in
+        // the supervisor). The copilot id is covered separately:
+        // it always fails fast as token-exchange unsupported,
+        // even with an api_key (see the fail-fast test below).
         let snap = snapshot(serde_json::json!({
-            "copilot": {"type": "openai", "oauth": {"access_token": "tok"}}
+            "my-oauth": {"type": "openai", "oauth": {"access_token": "tok"}}
         }));
-        let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+        let err = resolve_provider_config(&snap, &selected("my-oauth", "gpt-x"))
             .expect_err("oauth-only entry is deferred");
-        assert_eq!(err, ProviderError::provider_not_configured_for("copilot"));
+        assert_eq!(err, ProviderError::provider_not_configured_for("my-oauth"));
 
         // An oauth entry that also carries an api_key template resolves
         // through the key (the raw template is non-empty).
         unsafe { std::env::set_var("CRUSH_SUP_TEST_OAUTH_KEY", "oauth-key") }
         let snap = snapshot(serde_json::json!({
-            "copilot": {"type": "openai", "oauth": {"access_token": "tok"},
+            "my-oauth": {"type": "openai", "oauth": {"access_token": "tok"},
                         "api_key": "$CRUSH_SUP_TEST_OAUTH_KEY"}
         }));
-        let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+        let cfg = resolve_provider_config(&snap, &selected("my-oauth", "gpt-x"))
             .expect("oauth + api_key template resolves via the key");
         assert_eq!(cfg.api_key, "oauth-key");
         unsafe { std::env::remove_var("CRUSH_SUP_TEST_OAUTH_KEY") }
+    }
+
+    #[test]
+    fn resolve_provider_copilot_and_hyper_fail_fast_unsupported() {
+        // Copilot: GitHub token exchange has no Rust client, so
+        // resolution fails fast naming it — with or without a
+        // key, never a silent misroute to a compat client.
+        for entry in [
+            serde_json::json!({"id": "copilot", "type": "completions", "api_key": "k"}),
+            serde_json::json!({"id": "copilot", "type": "completions", "oauth": {"access_token": "tok"}}),
+        ] {
+            let snap = snapshot(serde_json::json!({"copilot": entry}));
+            let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+                .expect_err("copilot id must not resolve");
+            assert_eq!(err.title, "Provider not configured");
+            assert!(
+                err.message.contains("copilot"),
+                "error names the provider: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("token-exchange"),
+                "error names token-exchange unsupported: {}",
+                err.message
+            );
+            assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_err());
+        }
+
+        // Hyper: unsupported, fails fast by name.
+        let snap = snapshot(serde_json::json!({
+            "hyper": {"id": "hyper", "type": "completions", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("hyper", "m"))
+            .expect_err("hyper id must not resolve");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("hyper"),
+            "error names the provider: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("unsupported"),
+            "error names unsupported: {}",
+            err.message
+        );
+        assert!(resolve_provider(&snap, &selected("hyper", "m")).is_err());
+    }
+
+    #[test]
+    fn resolve_provider_minimax_ids_use_anthropic_bearer_auth() {
+        // Go buildAnthropicProvider: minimax/minimax-china rows
+        // ride Authorization: Bearer, not x-api-key.
+        for id in ["minimax", "minimax-china"] {
+            let snap = snapshot(serde_json::json!({
+                id: {"id": id, "type": "messages", "api_key": "k"}
+            }));
+            let cfg = resolve_provider_config(&snap, &selected(id, "MiniMax-M2"))
+                .expect("minimax row resolves");
+            assert!(cfg.anthropic, "{id} must pick the Anthropic client");
+            assert_eq!(
+                cfg.anthropic_auth,
+                AnthropicAuthStyle::Bearer,
+                "{id} bearer"
+            );
+            assert!(resolve_provider(&snap, &selected(id, "MiniMax-M2")).is_ok());
+        }
+        // Non-minimax anthropic rows keep the x-api-key default.
+        let snap = snapshot(serde_json::json!({
+            "anthropic": {"id": "anthropic", "type": "messages", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("anthropic", "claude-x"))
+            .expect("anthropic row resolves");
+        assert_eq!(cfg.anthropic_auth, AnthropicAuthStyle::XApiKey);
+    }
+
+    #[test]
+    fn resolve_provider_per_model_wire_type_routes_mixed_gateway() {
+        // Mixed-model gateway fixture: the entry type is
+        // completions, but each model's own models[].type row
+        // routes it (Go EffectiveType parity for the opencode
+        // gateways and custom ids).
+        let snap = snapshot(serde_json::json!({
+            "opencode-zen": {
+                "id": "opencode-zen", "type": "completions", "api_key": "k",
+                "base_url": "https://opencode.ai/zen/v1",
+                "models": [
+                    {"id": "claude-x", "type": "messages"},
+                    {"id": "gpt-5", "type": "responses"},
+                    {"id": "llama-x", "type": "completions"},
+                    {"id": "bare-x"}
+                ]
+            }
+        }));
+        // messages model -> Anthropic client.
+        let cfg = resolve_provider_config(&snap, &selected("opencode-zen", "claude-x"))
+            .expect("messages model resolves");
+        assert!(
+            cfg.anthropic && !cfg.responses,
+            "messages model takes Anthropic"
+        );
+        assert_eq!(cfg.base_url, "https://opencode.ai/zen/v1");
+        assert!(resolve_provider(&snap, &selected("opencode-zen", "claude-x")).is_ok());
+        // responses model -> Responses client.
+        let cfg = resolve_provider_config(&snap, &selected("opencode-zen", "gpt-5"))
+            .expect("responses model resolves");
+        assert!(
+            cfg.responses && !cfg.anthropic,
+            "responses model takes Responses"
+        );
+        assert_eq!(cfg.base_url, "https://opencode.ai/zen/v1");
+        assert!(resolve_provider(&snap, &selected("opencode-zen", "gpt-5")).is_ok());
+        // completions model -> Chat client.
+        let cfg = resolve_provider_config(&snap, &selected("opencode-zen", "llama-x"))
+            .expect("completions model resolves");
+        assert!(
+            !cfg.anthropic && !cfg.responses,
+            "completions model takes Chat"
+        );
+        assert_eq!(cfg.base_url, "https://opencode.ai/zen/v1");
+        // A typeless model row and an unlisted model both fall
+        // back to the entry type (completions -> Chat here).
+        for model in ["bare-x", "unlisted-x"] {
+            let cfg = resolve_provider_config(&snap, &selected("opencode-zen", model))
+                .expect("fallback model resolves");
+            assert!(
+                !cfg.anthropic && !cfg.responses,
+                "{model} falls back to the entry completions type"
+            );
+        }
+
+        // The same per-model routing applies under a custom id.
+        let snap = snapshot(serde_json::json!({
+            "custom-gw": {
+                "id": "custom-gw", "type": "completions", "api_key": "k",
+                "base_url": "http://localhost:9/v1",
+                "models": [{"id": "m1", "type": "messages"}]
+            }
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom-gw", "m1"))
+            .expect("custom per-model messages row resolves");
+        assert!(cfg.anthropic, "custom messages model takes Anthropic");
     }
 
     #[test]
@@ -1636,8 +1918,12 @@ mod tests {
 
     #[test]
     fn resolve_provider_azure_kind_normalizes_base_and_marks_variant() {
-        // Bare resource host -> https://{host}/openai/deployments/{model}
-        // with the Go default api-version query.
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        // Bare resource host -> Go parseAzureURL canonical base
+        // https://{resource}.openai.azure.com/openai/v1 (the
+        // deployment rides as the body's model only) with NO
+        // api-version query while the env var is unset.
         let snap = snapshot(serde_json::json!({
             "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
         }));
@@ -1645,17 +1931,27 @@ mod tests {
             .expect("azure bare-host entry resolves");
         assert!(cfg.azure);
         assert!(!cfg.responses);
-        assert_eq!(
-            cfg.base_url,
-            "https://myres.openai.azure.com/openai/deployments/gpt-4o-mini"
-        );
-        assert_eq!(
-            cfg.query,
-            vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure chat carries no api-version without the env var: {:?}",
+            cfg.query
         );
         assert!(resolve_provider(&snap, &selected("az", "gpt-4o-mini")).is_ok());
 
-        // Azure without any base_url cannot name a deployment:
+        // A full deployment URL canonicalizes the same way (the
+        // path's deployment segment is dropped; the selected
+        // model is the deployment in the body).
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k",
+                   "base_url": "https://myres.openai.azure.com/openai/deployments/dep1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure deployment entry resolves");
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert_eq!(cfg.model, "gpt-4o-mini");
+
+        // Azure without any base_url cannot name a resource:
         // not-configured naming the provider.
         let snap = snapshot(serde_json::json!({
             "az": {"type": "azure", "api_key": "k"}
@@ -1663,6 +1959,46 @@ mod tests {
         let err = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
             .expect_err("azure without base_url must fail");
         assert_eq!(err, ProviderError::provider_not_configured_for("az"));
+    }
+
+    #[test]
+    fn resolve_provider_azure_chat_api_version_comes_from_env_only() {
+        let _azure_env_guard = lock_azure_env();
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        // Env set at resolution -> api-version=<value> on chat.
+        unsafe { std::env::set_var("AZURE_OPENAI_API_VERSION", "2024-10-21") }
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure chat entry resolves");
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert_eq!(
+            cfg.query,
+            vec![("api-version".to_string(), "2024-10-21".to_string())]
+        );
+        // The Responses composition is unchanged by the env var:
+        // canonical base, no api-version query.
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-5"))
+            .expect("azure responses entry resolves");
+        assert!(cfg.azure && cfg.responses);
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure Responses carries no api-version query: {:?}",
+            cfg.query
+        );
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+    }
+
+    /// Serializes the tests that read/mutate the
+    /// `AZURE_OPENAI_API_VERSION` process environment so their
+    /// env windows cannot interleave.
+    static AZURE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_azure_env() -> std::sync::MutexGuard<'static, ()> {
+        AZURE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Serializes the tests that mutate the shared AWS_* process
@@ -1749,7 +2085,46 @@ mod tests {
     }
 
     #[test]
+    fn resolve_provider_bedrock_europe_defaults_to_eu_west_1_without_base() {
+        let _bedrock_env_guard = lock_bedrock_env();
+        // No-base case: the bedrock-europe id defaults to
+        // eu-west-1 (no region env set), naming the default host.
+        unsafe {
+            std::env::remove_var("AWS_REGION");
+            std::env::remove_var("AWS_DEFAULT_REGION");
+            std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1");
+        }
+        let snap = snapshot(serde_json::json!({
+            "bedrock-europe": {"id": "bedrock-europe", "type": "completions"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bedrock-europe", "claude-x"))
+            .expect("bedrock-europe entry resolves");
+        assert!(cfg.bedrock);
+        assert_eq!(cfg.bedrock_region, "eu-west-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+
+        // A base-host region still wins over the id default.
+        let snap = snapshot(serde_json::json!({
+            "bedrock-europe": {"id": "bedrock-europe", "type": "completions",
+                               "base_url": "https://bedrock-runtime.us-west-2.amazonaws.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bedrock-europe", "claude-x"))
+            .expect("bedrock-europe entry resolves");
+        assert_eq!(cfg.bedrock_region, "us-west-2");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.us-west-2.amazonaws.com"
+        );
+        unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
+    }
+
+    #[test]
     fn resolve_provider_kind_matrix_covers_every_kind() {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
         // Real snapshot fixtures: the provider ID selects the client
         // first (Go `buildProvider` dispatch order); `type` carries
         // the catwalk v3 wire type and must not misroute known ids.
@@ -1810,7 +2185,10 @@ mod tests {
         }
 
         // azure + completions -> Azure OpenAI chat variant for a chat
-        // model: deployment base + api-version query (Task 2 pin).
+        // model: Go canonical /openai/v1 base (deployment-as-model
+        // in the body only) and no api-version query (env unset
+        // under the azure env lock; the env case is pinned by
+        // resolve_provider_azure_chat_api_version_comes_from_env_only).
         let snap = snapshot(serde_json::json!({
             "azure": {"id": "azure", "type": "completions", "api_key": "k",
                       "base_url": "myres.openai.azure.com"}
@@ -1818,13 +2196,11 @@ mod tests {
         let cfg = resolve_provider_config(&snap, &selected("azure", "gpt-4o-mini"))
             .expect("azure chat row resolves");
         assert!(cfg.azure && !cfg.responses && !cfg.anthropic && !cfg.google && !cfg.bedrock);
-        assert_eq!(
-            cfg.base_url,
-            "https://myres.openai.azure.com/openai/deployments/gpt-4o-mini"
-        );
-        assert_eq!(
-            cfg.query,
-            vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure chat carries no api-version without the env var: {:?}",
+            cfg.query
         );
         assert!(resolve_provider(&snap, &selected("azure", "gpt-4o-mini")).is_ok());
 
@@ -1962,13 +2338,16 @@ mod tests {
         assert!(!cfg.responses && !cfg.anthropic && !cfg.azure);
         assert_eq!(cfg.base_url, "http://localhost:9/v1");
 
+        // Unknown-id completions without a base_url must NOT
+        // silently route to the OpenAI default base (M1): the
+        // OpenAI default serves only the openai kind and
+        // responses-wire cases, so this fails fast by name.
         let snap = snapshot(serde_json::json!({
             "custom-c2": {"type": "completions", "api_key": "k"}
         }));
-        let cfg = resolve_provider_config(&snap, &selected("custom-c2", "gpt-5"))
-            .expect("wire completions default-base row resolves");
-        assert!(!cfg.responses);
-        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
+        let err = resolve_provider_config(&snap, &selected("custom-c2", "gpt-5"))
+            .expect_err("wire completions without a base must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("custom-c2"));
 
         // unknown id with no base_url -> not-configured naming it.
         let snap = snapshot(serde_json::json!({
@@ -2036,6 +2415,8 @@ mod tests {
 
     #[test]
     fn resolve_provider_responses_selection_override_matrix() {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
         // provider_options.api wins over the prefix heuristic in
         // both directions, at resolution time.
         let snap = snapshot(serde_json::json!({

@@ -110,107 +110,24 @@ pub fn new(base_url: String, api_key: String, model: String) -> OpenAiProvider {
     OpenAiProvider::new(base_url, api_key, model)
 }
 
-/// The default Azure API version (Go `defaultAPIVersion` in
-/// `liteprovider/azure/azure.go`).
-pub const AZURE_DEFAULT_API_VERSION: &str = "2025-01-01-preview";
-
-/// Normalizes an Azure base URL for the selected deployment and
-/// returns `(base_url, query)` ready for the chat client (which
-/// appends `/chat/completions`). The Responses variant uses
-/// [`azure_responses_base_url`] instead (canonical `/openai/v1`
-/// base, no `api-version` query).
+/// Normalizes an Azure base URL for the chat client (which
+/// appends `/chat/completions`) and returns `(base_url, query)`.
 ///
-/// A port of Go's `parseAzureURL` (`liteprovider/azure/azure.go`)
-/// widened to the deployment-shaped endpoint this supervisor
-/// pins: Azure host shapes (`{resource}.openai.azure.com`,
+/// A port of Go's `parseAzureURL` (`liteprovider/azure/azure.go`):
+/// Azure host shapes (`{resource}.openai.azure.com`,
 /// `*.cognitiveservices.azure.com`, `*.services.ai.azure.com`,
-/// with or without scheme) canonicalize to
-/// `https://{resource}.openai.azure.com`; a bare resource name
-/// gains that host. When the path carries no named deployment,
-/// `/openai/deployments/{deployment}` is inserted for an empty
-/// path (or the Go-canonical `/openai/v1` path), only
-/// `{deployment}` is appended to a path ending in a bare
-/// `deployments` segment, and `/deployments/{deployment}` is
-/// appended to any other path, so a full deployment URL passes
-/// through unchanged (never double-appended). An existing query
-/// string is preserved and
-/// lifted into the returned parameters; `api-version` defaults to
-/// [`AZURE_DEFAULT_API_VERSION`] when the base carries none.
-pub fn parse_azure_url(base_url: &str, deployment: &str) -> (String, Vec<(String, String)>) {
-    let trimmed = base_url.trim();
-    // Split off any fragment (never meaningful here), then the
-    // query string: its parameters ride the returned vector so
-    // the path surgery below never strands them after a segment.
-    let without_fragment = trimmed.split('#').next().unwrap_or_default();
-    let (without_query, query_text) = match without_fragment.split_once('?') {
-        Some((head, query)) => (head, query),
-        None => (without_fragment, ""),
-    };
-    let mut query = parse_query_params(query_text);
-
-    // Scheme + authority + path. A schemeless input is a bare
-    // host (or bare resource name): Go prepends `https://`.
-    let (scheme, rest, had_scheme) = match without_query.split_once("://") {
-        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest, true),
-        None => ("https".to_string(), without_query, false),
-    };
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, tail)) => (authority, format!("/{tail}")),
-        None => (rest, String::new()),
-    };
-    let authority = canonical_azure_host(authority, had_scheme);
-    let path = azure_deployment_path(&path, deployment);
-    let base = format!("{scheme}://{authority}{path}");
-
-    // Ensure api-version (Go wires it as a query param on every
-    // Azure chat request): an explicit value in the base wins,
-    // an empty one falls back to the default.
-    match query.iter_mut().find(|(name, _)| name == "api-version") {
-        Some((_, value)) => {
-            if value.is_empty() {
-                *value = AZURE_DEFAULT_API_VERSION.to_string();
-            }
-        }
-        None => query.push((
-            "api-version".to_string(),
-            AZURE_DEFAULT_API_VERSION.to_string(),
-        )),
-    }
-    (base, query)
-}
-
-/// Canonicalizes an Azure resource authority (Go
-/// `azureURLPattern`): `{resource}.openai.azure.com`,
-/// `{resource}.cognitiveservices.azure.com`, and
-/// `{resource}.services.ai.azure.com` all become
-/// `{resource}.openai.azure.com` (any port preserved). A
-/// schemeless single-label resource name gains the canonical
-/// host. Anything else (already-canonical hosts, mock
-/// `127.0.0.1:port`/`localhost:port` bases, custom gateways)
-/// passes through unchanged.
-fn canonical_azure_host(authority: &str, had_scheme: bool) -> String {
-    if authority.contains('@') {
-        // Userinfo is rejected at URL validation downstream;
-        // never canonicalize (or echo) credential-shaped input.
-        return authority.to_string();
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, format!(":{port}")),
-        None => (authority, String::new()),
-    };
-    let lower = host.to_ascii_lowercase();
-    if let Some(resource) = azure_resource_name(&lower) {
-        return format!("{resource}.openai.azure.com{port}");
-    }
-    if !had_scheme && !lower.is_empty() && !lower.contains('.') {
-        // Bare resource name (`myres`): Go would produce a bare
-        // `https://myres` host, which can never reach Azure; the
-        // canonical resource host is the usable reading. Schemed
-        // single-label hosts (`http://localhost:9`) are explicit
-        // gateways and pass through untouched.
-        return format!("{lower}.openai.azure.com{port}");
-    }
-    authority.to_string()
+/// with or without scheme, and bare resource names) canonicalize
+/// to `https://{resource}.openai.azure.com/openai/v1` — any
+/// deployment path or query in the input is dropped, because the
+/// deployment rides as the request body's `model` only. Non-Azure
+/// bases (mock servers, custom gateways) pass through with scheme
+/// and path intact. The returned query is always empty here: an
+/// `api-version` parameter is added only at resolution time from
+/// the `AZURE_OPENAI_API_VERSION` environment variable (no
+/// default version is synthesized). `deployment` is accepted for
+/// signature compatibility and ignored.
+pub fn parse_azure_url(base_url: &str, _deployment: &str) -> (String, Vec<(String, String)>) {
+    (azure_responses_base_url(base_url), Vec::new())
 }
 
 /// The single-label resource name of an Azure host
@@ -273,94 +190,6 @@ pub fn azure_responses_base_url(base_url: &str) -> String {
         Some(resource) => format!("https://{resource}.openai.azure.com{port}/openai/v1"),
         None => format!("{scheme}://{authority}{}", path.trim_end_matches('/')),
     }
-}
-
-/// The deployment path for an Azure base: passthrough when the
-/// path already carries `/deployments/` (a named deployment),
-/// only `{deployment}` appended when the path ends in a bare
-/// `deployments` segment (the insertion point — appending a
-/// second `deployments` segment would 404), `/openai/
-/// deployments/{deployment}` for an empty path or the
-/// Go-canonical `/openai/v1`, and `/deployments/{deployment}`
-/// appended to any other path. An empty deployment leaves the
-/// path untouched.
-fn azure_deployment_path(path: &str, deployment: &str) -> String {
-    let path = path.trim_end_matches('/');
-    if path.contains("/deployments/") || deployment.is_empty() {
-        return path.to_string();
-    }
-    let deployment = encode_path_segment(deployment);
-    if path.ends_with("/deployments") {
-        return format!("{path}/{deployment}");
-    }
-    match path {
-        "" | "/openai/v1" | "/openai" => format!("/openai/deployments/{deployment}"),
-        _ => format!("{path}/deployments/{deployment}"),
-    }
-}
-
-/// Percent-encodes one URL path segment (unreserved bytes pass
-/// through, everything else becomes `%XX`).
-fn encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
-/// Parses a query string into ordered `(name, value)` pairs,
-/// percent-decoding both sides; a bare flag yields an empty
-/// value, and empty segments are skipped.
-fn parse_query_params(query_text: &str) -> Vec<(String, String)> {
-    let mut params = Vec::new();
-    for pair in query_text.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        params.push((percent_decode(name), percent_decode(value)));
-    }
-    params
-}
-
-/// Decodes `%XX` escapes (and `+` as space, per form encoding);
-/// invalid escapes pass through verbatim.
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or_default();
-                match u8::from_str_radix(hex, 16) {
-                    Ok(byte) => {
-                        out.push(byte);
-                        i += 3;
-                    }
-                    Err(_) => {
-                        out.push(bytes[i]);
-                        i += 1;
-                    }
-                }
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Provider for OpenAiProvider {
@@ -887,152 +716,59 @@ mod tests {
     }
 
     #[test]
-    fn parse_azure_url_normalizes_bare_hosts_and_inserts_deployment() {
-        // Bare host (Go azureURLPattern shape): deployment path added.
-        let (base, query) = parse_azure_url("myres.openai.azure.com", "gpt-4o");
-        assert_eq!(
-            base,
-            "https://myres.openai.azure.com/openai/deployments/gpt-4o"
-        );
-        assert_eq!(
-            query,
-            vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
-        );
-        // Bare resource name -> canonical azure host.
-        let (base, _) = parse_azure_url("myres", "gpt-4o");
-        assert_eq!(
-            base,
-            "https://myres.openai.azure.com/openai/deployments/gpt-4o"
-        );
-        // Other azure suffixes canonicalize to openai.azure.com (Go).
-        let (base, _) = parse_azure_url("https://myres.cognitiveservices.azure.com", "gpt-4o");
-        assert_eq!(
-            base,
-            "https://myres.openai.azure.com/openai/deployments/gpt-4o"
-        );
-        // Go-canonical /openai/v1 base takes the deployment path too.
-        let (base, _) = parse_azure_url("https://myres.openai.azure.com/openai/v1", "gpt-4o");
-        assert_eq!(
-            base,
-            "https://myres.openai.azure.com/openai/deployments/gpt-4o"
-        );
-        // Plain http base (mock/custom gateways): deployment appended.
-        let (base, _) = parse_azure_url("http://127.0.0.1:9", "gpt-4o-mini");
-        assert_eq!(base, "http://127.0.0.1:9/openai/deployments/gpt-4o-mini");
-        let (base, _) = parse_azure_url("http://localhost:9/v1", "gpt-4o-mini");
-        assert_eq!(base, "http://localhost:9/v1/deployments/gpt-4o-mini");
-    }
-
-    #[test]
-    fn parse_azure_url_full_deployment_url_passthrough_without_double_append() {
-        let full = "https://myres.openai.azure.com/openai/deployments/dep1";
-        let (base, query) = parse_azure_url(full, "gpt-4o");
-        assert_eq!(base, full);
-        assert_eq!(
-            query,
-            vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
-        );
-        // Idempotent: re-parsing the normalized base changes nothing.
-        let (base2, query2) = parse_azure_url(&base, "gpt-4o");
-        assert_eq!(base2, base);
-        assert_eq!(query2, query);
-
-        // An explicit api-version in the base query wins and is not
-        // duplicated; unrelated query params survive.
-        let (base, query) = parse_azure_url(
+    fn parse_azure_url_canonicalizes_azure_hosts_to_openai_v1() {
+        // Go parseAzureURL form: Azure hosts canonicalize to
+        // https://{resource}.openai.azure.com/openai/v1 regardless
+        // of any deployment path or query in the input (the
+        // deployment rides as the body's `model` only), and no
+        // api-version query is synthesized here.
+        let canonical = "https://myres.openai.azure.com/openai/v1";
+        for input in [
+            "myres.openai.azure.com",
+            "myres",
+            "https://myres.cognitiveservices.azure.com",
+            "https://myres.services.ai.azure.com",
+            "https://myres.openai.azure.com/openai/v1",
+            "https://myres.openai.azure.com/openai",
+            "https://myres.openai.azure.com/openai/deployments/dep1",
+            "https://myres.openai.azure.com/openai/deployments",
             "https://myres.openai.azure.com/openai/deployments/dep1?api-version=2024-10-21&x=1",
-            "gpt-4o",
-        );
-        assert_eq!(
-            base,
-            "https://myres.openai.azure.com/openai/deployments/dep1"
-        );
-        assert_eq!(
-            query,
-            vec![
-                ("api-version".to_string(), "2024-10-21".to_string()),
-                ("x".to_string(), "1".to_string()),
-            ]
-        );
-        // Missing api-version is added alongside preserved params.
-        let (_, query) = parse_azure_url("https://myres.openai.azure.com?x=1", "gpt-4o");
-        assert_eq!(
-            query,
-            vec![
-                ("x".to_string(), "1".to_string()),
-                ("api-version".to_string(), "2025-01-01-preview".to_string()),
-            ]
-        );
+            "https://myres.openai.azure.com?x=1",
+        ] {
+            // The deployment argument never shapes the URL.
+            for deployment in ["gpt-4o", "dep1", ""] {
+                let (base, query) = parse_azure_url(input, deployment);
+                assert_eq!(base, canonical, "input {input} deployment {deployment}");
+                assert!(
+                    query.is_empty(),
+                    "input {input} query must be empty: {query:?}"
+                );
+            }
+        }
+        // Idempotent on the canonical form.
+        let (base, query) = parse_azure_url(canonical, "gpt-4o");
+        assert_eq!(base, canonical);
+        assert!(query.is_empty());
     }
 
     #[test]
-    fn parse_azure_url_bare_deployments_segment_shape_table() {
-        // Every base shape lands on exactly one deployment
-        // segment: a path ending in a bare `deployments` segment
-        // is the insertion point (only `{deployment}` appended),
-        // never a second `deployments` segment.
-        let cases: [(&str, &str); 8] = [
+    fn parse_azure_url_passes_non_azure_bases_through_unchanged() {
+        // Mock/custom gateways are not Azure hosts: Go returns
+        // them unchanged (no deployment segment is inserted).
+        for (input, expected) in [
+            ("http://127.0.0.1:9", "http://127.0.0.1:9"),
+            ("http://localhost:9/v1", "http://localhost:9/v1"),
             (
-                "myres.openai.azure.com",
-                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
+                "http://localhost:9/openai/deployments",
+                "http://localhost:9/openai/deployments",
             ),
-            (
-                "https://myres.openai.azure.com/openai",
-                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
-            ),
-            (
-                "https://myres.openai.azure.com/openai/",
-                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
-            ),
-            (
-                "https://myres.openai.azure.com/openai/deployments",
-                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
-            ),
-            (
-                "https://myres.openai.azure.com/openai/deployments/",
-                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
-            ),
-            (
-                "https://myres.openai.azure.com/deployments",
-                "https://myres.openai.azure.com/deployments/gpt-4o",
-            ),
-            (
-                "https://myres.openai.azure.com/openai/deployments/dep1",
-                "https://myres.openai.azure.com/openai/deployments/dep1",
-            ),
-            (
-                "https://myres.openai.azure.com/v1/deployments",
-                "https://myres.openai.azure.com/v1/deployments/gpt-4o",
-            ),
-        ];
-        for (input, expected) in cases {
-            let (base, query) = parse_azure_url(input, "gpt-4o");
+        ] {
+            let (base, query) = parse_azure_url(input, "gpt-4o-mini");
             assert_eq!(base, expected, "input {input}");
-            assert_eq!(
-                query,
-                vec![("api-version".to_string(), "2025-01-01-preview".to_string())],
-                "input {input}"
-            );
             assert!(
-                !base.contains("deployments/deployments"),
-                "input {input} must not double-append: {base}"
+                query.is_empty(),
+                "input {input} query must be empty: {query:?}"
             );
         }
-
-        // Full deployment URL with a query and a trailing slash:
-        // deployment preserved, trailing slash dropped, explicit
-        // api-version kept.
-        let (base, query) = parse_azure_url(
-            "https://myres.openai.azure.com/openai/deployments/dep1/?api-version=2024-10-21",
-            "gpt-4o",
-        );
-        assert_eq!(
-            base,
-            "https://myres.openai.azure.com/openai/deployments/dep1"
-        );
-        assert_eq!(
-            query,
-            vec![("api-version".to_string(), "2024-10-21".to_string())]
-        );
     }
 }

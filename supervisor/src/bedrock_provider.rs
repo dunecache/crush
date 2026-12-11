@@ -162,6 +162,14 @@ pub fn region_from_base_url(base_url: &str) -> Option<String> {
 /// `base_url`'s host when present, else `AWS_REGION`, else
 /// `AWS_DEFAULT_REGION`, else `us-east-1`.
 pub fn resolve_bedrock_region(base_url: &str) -> String {
+    resolve_bedrock_region_with_default(base_url, "us-east-1")
+}
+
+/// Resolves the Bedrock region like [`resolve_bedrock_region`],
+/// with `default_region` as the final fallback (the
+/// `bedrock-europe` id passes `eu-west-1`; a base-host region
+/// still wins over the default, as do the region env vars).
+pub fn resolve_bedrock_region_with_default(base_url: &str, default_region: &str) -> String {
     if let Some(region) = region_from_base_url(base_url) {
         return region;
     }
@@ -170,7 +178,7 @@ pub fn resolve_bedrock_region(base_url: &str) -> String {
             return region;
         }
     }
-    "us-east-1".to_string()
+    default_region.to_string()
 }
 
 /// AWS Bedrock InvokeModel streaming client.
