@@ -84,6 +84,16 @@ Known limitations / follow-ons (honest status):
   (discarded during child model resolution); TCP authentication
   beyond the bind gate (trust-model bullet below) is still pending;
   Bedrock/Google-family providers remain follow-ons (P2 bullet).
+  Fan-out: consecutive `subagent` calls in one step are gated
+  serially (hooks/permissions per call), then executed
+  concurrently with results in call order; non-subagent tools
+  stay sequential. Signal drain: SIGINT/SIGTERM latch closing,
+  tear down hosted workspaces (runs, detached subagents, shell
+  jobs) with a bounded shell-kill wait, then exit gracefully;
+  SIGHUP is ignored/logged (Go reloads config on SIGHUP — not
+  ported). Summarization divergence: Rust summarizes with the
+  configured small model (else large); Go summarizes with the
+  large model.
 - `POST agent/update` is a no-op in Rust: provider/tool/permission
   resolution happens fresh per run from the synced config snapshot,
   so there is nothing to reload (the route landed with the P4 gate
@@ -123,7 +133,11 @@ Known limitations / follow-ons (honest status):
   `CRUSH_SUPERVISOR`, off Windows) spawn looks for a
   `crush-supervisor` sibling next to the `crush` executable, or
   honors `CRUSH_SUPERVISOR_BIN` when set; without either it fails
-  fast naming the `CRUSH_SUPERVISOR=go` fallback.
+  fast naming the `CRUSH_SUPERVISOR=go` fallback. **Release gate:**
+  the sibling `crush-supervisor` binary must ship in release
+  artifacts before the flipped default reaches release users;
+  until packaging lands, the manual install above (or
+  `CRUSH_SUPERVISOR=go`) is the supported path.
 Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
 UI/phase naming; this plan owns execution-supervisor scope and status only.
 
@@ -305,8 +319,8 @@ the Rust binary through the real wire:
 - **P3 Shell + background jobs:** `background_test.go` lifecycle,
   detach, KillOwned, ceilings/retention.
 - **P4 Tools:** remaining built-ins one by one vs Go test expectations.
-- **P5 Subagents + lifecycle:** dispatch/settle/shutdown; then flip
-  default, keep Go server one release as fallback.
+- **P5 Subagents + lifecycle:** dispatch/settle/shutdown landed;
+  default flipped to Rust, Go server kept one release as fallback.
 
 Race-equivalent validation is mandatory (mirrors `task test:race`
 policy): cancel storms, concurrent queue/cancel, kill-during-output.
