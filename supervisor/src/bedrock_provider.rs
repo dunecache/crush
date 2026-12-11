@@ -239,7 +239,15 @@ impl BedrockProvider {
         } else {
             self.base_url.trim_end_matches('/').to_string()
         };
-        format!("{base}/model/{}/invoke-with-response-stream", self.model)
+        // The model segment is percent-encoded on the wire
+        // (e.g. inference-profile ids carry a `:` that must
+        // travel as `%3A`), so the request URI equals the
+        // canonical URI SigV4 signs; raw interpolation would
+        // sign one URI and send another.
+        format!(
+            "{base}/model/{}/invoke-with-response-stream",
+            encode_model_path(&self.model)
+        )
     }
 }
 
@@ -461,20 +469,72 @@ fn path_from_url(url: &str) -> String {
     path.split(['?', '#']).next().unwrap_or("/").to_string()
 }
 
+/// Percent-encodes one path segment: unreserved bytes
+/// (`A-Z a-z 0-9 - . _ ~`) pass through, everything else
+/// becomes `%XX` (uppercase hex over the segment's UTF-8
+/// bytes).
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-encodes a model id for the endpoint path segment by
+/// segment (ARN-style ids keep their `/` separators; `:`,
+/// `+`, etc. become `%XX`). Dots in ids like
+/// `us.anthropic.claude-example-v1:0` pass through; the colon
+/// becomes `%3A`.
+fn encode_model_path(model: &str) -> String {
+    model
+        .split('/')
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// SigV4 canonical URI: each path segment percent-encoded
 /// except unreserved bytes (`A-Z a-z 0-9 - . _ ~`); `/`
-/// separators pass through.
+/// separators pass through. Already-encoded `%XX` triplets
+/// pass through verbatim (the endpoint percent-encodes the
+/// model id before signing, and canonicalization must not
+/// double-encode it — the wire URI and the signed canonical
+/// URI are the same string).
 fn canonical_uri(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    let bytes = path.as_bytes();
     let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[index + 1] as char);
+            out.push(bytes[index + 2] as char);
+            index += 3;
+            continue;
+        }
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 out.push(byte as char);
             }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
+        index += 1;
     }
-    if out.is_empty() { "/".to_string() } else { out }
+    out
 }
 
 /// The current UTC time as SigV4 `(amz_date, date_stamp)`
@@ -619,6 +679,35 @@ mod tests {
             format_amz_date(1_700_000_000),
             ("20231114T221320Z".to_string(), "20231114".to_string())
         );
+    }
+
+    #[test]
+    fn endpoint_percent_encodes_the_model_segment() {
+        let provider = BedrockProvider::new(
+            Transport::shared(),
+            "eu-west-1".to_string(),
+            "us.anthropic.claude-example-v1:0".to_string(),
+            BedrockCredentials::bearer("token"),
+        );
+        assert_eq!(
+            provider.endpoint(),
+            "https://bedrock-runtime.eu-west-1.amazonaws.com/model/us.anthropic.claude-example-v1%3A0/invoke-with-response-stream"
+        );
+        // ARN-shaped ids: colons encode, `/` separators stay.
+        let provider = BedrockProvider::new(
+            Transport::shared(),
+            "us-east-1".to_string(),
+            "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-x".to_string(),
+            BedrockCredentials::bearer("token"),
+        );
+        assert_eq!(
+            provider.endpoint(),
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A%3Afoundation-model/anthropic.claude-x/invoke-with-response-stream"
+        );
+        // The signed canonical URI of the encoded wire path is
+        // the wire path itself (no double-encoding).
+        let wire_path = "/model/us.anthropic.claude-example-v1%3A0/invoke-with-response-stream";
+        assert_eq!(canonical_uri(wire_path), wire_path);
     }
 
     #[test]

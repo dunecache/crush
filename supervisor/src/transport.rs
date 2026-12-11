@@ -1199,19 +1199,28 @@ fn translate_eventstream_message(
             let exception_type = message
                 .header(":exception-type")
                 .ok_or_else(|| eventstream_error(":exception-type event header not present"))?;
-            let (code_field, message_field) = exception_payload_fields(&message.payload);
+            let (code_field, type_field, message_field) =
+                exception_payload_fields(&message.payload).map_err(|err| {
+                    eventstream_error(format!(
+                        "received exception {exception_type}: \
+                         parsing exception payload failed: {err}"
+                    ))
+                })?;
             let mut error_code = "UnknownError".to_string();
             if !exception_type.is_empty() {
                 error_code = exception_type;
             } else if !code_field.is_empty() {
                 error_code = code_field;
-            } else if !message_field.0.is_empty() {
-                error_code = message_field.0;
+            } else if !type_field.is_empty() {
+                error_code = type_field;
             }
-            let error_message = if !message_field.1.is_empty() {
-                message_field.1
+            // Go: `errorMessage` starts at "UnknownError" and an
+            // empty payload message leaves it there — it does
+            // NOT fall back to the exception code.
+            let error_message = if !message_field.is_empty() {
+                message_field
             } else {
-                error_code.clone()
+                "UnknownError".to_string()
             };
             Ok(Some(synthesized_stream_error(&error_code, &error_message)))
         }
@@ -1231,22 +1240,31 @@ fn translate_eventstream_message(
 }
 
 /// Reads the `code`/`__type`/`message` fields of an exception
-/// payload (Go's `errInfo`); an unparseable payload yields
-/// empty fields, mirroring Go's zero-value struct.
-fn exception_payload_fields(payload: &[u8]) -> (String, (String, String)) {
-    let text = |value: Option<&Value>| {
-        value
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
+/// payload (Go's `errInfo`), returning `(code, __type,
+/// message)`. A `null` payload yields empty fields (Go's
+/// `json.Unmarshal` of `null` into a struct is a no-op);
+/// anything else unparseable (bad JSON, a non-object payload,
+/// or a non-string field value) is an error, mirroring Go's
+/// `received exception %s: parsing exception payload failed`
+/// translation failure.
+fn exception_payload_fields(payload: &[u8]) -> Result<(String, String, String), String> {
+    let value: Value = serde_json::from_slice(payload).map_err(|err| err.to_string())?;
+    if value.is_null() {
+        return Ok((String::new(), String::new(), String::new()));
+    }
+    let Some(object) = value.as_object() else {
+        return Err("cannot unmarshal exception payload into exception info".to_string());
     };
-    let Ok(value) = serde_json::from_slice::<Value>(payload) else {
-        return (String::new(), (String::new(), String::new()));
+    let field = |name: &str| -> Result<String, String> {
+        match object.get(name) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(text)) => Ok(text.clone()),
+            Some(_) => Err(format!(
+                "cannot unmarshal exception field {name} into string"
+            )),
+        }
     };
-    let code = text(value.get("code"));
-    let type_field = text(value.get("__type"));
-    let message = text(value.get("message"));
-    (code, (type_field, message))
+    Ok((field("code")?, field("__type")?, field("message")?))
 }
 
 /// The Anthropic `error` event JSON an exception/error frame

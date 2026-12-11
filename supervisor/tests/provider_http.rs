@@ -2259,3 +2259,112 @@ async fn bedrock_without_env_credentials_is_a_resolution_error() {
     assert!(resolve_provider(&snap, &sel).is_err());
     clear_aws_env();
 }
+
+#[tokio::test]
+async fn bedrock_colon_model_id_is_percent_encoded_on_the_wire() {
+    // Inference-profile model ids carry a version colon
+    // (`...-v1:0`): the wire path must percent-encode it
+    // (`%3A`) so the sent URI equals the SigV4-signed
+    // canonical URI.
+    let mut body = bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+    );
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(r#"{"type":"message_stop"}"#));
+    let (base, cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = BedrockProvider::new(
+        Arc::new(Transport::new()),
+        "us-east-1".to_string(),
+        "us.anthropic.claude-example-v1:0".to_string(),
+        BedrockCredentials::SigV4(SigV4Credentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: None,
+        }),
+    )
+    .with_base_url(base);
+    let parts = collect_bedrock(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    assert_eq!(parts[0], ProviderPart::Text("ok".to_string()));
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.request_line,
+        "POST /model/us.anthropic.claude-example-v1%3A0/invoke-with-response-stream HTTP/1.1"
+    );
+    let authorization = captured_header(&cap, "authorization").expect("authorization header");
+    assert!(
+        authorization.contains("Signature="),
+        "authorization was: {authorization}"
+    );
+    assert!(
+        authorization.contains("SignedHeaders=content-type;host;x-amz-date"),
+        "authorization was: {authorization}"
+    );
+}
+
+#[tokio::test]
+async fn bedrock_exception_frame_with_empty_message_is_unknown_error() {
+    // Go: an empty payload message leaves the error message at
+    // its "UnknownError" default (not the exception code).
+    let body = bedrock_exception_frame("ValidationException", r#"{"message":""}"#);
+    let (base, _cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = collect_bedrock(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert_eq!(err.message, "UnknownError");
+}
+
+#[tokio::test]
+async fn bedrock_exception_frame_with_unparseable_payload_is_clean_error() {
+    // Go: `received exception %s: parsing exception payload
+    // failed: …` translation failure, no synthesized error event.
+    let body = bedrock_exception_frame("ValidationException", "not json");
+    let (base, _cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect_bedrock(&provider, request("hello")),
+    )
+    .await
+    .expect("unparseable exception stream ends within bound");
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert!(
+        err.message.starts_with(
+            "received exception ValidationException: \
+             parsing exception payload failed:"
+        ),
+        "message was: {}",
+        err.message
+    );
+    assert!(!err.transport_retryable, "{err:?}");
+}
+
+#[tokio::test]
+async fn bedrock_non_eventstream_2xx_is_a_clean_error() {
+    // A 2xx whose media type is not
+    // application/vnd.amazon.eventstream goes through the
+    // capped status/body error mapping, never the frame decoder.
+    let (base, _cap) = spawn_mock(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![br#"{"message":"not an eventstream"}"#.to_vec()],
+    )
+    .await;
+    let provider = bedrock_sigv4_provider(base);
+    let err: ProviderError = match provider.stream(&ctx(), request("hello")).await {
+        Ok(_) => panic!("non-eventstream 2xx must fail the stream open"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, 200);
+    assert_eq!(err.message, "not an eventstream");
+    assert_eq!(err.title, "Provider error");
+    assert!(!err.transport_retryable, "{err:?}");
+}
