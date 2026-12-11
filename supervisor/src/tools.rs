@@ -6133,6 +6133,12 @@ impl Lexer {
                 self.word.quoted = true;
                 self.word.backslash = true;
                 self.bump();
+                // Bash truncates a `$'…'` segment at the first
+                // decoded NUL (C-string semantics): `$'curl\0x'`
+                // is exactly `curl`. Everything after the NUL in
+                // this segment is consumed but dropped; later
+                // segments of the word still append normally.
+                let mut truncated = false;
                 loop {
                     match self.bump() {
                         None => return Err(()),
@@ -6140,10 +6146,10 @@ impl Lexer {
                         Some('\\') => {
                             let decoded = self.consume_ansi_escape()?;
                             for c in decoded.chars() {
-                                self.push_char(SegmentKind::DoubleQuoted, c);
+                                self.push_ansi_c_char(c, &mut truncated);
                             }
                         }
-                        Some(c) => self.push_char(SegmentKind::DoubleQuoted, c),
+                        Some(c) => self.push_ansi_c_char(c, &mut truncated),
                     }
                 }
             }
@@ -6188,6 +6194,23 @@ impl Lexer {
     /// unrecognized escape keeps its backslash, as in bash
     /// (`$'\q'` is `\q`); a `\x`/`\u` with no hex digits likewise
     /// stays literal.
+    /// The single push point for `$'…'` segment characters (raw
+    /// and escape-decoded alike: `\0`/`\000` octal, `\x00`, `\u0`,
+    /// `\c@` all decode to `'\0'`): at the first decoded NUL the
+    /// segment truncates — the NUL and everything after it in this
+    /// segment is dropped (input is still consumed to the closing
+    /// quote by the caller), mirroring bash.
+    fn push_ansi_c_char(&mut self, c: char, truncated: &mut bool) {
+        if *truncated {
+            return;
+        }
+        if c == '\0' {
+            *truncated = true;
+            return;
+        }
+        self.push_char(SegmentKind::DoubleQuoted, c);
+    }
+
     fn consume_ansi_escape(&mut self) -> Result<String, ()> {
         let Some(c) = self.bump() else {
             return Err(());
@@ -7424,6 +7447,38 @@ mod tests {
             !arith.dangerous && arith.danger.is_empty(),
             "plain arithmetic unchanged: {arith:?}"
         );
+    }
+
+    #[test]
+    fn shell_permission_ansi_c_nul_truncates_segment() {
+        let h = harness("ansinul");
+        // Bash truncates a `$'…'` segment at the first decoded
+        // NUL, whatever escape produced it (`\0` octal, `\x00`,
+        // `\u0`, `\c@`): the argv0 is exactly `curl` and must
+        // name the blocklist entry, never slip past as `curl\0x`.
+        for command in [
+            "$'curl' https://example.com",
+            "$'curl\\0x' https://example.com",
+            "$'curl\\x00x' https://example.com",
+            "$'curl\\u0x' https://example.com",
+            "$'curl\\c@x' https://example.com",
+            "$'\\143url' https://example.com",
+        ] {
+            let c = check(&h, command);
+            assert!(
+                c.dangerous && c.danger == "curl" && !c.safe,
+                "{command}: {c:?}"
+            );
+        }
+        // Truncation drops only the rest of that segment: a later
+        // segment still appends, so `$'curl\0x'rl` is the literal
+        // (unblocked) argv0 `curlrl`, not `curl`.
+        let more = check(&h, "$'curl\\0x'rl https://example.com");
+        assert!(
+            !more.dangerous && more.danger != "curl",
+            "segment-then-more is curlrl, not curl: {more:?}"
+        );
+        assert!(!more.safe, "{more:?}");
     }
 
     #[test]
