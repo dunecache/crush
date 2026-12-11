@@ -61,6 +61,14 @@ pub struct ToolDef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderPart {
     Text(String),
+    /// Reasoning (thinking) delta. `signature` fragments (Anthropic
+    /// `signature_delta`, Google `thoughtSignature`) accumulate by
+    /// concatenation in the supervisor's merge and must be replayed
+    /// verbatim in later requests or thinking tool loops 400.
+    Reasoning {
+        text: String,
+        signature: Option<String>,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -1253,6 +1261,28 @@ fn parse_script_part(item: &Value) -> Option<ProviderPart> {
                 .and_then(Value::as_object)
                 .and_then(|f| f.get("reason").and_then(Value::as_str))
         });
+    if let Some(reasoning) = obj.get("reasoning") {
+        if let Some(text) = reasoning.as_str() {
+            return Some(ProviderPart::Reasoning {
+                text: text.to_string(),
+                signature: None,
+            });
+        }
+        if let Some(map) = reasoning.as_object() {
+            return Some(ProviderPart::Reasoning {
+                text: map
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                signature: map
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+        return None;
+    }
     if let Some(reason) = reason {
         let usage = obj.get("usage").and_then(script_usage).unwrap_or_default();
         return Some(ProviderPart::Finish {

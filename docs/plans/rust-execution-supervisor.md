@@ -7,8 +7,10 @@ and Hyper (the `copilot`/`hyper` ids fail fast as unsupported) —
 Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
 OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
 landed (OpenRouter/Vercel serve through the OpenAI-compatible client
-with gateway default bases). Thought-signature replay and the
-Bedrock profile/SSO/IMDS chain remain follow-ups (see limitations).
+with gateway default bases). Thought signatures are carried and
+replayed (Google `thoughtSignature` verbatim on the next part,
+Anthropic thinking blocks with signature); the Bedrock
+profile/SSO/IMDS chain remains a follow-up (see limitations).
 CI (`supervisor` cargo/clippy + migration-drift workflow) and release
 packaging (sibling `crush-supervisor` assets) have landed — packaging
 gate closed pending first-tag verification: the packaging workflow is
@@ -55,10 +57,11 @@ Known limitations / follow-ons (honest status):
   none set, resolution fails not-configured naming the missing
   AWS credentials. The `bedrock-europe` id defaults to region
   `eu-west-1` (a base-host region still wins). **Thought
-  signatures are not carried or replayed** — thinking blocks
-  (Google thinking signatures, Anthropic thinking in tool loops)
-  are dropped across steps, so a thinking tool loop may 400 on
-  replay; carrying them is a shared follow-up. **Copilot/Hyper
+  signatures are carried and replayed** — Google
+  `thoughtSignature` values ride the persisted reasoning part and
+  are emitted verbatim on the next text/functionCall part;
+  Anthropic thinking blocks replay with their signature (raw
+  string round-trip, no decode/re-encode). **Copilot/Hyper
   are unsupported** — the `copilot` id fails fast naming GitHub
   token-exchange unsupported and the `hyper` id fails fast as
   unsupported (never a silent misroute). **Azure API version is
@@ -136,7 +139,7 @@ Known limitations / follow-ons (honest status):
   OpenRouter/Vercel defaults) have since landed — see the P2 bullet
   for the remaining provider limitations (Responses heuristic,
   Vertex/Copilot/Hyper unsupported, Bedrock env-creds only,
-  thought signatures not replayed).
+  thought signatures carried/replayed).
   Fan-out: consecutive `subagent` calls in one step are gated
   serially (hooks/permissions per call), then executed
   concurrently with results in call order; non-subagent tools

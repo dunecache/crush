@@ -195,11 +195,19 @@ fn build_contents(transcript: &[Message], prompt: &str) -> Vec<Value> {
         let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
         let mut results: Vec<&crate::proto::ToolResult> = Vec::new();
         let mut reports: Vec<String> = Vec::new();
+        let mut reasoning_sig: Option<String> = None;
         for part in &message.parts {
             match part {
                 ContentPart::Text(text_part) => text.push_str(&text_part.text),
                 ContentPart::ToolCall(call) => calls.push(call),
                 ContentPart::ToolResult(result) => results.push(result),
+                // Go `request.go`: a reasoning part's signature
+                // metadata rides on the next text/functionCall part
+                // (consumed once). The carried text itself is not
+                // sent as a content part.
+                ContentPart::Reasoning(reasoning) if !reasoning.signature.is_empty() => {
+                    reasoning_sig = Some(reasoning.signature.clone());
+                }
                 // Go `ToAIMessage` (User): reports render into the
                 // text as tagged blocks after the message text.
                 ContentPart::SubAgentReport(report) => reports.push(report.prompt_text()),
@@ -238,11 +246,19 @@ fn build_contents(transcript: &[Message], prompt: &str) -> Vec<Value> {
             "assistant" => {
                 flush_function_responses(&mut contents, &mut pending_responses);
                 let mut parts: Vec<Value> = Vec::new();
+                let mut pending_sig = reasoning_sig.take();
                 if !text.is_empty() {
-                    parts.push(json!({"text": text}));
+                    let mut wire_text = json!({"text": text});
+                    if let Some(sig) = pending_sig.take() {
+                        wire_text["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(wire_text);
                 }
                 for call in calls {
-                    if let Some(part) = function_call_part(call) {
+                    if let Some(mut part) = function_call_part(call) {
+                        if let Some(sig) = pending_sig.take() {
+                            part["thoughtSignature"] = json!(sig);
+                        }
                         parts.push(part);
                     }
                 }
@@ -503,8 +519,36 @@ impl ChunkState {
         };
         for part in part_list {
             let thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-            if !thought
-                && let Some(text) = part.get("text").and_then(Value::as_str)
+            // Thought signatures are carried verbatim (raw base64 as
+            // sent) and replayed on the following text/functionCall
+            // part in later requests (`request.go` encode/decode is
+            // the identity for canonical StdEncoding input).
+            let signature = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .filter(|sig| !sig.is_empty())
+                .map(ToString::to_string);
+            if thought {
+                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                if !text.is_empty() || signature.is_some() {
+                    parts.push(ProviderPart::Reasoning {
+                        text: text.to_string(),
+                        signature,
+                    });
+                }
+                continue;
+            }
+            // A signature on a non-thought part closes the preceding
+            // reasoning block (Go `ReasoningEnd` metadata): emit it
+            // as a signature-only reasoning part first so the merge
+            // in the supervisor attaches it to the open block.
+            if signature.is_some() {
+                parts.push(ProviderPart::Reasoning {
+                    text: String::new(),
+                    signature,
+                });
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str)
                 && !text.is_empty()
             {
                 parts.push(ProviderPart::Text(text.to_string()));
@@ -515,8 +559,7 @@ impl ChunkState {
             {
                 self.accumulate(function_call);
             }
-            // Thought text and unknown part types are skipped:
-            // the supervisor contract carries no reasoning part.
+            // Unknown part types are skipped.
         }
         Consume::Parts(parts)
     }
@@ -796,17 +839,84 @@ mod tests {
     }
 
     #[test]
-    fn thought_parts_are_skipped_and_malformed_payloads_ignored() {
+    fn thought_parts_become_reasoning_and_malformed_payloads_ignored() {
         let mut state = ChunkState::default();
-        assert!(
+        assert_eq!(
             consume_parts(
                 &mut state,
                 r#"{"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}]}}]}"#,
-            )
-            .is_empty()
+            ),
+            vec![ProviderPart::Reasoning {
+                text: "thinking".to_string(),
+                signature: None,
+            }]
+        );
+        // Signature rides on the following non-thought text part:
+        // a signature-only reasoning part is emitted before it.
+        assert_eq!(
+            consume_parts(
+                &mut state,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi","thoughtSignature":"c2ln"}]}}]}"#,
+            ),
+            vec![
+                ProviderPart::Reasoning {
+                    text: String::new(),
+                    signature: Some("c2ln".to_string()),
+                },
+                ProviderPart::Text("hi".to_string()),
+            ]
         );
         assert!(consume_parts(&mut state, "not json").is_empty());
         assert!(consume_parts(&mut state, "[DONE]").is_empty());
+    }
+
+    #[test]
+    fn build_contents_replays_thought_signature_on_next_part() {
+        let transcript = vec![
+            Message {
+                role: "assistant".to_string(),
+                parts: vec![
+                    ContentPart::Reasoning(crate::proto::ReasoningContent {
+                        thinking: "plan".to_string(),
+                        signature: "c2ln".to_string(),
+                        ..Default::default()
+                    }),
+                    ContentPart::Text(TextContent {
+                        text: "hi".to_string(),
+                        hidden: false,
+                    }),
+                ],
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".to_string(),
+                parts: vec![
+                    ContentPart::Reasoning(crate::proto::ReasoningContent {
+                        thinking: "more".to_string(),
+                        signature: "c2lnMg==".to_string(),
+                        ..Default::default()
+                    }),
+                    ContentPart::ToolCall(crate::proto::ToolCall {
+                        id: "c1".to_string(),
+                        name: "shell".to_string(),
+                        input: "{\"command\":\"ls\"}".to_string(),
+                        ..Default::default()
+                    }),
+                ],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_contents(&transcript, ""),
+            vec![
+                json!({"role": "model", "parts": [
+                    {"text": "hi", "thoughtSignature": "c2ln"},
+                ]}),
+                json!({"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "shell", "args": {"command": "ls"}}, "thoughtSignature": "c2lnMg=="},
+                ]}),
+            ]
+        );
     }
 
     #[test]

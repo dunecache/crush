@@ -235,10 +235,24 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
         let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
         let mut results: Vec<Value> = Vec::new();
         let mut reports: Vec<String> = Vec::new();
+        let mut reasoning_blocks: Vec<Value> = Vec::new();
         for part in &message.parts {
             match part {
                 ContentPart::Text(text_part) => text.push_str(&text_part.text),
                 ContentPart::ToolCall(call) => calls.push(call),
+                // Thinking blocks replay verbatim (signature string
+                // as persisted; omitted when empty, matching Go's
+                // metadata-driven conversion).
+                ContentPart::Reasoning(reasoning) => {
+                    let mut block = json!({
+                        "type": "thinking",
+                        "thinking": reasoning.thinking,
+                    });
+                    if !reasoning.signature.is_empty() {
+                        block["signature"] = json!(reasoning.signature);
+                    }
+                    reasoning_blocks.push(block);
+                }
                 ContentPart::ToolResult(result) => results.push(json!({
                     "type": "tool_result",
                     "tool_use_id": result.tool_call_id,
@@ -273,8 +287,8 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
             }
             "assistant" => {
                 flush_tool_results(&mut messages, &mut pending_results);
-                if !calls.is_empty() {
-                    let mut blocks: Vec<Value> = Vec::new();
+                if !calls.is_empty() || !reasoning_blocks.is_empty() {
+                    let mut blocks: Vec<Value> = reasoning_blocks;
                     if !text.is_empty() {
                         blocks.push(json!({"type": "text", "text": text}));
                     }
@@ -407,6 +421,26 @@ impl EventState {
                                     delta.get("partial_json").and_then(Value::as_str)
                             {
                                 block.input.push_str(fragment);
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(text) = delta.get("thinking").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                parts.push(ProviderPart::Reasoning {
+                                    text: text.to_string(),
+                                    signature: None,
+                                });
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                                && !sig.is_empty()
+                            {
+                                parts.push(ProviderPart::Reasoning {
+                                    text: String::new(),
+                                    signature: Some(sig.to_string()),
+                                });
                             }
                         }
                         _ => {}
@@ -612,6 +646,82 @@ mod tests {
                 json!({"role": "assistant", "content": "a"}),
                 json!({"role": "user", "content": "now"}),
             ]
+        );
+    }
+
+    #[test]
+    fn build_messages_renders_reasoning_blocks_with_signature() {
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::Reasoning(crate::proto::ReasoningContent {
+                    thinking: "plan".to_string(),
+                    signature: "sig-abc".to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "hi".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig-abc"},
+                {"type": "text", "text": "hi"},
+            ]})]
+        );
+        // Unsigned reasoning omits the signature field.
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![ContentPart::Reasoning(crate::proto::ReasoningContent {
+                thinking: "t".to_string(),
+                ..Default::default()
+            })],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+            ]})]
+        );
+    }
+
+    #[test]
+    fn consume_thinking_and_signature_deltas_become_reasoning_parts() {
+        let mut state = EventState::default();
+        let Consume::Parts(parts) = state.consume(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        ) else {
+            panic!("expected parts");
+        };
+        assert!(parts.is_empty());
+        let Consume::Parts(parts) = state.consume(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thin"}}"#,
+        ) else {
+            panic!("expected parts");
+        };
+        assert_eq!(
+            parts,
+            vec![ProviderPart::Reasoning {
+                text: "thin".to_string(),
+                signature: None,
+            }]
+        );
+        let Consume::Parts(parts) = state.consume(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig1"}}"#,
+        ) else {
+            panic!("expected parts");
+        };
+        assert_eq!(
+            parts,
+            vec![ProviderPart::Reasoning {
+                text: String::new(),
+                signature: Some("sig1".to_string()),
+            }]
         );
     }
 

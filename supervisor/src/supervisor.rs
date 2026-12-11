@@ -2738,7 +2738,9 @@ impl Supervisor {
             };
             match part {
                 ProviderPart::Text(chunk) => text.push_str(&chunk),
-                ProviderPart::ToolCall { .. } => {}
+                // Summarization collects answer text only; reasoning
+                // deltas do not enter the summary input text.
+                ProviderPart::Reasoning { .. } | ProviderPart::ToolCall { .. } => {}
                 ProviderPart::Finish { reason, usage } => {
                     finish = Some((reason, usage));
                     break;
@@ -4446,6 +4448,15 @@ impl Supervisor {
                             append_text_part(&mut assistant_msg.parts, &text);
                             self.update_and_publish(&assistant_msg);
                         }
+                        ProviderPart::Reasoning { text, signature } => {
+                            emitted_this_attempt = true;
+                            append_reasoning_part(
+                                &mut assistant_msg.parts,
+                                &text,
+                                signature.as_deref(),
+                            );
+                            self.update_and_publish(&assistant_msg);
+                        }
                         ProviderPart::ToolCall { id, name, input } => {
                             emitted_this_attempt = true;
                             pending_tool_calls.push(ToolCall {
@@ -5891,6 +5902,26 @@ fn append_text_part(parts: &mut Vec<proto::ContentPart>, text: &str) {
     }));
 }
 
+/// Merges a streaming reasoning delta into the assistant parts:
+/// consecutive deltas accumulate into one `ReasoningContent` part
+/// (text appended, signature fragments concatenated — Anthropic
+/// `signature_delta` arrives in pieces Go buffers the same way).
+fn append_reasoning_part(parts: &mut Vec<proto::ContentPart>, text: &str, signature: Option<&str>) {
+    if let Some(proto::ContentPart::Reasoning(existing)) = parts.last_mut() {
+        existing.thinking.push_str(text);
+        if let Some(sig) = signature {
+            existing.signature.push_str(sig);
+        }
+        return;
+    }
+    parts.push(proto::ContentPart::Reasoning(proto::ReasoningContent {
+        thinking: text.to_string(),
+        signature: signature.unwrap_or_default().to_string(),
+        started_at: 0,
+        finished_at: 0,
+    }));
+}
+
 fn append_finish_part(
     parts: &mut Vec<proto::ContentPart>,
     reason: &str,
@@ -6664,6 +6695,53 @@ mod tests {
             assistant.parts
         );
         assert!(!h.supervisor.is_busy("s1"), "idle after completion");
+    }
+
+    #[tokio::test]
+    async fn reasoning_deltas_merge_and_persist_with_signature() {
+        let provider: Arc<dyn Provider> = stub(vec![
+            ProviderPart::Reasoning {
+                text: "think ".to_string(),
+                signature: None,
+            },
+            ProviderPart::Reasoning {
+                text: "more".to_string(),
+                signature: Some("sig1".to_string()),
+            },
+            ProviderPart::Reasoning {
+                text: String::new(),
+                signature: Some("frag2".to_string()),
+            },
+            text("hi"),
+            ProviderPart::finish("end_turn"),
+        ]);
+        let h = harness("reasoning", provider);
+        seed_session(&h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = h
+            .supervisor
+            .run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello agent",
+                "run-reasoning",
+                false,
+                Vec::new(),
+            )
+            .await
+            .expect("active run returns its terminal payload");
+        assert_eq!(rc.text, "hi");
+        let msgs = messages(&h, "s1");
+        let assistant = msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant persisted");
+        assert!(matches!(
+            assistant.parts.first(),
+            Some(proto::ContentPart::Reasoning(reasoning))
+                if reasoning.thinking == "think more" && reasoning.signature == "sig1frag2"
+        ));
     }
 
     #[tokio::test]
