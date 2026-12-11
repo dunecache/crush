@@ -301,6 +301,18 @@ pub fn open(data_dir: &Path) -> Result<Db, DbError> {
     open_inner(data_dir, true)
 }
 
+impl Db {
+    /// Test-only raw SQL seam (e.g. installing a one-shot fault
+    /// trigger): supervisor persist errors cannot be induced
+    /// through the typed API, so tests that need a persist
+    /// failure install it at the SQL layer instead.
+    #[cfg(test)]
+    pub(crate) fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
+        self.conn.execute_batch(sql)?;
+        Ok(())
+    }
+}
+
 /// Opens a handle on the shared database file without taking the
 /// data-directory lock. Kept for library/test use only; the serving
 /// path must go through [`DbPool`], which takes the lock.

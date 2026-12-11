@@ -1129,9 +1129,10 @@ fn spawn_parent_cancel_watcher(
 /// exactly once (Go `runDispatched` + `reportDispatchResult`):
 /// rolls the child's cost delta into the parent first, enriches
 /// the report, then wakes the parent with a report turn when it
-/// is idle (falling back to recording the report into the
-/// transcript when the wake fails or the parent is busy; a stopped
-/// run records without waking, as in Go).
+/// is idle or queues the report into the busy parent's turn
+/// (falling back to recording the report into the transcript
+/// only when delivery is refused or the wake fails before
+/// persisting; a stopped run records without waking, as in Go).
 fn run_dispatched(
     runtime: Arc<SubagentRuntime>,
     supervisor: Supervisor,
@@ -1172,9 +1173,11 @@ fn run_dispatched(
             .await
         {
             // The wake turn persisted the report as its user
-            // message (or the parent was busy and the turn refused):
-            // record only when the turn did not run and the report
-            // is not already in the transcript (Go `reportRecorded`
+            // message, or the parent was busy and the report
+            // queued for the active turn's next step/handoff:
+            // record only when delivery was refused (or the wake
+            // failed before persisting) and the report is not
+            // already in the transcript (Go `reportRecorded`
             // dedup between the wake and the record fallback).
             Ok(true) => {}
             _ => {
@@ -1390,7 +1393,13 @@ pub async fn execute_subagent(
         );
     };
 
-    if params.background {
+    // Headless runs block (Go `runSubAgentMaybeBackground`: a
+    // non-interactive run exits before a later report turn could
+    // arrive, so the background request and the auto-background
+    // threshold are both ignored and the call runs inline).
+    let interactive = supervisor.is_interactive();
+
+    if params.background && interactive {
         // Detached from the start: the notice returns immediately
         // and the report lands when the run settles.
         run_dispatched(
@@ -1436,7 +1445,21 @@ pub async fn execute_subagent(
     // `runSubAgentMaybeBackground`): finish first → take the
     // outcome; threshold first → detach and return the notice;
     // parent cancel first → stop the entry, surface cancellation,
-    // write no report.
+    // write no report. A non-interactive run has no threshold
+    // arm: it always blocks to settlement (or parent cancel).
+    if !interactive {
+        return tokio::select! {
+            biased;
+            _ = ctx.run_token.cancelled() => {
+                entry.stop("the parent turn was cancelled");
+                entry.wait_settled(generation).await;
+                error_result(call, "context canceled")
+            }
+            _ = entry.wait_settled(generation) => {
+                inline_result(call, &entry)
+            }
+        };
+    }
     tokio::select! {
         biased;
         _ = ctx.run_token.cancelled() => {
@@ -1728,6 +1751,11 @@ mod tests {
             text: String,
             usage: crate::provider::Usage,
         },
+        /// Delayed reply echoing the child request's prompt, so
+        /// parallel siblings stay distinguishable by their task.
+        DelayedEcho {
+            delay: Duration,
+        },
     }
 
     /// Provider distinguishing parent requests (scripted steps from
@@ -1833,6 +1861,27 @@ mod tests {
                             Box::pin(futures_util::stream::pending::<ProviderPart>());
                         Ok(stream)
                     }),
+                    ChildBehavior::DelayedEcho { delay } => {
+                        let delay = *delay;
+                        let text = format!("echo:{}", req.prompt);
+                        Box::pin(async move {
+                            let stream: ProviderStream = Box::pin(async_stream::stream! {
+                                let elapsed = tokio::select! {
+                                    biased;
+                                    _ = token.cancelled() => false,
+                                    _ = tokio::time::sleep(delay) => true,
+                                };
+                                if elapsed {
+                                    yield ProviderPart::Text(text);
+                                    yield ProviderPart::Finish {
+                                        reason: "end_turn".to_string(),
+                                        usage: crate::provider::Usage::default(),
+                                    };
+                                }
+                            });
+                            Ok(stream)
+                        })
+                    }
                     ChildBehavior::Delayed { delay, text, usage } => {
                         let delay = *delay;
                         let text = text.clone();
@@ -2368,6 +2417,273 @@ mod tests {
             provider.child_requests()[0].session_id,
             child_session_id,
             "child ran in the metadata session"
+        );
+    }
+
+    /// #1: a detached child settling while the parent turn is
+    /// still running queues its report into that turn (folded at
+    /// the step boundary / handed off as the successor turn), so
+    /// the parent reacts to it with NO new user prompt — pre-fix
+    /// the busy wake was refused and the report only recorded
+    /// into the transcript, never waking the parent.
+    #[tokio::test]
+    async fn busy_parent_detached_report_wakes_parent_without_new_prompt() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg lookup", "prompt": "take your time", "background": true}),
+            )],
+            ChildBehavior::Delayed {
+                delay: Duration::from_millis(400),
+                text: "late report answer".to_string(),
+                usage: crate::provider::Usage::default(),
+            },
+        );
+        // The parent's second step blocks for 3s, keeping the
+        // first turn live and busy across the child's settle.
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_back((
+                vec![
+                    ProviderPart::Text("still working".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+                Duration::from_secs(3),
+            ));
+        let h = harness("busyreport", provider.clone(), None);
+
+        let sup = h.supervisor.clone();
+        let parent_session = h.parent_session.clone();
+        let handle = tokio::spawn(async move {
+            sup.run(
+                &sup.workspace_token(),
+                &parent_session,
+                "delegate",
+                "run-busyreport",
+            )
+            .await
+        });
+
+        // The child settles while the parent is busy: its report
+        // queues (hidden, so one queued prompt) instead of being
+        // refused into a bare transcript record.
+        wait_until(
+            || h.supervisor.queued_prompts(&h.parent_session) == 1,
+            "detached report to queue behind the busy parent",
+        )
+        .await;
+
+        let rc = tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("parent run completes")
+            .expect("task joins")
+            .expect("terminal payload");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+
+        // Exactly one report part landed, as the folded/handoff
+        // user message (not a duplicate transcript record).
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0]["output"], "late report answer");
+
+        // No new user prompt was submitted: the only text user
+        // message is the original "delegate".
+        let text_prompts: Vec<String> = db_messages(&h, &h.parent_session)
+            .iter()
+            .filter(|row| row.role == "user")
+            .flat_map(parts_of)
+            .filter(|part| part["type"] == "text")
+            .map(|part| {
+                part["data"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            text_prompts,
+            vec!["delegate".to_string()],
+            "{text_prompts:?}"
+        );
+
+        // The parent reacted with no new prompt: a later parent
+        // provider request carries the report as its prompt (the
+        // handoff successor wake turn).
+        wait_until(
+            || !h.supervisor.is_busy(&h.parent_session),
+            "report successor turn to finish",
+        )
+        .await;
+        assert!(
+            provider.requests().iter().any(|req| {
+                req.session_id == h.parent_session
+                    && req.prompt.contains("<subagent-report")
+                    && req.prompt.contains("late report answer")
+            }),
+            "next parent provider request must carry the queued report: {:?}",
+            provider
+                .requests()
+                .iter()
+                .map(|r| (r.session_id.clone(), r.prompt.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            subagent_reports(&h, &h.parent_session).len(),
+            1,
+            "queued report must not duplicate"
+        );
+    }
+
+    /// #2 (mirrors Go `runSubAgentMaybeBackground` +
+    /// `delegation_mode_test.go`): a non-interactive (headless)
+    /// supervisor ignores `background=true` and the
+    /// auto-background threshold — the subagent call blocks
+    /// inline and its result is the child's final text, never a
+    /// background notice.
+    #[tokio::test]
+    async fn non_interactive_background_true_blocks_inline() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "headless", "prompt": "work", "background": true}),
+            )],
+            ChildBehavior::Delayed {
+                delay: Duration::from_millis(300),
+                text: "headless answer".to_string(),
+                usage: crate::provider::Usage::default(),
+            },
+        );
+        let h = harness("headless", provider.clone(), None);
+        h.supervisor.set_interactive(false);
+        // Even a tiny threshold must not detach a headless call.
+        h.supervisor
+            .set_subagent_background_after(Duration::from_millis(10));
+
+        let started = Instant::now();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-headless",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "background=true in headless mode must wait for the child, took {:?}",
+            started.elapsed()
+        );
+
+        let results = tool_results(&h, &h.parent_session);
+        let result = results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c1")
+            .expect("inline result persisted");
+        assert_eq!(result["content"], "headless answer", "{result}");
+        assert_ne!(result["is_error"], Value::Bool(true), "{result}");
+        let meta: Value = serde_json::from_str(result["metadata"].as_str().expect("metadata"))
+            .expect("meta json");
+        assert_ne!(
+            meta["backgrounded"],
+            Value::Bool(true),
+            "headless result is no background handoff: {meta}"
+        );
+        assert!(
+            subagent_reports(&h, &h.parent_session).is_empty(),
+            "inline headless child writes no detached report"
+        );
+    }
+
+    /// #4: two subagent calls in one step fan out concurrently —
+    /// two ~300ms children finish well under the ~600ms a
+    /// sequential dispatch would take — while results stay in
+    /// call order.
+    #[tokio::test]
+    async fn parallel_subagent_calls_in_one_step_fan_out() {
+        let step = vec![
+            ProviderPart::ToolCall {
+                id: "c1".to_string(),
+                name: "subagent".to_string(),
+                input: serde_json::json!({"description": "alpha task", "prompt": "task-alpha"})
+                    .to_string(),
+            },
+            ProviderPart::ToolCall {
+                id: "c2".to_string(),
+                name: "subagent".to_string(),
+                input: serde_json::json!({"description": "beta task", "prompt": "task-beta"})
+                    .to_string(),
+            },
+            ProviderPart::finish("tool_use"),
+        ];
+        let provider = distinguishing(
+            "parent-1",
+            vec![step],
+            ChildBehavior::DelayedEcho {
+                delay: Duration::from_millis(300),
+            },
+        );
+        let h = harness("fanout", provider.clone(), None);
+
+        let started = Instant::now();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate both",
+                "run-fanout",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "children actually ran: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "two 300ms subagents in one step must overlap, took {elapsed:?}"
+        );
+
+        // Results preserved in call order, each carrying its own
+        // child's answer.
+        let results = tool_results(&h, &h.parent_session);
+        let ordered: Vec<&Value> = results
+            .iter()
+            .filter(|r| r["tool_call_id"] == "c1" || r["tool_call_id"] == "c2")
+            .collect();
+        assert_eq!(ordered.len(), 2, "{results:?}");
+        assert_eq!(ordered[0]["tool_call_id"], "c1", "{results:?}");
+        assert_eq!(ordered[1]["tool_call_id"], "c2", "{results:?}");
+        assert!(
+            ordered[0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("task-alpha")),
+            "c1 carries alpha's answer: {results:?}"
+        );
+        assert!(
+            ordered[1]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("task-beta")),
+            "c2 carries beta's answer: {results:?}"
+        );
+        assert_eq!(
+            provider.child_requests().len(),
+            2,
+            "both children ran: {:?}",
+            provider.child_requests().len()
         );
     }
 

@@ -214,6 +214,14 @@ struct QueuedCall {
     hidden_user_message: bool,
     attachments: Vec<proto::Attachment>,
     seq: u64,
+    /// Set when this queued call is a detached subagent's report
+    /// delivered while the parent session was busy (Go
+    /// `SessionAgentCall.Report`): the call folds into the active
+    /// turn at its next step boundary or runs as the handoff
+    /// successor turn, persisting the report part alone as its
+    /// user message exactly like the idle wake turn. `prompt`
+    /// carries the report's `PromptText` for the step-1 fold.
+    report_part: Option<proto::SubAgentReport>,
 }
 
 /// A queued call promoted to active by the handoff decision, with
@@ -281,6 +289,13 @@ struct SupervisorState {
     /// `cancel` reaches the compaction token. Held by
     /// `SummarizeGuard` for the whole manual call.
     summarizing: HashMap<String, CancellationToken>,
+    /// Agent-init interactivity, recorded by the first
+    /// `agent/init` call (Go `coordinator.interactive` at creation:
+    /// first init wins, an existing coordinator keeps its mode).
+    /// `None` until init arrives; the effective mode before that
+    /// is interactive (direct in-process supervisors behave like
+    /// the TUI-attached coordinator).
+    interactive: Option<bool>,
 }
 
 impl SupervisorState {
@@ -526,6 +541,23 @@ fn partition_queue(
         }
     }
     (fold, keep, dropped)
+}
+
+/// Inserts `call` into a session queue (Go `insertQueued`): a
+/// user's own prompt goes ahead of queued subagent reports —
+/// delivered together they read as one message, and a short line
+/// trailing a long report gets missed — while report calls
+/// themselves append at the back.
+fn insert_queued(queue: &mut VecDeque<QueuedCall>, call: QueuedCall) {
+    if call.report_part.is_some() {
+        queue.push_back(call);
+        return;
+    }
+    let mut at = queue.len();
+    while at > 0 && queue[at - 1].report_part.is_some() {
+        at -= 1;
+    }
+    queue.insert(at, call);
 }
 
 /// How long a foreground shell call runs before it auto-backgrounds
@@ -1130,10 +1162,17 @@ impl Supervisor {
     /// Delivers a detached subagent's report by starting a parent
     /// turn (Go `runReport`): when the parent session is idle the
     /// turn runs with the report as its user message (prompt text
-    /// = `PromptText`, persisted part = the report alone);
-    /// returns false when the parent is busy, leaving the caller to
-    /// record the report into the transcript so it folds into the
-    /// next turn.
+    /// = `PromptText`, persisted part = the report alone). When
+    /// the parent is busy the report queues as a hidden report
+    /// call (Go `enqueueCall` with `call.Report`): it folds into
+    /// the active turn at the next step boundary or runs as the
+    /// handoff successor turn, so the parent reacts to it with no
+    /// new user prompt. Returns true when the report was handed
+    /// to a wake turn or queued for one (the caller then records
+    /// nothing); false only when delivery was refused (workspace
+    /// closing, or a cancel covering this reservation), leaving
+    /// the caller to record the report into the transcript so it
+    /// is never lost.
     ///
     /// The wake turn completes through the ordinary `execute_turn`
     /// epilogue (handoff decision included): registration mirrors
@@ -1142,6 +1181,9 @@ impl Supervisor {
     /// a user prompt submitted during the wake queues behind it and
     /// executes as the handoff successor with its own terminal,
     /// instead of being stranded behind a hand-rolled epilogue.
+    /// The busy check and the queue push happen in the same locked
+    /// section (Go holds its dispatch mutex across check+enqueue),
+    /// so a handoff deciding in between cannot strand the report.
     /// A cancel racing the reservation refuses the wake (the
     /// caller records the report instead, so it is never lost).
     pub(crate) async fn run_report_turn(
@@ -1149,14 +1191,33 @@ impl Supervisor {
         parent_session_id: &str,
         report: &proto::SubAgentReport,
     ) -> Result<bool, String> {
+        enum Decision {
+            Refused,
+            Queued,
+            Active(CancellationToken, u64),
+        }
         let accepted = self.begin_accepted(parent_session_id);
-        let registered = {
+        let decision = {
             let mut state = self.inner.lock();
             if state.workspace_token().is_cancelled()
                 || state.canceled_by_seq(parent_session_id, accepted.seq())
-                || state.active.contains_key(parent_session_id)
             {
-                None
+                Decision::Refused
+            } else if state.active.contains_key(parent_session_id) {
+                state
+                    .queues
+                    .entry(parent_session_id.to_string())
+                    .or_default()
+                    .push_back(QueuedCall {
+                        session_id: parent_session_id.to_string(),
+                        prompt: report.prompt_text(),
+                        run_id: String::new(),
+                        hidden_user_message: true,
+                        attachments: Vec::new(),
+                        seq: accepted.seq(),
+                        report_part: Some(report.clone()),
+                    });
+                Decision::Queued
             } else {
                 let workspace_token = state.workspace_token();
                 let session_token = workspace_token.child();
@@ -1173,29 +1234,45 @@ impl Supervisor {
                     },
                 );
                 register_terminal_owner_locked(&mut state, parent_session_id, "", turn_uid, true);
-                Some((run_token, turn_uid))
+                Decision::Active(run_token, turn_uid)
             }
         };
-        let Some((run_token, turn_uid)) = registered else {
-            accepted.close();
-            self.inner.sync_busy_flag(parent_session_id);
-            return Ok(false);
-        };
-        let ws_token = self.workspace_token();
-        self.execute_turn(
-            &ws_token,
-            accepted,
-            parent_session_id,
-            &report.prompt_text(),
-            "",
-            true,
-            Vec::new(),
-            run_token,
-            turn_uid,
-            Some(report.clone()),
-        )
-        .await;
-        Ok(true)
+        match decision {
+            Decision::Refused => {
+                accepted.close();
+                self.inner.sync_busy_flag(parent_session_id);
+                Ok(false)
+            }
+            Decision::Queued => {
+                accepted.close();
+                self.inner.sync_busy_flag(parent_session_id);
+                Ok(true)
+            }
+            Decision::Active(run_token, turn_uid) => {
+                let ws_token = self.workspace_token();
+                let rc = self
+                    .execute_turn(
+                        &ws_token,
+                        accepted,
+                        parent_session_id,
+                        &report.prompt_text(),
+                        "",
+                        true,
+                        Vec::new(),
+                        run_token,
+                        turn_uid,
+                        Some(report.clone()),
+                    )
+                    .await;
+                // An errored wake turn may have failed before the
+                // report part persisted (session/history load or
+                // the user-message persist), so report it as not
+                // handled and let the caller record the report —
+                // its `report_recorded` check dedups when the wake
+                // did persist it.
+                Ok(rc.as_ref().is_none_or(|rc| rc.error.is_empty()))
+            }
+        }
     }
 
     /// The session working directory for `session_id` (Go
@@ -1832,24 +1909,206 @@ impl Supervisor {
         ForegroundOutcome::Backgrounded { job_id, detached }
     }
 
+    /// Runs the per-call gate for one tool call (see
+    /// `gate_tool_call`'s caller-visible outcomes): agent tool
+    /// filtering, PreToolUse hooks, then the permission broker.
+    /// Factored out so the subagent fan-out segment can gate
+    /// serially before executing its batch while other calls keep
+    /// the interleaved gate-then-execute order.
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_tool_call(
+        &self,
+        dispatcher: &Arc<dyn ToolDispatcher>,
+        gated_ctx: &ToolCtx,
+        hooks: &HookRunner,
+        session_dir: &Path,
+        effective: Option<&HashSet<String>>,
+        def_names: &HashSet<String>,
+        agent_name: &str,
+        session_id: &str,
+        call: &ToolCall,
+        token: &CancellationToken,
+    ) -> GateOutcome {
+        // Agent tool filtering: a name the main agent may not
+        // use (filtered out) or that no dispatcher registers
+        // (deferred `execute`/`search`/MCP surfaces) never
+        // reaches hooks, the broker, or execution — an error
+        // result the model can adapt to, without stopping the
+        // turn. Registered tools missing a permission check
+        // still fail closed with stop_turn below.
+        if let Some(effective) = effective
+            && !effective.contains(&call.name)
+        {
+            let reason = if def_names.contains(&call.name) {
+                format!(
+                    "tool {} is not available for agent {}",
+                    call.name, agent_name
+                )
+            } else {
+                format!("unknown tool: {}", call.name)
+            };
+            return GateOutcome::Failed {
+                result: error_tool_result(call, &reason),
+                stop_turn: false,
+            };
+        }
+        let input_value: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
+        // Subagents run without hook interception (Go
+        // `wrapToolsWithHooks(..., isSubAgent=true)`): the
+        // user's hook must not fire N times per delegated turn.
+        // The top-level subagent call itself is still hooked
+        // from the parent side.
+        let pre = if gated_ctx.is_subagent {
+            PreToolUseOutcome::default()
+        } else {
+            hooks
+                .run_pre_tool_use_detailed(
+                    session_id,
+                    &call.name,
+                    &call.id,
+                    input_value,
+                    session_dir,
+                    token,
+                )
+                .await
+        };
+        match &pre.outcome {
+            HookOutcome::Deny(reason) => {
+                return GateOutcome::Failed {
+                    result: error_tool_result(
+                        call,
+                        &format!("Tool call blocked by hook. Reason: {reason}"),
+                    ),
+                    stop_turn: false,
+                };
+            }
+            HookOutcome::Halt(reason) => {
+                return GateOutcome::Halt {
+                    result: error_tool_result(
+                        call,
+                        &format!("Turn halted by hook. Reason: {reason}"),
+                    ),
+                };
+            }
+            HookOutcome::Allow => {}
+        }
+        let effective_call = match &pre.updated_input {
+            Some(rewritten) => ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: serde_json::to_string(rewritten).unwrap_or_else(|_| call.input.clone()),
+            },
+            None => call.clone(),
+        };
+        match dispatcher.permission_check(gated_ctx, &effective_call) {
+            Some(mut req) => {
+                req.session_id = session_id.to_string();
+                req.tool_call_id = call.id.clone();
+                req.tool_name = call.name.clone();
+                req.hook_approved = pre.hook_approved;
+                if req.params.is_null() {
+                    req.params = serde_json::from_str(&effective_call.input).unwrap_or(Value::Null);
+                }
+                match self.inner.permission_broker.check(req, token).await {
+                    GateDecision::Allow => {}
+                    GateDecision::Deny(reason) => {
+                        return GateOutcome::Failed {
+                            result: error_tool_result(call, &reason),
+                            stop_turn: false,
+                        };
+                    }
+                    GateDecision::DenyStopTurn(reason) => {
+                        // Go `NewPermissionDeniedResponse`
+                        // (StopTurn): the user refused, so the
+                        // turn ends after this step's results
+                        // persist — no next provider step.
+                        return GateOutcome::Failed {
+                            result: error_tool_result(call, &reason),
+                            stop_turn: true,
+                        };
+                    }
+                    GateDecision::Cancelled => {
+                        return GateOutcome::Failed {
+                            result: error_tool_result(call, "permission request cancelled"),
+                            stop_turn: false,
+                        };
+                    }
+                }
+            }
+            None => {
+                // Fail closed: a dispatcher that registered no
+                // permission check for this tool never executes
+                // it (in any mode). Ungated execution must be
+                // explicit (`safe: true` check metadata).
+                return GateOutcome::Failed {
+                    result: error_tool_result(
+                        call,
+                        &format!("no permission check registered for tool {}", call.name),
+                    ),
+                    stop_turn: true,
+                };
+            }
+        }
+        GateOutcome::Execute {
+            effective_call,
+            hook_context: pre.context,
+        }
+    }
+
+    /// Executes one gated call through the dispatcher under the
+    /// run token, aligning its result and appending any hook
+    /// context (Go `hookedTool` feedback). `None` means the token
+    /// cancelled the dispatch mid-call.
+    async fn dispatch_gated_one(
+        dispatcher: &Arc<dyn ToolDispatcher>,
+        gated_ctx: &ToolCtx,
+        effective_call: &ToolCall,
+        hook_context: &str,
+        token: &CancellationToken,
+    ) -> Option<proto::ToolResult> {
+        let dispatched = tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            results = dispatcher.dispatch(gated_ctx, std::slice::from_ref(effective_call)) => Some(results),
+        }?;
+        let mut aligned = align_tool_results(std::slice::from_ref(effective_call), dispatched);
+        let mut result = aligned.remove(0);
+        if !hook_context.is_empty() {
+            if !result.content.is_empty() {
+                result.content.push('\n');
+            }
+            result.content.push_str(hook_context);
+        }
+        Some(result)
+    }
+
     /// Dispatches one step's tool calls through the gate, in
-    /// order, interleaved per call like Go: agent tool filtering
-    /// first (a filtered-out or never-registered name is an error
-    /// result the model can adapt to, never executed), then
-    /// PreToolUse hooks (deny/halt short-circuit to an error
-    /// result without executing), then the permission broker for
-    /// calls whose dispatcher supplied check metadata
-    /// (denied/cancelled likewise become error results), then the
-    /// underlying dispatcher for that one call — immediately, so
-    /// later calls' gate parameters are computed against the
-    /// filesystem the earlier calls left behind. Hook
-    /// `updated_input` rewrites reach both the permission check
-    /// and the dispatcher; hook context is appended to the
-    /// executed results (Go `hookedTool` feedback). A halt stops
-    /// the remaining calls (error results, unexecuted) and ends
-    /// the turn. Cancellation during an underlying dispatch
-    /// reports `cancelled` so the caller takes the cancelled
-    /// terminal path, discarding the batch as before.
+    /// order: agent tool filtering first (a filtered-out or
+    /// never-registered name is an error result the model can
+    /// adapt to, never executed), then PreToolUse hooks
+    /// (deny/halt short-circuit to an error result without
+    /// executing), then the permission broker for calls whose
+    /// dispatcher supplied check metadata (denied/cancelled
+    /// likewise become error results), then the underlying
+    /// dispatcher. Hook `updated_input` rewrites reach both the
+    /// permission check and the dispatcher; hook context is
+    /// appended to the executed results (Go `hookedTool`
+    /// feedback). A halt stops the remaining calls (error
+    /// results, unexecuted) and ends the turn. Cancellation
+    /// during an underlying dispatch reports `cancelled` so the
+    /// caller takes the cancelled terminal path, discarding the
+    /// batch as before.
+    ///
+    /// Execution order: non-`subagent` calls keep the per-call
+    /// interleaved gate-then-execute order, so a later call's
+    /// gate parameters are computed against the filesystem the
+    /// earlier calls left behind (P4 stale-diff protection). A
+    /// maximal run of consecutive `subagent` calls is the
+    /// fan-out exception: its calls are gated serially first,
+    /// then executed concurrently (joined under the run token),
+    /// with results placed back in call order — subagent
+    /// children run in their own sessions and do not depend on
+    /// each other's gate-time filesystem state.
     async fn gated_dispatch(
         &self,
         dispatcher: &Arc<dyn ToolDispatcher>,
@@ -1916,148 +2175,160 @@ impl Supervisor {
         let mut halt_text = String::new();
         let mut stop_turn = false;
 
-        for (idx, call) in calls.iter().enumerate() {
+        let mut idx = 0;
+        while idx < calls.len() {
             if halt_turn {
-                slots[idx] = Some(error_tool_result(call, &halt_text));
+                slots[idx] = Some(error_tool_result(&calls[idx], &halt_text));
+                idx += 1;
                 continue;
             }
-            // Agent tool filtering: a name the main agent may not
-            // use (filtered out) or that no dispatcher registers
-            // (deferred `execute`/`search`/MCP surfaces) never
-            // reaches hooks, the broker, or execution — an error
-            // result the model can adapt to, without stopping the
-            // turn. Registered tools missing a permission check
-            // still fail closed with stop_turn below.
-            if let Some(effective) = &effective
-                && !effective.contains(&call.name)
-            {
-                let reason = if def_names.contains(&call.name) {
-                    format!(
-                        "tool {} is not available for agent {}",
-                        call.name, agent_name
-                    )
-                } else {
-                    format!("unknown tool: {}", call.name)
+            if calls[idx].name == "subagent" {
+                // Fan-out segment: a maximal run of consecutive
+                // subagent calls. Gate each serially first
+                // (hooks/permissions stay per-call serial), then
+                // execute the survivors concurrently under the
+                // run token and place results in call order.
+                let seg_end = {
+                    let mut end = idx + 1;
+                    while end < calls.len() && calls[end].name == "subagent" {
+                        end += 1;
+                    }
+                    end
                 };
-                slots[idx] = Some(error_tool_result(call, &reason));
+                let mut survivors: Vec<(usize, ToolCall, String)> = Vec::new();
+                for seg_idx in idx..seg_end {
+                    if halt_turn {
+                        slots[seg_idx] = Some(error_tool_result(&calls[seg_idx], &halt_text));
+                        continue;
+                    }
+                    match self
+                        .gate_tool_call(
+                            dispatcher,
+                            &gated_ctx,
+                            &hooks,
+                            &session_dir,
+                            effective.as_ref(),
+                            &def_names,
+                            &agent_name,
+                            session_id,
+                            &calls[seg_idx],
+                            token,
+                        )
+                        .await
+                    {
+                        GateOutcome::Execute {
+                            effective_call,
+                            hook_context,
+                        } => survivors.push((seg_idx, effective_call, hook_context)),
+                        GateOutcome::Failed {
+                            result,
+                            stop_turn: stop,
+                        } => {
+                            slots[seg_idx] = Some(result);
+                            if stop {
+                                stop_turn = true;
+                            }
+                        }
+                        GateOutcome::Halt { result } => {
+                            halt_text = result.content.clone();
+                            slots[seg_idx] = Some(result);
+                            halt_turn = true;
+                        }
+                    }
+                }
+                if !survivors.is_empty() {
+                    let futs = survivors.iter().map(|(_, eff, hook_ctx)| {
+                        Self::dispatch_gated_one(dispatcher, &gated_ctx, eff, hook_ctx, token)
+                    });
+                    let joined = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => None,
+                        results = futures_util::future::join_all(futs) => Some(results),
+                    };
+                    let Some(results) = joined else {
+                        return GatedDispatch {
+                            results: Vec::new(),
+                            halt_turn,
+                            halt_text,
+                            stop_turn,
+                            cancelled: true,
+                        };
+                    };
+                    for ((seg_idx, _, _), result) in survivors.iter().zip(results) {
+                        let Some(result) = result else {
+                            return GatedDispatch {
+                                results: Vec::new(),
+                                halt_turn,
+                                halt_text,
+                                stop_turn,
+                                cancelled: true,
+                            };
+                        };
+                        slots[*seg_idx] = Some(result);
+                    }
+                }
+                idx = seg_end;
                 continue;
             }
-            let input_value: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
-            // Subagents run without hook interception (Go
-            // `wrapToolsWithHooks(..., isSubAgent=true)`): the
-            // user's hook must not fire N times per delegated turn.
-            // The top-level subagent call itself is still hooked
-            // from the parent side.
-            let pre = if ctx.is_subagent {
-                PreToolUseOutcome::default()
-            } else {
-                hooks
-                    .run_pre_tool_use_detailed(
-                        session_id,
-                        &call.name,
-                        &call.id,
-                        input_value,
-                        &session_dir,
+            // Non-subagent calls stay sequential: gate then
+            // execute immediately (Go interleaves
+            // hook -> permission -> execute per call), so the
+            // next call's gate parameters reflect the filesystem
+            // this call left behind.
+            match self
+                .gate_tool_call(
+                    dispatcher,
+                    &gated_ctx,
+                    &hooks,
+                    &session_dir,
+                    effective.as_ref(),
+                    &def_names,
+                    &agent_name,
+                    session_id,
+                    &calls[idx],
+                    token,
+                )
+                .await
+            {
+                GateOutcome::Execute {
+                    effective_call,
+                    hook_context,
+                } => {
+                    let dispatched = Self::dispatch_gated_one(
+                        dispatcher,
+                        &gated_ctx,
+                        &effective_call,
+                        &hook_context,
                         token,
                     )
-                    .await
-            };
-            match &pre.outcome {
-                HookOutcome::Deny(reason) => {
-                    slots[idx] = Some(error_tool_result(
-                        call,
-                        &format!("Tool call blocked by hook. Reason: {reason}"),
-                    ));
-                    continue;
+                    .await;
+                    let Some(result) = dispatched else {
+                        return GatedDispatch {
+                            results: Vec::new(),
+                            halt_turn,
+                            halt_text,
+                            stop_turn,
+                            cancelled: true,
+                        };
+                    };
+                    slots[idx] = Some(result);
                 }
-                HookOutcome::Halt(reason) => {
-                    halt_text = format!("Turn halted by hook. Reason: {reason}");
-                    slots[idx] = Some(error_tool_result(call, &halt_text));
+                GateOutcome::Failed {
+                    result,
+                    stop_turn: stop,
+                } => {
+                    slots[idx] = Some(result);
+                    if stop {
+                        stop_turn = true;
+                    }
+                }
+                GateOutcome::Halt { result } => {
+                    halt_text = result.content.clone();
+                    slots[idx] = Some(result);
                     halt_turn = true;
-                    continue;
-                }
-                HookOutcome::Allow => {}
-            }
-            let effective_call = match &pre.updated_input {
-                Some(rewritten) => ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    input: serde_json::to_string(rewritten).unwrap_or_else(|_| call.input.clone()),
-                },
-                None => call.clone(),
-            };
-            match dispatcher.permission_check(&gated_ctx, &effective_call) {
-                Some(mut req) => {
-                    req.session_id = session_id.to_string();
-                    req.tool_call_id = call.id.clone();
-                    req.tool_name = call.name.clone();
-                    req.hook_approved = pre.hook_approved;
-                    if req.params.is_null() {
-                        req.params =
-                            serde_json::from_str(&effective_call.input).unwrap_or(Value::Null);
-                    }
-                    match self.inner.permission_broker.check(req, token).await {
-                        GateDecision::Allow => {}
-                        GateDecision::Deny(reason) => {
-                            slots[idx] = Some(error_tool_result(call, &reason));
-                            continue;
-                        }
-                        GateDecision::DenyStopTurn(reason) => {
-                            // Go `NewPermissionDeniedResponse`
-                            // (StopTurn): the user refused, so the
-                            // turn ends after this step's results
-                            // persist — no next provider step.
-                            slots[idx] = Some(error_tool_result(call, &reason));
-                            stop_turn = true;
-                            continue;
-                        }
-                        GateDecision::Cancelled => {
-                            slots[idx] =
-                                Some(error_tool_result(call, "permission request cancelled"));
-                            continue;
-                        }
-                    }
-                }
-                None => {
-                    // Fail closed: a dispatcher that registered no
-                    // permission check for this tool never executes
-                    // it (in any mode). Ungated execution must be
-                    // explicit (`safe: true` check metadata).
-                    slots[idx] = Some(error_tool_result(
-                        call,
-                        &format!("no permission check registered for tool {}", call.name),
-                    ));
-                    stop_turn = true;
-                    continue;
                 }
             }
-            // Execute this call now (Go interleaves
-            // hook -> permission -> execute per call): the next
-            // call's gate parameters must reflect the filesystem
-            // this call left behind.
-            let dispatched = tokio::select! {
-                biased;
-                _ = token.cancelled() => None,
-                results = dispatcher.dispatch(&gated_ctx, std::slice::from_ref(&effective_call)) => Some(results),
-            };
-            let Some(results) = dispatched else {
-                return GatedDispatch {
-                    results: Vec::new(),
-                    halt_turn,
-                    halt_text,
-                    stop_turn,
-                    cancelled: true,
-                };
-            };
-            let mut aligned = align_tool_results(std::slice::from_ref(&effective_call), results);
-            let mut result = aligned.remove(0);
-            if !pre.context.is_empty() {
-                if !result.content.is_empty() {
-                    result.content.push('\n');
-                }
-                result.content.push_str(&pre.context);
-            }
-            slots[idx] = Some(result);
+            idx += 1;
         }
 
         let results = slots
@@ -2556,7 +2827,7 @@ impl Supervisor {
                 .into_iter()
                 .filter_map(|call| {
                     let uid = self.inner.next_turn_uid();
-                    claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                    claim_settle_or_report_locked(&mut state, &call, uid).then_some((call, uid))
                 })
                 .collect();
             let Some(call) = first else {
@@ -2617,7 +2888,7 @@ impl Supervisor {
                 next.call.attachments,
                 next.run_token,
                 next.turn_uid,
-                None,
+                next.call.report_part.clone(),
             )
             .await;
     }
@@ -2942,6 +3213,26 @@ impl Supervisor {
         }
     }
 
+    /// Records the agent-init interactivity flag (mirrors Go
+    /// `InitAgent` creation semantics: the coordinator is created
+    /// with the first attaching client's interactivity and an
+    /// existing coordinator keeps its mode, so only the first
+    /// call sticks). A headless (`crush run`) attaching client
+    /// records `false`.
+    pub fn set_interactive(&self, interactive: bool) {
+        let mut state = self.inner.lock();
+        if state.interactive.is_none() {
+            state.interactive = Some(interactive);
+        }
+    }
+
+    /// Whether this supervisor runs interactively (see
+    /// [`Supervisor::set_interactive`]; interactive until an init
+    /// records otherwise).
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.inner.lock().interactive.unwrap_or(true)
+    }
+
     /// Names the current main agent (mirrors `Coordinator.MainAgent`).
     pub fn main_agent(&self) -> String {
         self.inner.lock().main_agent.clone()
@@ -3048,7 +3339,7 @@ impl Supervisor {
                 .into_iter()
                 .filter_map(|call| {
                     let uid = self.inner.next_turn_uid();
-                    claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                    claim_settle_or_report_locked(&mut state, &call, uid).then_some((call, uid))
                 })
                 .collect()
         };
@@ -3072,7 +3363,7 @@ impl Supervisor {
                 .into_iter()
                 .filter_map(|call| {
                     let uid = self.inner.next_turn_uid();
-                    claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                    claim_settle_or_report_locked(&mut state, &call, uid).then_some((call, uid))
                 })
                 .collect()
         };
@@ -3118,7 +3409,7 @@ impl Supervisor {
                 .into_iter()
                 .filter_map(|call| {
                     let uid = self.inner.next_turn_uid();
-                    claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                    claim_settle_or_report_locked(&mut state, &call, uid).then_some((call, uid))
                 })
                 .collect();
             sessions
@@ -3284,18 +3575,18 @@ impl Supervisor {
                 // cancel landing after the decision must find the
                 // call in the queue to drain/settle it, never race
                 // ahead of the push and lose the cancellation.
-                state
-                    .queues
-                    .entry(session_id.clone())
-                    .or_default()
-                    .push_back(QueuedCall {
+                insert_queued(
+                    state.queues.entry(session_id.clone()).or_default(),
+                    QueuedCall {
                         session_id: session_id.clone(),
                         prompt: prompt.clone(),
                         run_id: run_id.clone(),
                         hidden_user_message,
                         attachments: attachments.clone(),
                         seq: accepted.seq(),
-                    });
+                        report_part: None,
+                    },
+                );
                 Decision::Queued
             } else {
                 let workspace_token = state.workspace_token();
@@ -3543,7 +3834,7 @@ impl Supervisor {
                 next.call.attachments,
                 next.run_token,
                 next.turn_uid,
-                None,
+                next.call.report_part.clone(),
             ))
             .await;
         }
@@ -3571,8 +3862,8 @@ impl Supervisor {
             agent_label: self.main_agent(),
             provider_override: None,
             is_subagent: false,
-            // Only the wake turn that opened this chain carries a
-            // report part; queued successors run as ordinary turns.
+            // A wake turn (or a queued report successor) carries
+            // its report part; ordinary turns carry none.
             report_part,
         };
         let rc = self
@@ -3633,7 +3924,7 @@ impl Supervisor {
                 next.call.attachments,
                 next.run_token,
                 next.turn_uid,
-                None,
+                next.call.report_part.clone(),
             ))
             .await;
         }
@@ -3747,7 +4038,7 @@ impl Supervisor {
             .into_iter()
             .filter_map(|call| {
                 let uid = self.inner.next_turn_uid();
-                claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                claim_settle_or_report_locked(&mut state, &call, uid).then_some((call, uid))
             })
             .collect();
         let decision = HandoffDecision {
@@ -3858,8 +4149,7 @@ impl Supervisor {
             let (fold, dropped) = self.drain_queue_partition(session_id);
             self.settle_dropped_async(dropped).await;
             for call in &fold {
-                let parts =
-                    user_message_parts(&call.prompt, call.hidden_user_message, &call.attachments);
+                let parts = queued_user_parts(call);
                 match self.persist_message(session_id, "user", parts, "", "") {
                     Ok(msg) => {
                         self.publish_message(&msg, true);
@@ -4753,7 +5043,7 @@ impl Supervisor {
             .into_iter()
             .filter_map(|call| {
                 let uid = self.inner.next_turn_uid();
-                claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                claim_settle_or_report_locked(&mut state, &call, uid).then_some((call, uid))
             })
             .collect();
         (fold, dropped)
@@ -4770,8 +5060,7 @@ impl Supervisor {
         self.settle_dropped_async(dropped).await;
         let mut persisted = Vec::new();
         for call in &fold {
-            let parts =
-                user_message_parts(&call.prompt, call.hidden_user_message, &call.attachments);
+            let parts = queued_user_parts(call);
             let msg = self.persist_message(session_id, "user", parts, "", "")?;
             self.publish_message(&msg, true);
             persisted.push(msg);
@@ -4789,7 +5078,14 @@ impl Supervisor {
     ) -> Result<(), String> {
         for msg in self.drain_and_persist_folds(session_id).await? {
             effective_prompt.push_str("\n\n");
-            effective_prompt.push_str(&message_text_content(&msg));
+            // A folded report message carries no text part; its
+            // prompt text is the report's `PromptText`.
+            let text = msg.parts.iter().find_map(|part| match part {
+                proto::ContentPart::Text(text) => Some(text.text.clone()),
+                proto::ContentPart::SubAgentReport(report) => Some(report.prompt_text()),
+                _ => None,
+            });
+            effective_prompt.push_str(text.as_deref().unwrap_or_default());
         }
         Ok(())
     }
@@ -5098,6 +5394,19 @@ impl Supervisor {
     /// dropped instead of publishing a second terminal.
     async fn settle_dropped_async(&self, drops: Vec<(QueuedCall, u64)>) {
         for (call, claim_uid) in drops {
+            // A dropped subagent report is recorded into the
+            // transcript (Go `settleDroppedCalls`) so cancelling
+            // never loses it; `report_recorded` dedups against a
+            // wake/fold that already persisted it.
+            if let Some(report) = &call.report_part
+                && !self.report_recorded(&call.session_id, report)
+                && let Err(err) = self.record_subagent_report(&call.session_id, report)
+            {
+                eprintln!(
+                    "Failed to record dropped subagent report for session {}: {err}",
+                    call.session_id
+                );
+            }
             if !self.still_claimed(&call.session_id, &call.run_id, claim_uid) {
                 continue;
             }
@@ -5125,6 +5434,15 @@ impl Supervisor {
             }
             Err(_) => {
                 for (call, claim_uid) in &hits {
+                    if let Some(report) = &call.report_part
+                        && !self.report_recorded(&call.session_id, report)
+                        && let Err(err) = self.record_subagent_report(&call.session_id, report)
+                    {
+                        eprintln!(
+                            "Failed to record dropped subagent report for session {}: {err}",
+                            call.session_id
+                        );
+                    }
                     if !self.still_claimed(&call.session_id, &call.run_id, *claim_uid) {
                         continue;
                     }
@@ -5289,6 +5607,20 @@ fn cancel_session_locked(state: &mut SupervisorState, session_id: &str) {
 /// and a delayed settle re-checks the claim uid at publish time
 /// (`still_claimed_locked`) so a fresh-epoch reuse in between
 /// cannot resurrect a duplicate.
+/// Whether a dropped call joins the settle list (claimed under
+/// the drain lock): a run_id claim as in [`claim_settle_locked`],
+/// or a queued subagent report, which carries no run_id to claim
+/// but must still be recorded into the transcript when dropped
+/// (Go `settleDroppedCalls` records dropped reports so a cancel
+/// never loses one; the settle publish itself stays claim-gated).
+fn claim_settle_or_report_locked(
+    state: &mut SupervisorState,
+    call: &QueuedCall,
+    claim_uid: u64,
+) -> bool {
+    claim_settle_locked(state, call, claim_uid) || call.report_part.is_some()
+}
+
 fn claim_settle_locked(state: &mut SupervisorState, call: &QueuedCall, claim_uid: u64) -> bool {
     if call.run_id.is_empty() {
         return false;
@@ -5519,6 +5851,16 @@ fn db_message_to_proto(m: db::Message) -> proto::Message {
     }
 }
 
+/// The persisted user-message parts for a queued call: a report
+/// call persists the `SubAgentReport` part alone (like the wake
+/// turn's user message), any other call its text + attachments.
+fn queued_user_parts(call: &QueuedCall) -> Vec<proto::ContentPart> {
+    match &call.report_part {
+        Some(report) => vec![proto::ContentPart::SubAgentReport(report.clone())],
+        None => user_message_parts(&call.prompt, call.hidden_user_message, &call.attachments),
+    }
+}
+
 fn user_message_parts(
     prompt: &str,
     hidden: bool,
@@ -5679,6 +6021,25 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Outcome of gating one call (see `Supervisor::gate_tool_call`):
+/// execute it through the dispatcher (with any hook-rewritten
+/// input and hook context), fail it with this result (the gate
+/// refused it; `stop_turn` marks a permission refusal that ends
+/// the turn after the batch), or halt the turn with this result.
+enum GateOutcome {
+    Execute {
+        effective_call: ToolCall,
+        hook_context: String,
+    },
+    Failed {
+        result: proto::ToolResult,
+        stop_turn: bool,
+    },
+    Halt {
+        result: proto::ToolResult,
+    },
+}
+
 /// Outcome of [`Supervisor::gated_dispatch`]: one result per
 /// call in call order, whether a hook halted the turn (with its
 /// text), whether a permission refusal stops the turn after this
@@ -5695,8 +6056,8 @@ struct GatedDispatch {
 /// The plan agent's read-only tool surface (Go `resolvePlanTools`,
 /// `config.go`): delegation plus exploration, never mutation. The
 /// coordinator additionally strips `question` for subagents and
-/// non-interactive runs; the supervisor only ever runs main agents
-/// interactively, so that refinement is deferred (noted, not ported).
+/// non-interactive runs; that stripping is still deferred in
+/// Rust (noted, not ported).
 const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read"];
 
 /// Computes the effective tool set for `agent_name` (Go
@@ -6225,6 +6586,7 @@ mod tests {
                 hidden_user_message: false,
                 attachments: Vec::new(),
                 seq,
+                report_part: None,
             }
         }
         // Mark at 5 covers seq <= 5; 0 is untracked (covered).
@@ -10522,6 +10884,7 @@ mod tests {
             hidden_user_message: false,
             attachments: Vec::new(),
             seq: 0,
+            report_part: None,
         };
         let settle_uid = h.supervisor.inner.next_turn_uid();
         {
@@ -11560,6 +11923,71 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #3: a wake turn that fails before the report part persists
+    /// (here the user-message persist, faulted by a one-shot SQL
+    /// trigger seam) must report "not handled" so the caller's
+    /// record fallback lands the report exactly once — pre-fix the
+    /// wake discarded its errored terminal and always claimed
+    /// handling, losing the report.
+    #[tokio::test]
+    async fn wake_turn_early_persist_failure_falls_back_to_record_once() {
+        let provider: Arc<dyn Provider> =
+            stub(vec![text("unused"), ProviderPart::finish("end_turn")]);
+        let h = harness("wakeearlyfail", provider);
+        seed_session(&h, "parent1");
+        let report = proto::SubAgentReport {
+            label: "agent-wakefail".to_string(),
+            output: "child findings".to_string(),
+            session_id: "child1".to_string(),
+            ..Default::default()
+        };
+        // Fault seam: refuse inserts of sub_agent_report messages.
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.execute_batch(
+                    "CREATE TRIGGER fail_report_insert BEFORE INSERT ON messages \
+                     WHEN NEW.parts LIKE '%sub_agent_report%' \
+                     BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END;",
+                )
+                .map_err(|e| RegistryError::Db(e.to_string()))
+            })
+            .expect("install fault trigger");
+
+        let handled = h
+            .supervisor
+            .run_report_turn("parent1", &report)
+            .await
+            .expect("wake attempt resolves");
+        assert!(
+            !handled,
+            "errored wake turn must not claim the report was handled"
+        );
+        assert!(
+            parent_reports(&h, "parent1").is_empty(),
+            "the faulted persist landed no report: {:?}",
+            parent_reports(&h, "parent1")
+        );
+
+        // The fault clears (the seam is dropped between the wake
+        // attempt and the caller's fallback, exactly the gap the
+        // production caller covers with the same two calls).
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.execute_batch("DROP TRIGGER fail_report_insert;")
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            })
+            .expect("drop fault trigger");
+        if !h.supervisor.report_recorded("parent1", &report) {
+            h.supervisor
+                .record_subagent_report("parent1", &report)
+                .expect("fallback records the report");
+        }
+        let reports = parent_reports(&h, "parent1");
+        assert_eq!(reports.len(), 1, "recorded exactly once: {reports:?}");
+        assert_eq!(reports[0].output, "child findings");
+        h.supervisor.cancel_all();
     }
 
     fn backgrounded_result(call_id: &str, label: &str, child: &str) -> proto::ContentPart {

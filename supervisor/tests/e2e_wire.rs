@@ -3971,3 +3971,140 @@ fn gate_subagent_cancel_parent_cascades_to_child() {
 
     server.shutdown_and_wait();
 }
+
+/// Pid liveness probe (signal 0); no memory is dereferenced.
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 probes existence only.
+    (unsafe { libc::kill(pid, 0) }) == 0
+}
+
+fn send_signal(pid: i32, signal: i32) {
+    // SAFETY: signalling an int pid; no memory is dereferenced.
+    let rc = unsafe { libc::kill(pid, signal) };
+    assert_eq!(
+        rc,
+        0,
+        "kill({pid}, {signal}): {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// #5: SIGINT/SIGTERM drain the real binary — closing latches,
+/// hosted workspaces tear down (detached subagent cancelled via
+/// the workspace token, shell jobs token-cancelled and reaped
+/// within the bounded kill wait), the process exits gracefully
+/// within bound, and the socket file is cleaned up. SIGHUP is
+/// logged and ignored (Go reloads config there; not ported).
+#[test]
+fn sigterm_drains_binary_killing_shell_job_and_cleaning_socket() {
+    let pidfile =
+        std::env::temp_dir().join(format!("crush-sup-sigterm-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pidfile);
+    let pidfile_str = pidfile.display().to_string();
+    // One step fans out a detached subagent and a foreground
+    // shell job (`exec sleep 30` after recording its pid). The
+    // stub replays the script per step; the child loops on its
+    // delay, keeping a detached subagent in flight at SIGTERM.
+    let subagent_input =
+        r#"{"description":"sigterm child","prompt":"detached work","background":true}"#;
+    let shell_command = format!("echo $$ > {pidfile_str:?}; exec sleep 30");
+    let shell_input =
+        serde_json::json!({"description": "sleep job", "command": shell_command}).to_string();
+    let script = format!(
+        r#"[{{"tool_call":{{"id":"c1","name":"subagent","input":{subagent_input:?}}}}},{{"tool_call":{{"id":"c2","name":"shell","input":{shell_input:?}}}}},{{"finish":"tool_use"}}]"#
+    );
+    let mut server = Server::spawn_stub(&script, 50);
+    let path = server.data_dir.display().to_string();
+    let body = format!(
+        r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"permission_mode":"yolo","config":{{"options":{{"retry_max_attempts":1}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    );
+    let (status, ws) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = json(&ws)["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-sigterm","prompt":"start work"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    // Wait for the shell job to start and record its pid, and
+    // for the detached subagent's background notice to land.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let sleep_pid: i32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+            && pid_alive(pid)
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shell job never wrote its pidfile {pidfile_str}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    // The detached subagent was dispatched ahead of the shell
+    // call in the same step (its notice persists only when the
+    // step's batch completes, so poll the agent busy probe for
+    // work in flight instead of the transcript).
+    let _ = poll_json_until(&server, &agent_path, Duration::from_secs(10), |v| {
+        v["is_busy"] == true
+    });
+
+    let supervisor_pid = i32::try_from(server.child.id()).expect("supervisor pid fits i32");
+
+    // SIGHUP is ignored: the server keeps serving.
+    send_signal(supervisor_pid, libc::SIGHUP);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        server
+            .child
+            .try_wait()
+            .expect("poll after SIGHUP")
+            .is_none(),
+        "SIGHUP must not stop the supervisor"
+    );
+    let (status, _) = http(&server, "GET", "/v1/health", None).expect("health after SIGHUP");
+    assert_eq!(status, 200, "health must stay 200 after SIGHUP");
+
+    // SIGTERM drains: graceful exit within bound.
+    let sent_at = Instant::now();
+    send_signal(supervisor_pid, libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match server.child.try_wait().expect("poll supervisor") {
+            Some(status) => break status,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "supervisor did not exit within bound after SIGTERM (detached child or shell job wedged the drain)"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    assert!(
+        status.success(),
+        "SIGTERM drain must exit gracefully, got {status} after {:?}",
+        sent_at.elapsed()
+    );
+
+    // No orphans: the shell job's process is gone.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(sleep_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "shell job pid {sleep_pid} survived the drain"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // The unix socket file was cleaned up by serve().
+    assert!(
+        !server.sock.exists(),
+        "socket file {} must be removed on drain",
+        server.sock.display()
+    );
+    let _ = std::fs::remove_file(&pidfile);
+}

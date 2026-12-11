@@ -747,8 +747,9 @@ struct ConfigRemoveRequest {
 }
 
 /// `proto.AgentInitRequest`: whether the attaching client is
-/// interactive. The supervisor has no MCP wait to skip in P1, so
-/// the flag is accepted and ignored.
+/// interactive. Recorded on the workspace supervisor at init
+/// (first init wins, as in Go): a non-interactive client's
+/// subagent calls block inline instead of backgrounding.
 #[derive(Debug, Deserialize, Default)]
 struct AgentInitRequest {
     #[serde(default)]
@@ -1380,12 +1381,11 @@ async fn post_agent_init(
         Ok(bytes) => bytes,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
     };
+    let mut interactive: Option<bool> = None;
     if !bytes.is_empty() {
         match serde_json::from_slice::<AgentInitRequest>(&bytes) {
-            // Accepted and ignored in P1: there is no MCP
-            // initialization for a non-interactive client to await.
             Ok(init) => {
-                let _ = init.interactive;
+                interactive = Some(init.interactive);
             }
             Err(_) => {
                 return error_response(StatusCode::BAD_REQUEST, "failed to decode request");
@@ -1395,7 +1395,10 @@ async fn post_agent_init(
     if state.registry.get(&id).is_err() {
         return registry_err_response(RegistryError::NotFound);
     }
-    let _ = state.supervisor_for(&id);
+    let supervisor = state.supervisor_for(&id);
+    if let Some(interactive) = interactive {
+        supervisor.set_interactive(interactive);
+    }
     Response::new(Body::empty())
 }
 
@@ -2124,6 +2127,84 @@ async fn handle_workspace_events(
     res
 }
 
+/// Bounded shell-kill wait for a signal drain: Go's server
+/// shutdown budget for the HTTP drain is 15s; the shell kills
+/// themselves are bounded by `KILL_WAIT_TIMEOUT` inside the
+/// supervisor's cancel machinery.
+const SIGNAL_DRAIN_SHELL_WAIT: std::time::Duration =
+    crush_supervisor::background::KILL_WAIT_TIMEOUT;
+
+/// Drains the server on a termination signal (SIGINT/SIGTERM):
+/// latch the registry closing, tear down every hosted workspace
+/// (`shutdown_all` — cancels runs and detached subagents and
+/// token-cancels their shell jobs through the supervisor's
+/// `cancel_all` machinery, which also spawns the bounded
+/// shell-kill waiter), wait bounded for those shell jobs to
+/// finish dying, then fire the serving loop's graceful shutdown
+/// so `serve` returns and the socket is cleaned up.
+async fn drain_on_signal(state: &AppState, signal_name: &str) {
+    eprintln!("Received {signal_name}, shutting down...");
+    let manager = BackgroundShellManager::global();
+    let shells: Vec<_> = manager
+        .list()
+        .iter()
+        .filter_map(|job_id| manager.get(job_id))
+        .collect();
+    state.registry.latch_closing();
+    state.registry.shutdown_all();
+    crush_supervisor::background::await_cancelled_shells(&shells, SIGNAL_DRAIN_SHELL_WAIT).await;
+    state.fire_shutdown();
+}
+
+/// Spawns the process signal task: SIGINT/SIGTERM drain via
+/// [`drain_on_signal`]; SIGHUP is logged and ignored (Go's server
+/// reloads its config on SIGHUP — config reload is not ported to
+/// the Rust supervisor, whose config arrives synced over the
+/// wire, so there is nothing to reload into).
+fn spawn_signal_drain(state: AppState) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let int = match signal(SignalKind::interrupt()) {
+        Ok(sig) => sig,
+        Err(err) => {
+            eprintln!("Failed to install SIGINT handler: {err}");
+            return;
+        }
+    };
+    let term = match signal(SignalKind::terminate()) {
+        Ok(sig) => sig,
+        Err(err) => {
+            eprintln!("Failed to install SIGTERM handler: {err}");
+            return;
+        }
+    };
+    let mut hup = match signal(SignalKind::hangup()) {
+        Ok(sig) => sig,
+        Err(err) => {
+            eprintln!("Failed to install SIGHUP handler: {err}");
+            return;
+        }
+    };
+    let mut int = int;
+    let mut term = term;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = int.recv() => {
+                    drain_on_signal(&state, "SIGINT").await;
+                    return;
+                }
+                _ = term.recv() => {
+                    drain_on_signal(&state, "SIGTERM").await;
+                    return;
+                }
+                _ = hup.recv() => {
+                    eprintln!("Received SIGHUP; ignoring (config reload is not ported to the Rust supervisor)");
+                }
+            }
+        }
+    });
+}
+
 /// Serves the router on `host`'s listener until shutdown is signaled.
 /// Returns once graceful shutdown has completed.
 ///
@@ -2135,10 +2216,23 @@ async fn handle_workspace_events(
 /// shutdown registration) remain valid because re-binding shares the
 /// inner closing/shutdown-slot.
 pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
+    // TCP bind gate at the serving seam too (the binary's main
+    // checks it first): a non-loopback bind without the
+    // unauthenticated-TCP opt-in is refused here regardless of
+    // the caller.
+    if let Err(err) =
+        crate::cli::check_tcp_bind_gate(&host, crate::cli::allow_unauthenticated_tcp_from_env())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            err.to_string(),
+        ));
+    }
     let state = state.rebound_to(&host);
     let app = router(state.clone());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     state.register_shutdown(shutdown_tx);
+    spawn_signal_drain(state.clone());
     // Idle expiry drives the same graceful shutdown as the control
     // `shutdown` command (latch closing, drain, exit). Explicit
     // registries never arm, so this is inert there.

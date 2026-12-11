@@ -23,5 +23,6 @@ reqwest = { version = "0.12", default-features = false, features = ["stream", "r
 regex = "1"
 
 [dev-dependencies]
+libc = "0.2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
