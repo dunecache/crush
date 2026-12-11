@@ -1,11 +1,14 @@
 # Rust Execution Supervisor — Design
 
 Status: **P5 implemented (default flipped; Go fallback retained one
-release)**. Subagents/lifecycle/compaction landed; providers complete
-except Vertex auth — Anthropic, OpenAI-compatible, Google AI Studio
-(API-key), Azure OpenAI, OpenAI Responses, and AWS Bedrock
-InvokeModel clients have landed (OpenRouter/Vercel serve through the
-OpenAI-compatible client with gateway default bases).
+release)**. Subagents/lifecycle/compaction landed; providers landed
+except Vertex auth, Copilot token-exchange, and Hyper (the
+`copilot`/`hyper` ids fail fast as unsupported) — Anthropic,
+OpenAI-compatible, Google AI Studio (API-key), Azure OpenAI,
+OpenAI Responses, and AWS Bedrock InvokeModel clients have landed
+(OpenRouter/Vercel serve through the OpenAI-compatible client with
+gateway default bases). Thought-signature replay and the Bedrock
+profile/SSO/IMDS chain remain follow-ups (see limitations).
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
@@ -26,17 +29,36 @@ Known limitations / follow-ons (honest status):
   `CRUSH_SUPERVISOR_STUB` for tests. Limitations: **Responses
   selection is heuristic** — `provider_options.api`
   (`responses`/`chat`) wins, else model-id prefixes (`gpt-5`, `o1`,
-  `o3`, `o4`) select Responses and everything else Chat (Go instead
-  negotiates via catalog model type; the supervisor snapshot
-  carries no capability data). **Vertex AI auth is deferred** —
+  `o3`, `o4`) select Responses and everything else Chat. Per-model
+  wire routing uses the selected model's `models[].type` row from
+  the snapshot (Go `EffectiveType` parity, falling back to the
+  entry `type`), consulted for the opencode-zen/opencode-go
+  gateways and custom ids (and the openai kind's Responses pin);
+  the prefix heuristic above remains the fallback for the
+  openai/azure kinds when no wire type or `provider_options.api`
+  decides. **Vertex AI auth is deferred** —
   the `vertexai` provider id always fails fast as not-configured,
   as do gemini/google entries with oauth-only credentials or a
   Vertex-shaped (`projects/`) base; only the AI Studio API-key
   path resolves. **Bedrock is env-creds only** —
   bearer (`AWS_BEARER_TOKEN_BEDROCK`) or SigV4 keys come from the
-  process environment, never from snapshot fields; with none set,
-  resolution fails not-configured naming the missing AWS
-  credentials. A workspace whose selected provider has no Rust
+  process environment, never from snapshot fields (a snapshot
+  `api_key`, bearer-shaped or not, is ignored); the shared-config
+  profile/SSO/IMDS credential chain is likewise ignored. With
+  none set, resolution fails not-configured naming the missing
+  AWS credentials. The `bedrock-europe` id defaults to region
+  `eu-west-1` (a base-host region still wins). **Thought
+  signatures are not carried or replayed** — thinking blocks
+  (Google thinking signatures, Anthropic thinking in tool loops)
+  are dropped across steps, so a thinking tool loop may 400 on
+  replay; carrying them is a shared follow-up. **Copilot/Hyper
+  are unsupported** — the `copilot` id fails fast naming GitHub
+  token-exchange unsupported and the `hyper` id fails fast as
+  unsupported (never a silent misroute). **Azure API version is
+  env-only** — Azure chat uses Go's canonical `/openai/v1` base
+  with the deployment as the body's `model`; an `api-version`
+  query is sent only when `AZURE_OPENAI_API_VERSION` is set at
+  resolution. A workspace whose selected provider has no Rust
   client (or no default base) fails runs fast with a
   not-configured error (naming the provider when a provider id is
   known).
@@ -105,7 +127,8 @@ Known limitations / follow-ons (honest status):
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
   OpenRouter/Vercel defaults) have since landed — see the P2 bullet
   for the remaining provider limitations (Responses heuristic,
-  Vertex deferred, Bedrock env-creds only).
+  Vertex/Copilot/Hyper unsupported, Bedrock env-creds only,
+  thought signatures not replayed).
   Fan-out: consecutive `subagent` calls in one step are gated
   serially (hooks/permissions per call), then executed
   concurrently with results in call order; non-subagent tools
