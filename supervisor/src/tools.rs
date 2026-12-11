@@ -1383,6 +1383,19 @@ impl ToolRegistry {
                 ),
             );
         };
+        // Builtin skills live in Go's embedded FS under `crush://`
+        // paths (`skills.BuiltinPrefix`); the supervisor has no
+        // embedded skill FS, so refuse them cleanly instead of
+        // resolving the scheme as a bogus relative filesystem path.
+        if state.path.starts_with("crush://") {
+            return error_result(
+                call,
+                &format!(
+                    "builtin skill {} is not available in the Rust supervisor",
+                    go_quote(&state.name)
+                ),
+            );
+        }
         let resolved = self.resolve_path(&state.path);
         let (file, dir) = if resolved.is_dir() {
             (resolved.join("SKILL.md"), resolved.clone())
@@ -8254,6 +8267,37 @@ mod tests {
             );
         }
         let ok = dispatch_skill(&h, "alpha").await;
+        assert!(!ok.is_error, "{ok:?}");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_builtin_crush_scheme_errors_without_fs_read() {
+        let (demo_file, _) = skill_fixture("builtin", "demo", "demo body");
+        let h = harness_with(
+            "skillbuiltin",
+            vec![
+                skill_state(
+                    "builtin-one",
+                    Path::new("crush://skills/builtin-one/SKILL.md"),
+                    0,
+                ),
+                skill_state("demo", &demo_file, 0),
+            ],
+            None,
+        );
+        let result = dispatch_skill(&h, "builtin-one").await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            result.content,
+            "builtin skill \"builtin-one\" is not available in the Rust supervisor"
+        );
+        // Lookup by the crush:// path id refuses the same way (the
+        // scheme is never resolved as a filesystem path).
+        let by_path = dispatch_skill(&h, "crush://skills/builtin-one/SKILL.md").await;
+        assert!(by_path.is_error, "{by_path:?}");
+        assert_eq!(by_path.content, result.content);
+        // On-disk skills are unaffected.
+        let ok = dispatch_skill(&h, "demo").await;
         assert!(!ok.is_error, "{ok:?}");
     }
 

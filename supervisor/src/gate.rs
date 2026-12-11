@@ -761,6 +761,24 @@ enum QuestionResolution {
 struct PendingQuestionBatch {
     request: proto::QuestionRequest,
     sender: tokio::sync::oneshot::Sender<QuestionResolution>,
+    /// Per-insert generation: distinguishes batches that reuse the
+    /// same id after an earlier one resolved (Go compares pending
+    ///Batch pointers for the same reason).
+    generation: u64,
+}
+
+/// Removes the pending entry for `id` only when it still carries
+/// `generation` — Go's pointer-identity check in `Ask`'s deferred
+/// delete (`s.pending[req.ID] == p`), so a batch re-asked under a
+/// reused id is never freed by its predecessor's guard or cancel.
+fn remove_pending_if_mine(inner: &mut QuestionBrokerInner, id: &str, generation: u64) {
+    if inner
+        .pending
+        .get(id)
+        .is_some_and(|batch| batch.generation == generation)
+    {
+        inner.pending.remove(id);
+    }
 }
 
 /// Drop guard for one pending question batch, mirroring Go's
@@ -772,16 +790,17 @@ struct PendingQuestionBatch {
 struct QuestionPendingGuard {
     inner: Arc<Mutex<QuestionBrokerInner>>,
     id: String,
+    generation: u64,
 }
 
 impl Drop for QuestionPendingGuard {
     fn drop(&mut self) {
         match self.inner.lock() {
             Ok(mut inner) => {
-                inner.pending.remove(&self.id);
+                remove_pending_if_mine(&mut inner, &self.id, self.generation);
             }
             Err(poisoned) => {
-                poisoned.into_inner().pending.remove(&self.id);
+                remove_pending_if_mine(&mut poisoned.into_inner(), &self.id, self.generation);
             }
         }
     }
@@ -790,6 +809,9 @@ impl Drop for QuestionPendingGuard {
 #[derive(Default)]
 struct QuestionBrokerInner {
     pending: HashMap<String, PendingQuestionBatch>,
+    /// Generation source for pending batches (see
+    /// `PendingQuestionBatch::generation`); bumped per insert.
+    next_generation: u64,
 }
 
 /// Session-scoped question prompts: the pending-batch map behind
@@ -871,7 +893,7 @@ impl QuestionBroker {
         validate_question_request(&request).map_err(QuestionAskError::Message)?;
 
         let (sender, mut receiver) = tokio::sync::oneshot::channel::<QuestionResolution>();
-        {
+        let generation = {
             let mut inner = self.lock();
             if inner.pending.contains_key(&request.id) {
                 return Err(QuestionAskError::Message(format!(
@@ -879,21 +901,28 @@ impl QuestionBroker {
                     go_quote(&request.id)
                 )));
             }
+            let generation = inner.next_generation.wrapping_add(1);
+            inner.next_generation = generation;
             inner.pending.insert(
                 request.id.clone(),
                 PendingQuestionBatch {
                     request: request.clone(),
                     sender,
+                    generation,
                 },
             );
-        }
+            generation
+        };
         // Go's deferred delete: an abort or panic unwinding this
         // future drops the guard and frees the pending entry (see
         // `QuestionPendingGuard`). Normal paths take the entry
-        // first, so the guard's remove is then a no-op.
+        // first, so the guard's identity-checked remove is then a
+        // no-op — as is any removal attempt after the id was reused
+        // by a newer batch.
         let _pending_guard = QuestionPendingGuard {
             inner: self.inner.clone(),
             id: request.id.clone(),
+            generation,
         };
 
         let value = serde_json::to_value(&request).expect("question request serializes");
@@ -908,7 +937,9 @@ impl QuestionBroker {
             biased;
             _ = token.cancelled() => {
                 // Go's ctx.Done arm: free the batch, no notification.
-                self.lock().pending.remove(&request.id);
+                // Identity-checked like the guard: a newer batch
+                // reusing this id must survive our cancel.
+                remove_pending_if_mine(&mut self.lock(), &request.id, generation);
                 Err(QuestionAskError::TokenCancelled)
             }
             resolution = &mut receiver => match resolution {
@@ -2798,6 +2829,111 @@ mod tests {
         // The drop guard frees the entry once the task unwinds.
         wait_pending(&qb, 0).await;
         assert!(!qb.answer("", Vec::new()), "nothing resolvable after abort");
+    }
+
+    #[tokio::test]
+    async fn question_dropped_first_guard_does_not_free_reused_id() {
+        // Go Ask compares pending-batch identity because an id may be
+        // reused after resolution: dropping the first ask's guard
+        // after a second ask took the same id must spare the second.
+        use std::future::Future as _;
+        let qb = QuestionBroker::new("ws1", Broker::new());
+        let token = CancellationToken::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let mut first = question_request("Which database?");
+        first.id = "batch-fixed".to_string();
+        let mut first_fut = Box::pin(qb.ask(first, &token));
+        assert!(
+            matches!(first_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "first ask pends"
+        );
+        assert_eq!(qb.pending_count(), 1);
+        assert!(qb.answer("batch-fixed", Vec::new()), "first batch resolved");
+
+        let mut second = question_request("Which database?");
+        second.id = "batch-fixed".to_string();
+        let mut second_fut = Box::pin(qb.ask(second, &token));
+        assert!(
+            matches!(second_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "second ask pends under the reused id"
+        );
+        assert_eq!(qb.pending_count(), 1);
+
+        // The first future was never resumed after its answer, so its
+        // guard drops only now — identity must spare the second batch.
+        drop(first_fut);
+        assert_eq!(qb.pending_count(), 1, "second batch survives first guard");
+
+        assert!(
+            qb.answer(
+                "batch-fixed",
+                vec![proto::QuestionResponse {
+                    question_id: "q1".to_string(),
+                    selected_ids: vec!["PostgreSQL".to_string()],
+                    ..Default::default()
+                }],
+            ),
+            "second batch still resolvable"
+        );
+        match second_fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Ok(answers)) => {
+                assert_eq!(answers[0].selected_ids, vec!["PostgreSQL".to_string()]);
+            }
+            other => panic!("second ask must resolve with answers, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn question_token_cancel_does_not_free_reused_id() {
+        use std::future::Future as _;
+        let qb = QuestionBroker::new("ws1", Broker::new());
+        let token1 = CancellationToken::new();
+        let token2 = CancellationToken::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let mut first = question_request("Which database?");
+        first.id = "batch-fixed".to_string();
+        let mut first_fut = Box::pin(qb.ask(first, &token1));
+        assert!(
+            matches!(first_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "first ask pends"
+        );
+        assert!(qb.answer("batch-fixed", Vec::new()), "first batch resolved");
+
+        let mut second = question_request("Which database?");
+        second.id = "batch-fixed".to_string();
+        let mut second_fut = Box::pin(qb.ask(second, &token2));
+        assert!(
+            matches!(second_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "second ask pends under the reused id"
+        );
+
+        // Resume the first ask via its token (biased select prefers
+        // the cancel branch): freeing must be identity-checked too.
+        token1.cancel();
+        match first_fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(QuestionAskError::TokenCancelled)) => {}
+            other => panic!("first ask must end token-cancelled, got {other:?}"),
+        }
+        assert_eq!(
+            qb.pending_count(),
+            1,
+            "second batch survives first token cancel"
+        );
+        assert!(
+            qb.answer("batch-fixed", Vec::new()),
+            "second still resolvable"
+        );
+        assert!(
+            matches!(
+                second_fut.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Ok(_))
+            ),
+            "second ask resolves"
+        );
     }
 
     #[tokio::test]
