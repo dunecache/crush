@@ -98,7 +98,11 @@ Known limitations / follow-ons (honest status):
   untitled session) when small-model titling (landed in P5) yields
   no title.
 - Tools landed in P4: native `shell` (over the P3 runner, with Go
-  output formatting and background support), `read`/`write`/`edit`/
+  output formatting and background support; backgrounded shell jobs
+  **notify the session on completion** — idle sessions get a wake
+  turn with the notice, busy sessions fold it in hidden, exactly
+  once, and non-interactive supervisors record it without waking),
+  `read`/`write`/`edit`/
   `grep`/`glob`, `question`, and `skill`, all behind the
   PreToolUse-hooks-before-permissions gate (normal/yolo/sysadmin
   modes, session grants/auto-approve, cancel-while-pending).

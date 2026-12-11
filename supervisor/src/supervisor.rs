@@ -1191,6 +1191,29 @@ impl Supervisor {
         parent_session_id: &str,
         report: &proto::SubAgentReport,
     ) -> Result<bool, String> {
+        self.deliver_hidden_turn(
+            parent_session_id,
+            report.prompt_text(),
+            Some(report.clone()),
+        )
+        .await
+    }
+
+    /// Delivers a hidden notice turn to a session (detached
+    /// subagent reports and background shell completions share
+    /// this): busy sessions queue it as a hidden call that folds
+    /// or runs as the handoff successor; idle sessions run it
+    /// immediately through the normal accept/active/handoff
+    /// machinery. Returns whether the notice was handled
+    /// (queued or run); false only when refused (workspace
+    /// closing or the accept was cancelled) or the wake turn
+    /// errored before persisting.
+    pub(crate) async fn deliver_hidden_turn(
+        &self,
+        parent_session_id: &str,
+        prompt: String,
+        report_part: Option<proto::SubAgentReport>,
+    ) -> Result<bool, String> {
         enum Decision {
             Refused,
             Queued,
@@ -1210,12 +1233,12 @@ impl Supervisor {
                     .or_default()
                     .push_back(QueuedCall {
                         session_id: parent_session_id.to_string(),
-                        prompt: report.prompt_text(),
+                        prompt: prompt.clone(),
                         run_id: String::new(),
                         hidden_user_message: true,
                         attachments: Vec::new(),
                         seq: accepted.seq(),
-                        report_part: Some(report.clone()),
+                        report_part: report_part.clone(),
                     });
                 Decision::Queued
             } else {
@@ -1255,13 +1278,13 @@ impl Supervisor {
                         &ws_token,
                         accepted,
                         parent_session_id,
-                        &report.prompt_text(),
+                        &prompt,
                         "",
                         true,
                         Vec::new(),
                         run_token,
                         turn_uid,
-                        Some(report.clone()),
+                        report_part,
                     )
                     .await;
                 // An errored wake turn may have failed before the
@@ -1273,6 +1296,63 @@ impl Supervisor {
                 Ok(rc.as_ref().is_none_or(|rc| rc.error.is_empty()))
             }
         }
+    }
+
+    /// Watches a backgrounded shell job and notifies its session
+    /// exactly once when the job finishes (issue #108): idle
+    /// sessions get a wake turn with the completion notice, busy
+    /// sessions get it folded/queued hidden, and non-interactive
+    /// supervisors record it as a hidden user message without
+    /// starting a turn (the next turn replays it from the
+    /// transcript). The watcher aborts silently on workspace
+    /// teardown.
+    pub fn watch_shell_completion(
+        &self,
+        session_id: String,
+        job: Arc<BackgroundShell>,
+        description: String,
+    ) {
+        let sup = self.clone();
+        let ws_token = self.workspace_token();
+        tokio::spawn(async move {
+            let done = job.done_token();
+            tokio::select! {
+                biased;
+                _ = ws_token.cancelled() => return,
+                _ = done.cancelled() => {}
+            }
+            let (_, _, _, exit_code) = job.get_output();
+            let (stdout_tail, stderr_tail) = job.get_output_tail(2000);
+            let mut notice = format!(
+                "Background shell {} finished.\nCommand: {}\nExit code: {}",
+                job.id(),
+                description,
+                exit_code
+            );
+            if !stdout_tail.is_empty() {
+                notice.push_str(&format!("\nOutput:\n{stdout_tail}"));
+            }
+            if !stderr_tail.is_empty() {
+                notice.push_str(&format!("\nstderr:\n{stderr_tail}"));
+            }
+            if stdout_tail.is_empty() && stderr_tail.is_empty() {
+                notice.push_str("\nOutput: (no output)");
+            }
+            if !sup.is_interactive() {
+                let _ = sup.persist_message(
+                    &session_id,
+                    "user",
+                    vec![proto::ContentPart::Text(proto::TextContent {
+                        text: notice,
+                        hidden: true,
+                    })],
+                    "",
+                    "",
+                );
+                return;
+            }
+            let _ = sup.deliver_hidden_turn(&session_id, notice, None).await;
+        });
     }
 
     /// The session working directory for `session_id` (Go
@@ -6742,6 +6822,207 @@ mod tests {
             Some(proto::ContentPart::Reasoning(reasoning))
                 if reasoning.thinking == "think more" && reasoning.signature == "sig1frag2"
         ));
+    }
+
+    #[tokio::test]
+    async fn shell_completion_wakes_idle_session_once() {
+        let provider: Arc<dyn Provider> =
+            stub(vec![text("noted"), ProviderPart::finish("end_turn")]);
+        let h = harness("shellnotify", provider);
+        seed_session(&h, "s1");
+        let job = h
+            .supervisor
+            .background_manager()
+            .start(
+                &h.ws_id,
+                &std::env::temp_dir(),
+                "echo marker-out",
+                "desc",
+                50,
+            )
+            .expect("start job");
+        h.supervisor
+            .watch_shell_completion("s1".to_string(), job.clone(), "desc".to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let msgs = messages(&h, "s1");
+            let notices: Vec<_> = msgs
+                .iter()
+                .filter(|m| {
+                    m.role == "user" && super::message_text_content(m).contains("Background shell")
+                })
+                .collect();
+            let woke = msgs
+                .iter()
+                .any(|m| m.role == "assistant" && super::message_text_content(m) == "noted");
+            if notices.len() == 1 && woke {
+                let notice = super::message_text_content(notices[0]);
+                assert!(notice.contains(job.id()), "notice: {notice}");
+                assert!(notice.contains("Exit code: 0"), "notice: {notice}");
+                assert!(notice.contains("marker-out"), "notice: {notice}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shell completion never woke session: {msgs:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_completion_folds_into_busy_turn_once() {
+        struct GateProvider {
+            gate: Arc<tokio::sync::Notify>,
+            prompts: Mutex<Vec<String>>,
+            calls: AtomicU64,
+        }
+        impl Provider for GateProvider {
+            fn stream<'a>(
+                &'a self,
+                _ctx: &'a ProviderCtx,
+                req: ProviderRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<ProviderStream, ProviderError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                self.prompts
+                    .lock()
+                    .expect("prompts mutex")
+                    .push(req.prompt.clone());
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    let stream: ProviderStream = Box::pin(async_stream::stream! {
+                        if n == 1 {
+                            gate.notified().await;
+                            yield text("first");
+                        } else {
+                            yield text("second");
+                        }
+                        yield ProviderPart::finish("end_turn");
+                    });
+                    Ok(stream)
+                })
+            }
+        }
+        let provider = Arc::new(GateProvider {
+            gate: Arc::new(tokio::sync::Notify::new()),
+            prompts: Mutex::new(Vec::new()),
+            calls: AtomicU64::new(0),
+        });
+        let h = harness("shellfold", provider.clone());
+        seed_session(&h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        let sup = h.supervisor.clone();
+        let token = h.supervisor.workspace_token();
+        let handle = tokio::spawn(async move {
+            sup.run_accepted(
+                &token,
+                accepted,
+                "s1",
+                "long task",
+                "run-a",
+                false,
+                Vec::new(),
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.supervisor.active_started_at("s1").is_none() {
+            assert!(Instant::now() < deadline, "run never became active");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let job = h
+            .supervisor
+            .background_manager()
+            .start(
+                &h.ws_id,
+                &std::env::temp_dir(),
+                "sleep 0.3; echo busy-marker",
+                "desc",
+                50,
+            )
+            .expect("start job");
+        h.supervisor
+            .watch_shell_completion("s1".to_string(), job, "desc".to_string());
+        // Let the job finish while the turn is still gated.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        provider.gate.notify_one();
+        let rc = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("first run finishes")
+            .expect("join first run")
+            .expect("active run returns terminal");
+        assert_eq!(rc.text, "first");
+        // The queued hidden notice runs as the handoff successor.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let prompts = provider.prompts.lock().expect("prompts mutex").clone();
+            if prompts.len() >= 2 && prompts[1].contains("Background shell") {
+                assert!(prompts[1].contains("busy-marker"), "prompt: {}", prompts[1]);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "notice never delivered: {prompts:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let msgs = messages(&h, "s1");
+        let notices = msgs
+            .iter()
+            .filter(|m| {
+                m.role == "user" && super::message_text_content(m).contains("Background shell")
+            })
+            .count();
+        assert_eq!(notices, 1, "exactly one notice persisted: {msgs:?}");
+    }
+
+    #[tokio::test]
+    async fn shell_completion_noninteractive_records_without_waking() {
+        let provider: Arc<dyn Provider> = stub(vec![
+            text("should-not-run"),
+            ProviderPart::finish("end_turn"),
+        ]);
+        let h = harness("shellrecord", provider);
+        h.supervisor.set_interactive(false);
+        seed_session(&h, "s1");
+        let job = h
+            .supervisor
+            .background_manager()
+            .start(
+                &h.ws_id,
+                &std::env::temp_dir(),
+                "echo record-marker",
+                "desc",
+                50,
+            )
+            .expect("start job");
+        h.supervisor
+            .watch_shell_completion("s1".to_string(), job, "desc".to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let msgs = messages(&h, "s1");
+            let notices: Vec<_> = msgs
+                .iter()
+                .filter(|m| {
+                    m.role == "user" && super::message_text_content(m).contains("record-marker")
+                })
+                .collect();
+            if notices.len() == 1 {
+                assert!(
+                    msgs.iter().all(|m| m.role != "assistant"),
+                    "non-interactive notice must not wake a turn: {msgs:?}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "notice never recorded: {msgs:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     #[tokio::test]

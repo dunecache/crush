@@ -616,7 +616,8 @@ impl ToolRegistry {
         let cwd = self.resolve_workdir(ctx, params.workdir.as_deref());
         let start_ms = now_millis();
         if params.background {
-            self.execute_background(call, &params, &cwd, start_ms).await
+            self.execute_background(ctx, call, &params, &cwd, start_ms)
+                .await
         } else {
             self.execute_foreground(ctx, call, &params, &cwd, start_ms)
                 .await
@@ -627,8 +628,28 @@ impl ToolRegistry {
     /// start detached, wait 1s for fast failures, then either return
     /// the finished output synchronously (job removed) or report the
     /// still-running job by id.
+    /// Registers a completion watcher for a backgrounded shell job
+    /// (issue #108): the supervisor notifies the session exactly
+    /// once when the job finishes. No-op when no supervisor is
+    /// bound (standalone registry tests).
+    fn watch_shell(
+        &self,
+        session_id: &str,
+        job: &Arc<crate::background::BackgroundShell>,
+        description: &str,
+    ) {
+        if let Some(sup) = self.subagent.supervisor() {
+            sup.watch_shell_completion(
+                session_id.to_string(),
+                job.clone(),
+                description.to_string(),
+            );
+        }
+    }
+
     async fn execute_background(
         &self,
+        ctx: &ToolCtx,
         call: &ToolCall,
         params: &ShellParams,
         cwd: &Path,
@@ -670,6 +691,7 @@ impl ToolRegistry {
             );
             return text_result(call, content_with_cwd(&formatted, &working_dir), metadata);
         }
+        self.watch_shell(&ctx.session_id, &shell, &params.description);
         let metadata = shell_metadata(
             start_ms,
             now_millis(),
@@ -741,6 +763,9 @@ impl ToolRegistry {
                 text_result(call, content_with_cwd(&formatted, cwd), metadata)
             }
             ForegroundOutcome::Backgrounded { job_id, detached } => {
+                if let Some(job) = self.background.get(&job_id) {
+                    self.watch_shell(&ctx.session_id, &job, &params.description);
+                }
                 let reason = if detached {
                     "Command was moved to the background at your request."
                 } else {
