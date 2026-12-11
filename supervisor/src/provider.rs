@@ -542,6 +542,14 @@ pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// type (the client appends
 /// `/v1beta/models/{model}:streamGenerateContent`).
 pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+/// Default OpenRouter API base for the `openrouter` provider id
+/// (the OpenAI-compatible client appends `/chat/completions`).
+/// Matches Go `liteprovider/openrouter.DefaultURL`.
+pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+/// Default Vercel AI Gateway base for the `vercel` provider id
+/// (the OpenAI-compatible client appends `/chat/completions`).
+/// Matches Go `liteprovider/vercel.DefaultURL`.
+pub const VERCEL_DEFAULT_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
 /// Anthropic `max_tokens` when the selected model carries none (or a
 /// non-positive one).
 pub const DEFAULT_ANTHROPIC_MAX_TOKENS: i64 = 8192;
@@ -679,6 +687,11 @@ fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
 /// `api-version` query, `api-key` auth downstream); azure
 /// without a `base_url` is not-configured. The openai/azure
 /// kinds select the Responses client per [`use_responses_api`].
+/// An `openrouter`/`vercel` entry (by provider id or legacy
+/// `type`) with no `base_url` resolves as OpenAI-compatible
+/// chat against its gateway default base
+/// ([`OPENROUTER_DEFAULT_BASE_URL`] / [`VERCEL_DEFAULT_BASE_URL`]);
+/// an unknown id with no `base_url` stays not-configured.
 pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
@@ -720,7 +733,10 @@ pub fn resolve_provider_config(
     // region from the base host or AWS_REGION, eventstream
     // responses), and everything else is OpenAI-compatible. The
     // openai/azure kinds further select the Responses client
-    // per [`use_responses_api`].
+    // per [`use_responses_api`]. The `openrouter`/`vercel`
+    // gateways (by provider id, or by legacy `type`) are
+    // OpenAI-compatible chat kinds with id-based default bases
+    // and never select the Responses client.
     let kind = entry
         .get("type")
         .and_then(Value::as_str)
@@ -729,13 +745,17 @@ pub fn resolve_provider_config(
     let google = kind == "google";
     let azure = kind == "azure";
     let bedrock = kind == "bedrock";
+    let openrouter_gateway = kind == "openrouter" || provider_id == "openrouter";
+    let vercel_gateway = kind == "vercel" || provider_id == "vercel";
     let model = selected
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let responses =
-        (azure || kind.is_empty() || kind == "openai") && use_responses_api(selected, &model);
+    let responses = !openrouter_gateway
+        && !vercel_gateway
+        && (azure || kind.is_empty() || kind == "openai")
+        && use_responses_api(selected, &model);
     let explicit_base = entry
         .get("base_url")
         .and_then(Value::as_str)
@@ -766,6 +786,10 @@ pub fn resolve_provider_config(
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
     } else if google {
         GOOGLE_DEFAULT_BASE_URL.to_string()
+    } else if openrouter_gateway {
+        OPENROUTER_DEFAULT_BASE_URL.to_string()
+    } else if vercel_gateway {
+        VERCEL_DEFAULT_BASE_URL.to_string()
     } else if kind.is_empty() || kind == "openai" {
         OPENAI_DEFAULT_BASE_URL.to_string()
     } else {
@@ -1524,8 +1548,20 @@ mod tests {
         assert_eq!(err, ProviderError::provider_not_configured_for("az"));
     }
 
+    /// Serializes the tests that mutate the shared AWS_* process
+    /// environment (the kind-matrix bedrock row and the region
+    /// precedence test) so their env windows cannot interleave.
+    static BEDROCK_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_bedrock_env() -> std::sync::MutexGuard<'static, ()> {
+        BEDROCK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn resolve_provider_bedrock_region_precedence_and_default_base() {
+        let _bedrock_env_guard = lock_bedrock_env();
         // One sequential test owns the AWS_* env mutations:
         // region precedence is base host > AWS_REGION >
         // AWS_DEFAULT_REGION > us-east-1, and a bearer token in
@@ -1593,5 +1629,217 @@ mod tests {
         for name in aws_vars {
             unsafe { std::env::remove_var(name) }
         }
+    }
+
+    #[test]
+    fn resolve_provider_kind_matrix_covers_every_kind() {
+        // anthropic -> Anthropic client, default base.
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("anth", "claude-x"))
+            .expect("anthropic row resolves");
+        assert!(cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert!(resolve_provider(&snap, &selected("anth", "claude-x")).is_ok());
+
+        // google (API key) -> Google client, AI Studio default base.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("google row resolves");
+        assert!(cfg.google && !cfg.anthropic && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+        assert!(resolve_provider(&snap, &selected("gemini", "gemini-x")).is_ok());
+
+        // google oauth-only -> not-configured (Vertex auth deferred).
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "oauth": {"access_token": "tok"}}
+        }));
+        let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect_err("google oauth-only row must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+
+        // azure -> Azure OpenAI chat variant for a chat model...
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure chat row resolves");
+        assert!(cfg.azure && !cfg.responses && !cfg.anthropic && !cfg.google && !cfg.bedrock);
+        assert_eq!(
+            cfg.query,
+            vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
+        );
+        assert!(resolve_provider(&snap, &selected("az", "gpt-4o-mini")).is_ok());
+
+        // ...and the Responses client per selection for a gpt-5 model.
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-5"))
+            .expect("azure responses row resolves");
+        assert!(cfg.azure && cfg.responses);
+
+        // openai -> Chat for gpt-4o-mini, Responses for gpt-5 (heuristic).
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+            .expect("openai chat row resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
+            .expect("openai responses row resolves");
+        assert!(cfg.responses, "gpt-5 on the openai kind selects Responses");
+
+        // bedrock -> Bedrock client (env-only credentials; the
+        // default base names the us-east-1 host with no region env).
+        {
+            let _bedrock_env_guard = lock_bedrock_env();
+            unsafe {
+                std::env::remove_var("AWS_REGION");
+                std::env::remove_var("AWS_DEFAULT_REGION");
+                std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1");
+            }
+            let snap = snapshot(serde_json::json!({
+                "bd": {"type": "bedrock"}
+            }));
+            let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+                .expect("bedrock row resolves");
+            assert!(cfg.bedrock && !cfg.anthropic && !cfg.google && !cfg.azure && !cfg.responses);
+            assert_eq!(cfg.bedrock_region, "us-east-1");
+            assert_eq!(
+                cfg.base_url,
+                "https://bedrock-runtime.us-east-1.amazonaws.com"
+            );
+            assert!(resolve_provider(&snap, &selected("bd", "claude-x")).is_ok());
+            unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
+        }
+
+        // openrouter -> OpenAI-compat chat with the OpenRouter
+        // default base; even a gpt-5 model stays on chat completions
+        // (the Responses heuristic applies to openai/azure only).
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"type": "openrouter", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openrouter", "gpt-5"))
+            .expect("openrouter row resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+        assert!(resolve_provider(&snap, &selected("openrouter", "gpt-5")).is_ok());
+
+        // vercel -> OpenAI-compat chat with the Vercel default base.
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"type": "vercel", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vercel", "gpt-5"))
+            .expect("vercel row resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, "https://ai-gateway.vercel.sh/v1");
+        assert!(resolve_provider(&snap, &selected("vercel", "gpt-5")).is_ok());
+
+        // unknown id with no base_url -> not-configured naming it.
+        let snap = snapshot(serde_json::json!({
+            "mystery": {"type": "mystery-kind", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("mystery", "m"))
+            .expect_err("unknown id without a base must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("mystery"));
+    }
+
+    #[test]
+    fn resolve_provider_openrouter_vercel_defaults_by_id_or_type() {
+        // By provider id alone (no type): the id defaults apply.
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openrouter", "anthropic/claude-x"))
+            .expect("id-only openrouter resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vercel", "anthropic/claude-x"))
+            .expect("id-only vercel resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://ai-gateway.vercel.sh/v1");
+
+        // By type under a custom id (legacy snapshots carry the
+        // gateway name in `type`): the same defaults apply.
+        let snap = snapshot(serde_json::json!({
+            "my-or": {"type": "openrouter", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("my-or", "gpt-5"))
+            .expect("type-carried openrouter resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+
+        let snap = snapshot(serde_json::json!({
+            "my-vc": {"type": "vercel", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("my-vc", "gpt-5"))
+            .expect("type-carried vercel resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://ai-gateway.vercel.sh/v1");
+
+        // An explicit base_url wins over every default.
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"type": "openrouter", "api_key": "k",
+                           "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openrouter", "gpt-5"))
+            .expect("explicit openrouter base resolves");
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vercel", "gpt-5"))
+            .expect("explicit vercel base resolves");
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+        assert!(!cfg.responses, "vercel by id stays on chat completions");
+    }
+
+    #[test]
+    fn resolve_provider_responses_selection_override_matrix() {
+        // provider_options.api wins over the prefix heuristic in
+        // both directions, at resolution time.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k"}
+        }));
+        let mut sel = selected("openai", "gpt-4o-mini");
+        sel["provider_options"] = serde_json::json!({"api": "responses"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert!(cfg.responses, "api=responses wins over a chat model id");
+
+        let mut sel = selected("openai", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert!(!cfg.responses, "api=chat wins over the gpt-5 heuristic");
+
+        // The azure kind follows the same selection.
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg =
+            resolve_provider_config(&snap, &selected("az", "gpt-5")).expect("azure entry resolves");
+        assert!(cfg.azure && cfg.responses, "azure gpt-5 selects Responses");
+
+        let mut sel = selected("az", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        assert!(
+            cfg.azure && !cfg.responses,
+            "azure api=chat wins over gpt-5"
+        );
+
+        let mut sel = selected("az", "gpt-4o-mini");
+        sel["provider_options"] = serde_json::json!({"api": "responses"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        assert!(
+            cfg.azure && cfg.responses,
+            "azure api=responses wins over chat id"
+        );
     }
 }
