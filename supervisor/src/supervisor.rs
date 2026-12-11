@@ -4476,6 +4476,349 @@ mod tests {
         );
     }
 
+    // --- Tool loop binding tests (fix round 1) --------------------------
+
+    /// First step blocks on a gate (so a test can queue a follow-up
+    /// mid-step), then finishes `tool_use`; later steps answer text.
+    struct GatedStepProvider {
+        gate: Arc<tokio::sync::Notify>,
+        requests: Mutex<Vec<ProviderRequest>>,
+        calls: AtomicU64,
+    }
+
+    impl GatedStepProvider {
+        fn call_count(&self) -> u64 {
+            self.calls.load(AtomicOrdering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests.lock().expect("requests mutex").clone()
+        }
+    }
+
+    impl Provider for GatedStepProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.requests.lock().expect("requests mutex").push(req);
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                let stream: ProviderStream = Box::pin(async_stream::stream! {
+                    if n == 1 {
+                        gate.notified().await;
+                        yield shell_tool_call("c1");
+                        yield ProviderPart::finish("tool_use");
+                    } else {
+                        yield text("after fold");
+                        yield ProviderPart::finish("end_turn");
+                    }
+                });
+                Ok(stream)
+            })
+        }
+    }
+
+    /// One scripted provider call for [`ScriptedStepProvider`].
+    enum StepCall {
+        Parts(Vec<ProviderPart>),
+        Fail(ProviderError),
+    }
+
+    /// Provider replaying per-call parts or open failures,
+    /// recording every request it receives.
+    struct ScriptedStepProvider {
+        script: Mutex<std::collections::VecDeque<StepCall>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+        calls: AtomicU64,
+    }
+
+    impl ScriptedStepProvider {
+        fn new(script: Vec<StepCall>) -> Arc<Self> {
+            Arc::new(ScriptedStepProvider {
+                script: Mutex::new(script.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
+                calls: AtomicU64::new(0),
+            })
+        }
+
+        fn call_count(&self) -> u64 {
+            self.calls.load(AtomicOrdering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests.lock().expect("requests mutex").clone()
+        }
+    }
+
+    impl Provider for ScriptedStepProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.requests.lock().expect("requests mutex").push(req);
+            match self.script.lock().expect("script mutex").pop_front() {
+                Some(StepCall::Fail(err)) => Box::pin(async move { Err(err) }),
+                Some(StepCall::Parts(parts)) => Box::pin(async move { Ok(boxed_parts(parts)) }),
+                None => {
+                    Box::pin(async move { Ok(boxed_parts(vec![ProviderPart::finish("end_turn")])) })
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_loop_fold_queued_prompt_into_next_step() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(GatedStepProvider {
+            gate: gate.clone(),
+            requests: Mutex::new(Vec::new()),
+            calls: AtomicU64::new(0),
+        });
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("toollfold", provider_dyn);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        // Step 1 starts and blocks on the gate mid-stream.
+        let sup = supervisor.clone();
+        let token = supervisor.workspace_token();
+        let accepted = supervisor.begin_accepted("s1");
+        let handle = tokio::spawn(async move {
+            sup.run_accepted(
+                &token,
+                accepted,
+                "s1",
+                "run ls",
+                "run-fold",
+                false,
+                Vec::new(),
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while provider.call_count() < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "step 1 never reached the provider"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // A run_id-less follow-up queues behind the busy session.
+        let second = supervisor.begin_accepted("s1");
+        let queued_rc = supervisor
+            .run_accepted(
+                &supervisor.workspace_token(),
+                second,
+                "s1",
+                "folded prompt",
+                "",
+                false,
+                Vec::new(),
+            )
+            .await;
+        assert!(queued_rc.is_none(), "follow-up queues behind step 1");
+        assert_eq!(supervisor.queued_prompts("s1"), 1);
+
+        // Release step 1: it finishes tool_use, dispatches, and the
+        // step boundary folds the queued prompt into step 2.
+        gate.notify_one();
+        let rc = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("fold run completes")
+            .expect("task joins")
+            .expect("terminal payload");
+        assert_eq!(rc.text, "after fold", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "two provider steps");
+
+        // The recording provider's step-2 request carries the
+        // folded text after the tool result, with the tool result
+        // immediately following its assistant tool call (the
+        // contiguity the OpenAI wire shape requires).
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let step2 = &requests[1].messages;
+        let is_call = |m: &proto::Message| {
+            m.parts
+                .iter()
+                .any(|part| matches!(part, proto::ContentPart::ToolCall(call) if call.id == "c1"))
+        };
+        let is_result = |m: &proto::Message| {
+            m.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    proto::ContentPart::ToolResult(result)
+                        if result.tool_call_id == "c1" && result.content == "ran"
+                )
+            })
+        };
+        let is_folded = |m: &proto::Message| {
+            m.role == "user" && super::message_text_content(m).contains("folded prompt")
+        };
+        let call_idx = step2
+            .iter()
+            .position(is_call)
+            .expect("step-2 transcript has the step-1 tool call");
+        let result_idx = step2
+            .iter()
+            .position(is_result)
+            .expect("step-2 transcript has the tool result");
+        let folded_idx = step2
+            .iter()
+            .position(is_folded)
+            .expect("step-2 transcript has the folded follow-up");
+        assert_eq!(
+            result_idx,
+            call_idx + 1,
+            "tool result directly follows its call: {step2:?}"
+        );
+        assert!(
+            folded_idx > result_idx,
+            "folded follow-up lands after the tool result: {step2:?}"
+        );
+        assert!(
+            requests[1].prompt.is_empty(),
+            "folded text rides in messages, not the prompt: {:?}",
+            requests[1].prompt
+        );
+
+        // The folded prompt persisted as its own user message and
+        // the run published exactly one terminal.
+        let msgs = messages(&h, "s1");
+        assert!(
+            msgs.iter()
+                .any(|m| { m.role == "user" && super::message_text_content(m) == "folded prompt" }),
+            "folded prompt persisted: {msgs:?}"
+        );
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-fold").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(
+            run_completes(&captured, "run-fold").len(),
+            1,
+            "exactly one terminal: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_loop_retry_on_second_step() {
+        // Step 2's first attempt fails at stream-open with a
+        // retryable 429; the per-step retry loop must schedule a
+        // second attempt of step 2 (not step 1, not a new run).
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::finish("tool_use"),
+            ]),
+            StepCall::Fail(rate_limited_error(&[("retry-after-ms", "1")])),
+            StepCall::Parts(vec![text("recovered"), ProviderPart::finish("end_turn")]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("toollretry2", provider_dyn);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "run ls",
+                "run-step2retry",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("step-2 retry run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "recovered", "step-2 retry text: {rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "step 1, failed step-2 attempt, retried step 2"
+        );
+
+        // The retried step-2 attempt re-sends the transcript with
+        // the step-1 tool result.
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            requests[2].messages.iter().any(|m| {
+                m.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        proto::ContentPart::ToolResult(result)
+                            if result.tool_call_id == "c1" && result.content == "ran"
+                    )
+                })
+            }),
+            "retried step-2 request carries the tool result: {:?}",
+            requests[2].messages
+        );
+
+        // An agent_retry status was published for the step-2
+        // failure and exactly one terminal was published.
+        let mut captured = collect_until(&mut sub, Duration::from_secs(5), |e| {
+            !run_completes(e, "run-step2retry").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut captured, Duration::from_millis(300)).await;
+        assert_eq!(
+            run_completes(&captured, "run-step2retry").len(),
+            1,
+            "exactly one terminal: {captured:?}"
+        );
+        let attempts = retry_attempts(&captured);
+        assert!(
+            attempts.contains(&1),
+            "agent_retry published for step 2's failed attempt: {attempts:?} {captured:?}"
+        );
+
+        let msgs = messages(&h, "s1");
+        let assistants: Vec<&proto::Message> =
+            msgs.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistants.len(), 2, "one assistant per step: {msgs:?}");
+        assert_eq!(
+            super::message_text_content(assistants[1]),
+            "recovered",
+            "no duplicate step-2 text after the retry: {:?}",
+            assistants[1].parts
+        );
+        assert_eq!(assistants[1].id, rc.message_id);
+    }
+
     // --- Retry loop (Task 2) -------------------------------------------------
 
     #[derive(Clone)]
