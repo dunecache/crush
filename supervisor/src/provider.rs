@@ -20,10 +20,11 @@ use serde_json::Value;
 use crate::anthropic_provider::AnthropicProvider;
 use crate::config_sync::ConfigSnapshot;
 use crate::google_provider::GoogleProvider;
-use crate::openai_provider::OpenAiProvider;
+use crate::openai_provider::{AuthStyle, OpenAiProvider, parse_azure_url};
 use crate::proto;
+use crate::responses_provider::ResponsesProvider;
 use crate::supervisor::CancellationToken;
-use crate::transport::validate_provider_url;
+use crate::transport::{Transport, validate_provider_url};
 
 /// Token usage carried by a [`ProviderPart::Finish`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -462,6 +463,17 @@ pub struct ResolvedProviderConfig {
     pub anthropic: bool,
     /// True for the Google AI Studio client (`type: "google"`).
     pub google: bool,
+    /// True for the Azure OpenAI variant (`type: "azure"`):
+    /// `api-key` auth plus the normalized deployment base and
+    /// its `api-version` query (see `query`).
+    pub azure: bool,
+    /// True when the OpenAI/Azure kind selects the Responses
+    /// API client instead of chat completions (see
+    /// [`use_responses_api`]).
+    pub responses: bool,
+    /// Extra query parameters for the request URL (Azure's
+    /// `api-version`); empty for the other kinds.
+    pub query: Vec<(String, String)>,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -488,6 +500,9 @@ impl std::fmt::Debug for ResolvedProviderConfig {
         f.debug_struct("ResolvedProviderConfig")
             .field("anthropic", &self.anthropic)
             .field("google", &self.google)
+            .field("azure", &self.azure)
+            .field("responses", &self.responses)
+            .field("query", &self.query)
             .field("base_url", &self.base_url)
             .field(
                 "api_key",
@@ -577,6 +592,38 @@ pub fn expand_env(template: &str) -> String {
     out
 }
 
+/// Whether a model id speaks only the Responses API, by the
+/// pinned prefix heuristic: model ids starting with `gpt-5`,
+/// `o1`, `o3`, or `o4` (case-insensitive) select Responses;
+/// everything else selects Chat. A documented deviation from
+/// Go's capability negotiation (`IsResponsesModel`'s wider id
+/// list) — the supervisor snapshot carries no capability data,
+/// so the id prefix is the available signal.
+pub fn is_responses_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.starts_with("gpt-5")
+        || model.starts_with("o1")
+        || model.starts_with("o3")
+        || model.starts_with("o4")
+}
+
+/// Whether the Responses API client is selected for `selected`
+/// (the selected-model object) and `model`: an explicit
+/// `selected.provider_options.api` of `"responses"`/`"chat"`
+/// wins; anything else falls back to the [`is_responses_model`]
+/// prefix heuristic.
+pub fn use_responses_api(selected: &Value, model: &str) -> bool {
+    match selected
+        .get("provider_options")
+        .and_then(|options| options.get("api"))
+        .and_then(Value::as_str)
+    {
+        Some("responses") => true,
+        Some("chat") => false,
+        _ => is_responses_model(model),
+    }
+}
+
 /// Resolves provider parameters from the synced config `snapshot`
 /// (`{providers: {<id>: entry}, models: {...}}`) and the selected
 /// model value (`models.large`, `{model, provider, max_tokens?}`).
@@ -596,7 +643,11 @@ pub fn expand_env(template: &str) -> String {
 /// (120s default, zero disables). A `google` entry additionally
 /// fails closed as not-configured on a Vertex-shaped base
 /// (contains `projects/`): Vertex OAuth2 is deferred, only the
-/// AI Studio API-key path resolves.
+/// AI Studio API-key path resolves. An `azure` entry resolves
+/// through the Azure URL normalization (deployment base +
+/// `api-version` query, `api-key` auth downstream); azure
+/// without a `base_url` is not-configured. The openai/azure
+/// kinds select the Responses client per [`use_responses_api`].
 pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
@@ -632,20 +683,41 @@ pub fn resolve_provider_config(
     // ProviderConfig.Type defaults to openai when empty/missing;
     // "anthropic" selects the Messages client, "google" selects
     // the AI Studio client (Vertex OAuth is deferred, above and
-    // below), and everything else is OpenAI-compatible.
+    // below), "azure" selects the Azure OpenAI variant (api-key
+    // auth + deployment base), and everything else is
+    // OpenAI-compatible. The openai/azure kinds further select
+    // the Responses client per [`use_responses_api`].
     let kind = entry
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let anthropic = kind == "anthropic";
     let google = kind == "google";
+    let azure = kind == "azure";
+    let model = selected
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let responses =
+        (azure || kind.is_empty() || kind == "openai") && use_responses_api(selected, &model);
     let explicit_base = entry
         .get("base_url")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
+    let mut query: Vec<(String, String)> = Vec::new();
     let base_url = if !explicit_base.is_empty() {
-        explicit_base.to_string()
+        if azure {
+            // Azure normalization (Go parseAzureURL port widened
+            // to the deployment endpoint): bare hosts gain https
+            // and a deployment segment; full URLs pass through.
+            let (normalized, azure_query) = parse_azure_url(explicit_base, &model);
+            query = azure_query;
+            normalized
+        } else {
+            explicit_base.to_string()
+        }
     } else if anthropic {
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
     } else if google {
@@ -653,6 +725,9 @@ pub fn resolve_provider_config(
     } else if kind.is_empty() || kind == "openai" {
         OPENAI_DEFAULT_BASE_URL.to_string()
     } else {
+        // Azure without a base_url cannot name a resource or
+        // deployment, and unknown kinds have no default: both
+        // fail fast as not-configured naming the provider.
         return Err(ProviderError::provider_not_configured_for(provider_id));
     };
     if google && base_url.contains("projects/") {
@@ -665,12 +740,10 @@ pub fn resolve_provider_config(
     // userinfo or control characters: anything else is a clean
     // non-retryable error here, before any request could be sent
     // (the transport re-validates the full request URL as well).
+    // Azure bare hosts normalize to https above, so they pass;
+    // a userinfo-bearing azure base still fails here because
+    // normalization preserves the authority verbatim.
     validate_provider_url(&base_url)?;
-    let model = selected
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
     let selected_max_tokens = selected
         .get("max_tokens")
         .and_then(Value::as_i64)
@@ -690,6 +763,9 @@ pub fn resolve_provider_config(
     Ok(ResolvedProviderConfig {
         anthropic,
         google,
+        azure,
+        responses,
+        query,
         base_url,
         api_key: expand_env(raw_api_key),
         model,
@@ -719,11 +795,25 @@ pub fn resolve_provider(
                 .with_max_tokens(cfg.selected_max_tokens.unwrap_or(0))
                 .with_request_timeout(cfg.request_timeout),
         ))
+    } else if cfg.responses {
+        // Auth style follows the kind: azure rides `api-key`,
+        // openai rides Bearer (the Responses client defaults).
+        let mut provider =
+            ResponsesProvider::new(Transport::shared(), cfg.base_url, cfg.api_key, cfg.model)
+                .with_query(cfg.query.clone())
+                .with_request_timeout(cfg.request_timeout);
+        if cfg.azure {
+            provider = provider.with_auth(AuthStyle::ApiKey);
+        }
+        Ok(Arc::new(provider))
     } else {
-        Ok(Arc::new(
-            OpenAiProvider::new(cfg.base_url, cfg.api_key, cfg.model)
-                .with_request_timeout(cfg.request_timeout),
-        ))
+        let mut provider = OpenAiProvider::new(cfg.base_url, cfg.api_key, cfg.model)
+            .with_query(cfg.query.clone())
+            .with_request_timeout(cfg.request_timeout);
+        if cfg.azure {
+            provider = provider.with_auth(AuthStyle::ApiKey);
+        }
+        Ok(Arc::new(provider))
     }
 }
 
@@ -922,6 +1012,9 @@ mod tests {
         let cfg = ResolvedProviderConfig {
             anthropic: false,
             google: false,
+            azure: false,
+            responses: false,
+            query: Vec::new(),
             base_url: "http://localhost:9/v1".to_string(),
             api_key: "super-secret-key".to_string(),
             model: "m".to_string(),
@@ -1283,5 +1376,78 @@ mod tests {
         );
         assert_eq!(expand_env("${}"), "${}");
         unsafe { std::env::remove_var("CRUSH_SUP_TEST_EXPAND") }
+    }
+
+    #[test]
+    fn responses_selection_prefix_heuristic_and_provider_options_override() {
+        // Prefix heuristic (Global Constraints): gpt-5/o1/o3/o4 ->
+        // Responses, everything else -> Chat.
+        for model in ["gpt-5", "gpt-5-mini", "o1", "o1-mini", "o3", "o4-mini"] {
+            assert!(is_responses_model(model), "{model} must select Responses");
+        }
+        for model in ["gpt-4o", "gpt-4o-mini", "claude-x", "gemini-x", ""] {
+            assert!(!is_responses_model(model), "{model} must select Chat");
+        }
+        // selected.provider_options.api wins over the heuristic.
+        let sel = serde_json::json!({"model": "gpt-5", "provider_options": {"api": "chat"}});
+        assert!(!use_responses_api(&sel, "gpt-5"));
+        let sel = serde_json::json!({"model": "gpt-4o", "provider_options": {"api": "responses"}});
+        assert!(use_responses_api(&sel, "gpt-4o"));
+        // Unknown api values fall back to the heuristic.
+        let sel = serde_json::json!({"model": "gpt-5", "provider_options": {"api": "bogus"}});
+        assert!(use_responses_api(&sel, "gpt-5"));
+    }
+
+    #[test]
+    fn resolve_provider_openai_kind_selects_responses_for_gpt5() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
+            .expect("openai entry resolves");
+        assert!(cfg.responses, "gpt-5 on openai kind selects Responses");
+        assert!(!cfg.azure);
+        assert!(resolve_provider(&snap, &selected("openai", "gpt-5")).is_ok());
+
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+            .expect("openai entry resolves");
+        assert!(!cfg.responses, "gpt-4o-mini stays on Chat");
+
+        // provider_options.api override rides through resolution.
+        let mut sel = selected("openai", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert!(!cfg.responses, "provider_options.api=chat wins over gpt-5");
+    }
+
+    #[test]
+    fn resolve_provider_azure_kind_normalizes_base_and_marks_variant() {
+        // Bare resource host -> https://{host}/openai/deployments/{model}
+        // with the Go default api-version query.
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure bare-host entry resolves");
+        assert!(cfg.azure);
+        assert!(!cfg.responses);
+        assert_eq!(
+            cfg.base_url,
+            "https://myres.openai.azure.com/openai/deployments/gpt-4o-mini"
+        );
+        assert_eq!(
+            cfg.query,
+            vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
+        );
+        assert!(resolve_provider(&snap, &selected("az", "gpt-4o-mini")).is_ok());
+
+        // Azure without any base_url cannot name a deployment:
+        // not-configured naming the provider.
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect_err("azure without base_url must fail");
+        assert_eq!(err, ProviderError::provider_not_configured_for("az"));
     }
 }

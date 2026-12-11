@@ -19,7 +19,9 @@ use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolDef, Usage,
+    resolve_provider, resolve_provider_config,
 };
+use crush_supervisor::responses_provider::ResponsesProvider;
 use crush_supervisor::retry::retry_reason;
 use crush_supervisor::supervisor::{CancellationToken, Supervisor};
 use crush_supervisor::transport::{MAX_SSE_LINE_BYTES, TimeoutBudgets, Transport};
@@ -219,6 +221,36 @@ async fn collect(provider: &OpenAiProvider, req: ProviderRequest) -> Vec<Provide
         parts.push(part);
     }
     parts
+}
+
+async fn collect_responses(
+    provider: &ResponsesProvider,
+    req: ProviderRequest,
+) -> Vec<ProviderPart> {
+    let stream = provider.stream(&ctx(), req).await.expect("stream opens");
+    let mut stream = Box::pin(stream);
+    let mut parts = Vec::new();
+    while let Some(part) = stream.next().await {
+        parts.push(part);
+    }
+    parts
+}
+
+async fn collect_dyn(provider: &Arc<dyn Provider>, req: ProviderRequest) -> Vec<ProviderPart> {
+    let stream = provider.stream(&ctx(), req).await.expect("stream opens");
+    let mut stream = Box::pin(stream);
+    let mut parts = Vec::new();
+    while let Some(part) = stream.next().await {
+        parts.push(part);
+    }
+    parts
+}
+
+fn captured_header(cap: &Captured, name: &str) -> Option<String> {
+    cap.headers
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.clone())
 }
 
 #[tokio::test]
@@ -1431,5 +1463,366 @@ async fn google_empty_api_key_omits_api_key_header() {
         cap.headers.iter().all(|(name, _)| name != "x-goog-api-key"),
         "empty api key must omit x-goog-api-key, got: {:?}",
         cap.headers
+    );
+}
+
+#[tokio::test]
+async fn azure_chat_sends_api_key_deployment_path_and_api_version() {
+    // Bare mock base (no path): resolution normalizes the azure base
+    // to `{base}/openai/deployments/{model}`, the chat client sends
+    // the `api-key` header (no Authorization) and the Go default
+    // `api-version` query.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = serde_json::json!({
+        "providers": {
+            "az": {"type": "azure", "api_key": "az-key", "base_url": base}
+        }
+    });
+    let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
+    let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+    assert!(cfg.azure, "type azure must mark the azure variant");
+    assert!(
+        !cfg.responses,
+        "gpt-4o-mini is not a Responses-prefix model"
+    );
+    assert_eq!(
+        cfg.base_url,
+        format!("{base}/openai/deployments/gpt-4o-mini")
+    );
+    assert_eq!(
+        cfg.query,
+        vec![("api-version".to_string(), "2025-01-01-preview".to_string())]
+    );
+    let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+    let parts = collect_dyn(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.request_line,
+        "POST /openai/deployments/gpt-4o-mini/chat/completions?api-version=2025-01-01-preview HTTP/1.1"
+    );
+    assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
+    assert!(
+        captured_header(&cap, "authorization").is_none(),
+        "azure must not send Authorization, got: {:?}",
+        cap.headers
+    );
+}
+
+#[tokio::test]
+async fn azure_responses_model_uses_api_key_header_and_responses_path() {
+    // gpt-5 prefix on the azure kind selects the Responses client,
+    // keeping the azure api-key auth and deployment base.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = serde_json::json!({
+        "providers": {
+            "az": {"type": "azure", "api_key": "az-key", "base_url": base}
+        }
+    });
+    let sel = serde_json::json!({"model": "gpt-5", "provider": "az"});
+    let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+    assert!(cfg.azure);
+    assert!(cfg.responses, "gpt-5 prefix selects Responses");
+    let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+    let parts = collect_dyn(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("hi".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 1,
+                    total_tokens: 4,
+                },
+            },
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.request_line,
+        "POST /openai/deployments/gpt-5/responses?api-version=2025-01-01-preview HTTP/1.1"
+    );
+    assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
+    assert!(captured_header(&cap, "authorization").is_none());
+}
+
+#[tokio::test]
+async fn responses_text_deltas_then_completed_end_turn_with_usage() {
+    let body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"Hello\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\" world\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "sekrit".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hello".to_string()),
+            ProviderPart::Text(" world".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                // Go responsesUsage: cached input subtracted,
+                // total = raw input + output.
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 4,
+                    total_tokens: 16,
+                },
+            },
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /responses HTTP/1.1");
+    assert_eq!(
+        captured_header(&cap, "authorization").as_deref(),
+        Some("Bearer sekrit")
+    );
+    assert_eq!(cap.body["model"], "gpt-5");
+    assert_eq!(cap.body["stream"], true);
+    assert_eq!(
+        cap.body["input"],
+        serde_json::json!([{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+        }])
+    );
+    assert!(
+        cap.body.get("tools").is_none(),
+        "no tools offered: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_function_call_deltas_join_before_tool_use_finish() {
+    let body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_3\",\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_9\",\"name\":\"get_weather\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"city\\\":\"}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"\\\"Paris\\\"}\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_9\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\",\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("weather?")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::ToolCall {
+                id: "call_9".to_string(),
+                name: "get_weather".to_string(),
+                input: "{\"city\":\"Paris\"}".to_string(),
+            },
+            ProviderPart::Finish {
+                reason: "tool_use".to_string(),
+                usage: Usage {
+                    input_tokens: 9,
+                    output_tokens: 5,
+                    total_tokens: 14,
+                },
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_request_carries_transcript_tools_and_function_call_output() {
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_4\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "run ls".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![tool_call_part("call_1")],
+            ..Default::default()
+        },
+        Message {
+            role: "tool".to_string(),
+            parts: vec![tool_result_part("call_1", "ran", false)],
+            ..Default::default()
+        },
+    ];
+    req.tools = vec![shell_tool_def()];
+    let parts = collect_responses(&provider, req).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    assert_eq!(parts[0], ProviderPart::Text("ok".to_string()));
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["input"],
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run ls"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ran"},
+        ]),
+        "step-2 Responses input (Go responses_prompt.go shapes): {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["tools"],
+        serde_json::json!([{
+            "type": "function",
+            "name": "shell",
+            "description": "Run a shell command",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        }]),
+        "Responses tools wire shape: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_failed_event_is_error_part() {
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_5\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("partial".to_string()),
+            ProviderPart::Error(ProviderError::http(
+                0,
+                "response failed",
+                "boom (code: server_error)",
+                vec![],
+            )),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_error_event_is_error_part() {
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"boom\"}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("partial".to_string()),
+            ProviderPart::Error(ProviderError::http(
+                0,
+                "response error",
+                "boom (code: server_error)",
+                vec![],
+            )),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_incomplete_max_output_tokens_maps_to_max_tokens() {
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"part\"}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_6\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("part".to_string()),
+            ProviderPart::Finish {
+                reason: "max_tokens".to_string(),
+                usage: Usage {
+                    input_tokens: 9,
+                    output_tokens: 5,
+                    total_tokens: 14,
+                },
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_stream_without_terminal_event_ends_with_error() {
+    let body = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n\n";
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("partial".to_string()),
+            ProviderPart::Error(ProviderError::new("provider stream ended without finish")),
+        ]
     );
 }

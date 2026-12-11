@@ -160,6 +160,24 @@ impl Transport {
         token: &CancellationToken,
         budgets: Option<TimeoutBudgets>,
     ) -> Result<SseStream, ProviderError> {
+        self.post_sse_with_query(url, &[], headers, body, token, budgets)
+            .await
+    }
+
+    /// Like [`Transport::post_sse`], with extra query parameters
+    /// appended to `url` (percent-encoded; joined with `?` or `&`
+    /// depending on whether the URL already carries a query). The
+    /// Azure variant rides its `api-version` parameter this way.
+    pub async fn post_sse_with_query(
+        &self,
+        url: String,
+        query: &[(String, String)],
+        headers: Vec<(String, String)>,
+        body: Value,
+        token: &CancellationToken,
+        budgets: Option<TimeoutBudgets>,
+    ) -> Result<SseStream, ProviderError> {
+        let url = append_query(url, query);
         // Rejected URLs never reach reqwest: the error is the
         // clean validation failure, not a builder complaint.
         validate_provider_url(&url)?;
@@ -362,6 +380,45 @@ impl Default for Transport {
     fn default() -> Self {
         Transport::new()
     }
+}
+
+/// Appends `query` parameters to `url`, percent-encoding names
+/// and values. An empty query returns the URL unchanged; a URL
+/// already carrying a query gains `&`-joined parameters.
+fn append_query(url: String, query: &[(String, String)]) -> String {
+    if query.is_empty() {
+        return url;
+    }
+    let separator = if url.contains('?') {
+        if url.ends_with('?') || url.ends_with('&') {
+            ""
+        } else {
+            "&"
+        }
+    } else {
+        "?"
+    };
+    let pairs: Vec<String> = query
+        .iter()
+        .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
+        .collect();
+    format!("{url}{separator}{}", pairs.join("&"))
+}
+
+/// Percent-encodes one query component: unreserved bytes
+/// (`A-Z a-z 0-9 - . _ ~`) pass through, everything else becomes
+/// `%XX` (uppercase hex over the component's UTF-8 bytes).
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// The cancellation failure. Never transport-retryable: the caller
@@ -805,6 +862,32 @@ mod tests {
             err.message.contains("event"),
             "message was: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn append_query_encodes_and_joins_parameters() {
+        assert_eq!(append_query("http://h/v1".to_string(), &[]), "http://h/v1");
+        assert_eq!(
+            append_query(
+                "http://h/v1".to_string(),
+                &[("api-version".to_string(), "2025-01-01-preview".to_string())],
+            ),
+            "http://h/v1?api-version=2025-01-01-preview"
+        );
+        assert_eq!(
+            append_query(
+                "http://h/v1?x=1".to_string(),
+                &[("a b".to_string(), "c&d/e".to_string())],
+            ),
+            "http://h/v1?x=1&a%20b=c%26d%2Fe"
+        );
+        assert_eq!(
+            append_query(
+                "http://h/v1?".to_string(),
+                &[("k".to_string(), "v".to_string())]
+            ),
+            "http://h/v1?k=v"
         );
     }
 
