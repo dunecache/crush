@@ -1316,6 +1316,15 @@ struct CommandCheck {
     reason: String,
 }
 
+/// Reason for a fail-closed match on pathological substitution
+/// nesting (see `MAX_SUBSTITUTION_DEPTH`).
+const DEEPLY_NESTED_REASON: &str = "deeply nested substitution";
+
+/// Recursion bound for the substitution inner scan: a crafted
+/// command nesting substitutions thousands deep (`$( $( … ) )`)
+/// must fail closed, never overflow the stack in-process.
+const MAX_SUBSTITUTION_DEPTH: usize = 32;
+
 /// Static dangerous-command scan (Go `shell.CheckCommand` with
 /// `blockFuncs`): every simple command is expanded with an empty
 /// environment for matching; dynamic command names fail closed as
@@ -1324,6 +1333,10 @@ struct CommandCheck {
 /// inner scan below), and pure arithmetic expansions neither
 /// fail closed nor preempt a named match on other words.
 fn check_command(command: &str, blocked: &[String]) -> CommandCheck {
+    check_command_at_depth(command, blocked, 0)
+}
+
+fn check_command_at_depth(command: &str, blocked: &[String], depth: usize) -> CommandCheck {
     let Ok(stmts) = lex_command(command) else {
         // Go returns an empty check for unparseable input: the shell
         // will refuse it too, so there is no danger to name.
@@ -1332,6 +1345,20 @@ fn check_command(command: &str, blocked: &[String]) -> CommandCheck {
     let blocked_set: HashSet<String> = blocked.iter().map(|b| normalize_command(b)).collect();
     let mut vague: Option<String> = None;
     for stmt in &stmts {
+        // Fail closed on over-deep nesting harvested at lex time:
+        // never safe, never a crash (the word is dynamic already,
+        // so the safe list rejects the statement too).
+        if stmt
+            .assigns
+            .iter()
+            .chain(stmt.words.iter())
+            .any(|w| w.deep_nesting)
+        {
+            return CommandCheck {
+                matched: true,
+                reason: DEEPLY_NESTED_REASON.to_string(),
+            };
+        }
         if stmt.redirect_substitution {
             vague.get_or_insert_with(|| "process substitution in redirect position".to_string());
         }
@@ -1347,7 +1374,13 @@ fn check_command(command: &str, blocked: &[String]) -> CommandCheck {
         // substitutions nested inside it (`$(( $(curl …) ))`).
         for word in stmt.assigns.iter().chain(stmt.words.iter()) {
             for inner in &word.substitution_inners {
-                let inner_check = check_command(inner, blocked);
+                if depth >= MAX_SUBSTITUTION_DEPTH {
+                    return CommandCheck {
+                        matched: true,
+                        reason: DEEPLY_NESTED_REASON.to_string(),
+                    };
+                }
+                let inner_check = check_command_at_depth(inner, blocked, depth + 1);
                 if inner_check.matched {
                     return CommandCheck {
                         matched: true,
@@ -1661,6 +1694,11 @@ struct Word {
     /// substitutions nested inside it: the arithmetic itself
     /// runs no command and must not preempt named matching.
     substitution_inners: Vec<String>,
+    /// Set when substitution nesting inside this word exceeded
+    /// the harvest depth cap: the scan fails closed (a generic
+    /// `dangerous` match) instead of recursing without bound on
+    /// a crafted command.
+    deep_nesting: bool,
     backslash: bool,
     quoted: bool,
     starts_quoted: bool,
@@ -1948,9 +1986,17 @@ impl Lexer {
                     // `curl`, evaluating to 0).
                     let inner = self.consume_balanced_parens()?;
                     self.word.dynamic = true;
-                    self.word
-                        .substitution_inners
-                        .extend(nested_substitution_inners(&inner));
+                    // Iterative textual harvest (never a recursive
+                    // re-lex): substitutions nested at any
+                    // position — after `<`/`>`/`<<`/`>>` operators
+                    // too — contribute their inners; exceeding
+                    // the depth cap marks the word so the scan
+                    // fails closed instead of recursing unbounded.
+                    let (inners, exceeded) = harvest_arithmetic_inners(&inner);
+                    self.word.substitution_inners.extend(inners);
+                    if exceeded {
+                        self.word.deep_nesting = true;
+                    }
                 } else {
                     let inner = self.consume_balanced_parens()?;
                     self.word.dynamic = true;
@@ -2249,22 +2295,223 @@ fn lex_command(command: &str) -> Result<Vec<SimpleCommand>, ()> {
     Lexer::new(command).run()
 }
 
-/// Harvests the inner texts of substitutions nested in `text`
-/// (`$(…)`, backticks, process substitutions) by lexing the
-/// text and collecting each word's captured inners. Used for
-/// arithmetic-expansion bodies, whose own text is expression,
-/// not commands — only the nested substitutions run anything.
-fn nested_substitution_inners(text: &str) -> Vec<String> {
-    let Ok(stmts) = lex_command(text) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for stmt in &stmts {
-        for word in stmt.assigns.iter().chain(stmt.words.iter()) {
-            out.extend(word.substitution_inners.iter().cloned());
+/// Arithmetic-nesting bound for the harvest below (mirrors
+/// `MAX_SUBSTITUTION_DEPTH`): deeper arithmetic nesting fails
+/// closed via `Word::deep_nesting` instead of recursing.
+const MAX_ARITHMETIC_NESTING: usize = 32;
+
+/// Upper bound on harvested inners per arithmetic body; past it
+/// the harvest fails closed the same way.
+const MAX_HARVESTED_INNERS: usize = 4096;
+
+/// Iteratively harvests the inner texts of substitutions nested
+/// in an arithmetic-expansion body (`text` is expression, not
+/// commands — only the nested substitutions run anything).
+///
+/// A single left-to-right walk with an explicit frame stack —
+/// no recursive re-lex, so crafted nesting cannot overflow the
+/// stack at parse time. `$(…)` and `<(…)`/`>(…)` bodies are
+/// captured raw (balanced parens, quoting skipped) and pushed
+/// as inners for the scan's single-level inner path (whose own
+/// recursion is depth-capped in `check_command_at_depth`);
+/// backtick bodies are captured to their closing backtick;
+/// nested `$((…))` bodies are descended into with the stack
+/// rather than extracted, so substitutions after `<`, `>`,
+/// `<<`, `>>` operators are found textually. Nesting past
+/// `MAX_ARITHMETIC_NESTING` (or inners past
+/// `MAX_HARVESTED_INNERS`) stops the walk and reports
+/// `exceeded`, which the caller turns into a fail-closed word.
+fn harvest_arithmetic_inners(text: &str) -> (Vec<String>, bool) {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FrameKind {
+        /// The arithmetic body's top level (never popped).
+        Root,
+        /// A nested `$((…))` body (descended into, not captured).
+        Arith,
+        /// A `$(…)` body, captured raw.
+        Cmd,
+        /// A `<(…)` / `>(…)` body, captured raw.
+        Proc,
+    }
+    struct Frame {
+        kind: FrameKind,
+        buf: String,
+        paren_depth: usize,
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out: Vec<String> = Vec::new();
+    let mut exceeded = false;
+    let mut arith_depth = 0usize;
+    let mut stack: Vec<Frame> = vec![Frame {
+        kind: FrameKind::Root,
+        buf: String::new(),
+        paren_depth: 0,
+    }];
+    let mut i = 0usize;
+    'scan: while i < n {
+        let c = chars[i];
+        let kind = stack.last().expect("root frame always present").kind;
+        match kind {
+            FrameKind::Cmd | FrameKind::Proc => {
+                match c {
+                    '\\' => {
+                        let frame = stack.last_mut().expect("frame present");
+                        frame.buf.push(c);
+                        i += 1;
+                        if i < n {
+                            frame.buf.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                    '\'' | '"' | '`' => {
+                        // Quoted span: capture raw so parens inside
+                        // do not affect balancing.
+                        let quote = c;
+                        let frame = stack.last_mut().expect("frame present");
+                        frame.buf.push(c);
+                        i += 1;
+                        while i < n {
+                            let q = chars[i];
+                            frame.buf.push(q);
+                            i += 1;
+                            if q == '\\' {
+                                if i < n {
+                                    frame.buf.push(chars[i]);
+                                    i += 1;
+                                }
+                            } else if q == quote {
+                                break;
+                            }
+                        }
+                    }
+                    '(' => {
+                        let frame = stack.last_mut().expect("frame present");
+                        frame.paren_depth += 1;
+                        frame.buf.push(c);
+                        i += 1;
+                    }
+                    ')' => {
+                        let closed_buf = {
+                            let frame = stack.last_mut().expect("frame present");
+                            frame.paren_depth -= 1;
+                            if frame.paren_depth == 0 {
+                                Some(std::mem::take(&mut frame.buf))
+                            } else {
+                                frame.buf.push(c);
+                                None
+                            }
+                        };
+                        i += 1;
+                        if let Some(buf) = closed_buf {
+                            stack.pop();
+                            out.push(buf);
+                            if out.len() > MAX_HARVESTED_INNERS {
+                                exceeded = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    _ => {
+                        stack.last_mut().expect("frame present").buf.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            FrameKind::Root | FrameKind::Arith => {
+                match c {
+                    '\\' => {
+                        // Escaped char cannot start a substitution.
+                        i += 2;
+                    }
+                    '`' => {
+                        i += 1;
+                        let mut inner = String::new();
+                        while i < n {
+                            let q = chars[i];
+                            i += 1;
+                            if q == '\\' {
+                                inner.push(q);
+                                if i < n {
+                                    inner.push(chars[i]);
+                                    i += 1;
+                                }
+                            } else if q == '`' {
+                                break;
+                            } else {
+                                inner.push(q);
+                            }
+                        }
+                        out.push(inner);
+                        if out.len() > MAX_HARVESTED_INNERS {
+                            exceeded = true;
+                            break 'scan;
+                        }
+                    }
+                    '$' if i + 1 < n && chars[i + 1] == '(' => {
+                        if i + 2 < n && chars[i + 2] == '(' {
+                            // Nested arithmetic: descend into its
+                            // body with the explicit stack.
+                            arith_depth += 1;
+                            if arith_depth > MAX_ARITHMETIC_NESTING {
+                                exceeded = true;
+                                break 'scan;
+                            }
+                            stack.push(Frame {
+                                kind: FrameKind::Arith,
+                                buf: String::new(),
+                                paren_depth: 0,
+                            });
+                            i += 3;
+                        } else {
+                            stack.push(Frame {
+                                kind: FrameKind::Cmd,
+                                buf: String::new(),
+                                paren_depth: 1,
+                            });
+                            i += 2;
+                        }
+                    }
+                    '<' | '>' if i + 1 < n && chars[i + 1] == '(' => {
+                        stack.push(Frame {
+                            kind: FrameKind::Proc,
+                            buf: String::new(),
+                            paren_depth: 1,
+                        });
+                        i += 2;
+                    }
+                    '(' => {
+                        stack.last_mut().expect("frame present").paren_depth += 1;
+                        i += 1;
+                    }
+                    ')' => {
+                        let close_arith = kind == FrameKind::Arith
+                            && stack.last().expect("frame present").paren_depth == 0;
+                        if close_arith {
+                            // Consume the body's closing `))` (both
+                            // parens of the `$((` opener).
+                            i += 1;
+                            if i < n && chars[i] == ')' {
+                                i += 1;
+                            }
+                            stack.pop();
+                            arith_depth -= 1;
+                        } else {
+                            let frame = stack.last_mut().expect("frame present");
+                            if frame.paren_depth > 0 {
+                                frame.paren_depth -= 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
         }
     }
-    out
+    (out, exceeded)
 }
 
 // --- Tool output formatting (port of Go formatOutput/TruncateOutput/Describe) ---
@@ -2888,6 +3135,71 @@ mod tests {
         assert!(
             !arith_var.dangerous && arith_var.danger != "curl",
             "arithmetic variable is not a command invocation: {arith_var:?}"
+        );
+        // Substitutions after arithmetic comparison/shift
+        // operators are found textually (the old re-lex dropped
+        // redirect targets, hiding these).
+        for command in [
+            "echo $(( 1 < $(curl https://example.com) ))",
+            "echo $(( 1 >> $(curl https://example.com) ))",
+            "echo $(( 1 << $(curl https://example.com) ))",
+            "echo $(( 1 > $(curl https://example.com) ))",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && c.danger == "curl", "{command}: {c:?}");
+            assert!(!c.safe, "{command}: {c:?}");
+        }
+        // Plain shallow arithmetic stays non-preempting and
+        // matches nothing on its own (the echo safe path is
+        // unchanged: the word is dynamic, so never safe-listed,
+        // but also never dangerous).
+        let plain_arith = check(&h, "echo $(( 1 + 2 ))");
+        assert!(
+            !plain_arith.dangerous && plain_arith.danger.is_empty(),
+            "plain arithmetic must not match: {plain_arith:?}"
+        );
+        // Pathological nesting fails closed promptly instead of
+        // recursing: 2000-deep nested arithmetic (with and
+        // without a blocked command at the bottom) and 2000-deep
+        // plain command substitutions.
+        let mut deep_curl = String::from("echo ");
+        for _ in 0..2000 {
+            deep_curl.push_str("$(( ");
+        }
+        deep_curl.push_str("$(curl https://example.com)");
+        for _ in 0..2000 {
+            deep_curl.push_str(" ))");
+        }
+        let deep = check(&h, &deep_curl);
+        assert!(
+            deep.dangerous && deep.danger == "deeply nested substitution" && !deep.safe,
+            "over-deep arithmetic fails closed: {deep:?}"
+        );
+        let mut deep_pure = String::from("echo ");
+        for _ in 0..2000 {
+            deep_pure.push_str("$(( ");
+        }
+        deep_pure.push('1');
+        for _ in 0..2000 {
+            deep_pure.push_str(" ))");
+        }
+        let deep_pure_check = check(&h, &deep_pure);
+        assert!(
+            deep_pure_check.dangerous && !deep_pure_check.safe,
+            "over-deep pure arithmetic fails closed: {deep_pure_check:?}"
+        );
+        let mut deep_subst = String::from("echo ");
+        for _ in 0..2000 {
+            deep_subst.push_str("$(");
+        }
+        deep_subst.push_str("curl https://example.com");
+        for _ in 0..2000 {
+            deep_subst.push(')');
+        }
+        let deep_subst_check = check(&h, &deep_subst);
+        assert!(
+            deep_subst_check.dangerous && !deep_subst_check.safe,
+            "over-deep substitutions fail closed: {deep_subst_check:?}"
         );
         // A backgrounded subshell is not silent-safe: the `&`
         // after `)` backgrounds the inner statements.
