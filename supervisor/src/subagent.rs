@@ -2922,4 +2922,149 @@ mod tests {
         )
         .await;
     }
+
+    /// A (fix round 2): a user prompt submitted during the wake turn
+    /// queues behind it and executes through the handoff after the
+    /// wake — one terminal for its run_id, report first, prompt
+    /// second; nothing stranded.
+    #[tokio::test]
+    async fn user_prompt_during_wake_turn_executes_after_via_handoff() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Delayed {
+                delay: Duration::from_millis(400),
+                text: "late answer".to_string(),
+                usage: crate::provider::Usage::default(),
+            },
+        );
+        let h = harness("wakequeue", provider.clone(), None);
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-first",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+
+        // Script the wake turn to block mid-step, then run the user
+        // prompt into the queue behind it while it is live.
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_front((
+                vec![
+                    ProviderPart::Text("wake done".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+                Duration::from_millis(700),
+            ));
+        wait_until(
+            || {
+                provider.requests().iter().any(|req| {
+                    req.session_id == h.parent_session && req.prompt.contains("<subagent-report")
+                })
+            },
+            "wake turn to reach the provider",
+        )
+        .await;
+
+        let accepted = h.supervisor.begin_accepted(&h.parent_session);
+        let queued = h
+            .supervisor
+            .run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                &h.parent_session,
+                "user prompt during wake",
+                "run-user",
+                false,
+                Vec::new(),
+            )
+            .await;
+        assert!(queued.is_none(), "user prompt queues behind the wake turn");
+
+        // The wake turn ends, handoff executes the queued prompt,
+        // and only then does the session go idle.
+        wait_until(
+            || !h.supervisor.is_busy(&h.parent_session),
+            "wake + queued successor to drain",
+        )
+        .await;
+
+        // Exactly one terminal for the queued prompt's run_id.
+        let mut terminals = 0;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), sub.recv()).await {
+                Ok(Some(payload))
+                    if payload.payload_type == crate::events::payload_type::RUN_COMPLETE
+                        && payload.payload["payload"]["run_id"] == "run-user" =>
+                {
+                    terminals += 1;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        assert_eq!(terminals, 1, "exactly one terminal for run-user");
+
+        // Order preserved: report persisted first, user prompt second.
+        let rows = db_messages(&h, &h.parent_session);
+        let report_idx = rows
+            .iter()
+            .position(|row| {
+                parts_of(row)
+                    .iter()
+                    .any(|part| part["type"] == "sub_agent_report")
+            })
+            .expect("report row");
+        let user_idx = rows
+            .iter()
+            .position(|row| {
+                parts_of(row).iter().any(|part| {
+                    part["type"] == "text"
+                        && part["data"]["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("user prompt during wake"))
+                })
+            })
+            .expect("user prompt row");
+        assert!(
+            report_idx < user_idx,
+            "report (row {report_idx}) precedes user prompt (row {user_idx})"
+        );
+        assert_eq!(
+            subagent_reports(&h, &h.parent_session).len(),
+            1,
+            "exactly one report part"
+        );
+
+        // Provider saw the wake request before the user prompt's turn.
+        let requests = provider.requests();
+        let wake_idx = requests
+            .iter()
+            .position(|req| req.prompt.contains("<subagent-report"))
+            .expect("wake request");
+        let user_req_idx = requests
+            .iter()
+            .position(|req| {
+                req.session_id == h.parent_session && req.prompt.contains("user prompt during wake")
+            })
+            .expect("user prompt request");
+        assert!(wake_idx < user_req_idx, "wake request precedes user turn");
+    }
 }

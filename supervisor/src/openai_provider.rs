@@ -168,12 +168,26 @@ fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
         let mut text = String::new();
         let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
         let mut results: Vec<&crate::proto::ToolResult> = Vec::new();
+        let mut reports: Vec<String> = Vec::new();
         for part in &message.parts {
             match part {
                 ContentPart::Text(text_part) => text.push_str(&text_part.text),
                 ContentPart::ToolCall(call) => calls.push(call),
                 ContentPart::ToolResult(result) => results.push(result),
+                // Go `ToAIMessage` (User): reports render into the
+                // text as tagged blocks after the message text.
+                ContentPart::SubAgentReport(report) => reports.push(report.prompt_text()),
                 _ => {}
+            }
+        }
+        if message.role == "user" {
+            for report_text in reports {
+                if text.is_empty() {
+                    text = report_text;
+                } else {
+                    text.push_str("\n\n");
+                    text.push_str(&report_text);
+                }
             }
         }
         match message.role.as_str() {
@@ -459,6 +473,43 @@ mod tests {
                 json!({"role": "user", "content": "q"}),
                 json!({"role": "assistant", "content": "a"}),
                 json!({"role": "user", "content": "now"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_messages_renders_subagent_reports_as_tagged_text() {
+        // Go `ToAIMessage` (User): a report-only message renders as
+        // the `<subagent-report>` block; a report beside text joins
+        // after it with a blank line.
+        let report = crate::proto::SubAgentReport {
+            label: "auth-review".to_string(),
+            output: "two findings".to_string(),
+            ..Default::default()
+        };
+        let transcript = vec![
+            Message {
+                role: "user".to_string(),
+                parts: vec![ContentPart::SubAgentReport(report.clone())],
+                ..Default::default()
+            },
+            Message {
+                role: "user".to_string(),
+                parts: vec![
+                    ContentPart::Text(TextContent {
+                        text: "and also".to_string(),
+                        hidden: false,
+                    }),
+                    ContentPart::SubAgentReport(report),
+                ],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![
+                json!({"role": "user", "content": "<subagent-report label=\"auth-review\">\ntwo findings\n</subagent-report>"}),
+                json!({"role": "user", "content": "and also\n\n<subagent-report label=\"auth-review\">\ntwo findings\n</subagent-report>"}),
             ]
         );
     }

@@ -950,7 +950,17 @@ impl Supervisor {
     /// = `PromptText`, persisted part = the report alone);
     /// returns false when the parent is busy, leaving the caller to
     /// record the report into the transcript so it folds into the
-    /// next turn. No `RunComplete` is published (empty run id).
+    /// next turn.
+    ///
+    /// The wake turn completes through the ordinary `execute_turn`
+    /// epilogue (handoff decision included): registration mirrors
+    /// `run_accepted_inner`'s Active decision under the dispatch
+    /// lock — accept reservation first, then the active check — so
+    /// a user prompt submitted during the wake queues behind it and
+    /// executes as the handoff successor with its own terminal,
+    /// instead of being stranded behind a hand-rolled epilogue.
+    /// A cancel racing the reservation refuses the wake (the
+    /// caller records the report instead, so it is never lost).
     pub(crate) async fn run_report_turn(
         &self,
         parent_session_id: &str,
@@ -960,6 +970,7 @@ impl Supervisor {
         let registered = {
             let mut state = self.inner.lock();
             if state.workspace_token().is_cancelled()
+                || state.canceled_by_seq(parent_session_id, accepted.seq())
                 || state.active.contains_key(parent_session_id)
             {
                 None
@@ -978,45 +989,29 @@ impl Supervisor {
                         turn_uid,
                     },
                 );
-                Some(run_token)
+                register_terminal_owner_locked(&mut state, parent_session_id, "", turn_uid, true);
+                Some((run_token, turn_uid))
             }
         };
-        let Some(run_token) = registered else {
+        let Some((run_token, turn_uid)) = registered else {
             accepted.close();
             self.inner.sync_busy_flag(parent_session_id);
             return Ok(false);
         };
-        accepted.close();
-        self.inner.sync_busy_flag(parent_session_id);
-        let opts = RunOptions {
-            tool_allow: None,
-            agent_label: self.main_agent(),
-            provider_override: None,
-            is_subagent: false,
-            report_part: Some(report.clone()),
-        };
-        let _rc = self
-            .run_active(
-                &run_token,
-                parent_session_id,
-                &report.prompt_text(),
-                "",
-                true,
-                &[],
-                &opts,
-            )
-            .await;
-        {
-            let mut state = self.inner.lock();
-            let ours = state
-                .active
-                .get(parent_session_id)
-                .is_some_and(|active| Arc::ptr_eq(&active.run_token.inner, &run_token.inner));
-            if ours {
-                state.active.remove(parent_session_id);
-            }
-        }
-        self.inner.sync_busy_flag(parent_session_id);
+        let ws_token = self.workspace_token();
+        self.execute_turn(
+            &ws_token,
+            accepted,
+            parent_session_id,
+            &report.prompt_text(),
+            "",
+            true,
+            Vec::new(),
+            run_token,
+            turn_uid,
+            Some(report.clone()),
+        )
+        .await;
         Ok(true)
     }
 
@@ -2286,6 +2281,7 @@ impl Supervisor {
                     attachments,
                     run_token,
                     turn_uid,
+                    None,
                 )
                 .await
             }
@@ -2317,6 +2313,7 @@ impl Supervisor {
         attachments: Vec<proto::Attachment>,
         run_token: CancellationToken,
         turn_uid: u64,
+        report_part: Option<proto::SubAgentReport>,
     ) -> Option<proto::RunComplete> {
         let guard = TerminalGuard::new(self.clone(), session_id, run_id, turn_uid);
         let slot: Arc<Mutex<Option<PendingHandoff>>> = Arc::new(Mutex::new(None));
@@ -2331,6 +2328,7 @@ impl Supervisor {
             hidden_user_message,
             attachments,
             &run_token,
+            report_part,
         ))
         .catch_unwind()
         .await;
@@ -2429,6 +2427,7 @@ impl Supervisor {
                 next.call.attachments,
                 next.run_token,
                 next.turn_uid,
+                None,
             ))
             .await;
         }
@@ -2447,6 +2446,7 @@ impl Supervisor {
         hidden_user_message: bool,
         attachments: Vec<proto::Attachment>,
         run_token: &CancellationToken,
+        report_part: Option<proto::SubAgentReport>,
     ) -> Option<proto::RunComplete> {
         accepted.close();
         self.inner.sync_busy_flag(session_id);
@@ -2455,7 +2455,9 @@ impl Supervisor {
             agent_label: self.main_agent(),
             provider_override: None,
             is_subagent: false,
-            report_part: None,
+            // Only the wake turn that opened this chain carries a
+            // report part; queued successors run as ordinary turns.
+            report_part,
         };
         let rc = self
             .run_active(
@@ -2515,6 +2517,7 @@ impl Supervisor {
                 next.call.attachments,
                 next.run_token,
                 next.turn_uid,
+                None,
             ))
             .await;
         }
