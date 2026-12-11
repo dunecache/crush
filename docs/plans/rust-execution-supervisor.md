@@ -1,14 +1,17 @@
 # Rust Execution Supervisor — Design
 
-Status: **P5 implemented (default flipped; Go fallback retained one
-release)**. Subagents/lifecycle/compaction landed; providers landed
-except Vertex auth, Copilot token-exchange, and Hyper (the
-`copilot`/`hyper` ids fail fast as unsupported) — Anthropic,
-OpenAI-compatible, Google AI Studio (API-key), Azure OpenAI,
-OpenAI Responses, and AWS Bedrock InvokeModel clients have landed
-(OpenRouter/Vercel serve through the OpenAI-compatible client with
-gateway default bases). Thought-signature replay and the Bedrock
-profile/SSO/IMDS chain remain follow-ups (see limitations).
+Status: **P5 implemented + CI/packaging polish done (default flipped;
+Go fallback retained one release)**. Subagents/lifecycle/compaction
+landed; providers landed except Vertex auth, Copilot token-exchange,
+and Hyper (the `copilot`/`hyper` ids fail fast as unsupported) —
+Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
+OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
+landed (OpenRouter/Vercel serve through the OpenAI-compatible client
+with gateway default bases). Thought-signature replay and the
+Bedrock profile/SSO/IMDS chain remain follow-ups (see limitations).
+CI (`supervisor` cargo/clippy + migration-drift workflow) and release
+packaging (sibling `crush-supervisor` assets) have landed — see the
+packaging bullet below.
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
@@ -173,16 +176,20 @@ Known limitations / follow-ons (honest status):
   mutate the synced snapshot and are not persisted to a config file.
 - Lifecycle timers landed in P5: workspace create/detach grace
   periods and idle self-shutdown are implemented in Rust.
-- `crush-supervisor` installation is manual for now: no packaging or
-  installer ships the binary yet. The default (unset
+- `crush-supervisor` packaging gate **closed**: the release
+  workflow now builds and uploads a sibling `crush-supervisor`
+  tarball (`scripts/build-supervisor.sh`, `supervisor-assets` job in
+  `.github/workflows/release.yml`) for linux/x86_64, linux/aarch64,
+  darwin/x86_64 (cross from the arm64 runner), darwin/aarch64, and
+  windows/x86_64; other goreleaser targets (386, armv7, BSDs,
+  android, …) are omitted until native/cross setup exists. Locally
+  the binary still installs manually: the default (unset
   `CRUSH_SUPERVISOR`, off Windows) spawn looks for a
   `crush-supervisor` sibling next to the `crush` executable, or
   honors `CRUSH_SUPERVISOR_BIN` when set; without either it fails
-  fast naming the `CRUSH_SUPERVISOR=go` fallback. **Release gate:**
-  the sibling `crush-supervisor` binary must ship in release
-  artifacts before the flipped default reaches release users;
-  until packaging lands, the manual install above (or
-  `CRUSH_SUPERVISOR=go`) is the supported path.
+  fast naming the `CRUSH_SUPERVISOR=go` fallback. CI cargo job is
+  live (`.github/workflows/supervisor.yml`: `cargo test`, clippy
+  `-D warnings`, migration-drift `diff`, release-build smoke).
 Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
 UI/phase naming; this plan owns execution-supervisor scope and status only.
 
