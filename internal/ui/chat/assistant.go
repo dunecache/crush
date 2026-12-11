@@ -929,9 +929,9 @@ func (a *AssistantMessageItem) renderThinking(thinking string, width int) string
 
 // renderThinkingCollapsible renders reasoning in the OpenCode style: a
 // one-line header (`▸ Thinking: <summary>` while streaming or
-// `▸ Thought: <summary> · <duration>` once done) and, only while expanded, an
-// indented body below it. The body is omitted entirely when collapsed so a
-// finished turn stays compact.
+// `▸ Thought: <summary> · <duration>` once done) and, only while expanded, a
+// plain background-free body below it. The body is omitted entirely when
+// collapsed so a finished turn stays compact.
 func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width int) string {
 	open := a.thinkingViewMode != thinkingCollapsed
 	done := !a.message.IsThinking() || len(a.message.ToolCalls()) > 0
@@ -954,7 +954,7 @@ func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width 
 	}
 
 	bodyStyle, innerWidth := planBoxLayout(a.sty.Messages.ThinkingBodyOpen, width)
-	renderer := common.QuietMarkdownRenderer(a.sty, innerWidth)
+	renderer := common.ThinkingMarkdownRenderer(a.sty, innerWidth)
 	rendered := a.streamingThinking.Render(thinking, innerWidth, renderer)
 	body := bodyStyle.Width(max(1, width)).Render(strings.TrimSpace(rendered))
 

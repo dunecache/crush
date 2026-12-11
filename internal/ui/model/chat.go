@@ -1140,10 +1140,17 @@ func (m *Chat) SelectedMessageItem() (chat.MessageItem, bool) {
 	return item, ok
 }
 
-// toggleExpanded expands or collapses an item in place. In follow mode Draw
-// re-pins the view to the bottom.
+// toggleExpanded expands or collapses an item in place. Expanding drops
+// follow mode: Draw re-pins the tail while following, which would push the
+// item's header up as the body appears and make the reveal look like the
+// whole block moved. Staying put keeps the header anchored and reveals the
+// body below it, matching OpenCode.
 func (m *Chat) toggleExpanded(expandable chat.Expandable) {
-	m.list.KeepScrollPosition(func() { expandable.ToggleExpanded() })
+	m.list.KeepScrollPosition(func() {
+		if expandable.ToggleExpanded() {
+			m.follow = false
+		}
+	})
 }
 
 // IsSelectedShellItem returns true if the currently selected item is a

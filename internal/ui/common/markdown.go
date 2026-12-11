@@ -126,18 +126,20 @@ func codeBlockStyle(style *chroma.Style) *chroma.Style {
 	return style
 }
 
-// mdCacheMu guards mdCache, quietMDCache, userMDCache, and planMDCache.
+// mdCacheMu guards mdCache, quietMDCache, thinkingMDCache, userMDCache, and
+// planMDCache.
 //
 // Lock ordering: when both mdCacheMu and rendererLocksMu are
 // needed (only in InvalidateMarkdownRendererCache), acquire
 // mdCacheMu FIRST, then rendererLocksMu. No other call site may
 // hold rendererLocksMu while acquiring mdCacheMu.
 var (
-	mdCacheMu    sync.Mutex
-	mdCache      = map[int]*glamour.TermRenderer{}
-	quietMDCache = map[int]*glamour.TermRenderer{}
-	userMDCache  = map[int]*glamour.TermRenderer{}
-	planMDCache  = map[int]*glamour.TermRenderer{}
+	mdCacheMu       sync.Mutex
+	mdCache         = map[int]*glamour.TermRenderer{}
+	quietMDCache    = map[int]*glamour.TermRenderer{}
+	thinkingMDCache = map[int]*glamour.TermRenderer{}
+	userMDCache     = map[int]*glamour.TermRenderer{}
+	planMDCache     = map[int]*glamour.TermRenderer{}
 )
 
 // MarkdownRenderer returns a glamour [glamour.TermRenderer] configured with
@@ -217,6 +219,71 @@ func QuietMarkdownRenderer(sty *styles.Styles, width int) *glamour.TermRenderer 
 	return r
 }
 
+// ThinkingMarkdownRenderer returns a glamour [glamour.TermRenderer] like
+// [QuietMarkdownRenderer] but with every background cleared, so expanded
+// reasoning reveals plain transcript text instead of a filled panel. The
+// inline-code chip keeps its own background because that is a deliberate
+// affordance, not a fill under the text. Renderers are memoized per width and
+// shared across callers; call InvalidateMarkdownRendererCache when the active
+// styles change. Same concurrency contract as [MarkdownRenderer]: serialize
+// via [LockMarkdownRenderer].
+func ThinkingMarkdownRenderer(sty *styles.Styles, width int) *glamour.TermRenderer {
+	mdCacheMu.Lock()
+	defer mdCacheMu.Unlock()
+	if r, ok := thinkingMDCache[width]; ok {
+		return r
+	}
+	cfg := withoutBackground(sty.QuietMarkdown)
+	r, _ := glamour.NewTermRenderer(
+		glamour.WithStyles(codeBlockConfig(cfg)),
+		glamour.WithWordWrap(width),
+		glamour.WithChromaFormatter(formatterName),
+	)
+	thinkingMDCache[width] = r
+	return r
+}
+
+// withoutBackground returns cfg with the background removed from every text
+// and block primitive. Inline code is left untouched so its chip still reads
+// as code. The copy is shallow, but only pointer fields are replaced (never
+// dereferenced), so the source config is not mutated.
+func withoutBackground(cfg ansi.StyleConfig) ansi.StyleConfig {
+	clearPrim := func(p *ansi.StylePrimitive) { p.BackgroundColor = nil }
+	clearBlock := func(b *ansi.StyleBlock) { b.BackgroundColor = nil }
+
+	clearBlock(&cfg.Document)
+	clearBlock(&cfg.BlockQuote)
+	clearBlock(&cfg.Paragraph)
+	clearBlock(&cfg.List.StyleBlock)
+	clearBlock(&cfg.Heading)
+	clearBlock(&cfg.H1)
+	clearBlock(&cfg.H2)
+	clearBlock(&cfg.H3)
+	clearBlock(&cfg.H4)
+	clearBlock(&cfg.H5)
+	clearBlock(&cfg.H6)
+	clearPrim(&cfg.Text)
+	clearPrim(&cfg.Strikethrough)
+	clearPrim(&cfg.Emph)
+	clearPrim(&cfg.Strong)
+	clearPrim(&cfg.HorizontalRule)
+	clearPrim(&cfg.Item)
+	clearPrim(&cfg.Enumeration)
+	clearPrim(&cfg.Task.StylePrimitive)
+	clearPrim(&cfg.Link)
+	clearPrim(&cfg.LinkText)
+	clearPrim(&cfg.Image)
+	clearPrim(&cfg.ImageText)
+	clearBlock(&cfg.CodeBlock.StyleBlock)
+	clearBlock(&cfg.Table.StyleBlock)
+	clearBlock(&cfg.DefinitionList)
+	clearPrim(&cfg.DefinitionTerm)
+	clearPrim(&cfg.DefinitionDescription)
+	clearBlock(&cfg.HTMLBlock)
+	clearBlock(&cfg.HTMLSpan)
+	return cfg
+}
+
 // PlanMarkdownRenderer returns a glamour [glamour.TermRenderer] that keeps the
 // rich markdown colors but paints the plan-card background under every
 // primitive, for the final plan message card. Renderers are memoized per width
@@ -257,6 +324,7 @@ func InvalidateMarkdownRendererCache() {
 
 	mdCache = map[int]*glamour.TermRenderer{}
 	quietMDCache = map[int]*glamour.TermRenderer{}
+	thinkingMDCache = map[int]*glamour.TermRenderer{}
 	userMDCache = map[int]*glamour.TermRenderer{}
 	planMDCache = map[int]*glamour.TermRenderer{}
 	rendererLocks = map[*glamour.TermRenderer]*sync.Mutex{}
