@@ -75,7 +75,7 @@ func (m *UI) updateSidebarScrollState() {
 	// The chat rail is deliberately quiet: title and model context only.
 	// The path lives under the composer; keeping it here too only repeats
 	// the same long string and wraps mid-word in a 32-col rail. The catalog
-	// (files/LSP/MCP/skills/subagents) lives in the Details overlay (ctrl+d).
+	// (files/MCP/skills/subagents) lives in the Details overlay (ctrl+d).
 	sections := []string{
 		title,
 		"",

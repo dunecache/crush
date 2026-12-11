@@ -13,7 +13,7 @@ developers; user-facing documentation lives in
 - A `crushrc` is a **Bash script** executed by Crush's embedded `mvdan/sh`
   interpreter (the same one used by the shell tool and hooks), not by an
   external `/bin/bash`.
-- Builtins (`provider`, `model`, `mcp`, `lsp`, `permissions`, `hook`, `option`, `keybind`)
+- Builtins (`provider`, `model`, `mcp`, `permissions`, `hook`, `option`, `keybind`)
   mutate a `ConfigBuilder` stored on the shell context. The builder is
   marshaled into **one JSON object** and deep-merged with the JSON config
   layers (later layers win).
@@ -229,13 +229,6 @@ explicitly with `model add` are never touched, since discovery skips them.
 `--oauth-client-id`, `--oauth-client-secret` (templates),
 `--oauth-callback-port`.
 
-### `lsp` — `lsp.go`
-`lsp add <name>` / `lsp remove|rm <name>` → `lsp.<name>.*`. Flags: `--command`
-(template), `--args` (template, repeatable), `--env KEY VALUE` (template),
-`--filetypes`, `--root-markers`, `--timeout`, `--disabled`, `--init-options
-JSON`, `--options JSON`. Powernap defaults are applied later in
-`Config.applyLSPDefaults`.
-
 ### `permissions` — `permissions.go`
 - `allow <tool>...` → `permissions.allowed_tools`
 - `deny <tool>...` → `options.disabled_tools` (cross-section write; **deny
@@ -255,8 +248,7 @@ non-tool event, invalid regex).
 
 ### `option` — `options.go`
 `option <key> [value]` writes into `options`, with special dispatch for:
-- **Scalars** (`optionSpecs`, line ~223): `debug`, `debug-lsp`, `auto-lsp`,
-  `progress`, `pinentry-integrated`, `metrics`/`auto-summarize`/
+- **Scalars** (`optionSpecs`, line ~223): `debug`, `progress`, `pinentry-integrated`, `metrics`/`auto-summarize`/
   `provider-auto-update`/`default-providers`/`subagents` (**inverted** →
   `disable_*`), `notifications`, `data-directory`, `initialize-as`,
   `request-timeout`, `retry-max-attempts`, `retry-initial-delay`,
@@ -388,7 +380,7 @@ plus `options.tui.leader`, validated by `Config.ValidateKeybindings` in
 | `internal/shellconfig/builder.go` | `ConfigBuilder`, context gating, env capture, `JSON()` |
 | `internal/shellconfig/register.go` | `init()` registration of all builtins, `usage`, `appendArr` |
 | `internal/shellconfig/flags.go` | `flagKind`, `flagOp`, `flagSpec`, `applyFlags`, template escaping |
-| `internal/shellconfig/{provider,model,mcp,lsp,permissions,hook,options,keybind}.go` | Builtin implementations |
+| `internal/shellconfig/{provider,model,mcp,permissions,hook,options,keybind}.go` | Builtin implementations |
 | `internal/shell/run.go` | Interpreter setup, export diffing, builtin dispatch, env normalization |
 | `internal/shell/builtins_registry.go` | `BuiltinHandler` type, `RegisterBuiltin`, global registry |
 | `internal/config/load.go` | Discovery, JSON/shell loading, merge, migration, validation |

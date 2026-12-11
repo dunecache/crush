@@ -114,7 +114,7 @@ func modelAdd(b *ConfigBuilder, args []string, stderr io.Writer) error {
 
 	p := childMap(providers, provider)
 	// Re-adding a model id replaces the existing entry, matching the
-	// update-in-place behavior of `provider add` and `lsp add`.
+	// update-in-place behavior of `provider add`.
 	modelsArr, _ := p["models"].([]any)
 	kept := make([]any, 0, len(modelsArr)+1)
 	for _, item := range modelsArr {

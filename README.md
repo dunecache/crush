@@ -16,7 +16,6 @@
 - **Multi-Model:** choose from a wide range of LLMs or add your own via OpenAI- or Anthropic-compatible APIs
 - **Flexible:** switch LLMs mid-session while preserving context
 - **Session-Based:** maintain multiple work sessions and contexts per project
-- **LSP-Enhanced:** Crush uses LSPs for additional context, just like you do
 - **Extensible:** add capabilities via MCPs (`http`, `stdio`, and `sse`)
 - **Channel-Ready:** MCP servers can push real-time events into your session via [Claude Channels](https://code.claude.com/docs/en/channels-reference) — CI failures, webhooks, and more, acting on them without you typing a thing
 - **Works Everywhere:** first-class support in every terminal on macOS, Linux, Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
@@ -106,10 +105,6 @@ You can use these modules directly in your flake by importing them from NUR. Sin
                     }
                   ];
                 };
-              };
-              lsp = {
-                go = { command = "gopls"; enabled = true; };
-                nix = { command = "nil"; enabled = true; };
               };
               options = {
                 context_paths = [ "/etc/nixos/configuration.nix" ];
@@ -413,19 +408,6 @@ dialog.
 | Rosé Pine Dawn       | `rose-pine-dawn`              |
 | KITT                 | `kitt`                        |
 
-### LSPs
-
-Crush can use LSPs for additional context to help inform its decisions, just
-like you would. LSPs can be added manually like so:
-
-```bash
-# crushrc
-
-lsp add go --command "gopls" --env "GOTOOLCHAIN go1.24.5"
-lsp add typescript --command "typescript-language-server" --args --stdio
-lsp add nix --command "nil"
-```
-
 ### MCPs
 
 Crush also supports Model Context Protocol (MCP) servers through three transport
@@ -524,7 +506,7 @@ When Crush is run against a shared backend (for example two TUIs talking to
 the same `crush serve`), clients are grouped into **workspaces** keyed by
 their resolved `--cwd`. Two clients with the same `--cwd` join the same
 underlying workspace, so they share the session list, message history,
-permission queue, LSP, and MCP state.
+permission queue and MCP state.
 
 Joining is implicit: pointing a second client at the same working directory
 attaches it to the existing workspace. Each new invocation, however, starts
@@ -980,7 +962,6 @@ Want more logging? Run `crush` with the `--debug` flag, or enable it in your
 ```bash
 # crushrc
 option debug true
-option debug-lsp true
 ```
 
 ## Provider Auto-Updates

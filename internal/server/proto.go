@@ -300,39 +300,6 @@ func (c *controllerV1) writeEvent(w http.ResponseWriter, r *http.Request, flushe
 	flusher.Flush()
 }
 
-// handleGetWorkspaceLSPs lists LSP clients for a workspace.
-func (c *controllerV1) handleGetWorkspaceLSPs(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	states, err := c.backend.GetLSPStates(id)
-	if err != nil {
-		c.handleError(w, r, err)
-		return
-	}
-	result := make(map[string]proto.LSPClientInfo, len(states))
-	for k, v := range states {
-		result[k] = proto.LSPClientInfo{
-			Name:            v.Name,
-			State:           v.State,
-			Error:           v.Error,
-			DiagnosticCount: v.DiagnosticCount,
-			ConnectedAt:     v.ConnectedAt,
-		}
-	}
-	jsonEncode(w, result)
-}
-
-// handleGetWorkspaceLSPDiagnostics returns diagnostics for an LSP client.
-func (c *controllerV1) handleGetWorkspaceLSPDiagnostics(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	lspName := r.PathValue("lsp")
-	diagnostics, err := c.backend.GetLSPDiagnostics(id, lspName)
-	if err != nil {
-		c.handleError(w, r, err)
-		return
-	}
-	jsonEncode(w, diagnostics)
-}
-
 // handleGetWorkspaceSessions lists sessions for a workspace.
 func (c *controllerV1) handleGetWorkspaceSessions(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -542,34 +509,6 @@ func (c *controllerV1) handleGetWorkspaceFileTrackerLastRead(w http.ResponseWrit
 		return
 	}
 	jsonEncode(w, t)
-}
-
-// handlePostWorkspaceLSPStart starts an LSP server for a path.
-func (c *controllerV1) handlePostWorkspaceLSPStart(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-
-	var req proto.LSPStartRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		c.server.logError(r, "Failed to decode request", "error", err)
-		jsonError(w, http.StatusBadRequest, "failed to decode request")
-		return
-	}
-
-	if err := c.backend.LSPStart(r.Context(), id, req.Path); err != nil {
-		c.handleError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
-// handlePostWorkspaceLSPStopAll stops all LSP servers.
-func (c *controllerV1) handlePostWorkspaceLSPStopAll(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := c.backend.LSPStopAll(r.Context(), id); err != nil {
-		c.handleError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
 }
 
 // handleGetWorkspaceAgent returns agent info for a workspace.
@@ -896,8 +835,6 @@ func (c *controllerV1) handleError(w http.ResponseWriter, r *http.Request, err e
 	status := http.StatusInternalServerError
 	switch {
 	case errors.Is(err, backend.ErrWorkspaceNotFound):
-		status = http.StatusNotFound
-	case errors.Is(err, backend.ErrLSPClientNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, backend.ErrAgentNotInitialized):
 		status = http.StatusBadRequest

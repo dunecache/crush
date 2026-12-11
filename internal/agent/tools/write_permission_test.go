@@ -16,7 +16,7 @@ func TestDeniedCreateLeavesNoDirectories(t *testing.T) {
 
 	tests := map[string]func(t *testing.T, workingDir, filePath string){
 		"write": func(t *testing.T, workingDir, filePath string) {
-			tool := NewWriteTool(nil, &mockPermissionService{deny: true}, &mockHistoryService{}, mockFileTrackerService{}, workingDir)
+			tool := NewWriteTool(&mockPermissionService{deny: true}, &mockHistoryService{}, mockFileTrackerService{}, workingDir)
 			input, err := json.Marshal(WriteParams{FilePath: filePath, Content: "hello"})
 			require.NoError(t, err)
 			ctx := context.WithValue(t.Context(), SessionIDContextKey, "session")

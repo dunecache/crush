@@ -14,7 +14,6 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
@@ -37,8 +36,6 @@ type countingWorkspace struct {
 	permMode       permission.PermissionMode
 	queued         []string
 	model          workspace.AgentModel
-	lspStates      map[string]workspace.LSPClientInfo
-	lspDiags       map[string]lsp.DiagnosticCounts
 	mcpStates      map[string]mcp.ClientInfo
 	mcpPendingAuth []mcp.PendingAuthServer
 
@@ -51,8 +48,6 @@ type countingWorkspace struct {
 	clearQueueCalls int
 	cancelCalls     int
 	modelCalls      int
-	lspStateCalls   int
-	lspDiagCalls    int
 	mcpStateCalls   int
 	mcpPendingCalls int
 }
@@ -101,16 +96,6 @@ func (w *countingWorkspace) AgentModel() workspace.AgentModel {
 	return w.model
 }
 
-func (w *countingWorkspace) LSPGetStates() map[string]workspace.LSPClientInfo {
-	w.lspStateCalls++
-	return w.lspStates
-}
-
-func (w *countingWorkspace) LSPGetDiagnosticCounts(name string) lsp.DiagnosticCounts {
-	w.lspDiagCalls++
-	return w.lspDiags[name]
-}
-
 func (w *countingWorkspace) MCPGetStates() map[string]mcp.ClientInfo {
 	w.mcpStateCalls++
 	return w.mcpStates
@@ -145,8 +130,6 @@ func (w *countingWorkspace) ListUserMessages(context.Context, string) ([]message
 
 func (w *countingWorkspace) WorkingDir() string { return "" }
 
-func (w *countingWorkspace) LSPStart(context.Context, string) {}
-
 func (w *countingWorkspace) Config() *config.Config { return nil }
 
 // syncProbes sums every synchronous counter; Update/View must keep this at
@@ -155,7 +138,7 @@ func (w *countingWorkspace) Config() *config.Config { return nil }
 func (w *countingWorkspace) syncProbes() int {
 	return w.readyCalls + w.agentBusyCalls +
 		w.queuedCalls + w.queueListCalls + w.permCalls +
-		w.modelCalls + w.lspStateCalls + w.lspDiagCalls +
+		w.modelCalls +
 		w.mcpStateCalls
 }
 
@@ -163,7 +146,7 @@ func (w *countingWorkspace) resetCounters() {
 	w.readyCalls, w.agentBusyCalls = 0, 0
 	w.queuedCalls, w.queueListCalls, w.permCalls = 0, 0, 0
 	w.permSetCalls, w.clearQueueCalls, w.cancelCalls = 0, 0, 0
-	w.modelCalls, w.lspStateCalls, w.lspDiagCalls = 0, 0, 0
+	w.modelCalls = 0
 	w.mcpStateCalls, w.mcpPendingCalls = 0, 0
 }
 
@@ -192,13 +175,12 @@ func newBusyUI(ws *countingWorkspace) *UI {
 // boundary (the tests using it must not call t.Parallel).
 func pinTTLs(t *testing.T) {
 	t.Helper()
-	oldBusy, oldQueue, oldLSP, oldMCP := busyCacheTTL, promptQueueTTL, lspStatesTTL, mcpStatesTTL
+	oldBusy, oldQueue, oldMCP := busyCacheTTL, promptQueueTTL, mcpStatesTTL
 	busyCacheTTL = time.Hour
 	promptQueueTTL = time.Hour
-	lspStatesTTL = time.Hour
 	mcpStatesTTL = time.Hour
 	t.Cleanup(func() {
-		busyCacheTTL, promptQueueTTL, lspStatesTTL, mcpStatesTTL = oldBusy, oldQueue, oldLSP, oldMCP
+		busyCacheTTL, promptQueueTTL, mcpStatesTTL = oldBusy, oldQueue, oldMCP
 	})
 }
 
@@ -209,7 +191,6 @@ func warmCaches(m *UI, busy bool) {
 	m.permModeCache.set(permission.PermissionModeNormal)
 	m.agentReady = true
 	m.promptQueueCheckedAt = time.Now()
-	m.lspCheckedAt = time.Now()
 	m.mcpCheckedAt = time.Now()
 }
 
@@ -225,7 +206,7 @@ func runCmds(m *UI, cmd tea.Cmd) {
 		for _, c := range msg {
 			runCmds(m, c)
 		}
-	case busyStateMsg, promptQueueMsg, agentRunSubmittedMsg, lspStatesMsg, agentModelChangedMsg, mcpStateChangedMsg:
+	case busyStateMsg, promptQueueMsg, agentRunSubmittedMsg, agentModelChangedMsg, mcpStateChangedMsg:
 		_, next := m.Update(msg)
 		runCmds(m, next)
 	}
@@ -691,10 +672,9 @@ func TestStalePromptQueuePreservesSessionScoping(t *testing.T) {
 }
 
 // TestRenderHelpersDoNotProbeWorkspace pins the render-path side of the
-// invariant for the model and LSP info: selectedLargeModel, lspInfo, and
-// lspErrorCount render from memoized state only. They run on every frame
-// (landing view, sidebar, compact header), and the probes behind them
-// (AgentIsReady, AgentModel, LSPGetStates, LSPGetDiagnosticCounts) are
+// invariant for the model info: selectedLargeModel renders from memoized
+// state only. It runs on every frame (landing view, sidebar, compact
+// header), and the probes behind it (AgentIsReady, AgentModel) are
 // synchronous HTTP round-trips in client/server mode.
 func TestRenderHelpersDoNotProbeWorkspace(t *testing.T) {
 	pinTTLs(t)
@@ -702,17 +682,9 @@ func TestRenderHelpersDoNotProbeWorkspace(t *testing.T) {
 	ws := &countingWorkspace{ready: true}
 	m := newBusyUI(ws)
 	m.agentReady = true
-	m.lspStates = map[string]workspace.LSPClientInfo{
-		"gopls": {Name: "gopls", State: lsp.StateReady, DiagnosticCount: 3},
-	}
-	m.lspDiagnostics = map[string]lsp.DiagnosticCounts{
-		"gopls": {Error: 2, Warning: 1},
-	}
 
 	for range 10 {
 		require.NotNil(t, m.selectedLargeModel())
-		m.lspInfo(40, 5, true)
-		require.Equal(t, 3, m.lspErrorCount())
 	}
 
 	// modelInfo reaches provider config only through the memoized model;
@@ -813,47 +785,6 @@ func TestMCPStateChangedRefreshesModel(t *testing.T) {
 	require.True(t, m.agentReady)
 	require.Equal(t, "post-mcp-model", m.agentModel.ModelCfg.Model,
 		"an MCP state change must refresh the memoized model")
-}
-
-// TestLSPEventRefreshIsOffThreadAndDeduped pins the LSP side of the
-// invariant: an LSP event must not fetch states synchronously in Update
-// (LSPGetStates + per-server LSPGetDiagnosticCounts are HTTP round-trips in
-// client/server mode, and diagnostics events arrive per edited file). It
-// schedules one off-thread fetch, dedups while one is in flight, and
-// re-dispatches a queued refresh when the in-flight fetch lands.
-func TestLSPEventRefreshIsOffThreadAndDeduped(t *testing.T) {
-	pinTTLs(t)
-
-	ws := &countingWorkspace{
-		ready:     true,
-		lspStates: map[string]workspace.LSPClientInfo{"gopls": {Name: "gopls", DiagnosticCount: 3}},
-		lspDiags:  map[string]lsp.DiagnosticCounts{"gopls": {Error: 2, Warning: 1}},
-	}
-	m := newBusyUI(ws)
-	warmCaches(m, false)
-	ws.resetCounters()
-
-	_, cmd := m.Update(pubsub.Event[workspace.LSPEvent]{
-		Payload: workspace.LSPEvent{Type: workspace.LSPEventDiagnosticsChanged, Name: "gopls"},
-	})
-	require.Zero(t, ws.syncProbes(), "the LSP event handler must not probe synchronously")
-	require.True(t, m.lspFetchInFlight, "an LSP event must schedule an off-thread refresh")
-
-	// A second event while the fetch is in flight queues a re-fetch instead
-	// of stacking another dispatch.
-	m.Update(pubsub.Event[workspace.LSPEvent]{
-		Payload: workspace.LSPEvent{Type: workspace.LSPEventDiagnosticsChanged, Name: "gopls"},
-	})
-	require.Zero(t, ws.syncProbes())
-	require.True(t, m.lspRefreshQueued, "an event during an in-flight fetch must queue a re-fetch")
-
-	runCmds(m, cmd)
-	require.False(t, m.lspFetchInFlight)
-	require.False(t, m.lspRefreshQueued, "the queued flag must clear once the re-dispatched fetch lands")
-	require.Equal(t, 3, m.lspStates["gopls"].DiagnosticCount, "fetched states must land in the cache")
-	require.Equal(t, 2, m.lspDiagnostics["gopls"].Error, "fetched severity counts must land in the cache")
-	require.Equal(t, 3, m.lspErrorCount())
-	require.Equal(t, 2, ws.lspStateCalls, "one fetch plus the queued re-fetch")
 }
 
 // TestRemoteYoloToggleUpdatesEditorPrompt pins the second fix: when an

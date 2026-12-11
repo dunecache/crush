@@ -50,7 +50,7 @@ breathing room and room for metadata, not more chrome.
 | Layer | Location | Notes |
 | --- | --- | --- |
 | CLI entry | `main.go`, `internal/cmd/root.go` | Cobra wiring into the TUI or one-shot runs. |
-| App wiring | `internal/app/app.go` | DB, config, agents, LSP, MCP, events. |
+| App wiring | `internal/app/app.go` | DB, config, agents, MCP, events. |
 | Root TUI model | `internal/ui/model/ui.go` | Screen state, layout, focus, frame cache, `View`. |
 | Session screen | `internal/ui/model/chat.go` | Composes transcript, pills, composer, sidebar. |
 | Composer | `internal/ui/model/composer.go` | Input surface, metadata row, footer hints. |

@@ -61,6 +61,19 @@ func TestEndpointsHandlers(t *testing.T) {
 	}
 }
 
+// TestEndpointsNoLSPRoutes pins the LSP deletion: no /lsps routes remain
+// registered, while the health endpoint still serves.
+func TestEndpointsNoLSPRoutes(t *testing.T) {
+	t.Parallel()
+	c := &controllerV1{}
+	var paths []string
+	for _, e := range c.endpoints() {
+		paths = append(paths, e.Method()+" "+e.Path())
+		require.NotContains(t, e.Path(), "/lsps", "LSP routes must stay deleted")
+	}
+	require.Contains(t, paths, "GET /v1/health")
+}
+
 // TestDocsEndpoints serves the docs routes from a bare server and
 // checks the HTML page and OpenAPI spec.
 func TestDocsEndpoints(t *testing.T) {

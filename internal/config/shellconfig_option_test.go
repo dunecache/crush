@@ -8,15 +8,12 @@ import (
 
 func TestShellConfigOptionBooleans(t *testing.T) {
 	store := loadCrushSh(t, `option debug true
-option progress false
-option auto-lsp false`)
+option progress false`)
 
 	opts := store.Config().Options
 	require.True(t, opts.Debug, "debug should be on")
 	require.NotNil(t, opts.Progress)
 	require.False(t, *opts.Progress, "progress should be off")
-	require.NotNil(t, opts.AutoLSP)
-	require.False(t, *opts.AutoLSP, "auto-lsp should be off")
 }
 
 // Config phrases this field negatively (disable_metrics) but the command

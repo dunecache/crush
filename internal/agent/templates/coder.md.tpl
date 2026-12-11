@@ -367,13 +367,7 @@ Git status (snapshot at conversation start - may be outdated):
 {{end}}
 </env>
 
-{{if gt (len .Config.LSP) 0}}
-<lsp>
-Diagnostics (lint/typecheck) included in tool output.
-- Fix issues in files you changed
-- Ignore issues in files you didn't touch (unless user asks)
-</lsp>
-{{end}}
+Run the project's build, tests, or checker (e.g. `go vet`, `tsc --noEmit`) via shell to check for errors.
 {{- if .AvailSkillXML}}
 
 {{.AvailSkillXML}}

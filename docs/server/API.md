@@ -66,7 +66,7 @@ These are the status codes you'll see:
 | Status | Meaning                                                                                                                                                                    |
 | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `400`  | Something is wrong with the request: bad JSON, a missing or malformed `client_id`, or an agent that isn't set up yet.                                                      |
-| `404`  | No such workspace. If it's one you opened, it has closed since then, or the server was replaced. Open it again instead of retrying. An unknown LSP name also gets a `404`. |
+| `404`  | No such workspace. If it's one you opened, it has closed since then, or the server was replaced. Open it again instead of retrying. |
 | `409`  | The request clashes with the current state: the agent is busy, the workspace is closing, you haven't opened your event stream yet, or your client ID was retired.          |
 | `413`  | The body is too big. Only the theme endpoint has a limit, which is 64 KiB.                                                                                                 |
 | `503`  | The server is shutting down. Start a new one and try again.                                                                                                                |
@@ -202,7 +202,6 @@ returns. A `session` event, for example, carries the same object as
 | `ssh_prompt_request`           | A command the agent ran needs an SSH password or passphrase, or a yes or no.   |
 | `ssh_prompt_notification`      | That prompt was answered or cancelled.                                         |
 | `file`                         | A file the agent changed has a new version in the session's file history.      |
-| `lsp_event`                    | An LSP server changed state, or its diagnostics changed.                       |
 | `mcp_event`                    | An MCP server changed state, or its tools, prompts, or resources changed.      |
 | `skills_event`                 | The set of available skills changed.                                           |
 | `config_changed`               | The workspace config changed. Fetch the workspace again to see the new config. |
@@ -606,15 +605,6 @@ Paths that start with `{id}/` are under `/v1/workspaces/`. For example,
 | `GET`  | `{id}/project/needs-init`  | Whether Crush should offer to initialize the project. |
 | `POST` | `{id}/project/init`        | Marks the project as initialized.                     |
 | `GET`  | `{id}/project/init-prompt` | The prompt Crush uses to initialize a project.        |
-
-### LSP
-
-| Method | Path                          | What it does                       |
-| ------ | ----------------------------- | ---------------------------------- |
-| `GET`  | `{id}/lsps`                   | Lists LSP servers and their state. |
-| `GET`  | `{id}/lsps/{lsp}/diagnostics` | Diagnostics from one LSP server.   |
-| `POST` | `{id}/lsps/start`             | Starts an LSP server.              |
-| `POST` | `{id}/lsps/stop`              | Stops all LSP servers.             |
 
 ### MCP
 

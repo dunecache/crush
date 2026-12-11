@@ -18,12 +18,10 @@ func TestTemplateFieldsSurviveExpansion(t *testing.T) {
 
 	result := loadScript(t, `provider add p --api-key "$V" --base-url "$V" --extra-header H "$V"
 mcp add m --command "$V" --args "$V" --env E "$V" --url "$V" --header H "$V" \
-  --oauth-client-id "$V" --oauth-client-secret "$V"
-lsp add l --command "$V" --args "$V" --env E "$V"`)
+  --oauth-client-id "$V" --oauth-client-secret "$V"`)
 
 	p := result["providers"].(map[string]any)["p"].(map[string]any)
 	m := result["mcp"].(map[string]any)["m"].(map[string]any)
-	l := result["lsp"].(map[string]any)["l"].(map[string]any)
 
 	fields := map[string]any{
 		"provider api_key":        p["api_key"],
@@ -36,9 +34,6 @@ lsp add l --command "$V" --args "$V" --env E "$V"`)
 		"mcp headers":             m["headers"].(map[string]any)["H"],
 		"mcp oauth_client_id":     m["oauth_client_id"],
 		"mcp oauth_client_secret": m["oauth_client_secret"],
-		"lsp command":             l["command"],
-		"lsp args":                l["args"].([]any)[0],
-		"lsp env":                 l["env"].(map[string]any)["E"],
 	}
 	for name, stored := range fields {
 		got, err := shell.ExpandValue(t.Context(), stored.(string), nil)

@@ -47,7 +47,7 @@ func TestWriteToolRequiresReadBeforeOverwriting(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("old"), 0o644))
 
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
-	tool := NewWriteTool(nil, &testutil.MockPermissionService{}, &mockHistoryService{}, neverReadFileTracker{}, workingDir)
+	tool := NewWriteTool(&testutil.MockPermissionService{}, &mockHistoryService{}, neverReadFileTracker{}, workingDir)
 
 	input, err := json.Marshal(WriteParams{FilePath: "existing.txt", Content: "new"})
 	require.NoError(t, err)
@@ -72,7 +72,7 @@ func TestWriteToolWritesEmptyNewFile(t *testing.T) {
 	workingDir := t.TempDir()
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
 
-	tool := NewWriteTool(nil, &testutil.MockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, workingDir)
+	tool := NewWriteTool(&testutil.MockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, workingDir)
 
 	input, err := json.Marshal(WriteParams{FilePath: "empty.txt", Content: ""})
 	require.NoError(t, err)

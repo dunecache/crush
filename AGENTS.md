@@ -5,8 +5,7 @@
 Crush is a terminal-based AI coding assistant built in Go by
 [Charm](https://charm.land). It connects to LLMs and gives them tools to read,
 write, and execute code. It supports multiple providers (Anthropic, OpenAI,
-Gemini, Bedrock, Copilot, Hyper, MiniMax, Vercel, and more), integrates with
-LSPs for code intelligence, and supports extensibility via MCP servers and
+Gemini, Bedrock, Copilot, Hyper, MiniMax, Vercel, and more), and supports extensibility via MCP servers and
 agent skills.
 
 The module path is `github.com/charmbracelet/crush`.
@@ -16,7 +15,7 @@ The module path is `github.com/charmbracelet/crush`.
 ```
 main.go                            CLI entry point (cobra via internal/cmd)
 internal/
-  app/app.go                       Top-level wiring: DB, config, agents, LSP, MCP, events
+  app/app.go                       Top-level wiring: DB, config, agents, MCP, events
   cmd/                             CLI commands (root, run, login, logout, models, sessions, logs, projects, server, schema, stats)
   config/
     config.go                      Config struct, context file paths, agent definitions
@@ -40,7 +39,6 @@ internal/
   db/                              SQLite via sqlc, with migrations
     sql/                           Raw SQL queries (consumed by sqlc)
     migrations/                    Schema migrations
-  lsp/                             LSP client manager, auto-discovery, on-demand startup
   ui/                              Bubble Tea v2 TUI (see internal/ui/AGENTS.md)
   permission/                      Tool permission checking and allow-lists
   pinentry/                        GPG pinentry: terminal handover watcher, plus the integrated
@@ -87,7 +85,7 @@ internal/
   `TODO.md`/`NOTES.md` or per-topic `FUTURE.md` scratchpads — put details in
   the relevant plan and register it on the board.
 - **Bash config format**: Crush's primary config format is `crushrc` — a
-  Bash script using builtins (`provider`, `model`, `mcp`, `lsp`,
+  Bash script using builtins (`provider`, `model`, `mcp`,
   `permissions`, `hook`, `options`) to define config. `crush.json` is still
   supported but is deprecated in favor of `crushrc` and may be removed in a
   future release. Shell config files are discovered alongside JSON configs
