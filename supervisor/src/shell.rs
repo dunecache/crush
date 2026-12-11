@@ -12,13 +12,14 @@
 //!   its own process group (`pgid == pid`), so the whole group can be
 //!   signalled by negative PID.
 //! - Two reader tasks stream 64KiB chunks into capped buffers.
-//! - Cancellation sends SIGINT to the group, waits a 5s grace (even if
-//!   the leader exits first, while group members survive), then SIGKILLs
-//!   the group — mirroring Go's `context.AfterFunc` in
+//! - Cancellation sends SIGINT to the group, waits [`EXEC_GRACE`]
+//!   (even if the leader exits first, while group members survive),
+//!   then SIGKILLs the group — mirroring Go's `context.AfterFunc` in
 //!   `processGroupExecHandler`.
-//! - After the leader exits, reader tasks are joined with a 6s timeout
-//!   (Go `WaitDelay = killTimeout + 1s` parity) and aborted, so a
-//!   descendant holding a stdio pipe open cannot hang completion.
+//! - After the leader exits, reader tasks are joined with
+//!   [`READER_JOIN_TIMEOUT`] (Go `WaitDelay = killTimeout + 1s`
+//!   parity) and aborted, so a descendant holding a stdio pipe open
+//!   cannot hang completion.
 //! - The group SIGINT retries briefly on ESRCH: `setsid` runs
 //!   pre-exec, so a group signal can race session/group formation when
 //!   the token is already cancelled. During the retry window the leader
@@ -28,12 +29,12 @@
 //!   run token itself (the stop watch only ends it on normal completion,
 //!   never on sender drop), and reader tasks stop when the token fires.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::capped_buffer::CappedBuffer;
 use crate::supervisor::CancellationToken;
@@ -48,14 +49,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 /// Grace between SIGINT and SIGKILL to the process group on cancel
-/// (Go `killTimeout`, 5s per the P3 plan constants).
+/// (Go `defaultKillTimeout`, `internal/shell/exec.go`: 2s). This is
+/// deliberately distinct from the background manager's
+/// `KILL_WAIT_TIMEOUT` (Go `killWaitTimeout`, 5s): the SIGKILL
+/// escalation must land well inside the manager's kill wait, so a
+/// SIGINT-ignoring process still completes a `kill` in time.
 #[cfg(unix)]
-pub const KILL_GRACE: Duration = Duration::from_secs(5);
+pub const EXEC_GRACE: Duration = Duration::from_secs(2);
+
+/// Slack past [`EXEC_GRACE`] for reader draining after cancel and
+/// for the reader join after leader exit (Go's `+1s` in
+/// `WaitDelay = killTimeout + 1s`).
+#[cfg(unix)]
+pub const READER_DRAIN_SLACK: Duration = Duration::from_secs(1);
 
 /// How long completion waits for reader tasks after the leader exits
 /// before aborting them (Go `WaitDelay = killTimeout + 1s`).
 #[cfg(unix)]
-pub const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
+pub const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Reader chunk size.
 #[cfg(unix)]
@@ -80,6 +91,11 @@ pub const SPILL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Cap on the spill directory; oldest files go first past this size.
 pub const SPILL_DIR_LIMIT: u64 = 256 << 20;
+
+/// Minimum interval between spill sweeps of one directory. The
+/// first spill in a directory always sweeps; later spills within
+/// the interval skip the directory scan.
+pub const SPILL_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Env markers forced on every child (Go `CrushEnvMarkers`,
 /// `internal/shell/shell.go`): tools can detect "am I being invoked by
@@ -162,8 +178,8 @@ impl Shell {
     /// Runs `command` under `bash -lc` in `cwd` with `env` entries applied
     /// over the inherited environment, streaming stdout/stderr into the
     /// capped buffers until the leader process exits or `token` cancels
-    /// (SIGINT to the process group, 5s grace, then SIGKILL). The
-    /// child's stdin is null.
+    /// (SIGINT to the process group, [`EXEC_GRACE`], then SIGKILL).
+    /// The child's stdin is null.
     pub async fn exec_stream(
         &self,
         token: &CancellationToken,
@@ -414,10 +430,14 @@ fn apply_child_env(cmd: &mut Command, env: &[(String, String)]) {
 
 /// Streams one pipe into a capped buffer in 64KiB chunks until EOF, the
 /// run token fires, or the owning future goes away (`stop` sender drop).
-/// On token cancel it briefly drains already-buffered output (bounded)
-/// before stopping, so the final bytes are not lost. Dropping a pending
-/// `read` future here is safe: the only branch that abandons one also
-/// stops reading for good.
+/// On token cancel it keeps draining until EOF or the
+/// `EXEC_GRACE + READER_DRAIN_SLACK` deadline measured from the cancel:
+/// a trap handler may print for a while after SIGINT before exiting,
+/// and a SIGINT-ignoring process is SIGKILLed at the grace deadline,
+/// after which its final output must still be captured. (The previous
+/// fixed 200ms drain window lost trap output slower than that.)
+/// Dropping a pending `read` future here is safe: the only branch that
+/// abandons one also stops reading for good.
 #[cfg(unix)]
 async fn pump<R>(
     mut reader: R,
@@ -432,15 +452,21 @@ async fn pump<R>(
         tokio::select! {
             biased;
             _ = token.cancelled() => {
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                let deadline =
+                    tokio::time::Instant::now() + EXEC_GRACE + READER_DRAIN_SLACK;
                 loop {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let remaining =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
-                    match tokio::time::timeout(remaining, reader.read(&mut chunk)).await {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                        Ok(Ok(n)) => buffer.write(&chunk[..n]),
+                    tokio::select! {
+                        biased;
+                        _stopped = async { stop_rx.wait_for(|done| *done).await.is_ok() } => break,
+                        result = tokio::time::timeout(remaining, reader.read(&mut chunk)) => match result {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => buffer.write(&chunk[..n]),
+                        },
                     }
                 }
                 break;
@@ -561,7 +587,7 @@ async fn escalate(
     if sigint_group_with_retry(pid).await {
         return;
     }
-    let deadline = tokio::time::Instant::now() + KILL_GRACE;
+    let deadline = tokio::time::Instant::now() + EXEC_GRACE;
     tokio::select! {
         // Map to `bool` inside the branch future so the watch `Ref`
         // (not `Send`) is dropped before the sleep below.
@@ -580,6 +606,29 @@ async fn escalate(
         _ = tokio::time::sleep_until(deadline) => {}
     }
     let _ = signal_group(pid, libc::SIGKILL);
+}
+
+/// Test-only shell snippet that execs `sleep <secs>` after resetting
+/// SIGINT to `SIG_DFL`.
+///
+/// Why not `trap - INT; exec sleep`: a signal ignored on entry to a
+/// non-interactive bash cannot be trapped or reset by that shell
+/// (POSIX), so under a harness that launches the test binary with
+/// SIGINT ignored, `sleep` inherits the ignore and only the grace
+/// SIGKILL ends it — the historical flake in the kill-timing tests.
+/// A python3 resetter explicitly sets `SIG_DFL` before exec, which
+/// works regardless of the inherited disposition. Where python3 is
+/// unavailable the snippet falls back to plain `sleep`, which the
+/// constant-derived test bounds still cover via the SIGKILL path.
+#[cfg(test)]
+pub(crate) fn sigint_default_sleep(secs: u32) -> String {
+    format!(
+        "if command -v python3 >/dev/null 2>&1; then \
+         exec python3 -c 'import signal,os,sys; \
+         signal.signal(signal.SIGINT, signal.SIG_DFL); \
+         os.execvp(\"sleep\", [\"sleep\", sys.argv[1]])' {secs}; \
+         else exec sleep {secs}; fi"
+    )
 }
 
 // --- Truncate-for-persist + spill-to-file (port of truncate.go) -----------
@@ -828,20 +877,31 @@ fn restrict_dir_permissions(dir: &Path) {
     }
 }
 
-/// Spill directories already swept by this process (Go `prunedDirs`):
-/// one sweep per directory per process.
-static PRUNED_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Last spill sweep per directory in this process, throttling
+/// sweeps to at most one per [`SPILL_SWEEP_INTERVAL`] per directory
+/// (the first spill in a directory always sweeps).
+static LAST_SPILL_SWEEP: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether a directory last swept at `last` is due for another
+/// sweep at `now`: never swept, or swept at least
+/// [`SPILL_SWEEP_INTERVAL`] ago.
+fn spill_sweep_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|prev| now.duration_since(prev) >= SPILL_SWEEP_INTERVAL)
+}
 
 /// Deletes spill files older than the retention window, then the oldest
 /// of what remains until the directory fits the size cap. Only files
-/// matching `output-*.log` are touched.
+/// matching `output-*.log` are touched. Sweeps are throttled per
+/// directory (see [`LAST_SPILL_SWEEP`]).
 fn prune_spills(dir: &Path) {
     {
-        let mut swept = PRUNED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-        if !swept.insert(dir.to_path_buf()) {
+        let mut swept = LAST_SPILL_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if !spill_sweep_due(swept.get(dir).copied(), now) {
             return;
         }
+        swept.insert(dir.to_path_buf(), now);
     }
 
     let entries = match std::fs::read_dir(dir) {
@@ -1203,11 +1263,17 @@ mod tests {
         let pid = read_pid_file(&pidfile).await.expect("grandchild pid file");
         assert!(pid_alive(pid), "grandchild {pid} should be running");
 
+        // Bash backgrounds `sleep` with SIGINT ignored (no job
+        // control), so the grandchild dies on the grace SIGKILL in
+        // every disposition — the bound derives from EXEC_GRACE and
+        // a wedged escalation (grandchild runs to natural exit)
+        // still blows past it.
+        let bound = EXEC_GRACE + Duration::from_secs(4);
         let started = std::time::Instant::now();
         token.cancel();
-        let outcome = tokio::time::timeout(Duration::from_secs(7), handle)
+        let outcome = tokio::time::timeout(bound, handle)
             .await
-            .expect("cancelled run exceeded 7s")
+            .expect("cancelled run exceeded bound")
             .expect("exec task panicked");
         let elapsed = started.elapsed();
         // A killed grandchild whose parent already exited becomes a
@@ -1229,7 +1295,7 @@ mod tests {
                 libc::kill(pid, libc::SIGKILL);
             }
         }
-        assert!(elapsed < Duration::from_secs(7), "took {elapsed:?}");
+        assert!(elapsed < bound, "took {elapsed:?}, bound {bound:?}");
         assert!(!alive_after, "grandchild {pid} survived cancel");
         assert_ne!(outcome.exit_code, 0, "stdout: {}", out.string());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1274,18 +1340,25 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let dir = temp_dir("precancel");
+        // SIGINT-responsive sleep (SIGINT reset to SIG_DFL before
+        // exec; see `sigint_default_sleep`): under a harness that
+        // ignores SIGINT the reset makes the SIGINT path fire, and
+        // where the precancel races the reset the grace SIGKILL
+        // still lands inside the bound.
+        let command = sigint_default_sleep(30);
+        let bound = EXEC_GRACE + Duration::from_secs(3);
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
-            Duration::from_secs(10),
-            Shell::new().exec_stream(&token, "sleep 30", &dir, &[], out, err),
+            bound + Duration::from_secs(3),
+            Shell::new().exec_stream(&token, &command, &dir, &[], out, err),
         )
         .await
-        .expect("pre-cancelled run exceeded 10s");
+        .expect("pre-cancelled run exceeded timeout");
         let elapsed = started.elapsed();
-        // < 5s also proves the pipe reached EOF (the sleep died):
-        // a surviving sleep holding stdout would take the 6s reader
-        // join timeout instead.
-        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        // Inside grace+slack also proves the pipe reached EOF (the
+        // sleep died): a surviving sleep holding stdout would take
+        // the READER_JOIN_TIMEOUT path instead.
+        assert!(elapsed < bound, "took {elapsed:?}, bound {bound:?}");
         assert!(
             matches!(outcome.exit_code, 130 | 137),
             "exit_code {}",
@@ -1326,7 +1399,10 @@ mod tests {
         handle.abort();
         token.cancel();
 
-        let gone = wait_pid_gone(pid, Duration::from_secs(7)).await;
+        // The backgrounded sleeper ignores SIGINT (bash background
+        // semantics), so it dies on the grace SIGKILL; the bound
+        // derives from EXEC_GRACE plus zombie-reaping slack.
+        let gone = wait_pid_gone(pid, EXEC_GRACE + Duration::from_secs(5)).await;
         kill_pid_best_effort(pid);
         assert!(gone, "grandchild {pid} survived drop + token cancel");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1359,10 +1435,94 @@ mod tests {
         assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
         assert!(out.string().contains("done"), "stdout: {}", out.string());
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < READER_JOIN_TIMEOUT + Duration::from_secs(4),
             "completion hung on pipe holder: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reader drain regression: on cancel the pumps used to stop
+    /// after a fixed 200ms, losing output a SIGINT trap prints
+    /// slower than that. The handler here prints 500ms after the
+    /// SIGINT and exits 42; the output must be retained and the run
+    /// must complete inside EXEC_GRACE + slack. The python3 branch
+    /// resets SIGINT to SIG_DFL before installing the handler (a
+    /// shell cannot trap a signal ignored on entry); the fallback
+    /// is the equivalent bash trap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_drain_retains_slow_trap_output() {
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("drain");
+        let command = concat!(
+            "if command -v python3 >/dev/null 2>&1; then ",
+            "exec python3 -c 'import signal,sys,time\n",
+            "def handler(sig,frm):\n",
+            "    time.sleep(0.5)\n",
+            "    print(\"trapped-out\", flush=True)\n",
+            "    sys.exit(42)\n",
+            "signal.signal(signal.SIGINT, signal.SIG_DFL)\n",
+            "signal.signal(signal.SIGINT, handler)\n",
+            "print(\"ready\", flush=True)\n",
+            "while True:\n",
+            "    time.sleep(0.05)\n",
+            "'; else trap 'sleep 0.5; echo trapped-out; exit 42' INT; ",
+            "echo ready; while :; do sleep 0.05; done; fi",
+        );
+
+        let shell = Shell::new();
+        let task_token = token.clone();
+        let task_out = out.clone();
+        let task_err = err.clone();
+        let task_dir = dir.clone();
+        let handle = tokio::spawn(async move {
+            shell
+                .exec_stream(&task_token, command, &task_dir, &[], task_out, task_err)
+                .await
+        });
+
+        // Wait until the handler is installed before cancelling.
+        let mut ready = false;
+        for _ in 0..500 {
+            if out.string().contains("ready") {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "handler never became ready: {}", out.string());
+
+        let bound = EXEC_GRACE + Duration::from_secs(4);
+        let started = std::time::Instant::now();
+        token.cancel();
+        let outcome = tokio::time::timeout(bound, handle)
+            .await
+            .expect("cancelled drain run exceeded bound")
+            .expect("exec task panicked");
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < bound, "took {elapsed:?}, bound {bound:?}");
+        assert_eq!(outcome.exit_code, 42, "stdout: {}", out.string());
+        assert!(
+            out.string().contains("trapped-out"),
+            "slow trap output lost in drain: stdout={} stderr={}",
+            out.string(),
+            err.string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go parity pin: EXEC_GRACE is `defaultKillTimeout` (2s) and
+    /// the reader join is WaitDelay (grace + 1s). Splitting these
+    /// from the manager's 5s kill wait is what lets a
+    /// SIGINT-ignoring process still die inside a manager kill.
+    #[cfg(unix)]
+    #[test]
+    fn exec_grace_matches_go_default_kill_timeout() {
+        assert_eq!(EXEC_GRACE, Duration::from_secs(2));
+        assert_eq!(READER_DRAIN_SLACK, Duration::from_secs(1));
+        assert_eq!(READER_JOIN_TIMEOUT, EXEC_GRACE + READER_DRAIN_SLACK);
     }
 
     #[cfg(unix)]
@@ -1516,6 +1676,48 @@ mod tests {
         assert!(junk.exists(), "unrelated file was pruned");
         assert!(!older_big.exists(), "oldest oversized spill survived");
         assert!(newer_big.exists(), "newer spill wrongly pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sweep throttle decision: first sweep always due, then not
+    /// due until the full interval has elapsed (boundary inclusive).
+    #[test]
+    fn spill_sweep_due_gates_on_interval() {
+        let t0 = Instant::now();
+        assert!(spill_sweep_due(None, t0), "never swept must be due");
+        assert!(!spill_sweep_due(Some(t0), t0), "just swept is not due");
+        assert!(
+            !spill_sweep_due(Some(t0), t0 + SPILL_SWEEP_INTERVAL - Duration::from_secs(1)),
+            "inside the interval is not due"
+        );
+        assert!(
+            spill_sweep_due(Some(t0), t0 + SPILL_SWEEP_INTERVAL),
+            "interval elapsed is due"
+        );
+    }
+
+    /// Throttle wiring: the first spill in a directory sweeps, a
+    /// second spill inside the interval does not re-sweep (an
+    /// expired file created after the first sweep survives it).
+    /// The re-sweep-after-interval half is covered by
+    /// `spill_sweep_due_gates_on_interval` (instants cannot be
+    /// backdated past a fresh boot's monotonic origin).
+    #[cfg(unix)]
+    #[test]
+    fn spill_sweep_throttled_per_dir() {
+        let dir = temp_dir("sweep-throttle");
+        let spill_dir = dir.join(SPILL_SUBDIR);
+        spill_output("first body", &dir).expect("first spill sweeps");
+
+        let stale = spill_dir.join("output-stale.log");
+        std::fs::write(&stale, b"stale").expect("write stale");
+        set_mtime(&stale, Duration::from_secs(8 * 24 * 60 * 60));
+
+        spill_output("second body", &dir).expect("second spill");
+        assert!(
+            stale.exists(),
+            "second spill inside the sweep interval must not re-sweep"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

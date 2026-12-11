@@ -42,8 +42,11 @@ pub const COMPLETED_JOB_RETENTION: Duration = Duration::from_secs(8 * 60 * 60);
 /// Retention window in unix seconds, for the prune cutoff.
 const COMPLETED_JOB_RETENTION_SECS: i64 = 8 * 60 * 60;
 
-/// Default bound for kill waits (Go `killWaitTimeout`). Kill
-/// callers pass their own timeout; tests shorten it.
+/// Default bound for kill waits (Go `killWaitTimeout`, 5s). Kill
+/// callers pass their own timeout; tests shorten it. Distinct from
+/// the shell core's `EXEC_GRACE` (Go `defaultKillTimeout`, 2s): the
+/// grace SIGKILL lands well inside this wait, so even a
+/// SIGINT-ignoring job completes a kill issued with this bound.
 pub const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Process-wide job id source (Go `idCounter`).
@@ -620,6 +623,22 @@ mod tests {
         }
     }
 
+    /// Go parity pin: the manager kill wait (5s, `killWaitTimeout`)
+    /// must exceed the shell SIGINT→SIGKILL grace (2s,
+    /// `defaultKillTimeout`) so a stubborn job's escalation lands
+    /// inside a kill issued with the default bound. Conflating the
+    /// two at 5s was the historical kill-test flake.
+    #[cfg(unix)]
+    #[test]
+    fn exec_grace_fits_inside_kill_wait() {
+        assert_eq!(crate::shell::EXEC_GRACE, Duration::from_secs(2));
+        assert_eq!(KILL_WAIT_TIMEOUT, Duration::from_secs(5));
+        assert!(
+            crate::shell::EXEC_GRACE < KILL_WAIT_TIMEOUT,
+            "SIGKILL escalation must land inside the manager kill wait"
+        );
+    }
+
     #[test]
     fn detach_register_request_unregister() {
         let manager = BackgroundShellManager::new();
@@ -693,8 +712,12 @@ mod tests {
     async fn ceiling_blocks_second_start_while_running() {
         let dir = temp_dir("ceiling");
         let manager = BackgroundShellManager::new();
+        // SIGINT-responsive sleep (see `sigint_default_sleep`): the
+        // kill below must complete inside KILL_WAIT_TIMEOUT in
+        // every harness disposition — instantly via SIGINT when
+        // the reset wins, via the EXEC_GRACE SIGKILL otherwise.
         let first = manager
-            .start("ws-a", &dir, "sleep 30", "", 1)
+            .start("ws-a", &dir, &crate::shell::sigint_default_sleep(30), "", 1)
             .expect("first start");
         let err = manager.start("ws-a", &dir, "echo hi", "", 1).unwrap_err();
         assert!(
@@ -715,7 +738,13 @@ mod tests {
         let dir = temp_dir("getlist");
         let manager = BackgroundShellManager::new();
         let shell = manager
-            .start("ws-a", &dir, "sleep 30", "", 50)
+            .start(
+                "ws-a",
+                &dir,
+                &crate::shell::sigint_default_sleep(30),
+                "",
+                50,
+            )
             .expect("start");
 
         let retrieved = manager.get(shell.id()).expect("get finds the shell");
@@ -730,7 +759,10 @@ mod tests {
 
         // Cleanup: cancel the run token directly (no longer tracked).
         shell.run_token.cancel();
-        assert!(wait_done(&shell, Duration::from_secs(10)).await);
+        assert!(
+            wait_done(&shell, crate::shell::EXEC_GRACE + Duration::from_secs(5)).await,
+            "cancelled job wedged past grace + slack"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -739,11 +771,15 @@ mod tests {
     async fn kill_owned_isolates_owners() {
         let dir = temp_dir("killowned");
         let manager = BackgroundShellManager::new();
+        // SIGINT-responsive sleeps (see `sigint_default_sleep`):
+        // kill_owned's KILL_WAIT_TIMEOUT wait must observe owner
+        // a's completion in every harness disposition.
+        let sleep = crate::shell::sigint_default_sleep(30);
         let shell_a = manager
-            .start("ws-a", &dir, "sleep 30", "", 50)
+            .start("ws-a", &dir, &sleep, "", 50)
             .expect("start a");
         let shell_b = manager
-            .start("ws-b", &dir, "sleep 30", "", 50)
+            .start("ws-b", &dir, &sleep, "", 50)
             .expect("start b");
 
         manager.kill_owned("ws-a", KILL_WAIT_TIMEOUT).await;
@@ -795,11 +831,15 @@ mod tests {
             "kill blocked past its timeout: {elapsed:?}"
         );
 
-        let gone = wait_pid_gone(pid, Duration::from_secs(10)).await;
+        // The SIGKILL lands at EXEC_GRACE after the kill's cancel;
+        // anything wedged past grace + slack means the escalation
+        // never fired and the assertions must fail.
+        let bound = crate::shell::EXEC_GRACE + Duration::from_secs(5);
+        let gone = wait_pid_gone(pid, bound).await;
         kill_pid_best_effort(pid);
         assert!(gone, "stubborn sleeper {pid} survived SIGKILL escalation");
         assert!(
-            wait_done(&shell, Duration::from_secs(10)).await,
+            wait_done(&shell, bound).await,
             "stubborn job never completed after SIGKILL"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -887,7 +927,7 @@ mod tests {
         track(&manager, "running", 0);
 
         let shell = manager
-            .start("ws-a", &dir, "sleep 1", "", 50)
+            .start("ws-a", &dir, &crate::shell::sigint_default_sleep(1), "", 50)
             .expect("start triggers prune");
 
         assert_eq!(manager.list().len(), MAX_FINISHED_JOBS + 2);
