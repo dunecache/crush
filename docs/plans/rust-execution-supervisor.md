@@ -1,6 +1,6 @@
 # Rust Execution Supervisor — Design
 
-Status: P3 implemented (shell + background jobs; shell *tool* dispatch P4; OpenAI-compat + Anthropic providers, Bedrock deferred); P4–P5 pending/follow-on.
+Status: P4 implemented (native shell/read/write/edit/grep/glob/question/skill tools + hooks-before-permissions gate; OpenAI-compat + Anthropic providers, Bedrock deferred); P5 pending/follow-on.
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
@@ -30,17 +30,33 @@ Known limitations / follow-ons (honest status):
   Limitations: **real-bash deviation** — the core spawns the OS
   `bash -lc` instead of Go's embedded shell interpreter, so the Go
   shell dangerous-command **blocklist** and **turtle** semantics do
-  not apply (blocklist/turtle/`execute` remain deferred, P4);
+  not apply (`execute`/turtle remain deferred; the shell *tool*'s
+  blocklist scan landed in P4);
   **pinentry/askpass env deferred** — Go's `withNonInteractiveEnv`
   also forces the integrated pinentry (`GitWrapperEnv`) and ssh
   askpass (`AskpassEnv`) variables on every shell execution; the
   Rust core ports only the noninteractive core list plus the Crush
   markers and `HERDR_*` stripping, so those pinentry/askpass
   overrides are not applied yet; the shell ***tool* dispatch** over
-  this runner is still P4 (only the
-  bang endpoint consumes it so far); first-message titling on the
+  this runner landed in P4; first-message titling on the
   shell path is **title-only** (`"$ <command>"` on an untitled
   session) — small-model titling is P5.
+- Tools landed in P4: native `shell` (over the P3 runner, with Go
+  output formatting and background support), `read`/`write`/`edit`/
+  `grep`/`glob`, `question`, and `skill`, all behind the
+  PreToolUse-hooks-before-permissions gate (normal/yolo/sysadmin
+  modes, session grants/auto-approve, cancel-while-pending).
+  Limitations: `execute`/`search`/LSP helpers/MCP tools are
+  deferred with a clear tool error (never a silent stub); no LSP
+  diagnostics, filetracker, or history side effects are produced
+  (in-memory read-tracking only enforces must-read-before-write/
+  edit); skill content comes from the creation-time config
+  snapshot, so skills changed on disk after workspace creation are
+  stale and builtin `crush://` skills are unavailable; the edit
+  tool's whitespace fallback is a bounded port (exact-match paths
+  are faithful; the fallback does whole-line matching with Go's
+  indentation adaptation within bounded scans). Go's auto-continue
+  nudge for premature `end_turn` turns is not ported.
 - Trust model: the TCP listener is an **unauthenticated control
   plane** — any local process that can reach the TCP port can push
   config (`config/set` can retarget a provider `base_url` and

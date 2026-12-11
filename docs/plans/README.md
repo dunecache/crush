@@ -42,7 +42,7 @@ Last updated: 2026-12-11.
 | [`config-backlog.md`](config-backlog.md) | **Backlog** — unimplemented ideas | Future config features (not part of the current contract) |
 | [`lsp-mcp-perf.md`](lsp-mcp-perf.md) | **Implemented** (`perf/lsp-mcp-lifecycle`); race parity remains | LSP candidate index/catalog reuse, MCP idempotent init, per-workspace scoping. LSP half superseded by `delete-lsp` below |
 | [`delete-lsp.md`](delete-lsp.md) | **Implemented** on `delete-lsp` branch (pending merge) | Remove built-in LSP client, spawned servers per instance, config/UI/proto surface; diagnostics via build/tests |
-| [`rust-execution-supervisor.md`](rust-execution-supervisor.md) | **P3 implemented** (shell + background jobs; shell *tool* dispatch P4); P2 providers (OpenAI-compat + Anthropic; Bedrock deferred); P4–P5 pending/follow-on | Rust execution supervisor before any Rust TUI: run loop, 429/retry, cancellation, background jobs, subagents behind the v1 proto seam; Rust replaces Go server, sole SQLite writer, execution-subset endpoints + client handshake fix |
+| [`rust-execution-supervisor.md`](rust-execution-supervisor.md) | **P4 implemented** (native tools + hooks/permissions gate; shell *tool* + background jobs from P3); P2 providers (OpenAI-compat + Anthropic; Bedrock deferred); P5 pending/follow-on | Rust execution supervisor before any Rust TUI: run loop, 429/retry, cancellation, background jobs, tools, subagents behind the v1 proto seam; Rust replaces Go server, sole SQLite writer, execution-subset endpoints + client handshake fix |
 
 Reference material (not plans): [`docs/design/DESIGN.md`](../design/DESIGN.md)
 (design authority; status tracked here and in its §§4, 8),
