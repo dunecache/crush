@@ -170,9 +170,11 @@ mcp add local-server --type http --url "http://localhost:3000/mcp" --header "Aut
 }
 
 // TestLoadShellConfig_LSPRemoved pins the post-deletion behavior: the
-// `lsp` builtin and the `option auto-lsp`/`option debug-lsp` options no
-// longer exist, so legacy crushrc scripts fail loudly instead of silently
-// applying configuration.
+// `lsp` builtin was removed, so legacy crushrc scripts fail loudly at
+// any script position instead of silently dropping their lsp lines. The
+// mid-script case matters: an unregistered command would fall through to
+// external-command lookup, whose 127 the embedded shell tolerates
+// mid-script without errexit.
 func TestLoadShellConfig_LSPRemoved(t *testing.T) {
 	t.Parallel()
 
@@ -182,7 +184,13 @@ func TestLoadShellConfig_LSPRemoved(t *testing.T) {
 	lspPath := filepath.Join(dir, "crushrc-lsp")
 	_, err := LoadShellConfig(t.Context(), lspPath, []byte(lspScript))
 	require.Error(t, err)
-	require.ErrorContains(t, err, "exit status 127")
+	require.ErrorContains(t, err, "lsp builtin was removed")
+
+	midScript := "option debug true\nlsp add gopls --command gopls\noption progress false"
+	midPath := filepath.Join(dir, "crushrc-mid")
+	_, err = LoadShellConfig(t.Context(), midPath, []byte(midScript))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "lsp builtin was removed")
 
 	optScript := "option auto-lsp false"
 	optPath := filepath.Join(dir, "crushrc-opt")
