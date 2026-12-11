@@ -269,6 +269,11 @@ struct SupervisorState {
     /// `interruptRetryWait` lookup). Absent while no wait runs, so a
     /// new prompt for a busy session cancels it only mid-wait.
     retry_interrupts: HashMap<String, CancellationToken>,
+    /// Parent sessions already swept for orphaned subagent reports
+    /// by this process (Go coordinator `reconciled`): the sweep runs
+    /// once per session per process, only while the session has no
+    /// active turn.
+    reconciled: HashSet<String>,
 }
 
 impl SupervisorState {
@@ -1043,6 +1048,208 @@ impl Supervisor {
         )?;
         self.publish_message(&msg, true);
         Ok(())
+    }
+
+    /// Go `reconcileDispatches`' interrupted-report output text for
+    /// a subagent a previous process left without any text.
+    const ORPHAN_INTERRUPTED_OUTPUT: &'static str = "Interrupted: Crush exited while this subagent was running. Its session is kept; a subagent call with its sessionID resumes it with the work in context.";
+
+    /// Sweeps every session in this workspace for subagents left
+    /// without a report by a previous process and appends exactly
+    /// one failed `SubAgentReport` per orphan (Go
+    /// `reconcileDispatches`): the parent transcript shows the call
+    /// backgrounded (or never answered) and nothing in this process
+    /// is running it, so without this the parent would wait forever
+    /// on a report that is never coming. Returns how many reports
+    /// were appended. A mismatched `workspace_id` (this supervisor
+    /// serves exactly one workspace) sweeps nothing.
+    ///
+    /// Trigger: lazily, on the first run posted to a parent session
+    /// after supervisor start (`run_accepted_inner` calls the
+    /// per-session sweep before dispatch, mirroring Go's coordinator
+    /// reconciling before the first turn), plus this explicit
+    /// workspace-wide entry point. Per session it runs once per
+    /// process and only while the session has no active turn; a
+    /// busy session is left unmarked so its next idle turn sweeps.
+    pub fn reconcile_orphans(&self, workspace_id: &str) -> usize {
+        if workspace_id != self.inner.workspace_id {
+            return 0;
+        }
+        let ids: Vec<String> =
+            match self.with_db(|db| db.list_sessions().map_err(|e| e.to_string())) {
+                Ok(rows) => rows.into_iter().map(|s| s.id).collect(),
+                Err(_) => return 0,
+            };
+        ids.iter()
+            .map(|id| self.reconcile_orphans_for_session(id))
+            .sum()
+    }
+
+    /// Per-parent-session orphan sweep (see [`Supervisor::reconcile_orphans`]).
+    /// Replays the parent transcript: a `subagent` tool call whose
+    /// result moved it to the background (or which has no result at
+    /// all) stays open until a `SubAgentReport` for its label/session
+    /// lands; a synchronous result closes its call. Open dispatches
+    /// this process still has registered are skipped (their report
+    /// is in flight), and the deterministic rebuilt report is
+    /// deduplicated through `report_recorded`, so a fresh supervisor
+    /// over the same DB never appends a second copy.
+    fn reconcile_orphans_for_session(&self, parent_session_id: &str) -> usize {
+        {
+            let state = self.inner.lock();
+            if state.reconciled.contains(parent_session_id)
+                || state.active.contains_key(parent_session_id)
+            {
+                return 0;
+            }
+        }
+        let parent_msgs: Vec<proto::Message> =
+            match self.with_db(|db| db.list_messages(parent_session_id)) {
+                Ok(rows) => rows.into_iter().map(db_message_to_proto).collect(),
+                Err(_) => return 0,
+            };
+        self.inner
+            .lock()
+            .reconciled
+            .insert(parent_session_id.to_string());
+
+        /// One dispatched subagent call still awaiting its report.
+        struct OpenDispatch {
+            /// Label from the backgrounded result's metadata; empty
+            /// until one names it.
+            label: String,
+            child_session_id: String,
+        }
+        let mut by_call: HashMap<String, OpenDispatch> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut closed_labels: HashSet<String> = HashSet::new();
+        let mut closed_sessions: HashSet<String> = HashSet::new();
+        for msg in &parent_msgs {
+            for part in &msg.parts {
+                match part {
+                    proto::ContentPart::ToolCall(call) if call.name == "subagent" => {
+                        if !by_call.contains_key(&call.id) {
+                            by_call.insert(
+                                call.id.clone(),
+                                OpenDispatch {
+                                    label: String::new(),
+                                    child_session_id: crate::subagent::agent_tool_session_id(
+                                        &msg.id, &call.id,
+                                    ),
+                                },
+                            );
+                            order.push(call.id.clone());
+                        }
+                    }
+                    proto::ContentPart::ToolResult(result) if result.name == "subagent" => {
+                        let meta: Value =
+                            serde_json::from_str(&result.metadata).unwrap_or(Value::Null);
+                        let backgrounded = meta
+                            .get("backgrounded")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if backgrounded {
+                            if let Some(open) = by_call.get_mut(&result.tool_call_id) {
+                                if let Some(label) = meta
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    open.label = label.to_string();
+                                }
+                                if let Some(session) = meta
+                                    .get("session_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    open.child_session_id = session.to_string();
+                                }
+                            }
+                        } else {
+                            // Synchronous result: the call completed
+                            // inline and owes no report.
+                            by_call.remove(&result.tool_call_id);
+                        }
+                    }
+                    proto::ContentPart::SubAgentReport(report) => {
+                        closed_labels.insert(report.label.clone());
+                        if !report.session_id.is_empty() {
+                            closed_sessions.insert(report.session_id.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut appended = 0;
+        for call_id in &order {
+            let Some(open) = by_call.get(call_id) else {
+                continue;
+            };
+            let label = if open.label.is_empty() {
+                crate::subagent::background_label(call_id)
+            } else {
+                open.label.clone()
+            };
+            if closed_labels.contains(&label) || closed_sessions.contains(&open.child_session_id) {
+                continue;
+            }
+            if self
+                .subagent
+                .dispatch_registered(parent_session_id, &label, &open.child_session_id)
+            {
+                continue;
+            }
+            let output = self
+                .child_last_assistant_text(&open.child_session_id)
+                .unwrap_or_else(|| Self::ORPHAN_INTERRUPTED_OUTPUT.to_string());
+            let report = proto::SubAgentReport {
+                label,
+                output,
+                failed: true,
+                status: "interrupted".to_string(),
+                session_id: open.child_session_id.clone(),
+                error: "Crush exited while this subagent was running.".to_string(),
+                ..Default::default()
+            };
+            if self.report_recorded(parent_session_id, &report) {
+                continue;
+            }
+            match self.record_subagent_report(parent_session_id, &report) {
+                Ok(()) => appended += 1,
+                Err(err) => eprintln!(
+                    "Failed to record orphan subagent report for {} in {}: {err}",
+                    report.label, parent_session_id
+                ),
+            }
+        }
+        appended
+    }
+
+    /// The last non-empty assistant text of a child session (Go
+    /// `subAgentActivity`'s `lastText`), for orphan report output.
+    fn child_last_assistant_text(&self, child_session_id: &str) -> Option<String> {
+        let rows = self.with_db(|db| db.list_messages(child_session_id)).ok()?;
+        let mut last: Option<String> = None;
+        for row in rows {
+            let msg = db_message_to_proto(row);
+            if msg.role != "assistant" {
+                continue;
+            }
+            let text: String = msg
+                .parts
+                .iter()
+                .map(|part| match part {
+                    proto::ContentPart::Text(text) => text.text.clone(),
+                    _ => String::new(),
+                })
+                .collect();
+            if !text.trim().is_empty() {
+                last = Some(text);
+            }
+        }
+        last
     }
 
     /// The workspace id this supervisor serves.
@@ -2024,6 +2231,12 @@ impl Supervisor {
         for session_id in &sessions {
             self.inner.sync_busy_flag(session_id);
         }
+        // Workspace teardown also cancels detached subagent
+        // children: stop every registered dispatch entry (its token
+        // hangs off the workspace root cancelled above; stopping
+        // records the stop reason so the settle reports "stopped"
+        // instead of waking a closing workspace).
+        self.subagent.stop_all("the workspace was closed");
         // Workspace teardown also stops this workspace's
         // background shells (owner-tagged): extract + token-cancel
         // synchronously first — no fire-and-forget window where
@@ -2131,6 +2344,12 @@ impl Supervisor {
         let session_id = session_id.to_string();
         let prompt = prompt.to_string();
         let run_id = run_id.to_string();
+
+        // Before the first turn on a session, tell it about any
+        // subagent a previous process left without a report
+        // (Go coordinator `reconcileDispatches` trigger; the sweep
+        // itself no-ops while a turn is active or already swept).
+        self.reconcile_orphans_for_session(&session_id);
 
         enum Decision {
             Closing,
@@ -9968,5 +10187,111 @@ mod tests {
             wait_job_done(&job_b, Duration::from_secs(10)).await,
             "workspace b job dies with its own cancel_all"
         );
+    }
+
+    /// Task 2 orphan settle sweep: a child session that finished (or was
+    /// cut off) while its parent transcript shows the subagent call
+    /// backgrounded with no report gets exactly one failed
+    /// `SubAgentReport` (output = last child assistant text), and a
+    /// second sweep — even from a fresh supervisor over the same DB —
+    /// appends nothing.
+    #[tokio::test]
+    async fn lifecycle_orphan_sweep_appends_one_failed_report() {
+        let h = harness("orphansweep", stub(vec![text("unused")]));
+        seed_session(&h, "parent1");
+        let child_id = crate::subagent::agent_tool_session_id("msg1", "call1");
+        h.supervisor
+            .create_child_session(&child_id, "parent1", "child work", None)
+            .expect("create child session");
+        // Parent transcript: subagent call moved to background, no report.
+        let metadata = serde_json::json!({
+            "label": "betty-agent-call1",
+            "backgrounded": true,
+            "access": "read",
+            "task": "child work",
+            "session_id": child_id,
+        })
+        .to_string();
+        h.supervisor
+            .persist_message(
+                "parent1",
+                "assistant",
+                vec![
+                    proto::ContentPart::ToolCall(proto::ToolCall {
+                        id: "call1".to_string(),
+                        name: "subagent".to_string(),
+                        input: r#"{"prompt":"child work"}"#.to_string(),
+                        ..Default::default()
+                    }),
+                    proto::ContentPart::ToolResult(proto::ToolResult {
+                        tool_call_id: "call1".to_string(),
+                        name: "subagent".to_string(),
+                        content: "Still working in the background.".to_string(),
+                        metadata,
+                        ..Default::default()
+                    }),
+                ],
+                "",
+                "",
+            )
+            .expect("persist parent dispatch");
+        // Child produced one assistant text, then went silent (crash).
+        h.supervisor
+            .persist_message(
+                &child_id,
+                "assistant",
+                vec![proto::ContentPart::Text(proto::TextContent {
+                    text: "partial child answer".to_string(),
+                    hidden: false,
+                })],
+                "",
+                "",
+            )
+            .expect("persist child text");
+
+        let appended = h.supervisor.reconcile_orphans(&h.ws_id);
+        assert_eq!(appended, 1, "sweep appends exactly one failed report");
+
+        let parent_msgs: Vec<proto::Message> = h
+            .registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.list_messages("parent1")
+                    .map(|rows| rows.into_iter().map(super::db_message_to_proto).collect())
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            })
+            .expect("list parent messages");
+        let reports: Vec<&proto::SubAgentReport> = parent_msgs
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|part| match part {
+                proto::ContentPart::SubAgentReport(report) => Some(report),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reports.len(),
+            1,
+            "exactly one report in parent: {reports:?}"
+        );
+        let report = reports[0];
+        assert!(report.failed, "orphan report is failed: {report:?}");
+        assert_eq!(report.output, "partial child answer");
+        assert_eq!(report.session_id, child_id);
+        assert_eq!(report.label, "betty-agent-call1");
+        assert_eq!(report.status, "interrupted");
+
+        // Second sweep on the same supervisor: reconciled-set no-op.
+        assert_eq!(h.supervisor.reconcile_orphans(&h.ws_id), 0);
+        // Fresh supervisor (restart) over the same DB: the
+        // report-recorded dedup still prevents a duplicate.
+        let fresh = Supervisor::new(
+            h.ws_id.clone(),
+            h.registry.clone(),
+            h.broker.clone(),
+            stub(vec![text("unused")]) as Arc<dyn Provider>,
+        )
+        .with_fixed_provider();
+        assert_eq!(fresh.reconcile_orphans(&h.ws_id), 0);
+        h.supervisor.cancel_all();
     }
 }

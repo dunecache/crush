@@ -966,6 +966,43 @@ impl SubagentRuntime {
         );
     }
 
+    /// Whether this process has a dispatch registered for
+    /// `(parent_session_id, label)` on `child_session_id`, or any
+    /// running dispatch on that child session (the orphan sweep's
+    /// live check, Go `dispatched.Get` parity: a registered
+    /// dispatch's report is in flight and must not be duplicated).
+    pub(crate) fn dispatch_registered(
+        &self,
+        parent_session_id: &str,
+        label: &str,
+        child_session_id: &str,
+    ) -> bool {
+        self.entries
+            .lock()
+            .expect("registry mutex")
+            .values()
+            .any(|entry| {
+                entry.parent_session_id == parent_session_id
+                    && entry.session_id == child_session_id
+                    && (entry.label == label || entry.running())
+            })
+    }
+
+    /// Stops every registered dispatch (workspace teardown: token
+    /// cancel via the entry's stop reason; idle entries no-op).
+    pub(crate) fn stop_all(&self, reason: &str) {
+        let entries: Vec<Arc<DispatchedEntry>> = self
+            .entries
+            .lock()
+            .expect("registry mutex")
+            .values()
+            .cloned()
+            .collect();
+        for entry in entries {
+            entry.stop(reason);
+        }
+    }
+
     fn entry_by_session(
         &self,
         parent_session_id: &str,

@@ -95,6 +95,17 @@ struct AppStateInner {
     shutdown_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
 }
 
+/// The one graceful-shutdown signal, shared by the control
+/// `shutdown` command and the registry idle timer: latch closing
+/// and fire the serving loop's shutdown channel exactly once.
+fn fire_shutdown_inner(inner: &AppStateInner) {
+    inner.closing.store(true, Ordering::SeqCst);
+    let tx = inner.shutdown_tx.lock().expect("shutdown mutex").take();
+    if let Some(tx) = tx {
+        let _ = tx.send(());
+    }
+}
+
 impl AppState {
     /// Creates unbound state with no shutdown requested yet.
     /// Fail-closed for the cross-origin guard: the network is "tcp"
@@ -304,6 +315,15 @@ impl AppState {
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
+    }
+
+    /// The registry idle-shutdown callback: the same
+    /// latch-and-signal the control shutdown path performs, over
+    /// this state's shared inner slot (no whole-state capture, so
+    /// the registry callback never keeps the state alive).
+    fn idle_shutdown_callback(&self) -> impl Fn() + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move || fire_shutdown_inner(&inner)
     }
 
     /// Reports whether `host` (a request Host header value) names the
@@ -2077,6 +2097,12 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
     let app = router(state.clone());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     state.register_shutdown(shutdown_tx);
+    // Idle expiry drives the same graceful shutdown as the control
+    // `shutdown` command (latch closing, drain, exit). Explicit
+    // registries never arm, so this is inert there.
+    state
+        .registry
+        .set_idle_shutdown_callback(state.idle_shutdown_callback());
 
     match host {
         Host::Unix(path) => {
@@ -2086,6 +2112,9 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
                 eprintln!("Removed stale socket before binding: {}", path.display());
             }
             let bound_meta = bound.bound;
+            // Start the idle clock now that clients can reach us
+            // (Go `ArmIdleShutdown` in `ListenAndServe`).
+            state.registry.arm_idle_shutdown();
             let serve_result = axum::serve(bound.listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
@@ -2099,6 +2128,7 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
         }
         Host::Abstract(name) => {
             let listener = bind_abstract(&name).await?;
+            state.registry.arm_idle_shutdown();
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
@@ -2107,6 +2137,7 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
         }
         Host::Tcp(addr) => {
             let listener = TcpListener::bind(addr).await?;
+            state.registry.arm_idle_shutdown();
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
