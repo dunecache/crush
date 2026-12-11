@@ -50,13 +50,25 @@ Known limitations / follow-ons (honest status):
   deferred with a clear tool error (never a silent stub); no LSP
   diagnostics, filetracker, or history side effects are produced
   (in-memory read-tracking only enforces must-read-before-write/
-  edit); skill content comes from the creation-time config
-  snapshot, so skills changed on disk after workspace creation are
-  stale and builtin `crush://` skills are unavailable; the edit
+  edit); skill discovery comes from the creation-time config
+  snapshot (skills added/removed after workspace creation are not
+  discovered), but a discovered skill's file content is re-read
+  fresh at call time; builtin `crush://` skills are unavailable; the edit
   tool's whitespace fallback is a bounded port (exact-match paths
   are faithful; the fallback does whole-line matching with Go's
   indentation adaptation within bounded scans). Go's auto-continue
   nudge for premature `end_turn` turns is not ported.
+- `POST agent/update` is a no-op in Rust: provider/tool/permission
+  resolution happens fresh per run from the synced config snapshot,
+  so there is nothing to reload. Go's `UpdateModels` rebuild —
+  including custom-agent reconcile and ChatGPT/Grok catalog refetch —
+  has no Rust counterpart yet (P5 scope).
+- `GET agent/default-small-model` is a bounded port: it returns the
+  configured `models.small` when its provider matches the queried
+  `provider_id`, else `models.large`. Go instead resolves Catwalk
+  catalog defaults and subscription picks, with unknown-provider
+  falling back to large (Rust has no catalog snapshot). Deliberate
+  divergence; the e2e test encodes it.
 - Trust model: the TCP listener is an **unauthenticated control
   plane** — any local process that can reach the TCP port can push
   config (`config/set` can retarget a provider `base_url` and
@@ -67,8 +79,8 @@ Known limitations / follow-ons (honest status):
   The unix socket (owner-only permissions) is the safe default.
   Gate: **no non-loopback TCP binding and no default flip to TCP
   until the P5 authentication decision**; no authentication code
-  lands in P3, and no guardrails for `config/set` exist yet either,
-  deliberately deferred to that decision.
+  yet (P5 gate), and no guardrails for `config/set` exist yet
+  either, deliberately deferred to that decision.
 - Provider-key and refresh-oauth endpoints are not implemented in the
   Rust supervisor yet (they fall through to the 501 fallback).
 - Rust config writes are in-memory only: `config/set|remove|model`
