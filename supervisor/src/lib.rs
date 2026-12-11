@@ -3,6 +3,7 @@ pub mod background;
 pub mod bedrock_provider;
 pub mod broker;
 pub mod capped_buffer;
+pub mod codemode;
 pub mod config_sync;
 pub mod db;
 pub mod events;
