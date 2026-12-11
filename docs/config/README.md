@@ -119,7 +119,6 @@ Available Commands:
   provider      Manage model providers
   model         Manage models and model selection
   mcp           Manage MCP servers
-  lsp           Manage language servers
   hook          Manage hooks
   permissions   Configure tool permissions
   option        Configure general Crush behavior
@@ -349,53 +348,6 @@ Usage:
   mcp rm <name>
 ```
 
-### lsp
-
-Manage language servers.
-
-```text
-Usage:
-  lsp [command]
-
-Available Commands:
-  add       Add or update a language server
-  remove    Remove a language server
-  rm        Alias for remove
-```
-
-#### `lsp add`
-
-Add a language server, or update an existing server with the same name.
-
-```text
-Usage:
-  lsp add <name> --command <command> [flags]
-
-Flags:
-      --args string              command argument (repeatable)
-      --env key value            environment variable (repeatable)
-      --filetypes string         file type to attach to (repeatable)
-      --root-markers string      root marker file (repeatable)
-      --timeout int              startup timeout in seconds
-      --disabled bool            disable without removing
-      --init-options JSON        initialization options
-      --options JSON             server settings
-```
-
-```bash
-lsp add go --command gopls --env GOPATH "$HOME/go"
-```
-
-#### `lsp remove`
-
-Remove a language server.
-
-```text
-Usage:
-  lsp remove <name>
-  lsp rm <name>
-```
-
 ### hook
 
 Manage hooks. See the [hooks docs](../hooks/) for what they can do and how
@@ -497,8 +449,6 @@ Available Commands:
 
 Boolean Keys:
   debug                          enable debug logging
-  debug-lsp                      enable LSP debug logging
-  auto-lsp                       automatically configure language servers
   progress                       show progress indicators
   pinentry-integrated            render GPG passphrase prompts as a native
                                  Crush dialog instead of an external
@@ -699,8 +649,8 @@ unless you ask for it too. That includes the pieces you probably want:
 {{.GitStatus}}            branch, status, and recent commits
 ```
 
-Context files and language servers are lists rather than text, so pasting
-`{{.ContextFiles}}` or `{{.Config.LSP}}` as-is prints raw Go data. Use the
+Context files are a list rather than text, so pasting
+`{{.ContextFiles}}` as-is prints raw Go data. Use the
 blocks the built-in `coder` prompt uses instead. For AGENTS.md and friends from
 the project (use `.GlobalContextFiles` for the ones from your global config):
 
@@ -709,14 +659,6 @@ the project (use `.GlobalContextFiles` for the ones from your global config):
 <file path="{{.Path}}">
 {{.Content}}
 </file>
-{{end}}
-```
-
-And to mention LSP diagnostics only when a language server is configured:
-
-```text
-{{if .Config.LSP}}
-Diagnostics (lint/typecheck) are included in tool output.
 {{end}}
 ```
 
@@ -882,7 +824,7 @@ session state: use the `/worktree` command to create or switch the active
 session's worktree, or start a new session in the directory you want. An
 existing value is ignored with a warning and left in place for one release.
 
-In JSON, only selected string fields (API keys, URLs, MCP/LSP commands and args,
+In JSON, only selected string fields (API keys, URLs, MCP commands and args,
 headers) are shell-expanded at load time. In `crushrc` there's no such list —
 it's all just Bash, and values are expanded once, by Bash. A single-quoted
 `'$FOO'` stays the literal text `$FOO`.

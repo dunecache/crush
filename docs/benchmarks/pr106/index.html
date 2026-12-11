@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crush PR #106 benchmark — liteprovider vs SDK build</title>
+<style>
+  :root {
+    --paper: #FAF9F5;
+    --surface: #FFFFFF;
+    --ink: #1F1D1A;
+    --ink-2: #454138;
+    --muted: #756F63;
+    --line: #E6E0D2;
+    --clay: #BC5837;
+    --clay-bright: #D97757;
+    --bar-main: #B9B2A1;
+    --surface-warm: #F4F1E9;
+    --serif: Georgia, "Times New Roman", "Noto Serif", serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+      "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas,
+      "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--paper); }
+  body {
+    margin: 0; color: var(--ink); font-family: var(--sans);
+    font-size: 15px; line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1120px; margin: 0 auto; padding: 18px 44px 24px; }
+
+  header.topbar {
+    display: flex; align-items: baseline; justify-content: space-between;
+    padding-bottom: 10px; border-bottom: 1px solid var(--line);
+  }
+  .wordmark { font-family: var(--serif); font-size: 21px; font-weight: 700; }
+  .wordmark span { color: var(--clay); }
+  .topbar .context { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+
+  .hero { padding-top: 16px; }
+  h1 {
+    font-family: var(--serif); font-weight: 500; letter-spacing: -0.015em;
+    font-size: 32px; line-height: 1.15; margin: 0 0 7px; max-width: 1040px;
+  }
+  .lede { font-size: 15.5px; line-height: 1.4; color: var(--ink-2); margin: 0 0 6px; max-width: 940px; }
+  .refs { font-family: var(--mono); font-size: 12px; color: var(--muted); margin: 0; }
+  .refs code { color: var(--ink-2); }
+
+  .section-head { margin-top: 18px; margin-bottom: 10px; }
+  .section-head h2 {
+    font-family: var(--serif); font-weight: 500; font-size: 21px;
+    letter-spacing: -0.01em; margin: 0 0 2px; display: inline;
+  }
+  .section-head .note { color: var(--muted); font-size: 13.5px; margin-left: 10px; }
+
+  .bars { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 15px 26px 2px; }
+  .bar-row { margin-bottom: 11px; }
+  .bar-row .bar-label {
+    display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px;
+  }
+  .bar-row .bar-name { font-weight: 600; font-size: 14.5px; }
+  .bar-row .bar-delta { color: var(--clay); font-weight: 600; font-size: 13.5px; }
+  .track { display: grid; grid-template-columns: 92px 1fr 104px; align-items: center; gap: 12px; margin-bottom: 3px; }
+  .track .who { font-size: 12px; color: var(--muted); text-align: right; font-weight: 600; }
+  .track .val { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+  .rail { height: 11px; background: var(--surface-warm); border-radius: 4px; position: relative; }
+  .fill { position: absolute; inset: 0 auto 0 0; border-radius: 4px; }
+  .fill.main { background: var(--bar-main); }
+  .fill.pr { background: var(--clay-bright); }
+
+  footer {
+    margin-top: 13px; padding-top: 10px; border-top: 1px solid var(--line);
+    font-size: 13px; color: var(--ink-2); line-height: 1.45; max-width: 1000px;
+  }
+  footer .mono { font-family: var(--mono); font-size: 12px; }
+  footer a { color: var(--clay); text-decoration: none; }
+  footer a:focus-visible { outline: 2px solid var(--clay); outline-offset: 2px; }
+
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="topbar">
+    <div class="wordmark">Crush<span>.</span></div>
+    <div class="context">PR #106 benchmark report</div>
+  </header>
+
+  <div class="hero">
+    <h1>The lite provider stack builds smaller and faster</h1>
+    <p class="lede">PR #106 replaces the generated SDK providers with the in-repo liteprovider
+      stack and makes it the default build. Against <code>main</code>, the dependency graph
+      shrinks by a quarter and a cold build takes three-fifths of the time.</p>
+    <p class="refs">main <code>907177c13bca</code> → PR <code>dd80b3ef9e9a</code> · CI run <code>48688546388</code> · 11 Dec 2026</p>
+  </div>
+
+  <div class="section-head">
+    <h2>Side by side</h2><span class="note">Grey is the SDK-based build on main; clay is PR #106. Bars share a scale within each row.</span>
+  </div>
+
+  <div class="bars">
+    <div class="bar-row">
+      <div class="bar-label"><span class="bar-name">Cold build — <span style="font-family:var(--mono);font-weight:400">go build ./...</span></span><span class="bar-delta">−37.8%</span></div>
+      <div class="track"><span class="who">main</span><div class="rail"><div class="fill main" style="width:100%"></div></div><span class="val">92.7s</span></div>
+      <div class="track"><span class="who">PR #106</span><div class="rail"><div class="fill pr" style="width:62.2%"></div></div><span class="val">57.7s</span></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label"><span class="bar-name">Dialog test binary — compile and link</span><span class="bar-delta">−23.5%</span></div>
+      <div class="track"><span class="who">main</span><div class="rail"><div class="fill main" style="width:100%"></div></div><span class="val">16.6s</span></div>
+      <div class="track"><span class="who">PR #106</span><div class="rail"><div class="fill pr" style="width:76.5%"></div></div><span class="val">12.7s</span></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label"><span class="bar-name">Packages — <span style="font-family:var(--mono);font-weight:400">go list -deps ./...</span></span><span class="bar-delta">−26.4%</span></div>
+      <div class="track"><span class="who">main</span><div class="rail"><div class="fill main" style="width:100%"></div></div><span class="val">1,215</span></div>
+      <div class="track"><span class="who">PR #106</span><div class="rail"><div class="fill pr" style="width:73.6%"></div></div><span class="val">894</span></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label"><span class="bar-name">Crush binary size — <span style="font-family:var(--mono);font-weight:400">go build .</span></span><span class="bar-delta">−43.1%</span></div>
+      <div class="track"><span class="who">main</span><div class="rail"><div class="fill main" style="width:100%"></div></div><span class="val">152.1 MiB</span></div>
+      <div class="track"><span class="who">PR #106</span><div class="rail"><div class="fill pr" style="width:56.9%"></div></div><span class="val">86.5 MiB</span></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label"><span class="bar-name">Dialog test binary size</span><span class="bar-delta">−31.8%</span></div>
+      <div class="track"><span class="who">main</span><div class="rail"><div class="fill main" style="width:100%"></div></div><span class="val">93.0 MiB</span></div>
+      <div class="track"><span class="who">PR #106</span><div class="rail"><div class="fill pr" style="width:68.2%"></div></div><span class="val">63.4 MiB</span></div>
+    </div>
+  </div>
+
+  <footer>
+    Measured in CI (<span class="mono">ubuntu-latest</span>, 4 cores, Go 1.27.4) by
+    <span class="mono">scripts/bench-build.sh</span>: module cache pre-warmed, cold build from an
+    empty <span class="mono">GOCACHE</span>, dialog test binary in the same cache. Single run per
+    ref in the linked run — times indicative, counts and sizes exact. The step reruns on every
+    PR push and never gates the job.
+    <a href="https://github.com/dunecache/crush/actions/runs/48688546388">Run 48688546388</a> ·
+    <a href="https://github.com/dunecache/crush/pull/106">PR #106</a>
+  </footer>
+
+</div>
+</body>
+</html>

@@ -1,6 +1,6 @@
 // Package location manages per-directory runtimes. A workspace can host
 // sessions in several Git worktrees at once; each distinct directory gets
-// its own cwd-bound services (agent coordinator and LSP manager) so those
+// its own cwd-bound services (agent coordinator) so those
 // sessions run independently.
 package location
 
@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/charmbracelet/crush/internal/agent"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/skills"
 )
 
@@ -18,7 +17,6 @@ import (
 type Runtime struct {
 	Dir         string
 	Coordinator agent.Coordinator
-	LSP         *lsp.Manager
 	Skills      *skills.Manager
 }
 
@@ -96,15 +94,9 @@ func (r *Registry) Close() {
 		return
 	}
 	r.closed = true
-	runtimes := r.runtimes
 	r.runtimes = nil
 	r.mu.Unlock()
 
-	for _, rt := range runtimes {
-		if rt.LSP != nil {
-			rt.LSP.KillAll(context.Background())
-		}
-	}
 	if r.closeAll != nil {
 		r.closeAll()
 	}

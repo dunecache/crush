@@ -502,7 +502,7 @@ func TestHandlePlanHandoff_MarkerOpensInline(t *testing.T) {
 	require.True(t, isPlanHandoffInline(u))
 }
 
-func TestToggleSidebarKeyBinding(t *testing.T) {
+func TestCtrlBDoesNotToggleSidebar(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
@@ -531,27 +531,18 @@ func TestToggleSidebarKeyBinding(t *testing.T) {
 	}
 	u.status = NewStatus(com, u)
 
-	// Ctrl+b hides the sidebar and moves focus off it, persisting compact
-	// mode.
-	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
-	require.True(t, u.forceCompactMode)
-	require.True(t, u.isCompact)
-	require.Equal(t, uiFocusEditor, u.focus)
-	require.Equal(t, []bool{true}, ws.compactCalls)
-
-	// Ctrl+b again shows the sidebar.
+	// The chat rail has no hide/show binding. Ctrl+b belongs to backgrounding
+	// a running shell, which is inert without one.
 	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
 	require.False(t, u.forceCompactMode)
 	require.False(t, u.isCompact)
-	require.Equal(t, []bool{true, false}, ws.compactCalls)
+	require.Empty(t, ws.compactCalls)
 
-	// The binding is advertised in the help bar while the sidebar is
-	// available.
 	var shortHelp []string
 	for _, b := range u.ShortHelp() {
 		shortHelp = append(shortHelp, b.Help().Desc)
 	}
-	require.Contains(t, shortHelp, "toggle sidebar")
+	require.Contains(t, shortHelp, "details")
 
 	var fullHelp []string
 	for _, row := range u.FullHelp() {
@@ -559,7 +550,9 @@ func TestToggleSidebarKeyBinding(t *testing.T) {
 			fullHelp = append(fullHelp, b.Help().Desc)
 		}
 	}
-	require.Contains(t, fullHelp, "toggle sidebar")
+	require.Contains(t, fullHelp, "toggle details")
+	require.Contains(t, fullHelp, "background shell")
+	require.NotContains(t, fullHelp, "toggle sidebar")
 }
 
 func TestInitializeHelpListsQuitOnce(t *testing.T) {

@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package openrouter implements an OpenRouter provider on the lite
 // OpenAI-compatible core.
 package openrouter

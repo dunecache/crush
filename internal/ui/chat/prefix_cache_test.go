@@ -27,7 +27,9 @@ func finishedAssistantMessage(id, text string) *message.Message {
 
 // TestAssistantMessageItemRender_PrefixCacheFocusBlur covers the F3 invariant
 // that focus → blur → focus produces the correct prefix every time and never
-// leaks the previous focus state out of the cache.
+// leaks the previous focus state out of the cache. Assistant replies carry
+// no focus-dependent chrome (no left rule), so focused and blurred renders
+// are byte-identical by design; the cache key must still round-trip them.
 func TestAssistantMessageItemRender_PrefixCacheFocusBlur(t *testing.T) {
 	t.Parallel()
 
@@ -44,7 +46,7 @@ func TestAssistantMessageItemRender_PrefixCacheFocusBlur(t *testing.T) {
 
 	item.SetFocused(false)
 	blurred1 := item.Render(width)
-	require.NotEqual(t, focused1, blurred1, "blur must produce a different prefixed render than focus")
+	require.Equal(t, focused1, blurred1, "blurred replies carry no left rule, so the render matches focus")
 
 	item.SetFocused(true)
 	focused3 := item.Render(width)

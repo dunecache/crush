@@ -204,15 +204,6 @@ func systemCommands(params SystemCommandParams) []Command {
 		Action:   ActionToggleHelp{},
 		Slash:    &Slash{Name: "help"},
 	})
-	if params.WindowWidth >= sidebarCompactModeBreakpoint && params.HasSession {
-		appendSystem(view, Command{
-			ID:       "toggle_sidebar",
-			Title:    "Sidebar",
-			Shortcut: "ctrl+b",
-			Action:   ActionToggleCompactMode{},
-			Slash:    &Slash{Name: "sidebar"},
-		})
-	}
 	appendSystem(view,
 		Command{
 			ID:     "switch_theme",
@@ -384,11 +375,17 @@ func systemCommands(params SystemCommandParams) []Command {
 		}
 		if params.Config.Options != nil && len(params.Config.Options.SkillsPaths) > 0 {
 			appendSystem(project, Command{
-				ID:     "toggle_skills",
+				ID:     "skills",
 				Title:  "Skills",
-				Action: ActionOpenDialog{DialogID: SkillsTogglesID},
+				Action: ActionOpenSkillSelector{},
 				Drill:  true,
 				Slash:  &Slash{Name: "skills"},
+			})
+			appendSystem(project, Command{
+				ID:     "toggle_skills",
+				Title:  "Toggle Skills",
+				Action: ActionOpenDialog{DialogID: SkillsTogglesID},
+				Drill:  true,
 			})
 		}
 		appendSystem(project, Command{

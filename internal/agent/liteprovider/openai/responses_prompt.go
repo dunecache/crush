@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package openai
 
 import (
@@ -454,10 +452,7 @@ func webSearchCallToMetadata(itemID string, action *responsesAction) *WebSearchC
 			Query: action.Query,
 		}
 		for _, src := range action.Sources {
-			a.Sources = append(a.Sources, WebSearchSource{
-				Type: src.Type,
-				URL:  src.URL,
-			})
+			a.Sources = append(a.Sources, WebSearchSource(src))
 		}
 		meta.Action = a
 	}

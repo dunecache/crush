@@ -130,7 +130,8 @@ session/model/window/env state):
 | `init` | Initialize project | `/init` | — | `ActionInitializeProject` |
 | `worktrees` | Worktrees | `/worktrees` (`worktree`) | — | `ActionOpenDialog{WorktreesID}` |
 | `toggle_mcps` | MCPs | `/mcps` | MCP configured | `ActionOpenDialog{MCPTogglesID}` |
-| `toggle_skills` | Skills | `/skills` | skills paths configured | `ActionOpenDialog{SkillsTogglesID}` |
+| `skills` | Skills | `/skills` | skills paths configured | `ActionOpenSkillSelector` |
+| `toggle_skills` | Toggle Skills | — | skills paths configured | `ActionOpenDialog{SkillsTogglesID}` |
 | `channels` | Channels | `/channels` | config present | `ActionOpenDialog{ChannelsID}` |
 | `enable_docker_mcp` / `disable_docker_mcp` | Docker MCP catalog | `/docker-mcp` | catalog available/enabled | `ActionEnableDockerMCP` / `ActionDisableDockerMCP` |
 

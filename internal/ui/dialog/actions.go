@@ -145,6 +145,10 @@ type (
 		ID   string
 		Name string
 	}
+
+	// ActionOpenSkillSelector is sent when a command asks for the skill
+	// selector dialog to open.
+	ActionOpenSkillSelector struct{}
 	// ActionRunMCPPrompt is a message to run a custom command.
 	ActionRunMCPPrompt struct {
 		Title       string

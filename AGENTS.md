@@ -5,8 +5,7 @@
 Crush is a terminal-based AI coding assistant built in Go by
 [Charm](https://charm.land). It connects to LLMs and gives them tools to read,
 write, and execute code. It supports multiple providers (Anthropic, OpenAI,
-Gemini, Bedrock, Copilot, Hyper, MiniMax, Vercel, and more), integrates with
-LSPs for code intelligence, and supports extensibility via MCP servers and
+Gemini, Bedrock, Copilot, Hyper, MiniMax, Vercel, and more), and supports extensibility via MCP servers and
 agent skills.
 
 The module path is `github.com/charmbracelet/crush`.
@@ -16,7 +15,7 @@ The module path is `github.com/charmbracelet/crush`.
 ```
 main.go                            CLI entry point (cobra via internal/cmd)
 internal/
-  app/app.go                       Top-level wiring: DB, config, agents, LSP, MCP, events
+  app/app.go                       Top-level wiring: DB, config, agents, MCP, events
   cmd/                             CLI commands (root, run, login, logout, models, sessions, logs, projects, server, schema, stats)
   config/
     config.go                      Config struct, context file paths, agent definitions
@@ -40,7 +39,6 @@ internal/
   db/                              SQLite via sqlc, with migrations
     sql/                           Raw SQL queries (consumed by sqlc)
     migrations/                    Schema migrations
-  lsp/                             LSP client manager, auto-discovery, on-demand startup
   ui/                              Bubble Tea v2 TUI (see internal/ui/AGENTS.md)
   permission/                      Tool permission checking and allow-lists
   pinentry/                        GPG pinentry: terminal handover watcher, plus the integrated
@@ -87,7 +85,7 @@ internal/
   `TODO.md`/`NOTES.md` or per-topic `FUTURE.md` scratchpads — put details in
   the relevant plan and register it on the board.
 - **Bash config format**: Crush's primary config format is `crushrc` — a
-  Bash script using builtins (`provider`, `model`, `mcp`, `lsp`,
+  Bash script using builtins (`provider`, `model`, `mcp`,
   `permissions`, `hook`, `options`) to define config. `crush.json` is still
   supported but is deprecated in favor of `crushrc` and may be removed in a
   future release. Shell config files are discovered alongside JSON configs
@@ -114,41 +112,42 @@ internal/
 - **Build**: `go build .` or `go run .`. For a release-style stripped binary:
   `CGO_ENABLED=0 GOEXPERIMENT=greenteagc go build -trimpath -buildvcs=false
   -ldflags="-s -w -buildid=" .`
-- **Optional-feature build tags**: `liteprovider`, `nobedrock`, `nogoogle`,
+- **Optional-feature build tags**: `nobedrock`, `nogoogle`,
   `nojs`, `noturtle`, `notelemetry`, `noq`. Default builds include every
   feature; pass e.g. `-tags nojs` to drop the JavaScript sandbox.
-  `nogoogle`/`nobedrock` are feature gates (their dependency graphs stay
-  because `fantasy/providers` imports them); see
+  `nogoogle`/`nobedrock` are feature gates whose off-stubs replace the
+  Google/Bedrock providers (dropping those code paths entirely, including
+  the AWS chain under `nobedrock`); see
   `docs/plans/build-size-and-time.md`. Build and test every tag with
   `./scripts/check-build-tags.sh` (`--vet-only` for a fast pass, `--all` for
-  the combined tag set, which includes `liteprovider` and is therefore pure
-  lite mode).
-- **Lite provider (`liteprovider`)**: opt-in tag that swaps the generated
-  OpenAI and Google SDK stacks for the in-repo HTTP+SSE stack under
-  `internal/agent/liteprovider`. Build and test it with:
+  the combined tag set).
+- **Lite provider stack (default; `liteprovider` tag retired)**: the
+  generated SDK stacks were replaced by the in-repo HTTP+SSE stack under
+  `internal/agent/liteprovider`, which is now the only provider build, so
+  plain `go build .` / `go test ./...` exercise it. Build and test it with:
 
   ```bash
-  go build -tags liteprovider .
-  go test -tags liteprovider ./internal/agent ./internal/message \
+  go build .
+  go test ./internal/agent ./internal/message \
     ./internal/agent/hyper ./internal/agent/liteprovider/...
   ```
 
-  The four-combo matrix is `liteprovider`, `liteprovider,nobedrock`,
-  `liteprovider,nogoogle`, and `liteprovider,nobedrock,nogoogle` (pure mode).
-  Under plain `liteprovider`, `go list -deps -tags liteprovider ./...` must
-  contain neither `charmbracelet/openai-go`, `google.golang.org/genai`, nor
-  `charm.land/fantasy/providers/{openai,openaicompat,openrouter,vercel,azure,google}`;
-  `anthropics/anthropic-sdk-go` remains linked via the SDK Bedrock path. Under
-  any `nobedrock` combo it must also contain neither
-  `charm.land/fantasy/providers/anthropic` nor `anthropics/anthropic-sdk-go`,
-  and the pure combo (`liteprovider,nobedrock,nogoogle`) additionally drops the
-  Google lite provider. These assertions run in
-  `./scripts/check-build-tags.sh`.
+  The four-combo matrix is the default build plus `nobedrock`, `nogoogle`,
+  and `nobedrock,nogoogle` (pure mode). Under the default build,
+  `go list -deps ./...` must contain neither `charmbracelet/openai-go`,
+  `google.golang.org/genai`, nor `charm.land/fantasy/providers/*`, nor
+  `anthropics/anthropic-sdk-go` or `google.golang.org/{grpc,protobuf}`
+  (the AWS config chain Bedrock auth needs is reused, not reimplemented).
+  Under any `nobedrock` combo it must also contain neither
+  `aws-sdk-go-v2` nor `smithy-go`, and the pure combo
+  (`nobedrock,nogoogle`) additionally drops the Google lite
+  provider. These assertions run in `./scripts/check-build-tags.sh`.
 
-  **Not ported yet:** AWS Bedrock still uses its generated SDK under plain
-  `liteprovider`, and is unavailable under `nobedrock`. Remaining work is
-  porting AWS SigV4 + eventstream signing onto the in-repo stack. Google
-  (Gemini/Vertex) and Vertex-hosted Claude are ported.
+  **Ported:** AWS Bedrock is served by the lite Anthropic provider in the
+  default build (InvokeModel paths, bearer/SigV4 auth via the reused
+  `aws-sdk-go-v2/config` chain, EventStream-to-SSE translation), and is
+  unavailable under `nobedrock`. Google (Gemini/Vertex) and Vertex-hosted
+  Claude are ported.
 - **Tiny UPX artifact (opt-in)**: `TINY_TAGS=nobedrock,nogoogle,nojs,noturtle,notelemetry,noq ./scripts/build-tiny.sh` (requires `upx`; see `.github/workflows/tiny.yml`).
 - **Test (fast local loop, no race)**: `task test` or `go test ./...`
   (run a single test:

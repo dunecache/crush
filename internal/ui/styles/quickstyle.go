@@ -962,9 +962,10 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Button.Negative = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.error)
 
 	// Editor
-	// The composer frame: a heavy left rule with a bottom edge that reads as
-	// a raised input surface. Focused uses the accent, blurred the hairline.
-	composerBorder := lipgloss.Border{Left: "┃", Bottom: "▀", BottomLeft: "╹"}
+	// The composer frame: a hairline left rule only, no bottom edge. The
+	// raised surface carries the input; a heavy bottom bar was the noise
+	// OpenCode drops. Focused uses the accent, blurred the hairline.
+	composerBorder := lipgloss.Border{Left: "│"}
 	s.Editor.Frame = lipgloss.NewStyle().
 		Border(composerBorder, false, false, true, true).
 		BorderForeground(o.primary)
@@ -1173,9 +1174,11 @@ func quickStyle(o quickStyleOpts) Styles {
 		BorderForeground(o.separator).BorderStyle(lipgloss.NormalBorder())
 	s.Messages.UserFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.primary).BorderStyle(messageFocussedBorder)
-	s.Messages.AssistantBlurred = s.Messages.NoContent.PaddingLeft(2)
-	s.Messages.AssistantFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
-		BorderForeground(o.successMostSubtle).BorderStyle(messageFocussedBorder)
+	// Assistant replies carry no left rule: the pill is reserved for
+	// user messages and tool calls, so a reply reads flush with the
+	// transcript edge like the thought header above it.
+	s.Messages.AssistantBlurred = s.Messages.NoContent.PaddingLeft(1)
+	s.Messages.AssistantFocused = s.Messages.NoContent.PaddingLeft(1)
 	s.Messages.Thinking = lipgloss.NewStyle().MaxHeight(10)
 	s.Messages.ErrorTag = lipgloss.NewStyle().Padding(0, 1).
 		Background(o.destructive).Foreground(o.onPrimary)
@@ -1244,14 +1247,14 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Messages.ThinkingFooterDuration = subtle
 	s.Messages.ThinkingHeader = subtle
 	s.Messages.ThinkingHeaderRunning = lipgloss.NewStyle().Foreground(o.fgBase)
-	thinkingRule := lipgloss.NewStyle().
+	// Expanded reasoning carries no left rule either: the header sits
+	// above an indented, borderless body so the block reads as plain
+	// transcript text rather than a quoted panel.
+	thinkingOpen := lipgloss.NewStyle().
 		Background(o.bgLeastVisible).
-		BorderLeft(true).
-		BorderStyle(lipgloss.ThickBorder()).
-		BorderForeground(o.bgMostVisible).
 		PaddingLeft(2)
-	s.Messages.ThinkingHeaderOpen = thinkingRule.Foreground(o.warning)
-	s.Messages.ThinkingBodyOpen = thinkingRule.Foreground(o.fgSubtle)
+	s.Messages.ThinkingHeaderOpen = thinkingOpen.Foreground(o.warning)
+	s.Messages.ThinkingBodyOpen = thinkingOpen.Foreground(o.fgSubtle)
 
 	// Text selection.
 	s.TextSelection = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.primary)

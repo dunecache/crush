@@ -1,10 +1,15 @@
-// Package parity provides build-tag-agnostic helpers for comparing the
-// stream output of the SDK providers against the lite providers.
+// Package parity provides helpers for comparing the stream output of Crush's
+// provider stack against frozen golden files.
 //
-// The harness is split across build tags: capture tests run in the default
-// build (where the SDK providers exist) and compare tests run under
-// -tags liteprovider. Both share the canonicalization and golden helpers
-// here, so neither build imports the other's providers.
+// The golden files in testdata were captured from the former fantasy SDK
+// providers before the liteprovider flip made the in-repo HTTP+SSE stack
+// under internal/agent/liteprovider the only provider implementation. The
+// compare tests replay those goldens through the lite providers and are the
+// regression gate for stream canonicalisation.
+//
+// To regenerate goldens, check out the pre-flip commit in a scratch
+// worktree, restore the deleted *_capture_test.go files from that commit,
+// run them with CRUSH_UPDATE_GOLDEN=1, and copy testdata back.
 package parity
 
 import (

@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 package transport
 
 import (
@@ -349,12 +347,15 @@ func TestExtraBodyRequiresObject(t *testing.T) {
 	t.Parallel()
 
 	client := New(Options{})
-	_, err := client.Do(t.Context(), &Request{
+	resp, err := client.Do(t.Context(), &Request{
 		Method:    http.MethodPost,
 		URL:       "http://example.com",
 		Body:      []string{"a"},
 		ExtraBody: map[string]any{"x": 1},
 	})
+	if resp != nil {
+		resp.Body.Close()
+	}
 	if err == nil {
 		t.Fatal("expected error merging extra body into array")
 	}

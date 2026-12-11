@@ -1,13 +1,8 @@
 package proto
 
 import (
-	"encoding/json"
-	"errors"
-	"time"
-
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/lsp"
 )
 
 // WorkspacePermissionMode represents the permission enforcement level for a
@@ -437,119 +432,10 @@ type PermissionModeEvent struct {
 	Mode WorkspacePermissionMode `json:"mode"`
 }
 
-// LSPEventType represents the type of LSP event.
-type LSPEventType string
-
-const (
-	LSPEventStateChanged       LSPEventType = "state_changed"
-	LSPEventDiagnosticsChanged LSPEventType = "diagnostics_changed"
-)
-
-// MarshalText implements the [encoding.TextMarshaler] interface.
-func (e LSPEventType) MarshalText() ([]byte, error) {
-	return []byte(e), nil
-}
-
-// UnmarshalText implements the [encoding.TextUnmarshaler] interface.
-func (e *LSPEventType) UnmarshalText(data []byte) error {
-	*e = LSPEventType(data)
-	return nil
-}
-
 // ToolProgress is the wire form of live output for a running tool call.
 type ToolProgress struct {
 	SessionID  string `json:"session_id"`
 	ToolCallID string `json:"tool_call_id"`
 	ShellID    string `json:"shell_id,omitempty"`
 	Output     string `json:"output"`
-}
-
-// LSPEvent represents an event in the LSP system.
-type LSPEvent struct {
-	Type            LSPEventType    `json:"type"`
-	Name            string          `json:"name"`
-	State           lsp.ServerState `json:"state"`
-	Error           error           `json:"error,omitempty"`
-	DiagnosticCount int             `json:"diagnostic_count,omitempty"`
-}
-
-// MarshalJSON implements the [json.Marshaler] interface.
-func (e LSPEvent) MarshalJSON() ([]byte, error) {
-	type Alias LSPEvent
-	return json.Marshal(&struct {
-		Error string `json:"error,omitempty"`
-		Alias
-	}{
-		Error: func() string {
-			if e.Error != nil {
-				return e.Error.Error()
-			}
-			return ""
-		}(),
-		Alias: Alias(e),
-	})
-}
-
-// UnmarshalJSON implements the [json.Unmarshaler] interface.
-func (e *LSPEvent) UnmarshalJSON(data []byte) error {
-	type Alias LSPEvent
-	aux := &struct {
-		Error string `json:"error,omitempty"`
-		Alias
-	}{
-		Alias: Alias(*e),
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	*e = LSPEvent(aux.Alias)
-	if aux.Error != "" {
-		e.Error = errors.New(aux.Error)
-	}
-	return nil
-}
-
-// LSPClientInfo holds information about an LSP client's state.
-type LSPClientInfo struct {
-	Name            string          `json:"name"`
-	State           lsp.ServerState `json:"state"`
-	Error           error           `json:"error,omitempty"`
-	DiagnosticCount int             `json:"diagnostic_count,omitempty"`
-	ConnectedAt     time.Time       `json:"connected_at"`
-}
-
-// MarshalJSON implements the [json.Marshaler] interface.
-func (i LSPClientInfo) MarshalJSON() ([]byte, error) {
-	type Alias LSPClientInfo
-	return json.Marshal(&struct {
-		Error string `json:"error,omitempty"`
-		Alias
-	}{
-		Error: func() string {
-			if i.Error != nil {
-				return i.Error.Error()
-			}
-			return ""
-		}(),
-		Alias: Alias(i),
-	})
-}
-
-// UnmarshalJSON implements the [json.Unmarshaler] interface.
-func (i *LSPClientInfo) UnmarshalJSON(data []byte) error {
-	type Alias LSPClientInfo
-	aux := &struct {
-		Error string `json:"error,omitempty"`
-		Alias
-	}{
-		Alias: Alias(*i),
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	*i = LSPClientInfo(aux.Alias)
-	if aux.Error != "" {
-		i.Error = errors.New(aux.Error)
-	}
-	return nil
 }

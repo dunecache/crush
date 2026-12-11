@@ -1,5 +1,3 @@
-//go:build liteprovider
-
 // Package azure implements Azure OpenAI support on the lite OpenAI-compatible
 // core.
 package azure

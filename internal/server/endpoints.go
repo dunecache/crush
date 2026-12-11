@@ -286,37 +286,6 @@ func (c *controllerV1) endpoints() []apigen.Endpoint {
 			Fails(404, 500).
 			Handle(c.handleGetWorkspaceFileTrackerLastRead),
 
-		apigen.Get("/v1/workspaces/{id}/lsps").
-			Summary("List LSP clients").
-			Tags("lsp").
-			PathParam("id", "Workspace ID").
-			Responds(map[string]proto.LSPClientInfo{}).
-			Fails(404, 500).
-			Handle(c.handleGetWorkspaceLSPs),
-
-		apigen.Get("/v1/workspaces/{id}/lsps/{lsp}/diagnostics").
-			Summary("Get LSP diagnostics").
-			Tags("lsp").
-			PathParam("id", "Workspace ID").
-			PathParam("lsp", "LSP client name").
-			Fails(404, 500).
-			Handle(c.handleGetWorkspaceLSPDiagnostics),
-
-		apigen.Post("/v1/workspaces/{id}/lsps/start").
-			Summary("Start LSP server").
-			Tags("lsp").
-			PathParam("id", "Workspace ID").
-			Accepts(proto.LSPStartRequest{}).
-			Fails(400, 404, 500).
-			Handle(c.handlePostWorkspaceLSPStart),
-
-		apigen.Post("/v1/workspaces/{id}/lsps/stop").
-			Summary("Stop all LSP servers").
-			Tags("lsp").
-			PathParam("id", "Workspace ID").
-			Fails(404, 500).
-			Handle(c.handlePostWorkspaceLSPStopAll),
-
 		apigen.Post("/v1/workspaces/{id}/permissions/mode").
 			Summary("Set permission mode").
 			Tags("permissions").

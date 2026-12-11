@@ -57,7 +57,6 @@ func TestCatalogSystemSlashNames(t *testing.T) {
 		"summarize":               "compact",
 		"quit":                    "exit",
 		"toggle_help":             "help",
-		"toggle_sidebar":          "sidebar",
 		"switch_theme":            "themes",
 		"select_notifications":    "notifications",
 		"toggle_transparent":      "background",
@@ -70,7 +69,8 @@ func TestCatalogSystemSlashNames(t *testing.T) {
 		"init":                    "init",
 		"worktrees":               "worktrees",
 		"toggle_mcps":             "mcps",
-		"toggle_skills":           "skills",
+		"toggle_skills":           "",
+		"skills":                  "skills",
 		"channels":                "channels",
 		"select_reasoning_effort": "",
 		"toggle_thinking":         "",
@@ -144,16 +144,11 @@ func TestCatalogEnablement(t *testing.T) {
 	require.Empty(t, names["summarize"], "compact needs a session")
 	require.Empty(t, names["file_picker"], "the file picker needs a session")
 
-	// Narrow terminal: the sidebar toggle is gone.
+	// There is no sidebar toggle: the rail is always visible in the full
+	// layout and hidden only by the compact breakpoint.
 	params = base()
-	params.WindowWidth = 119
 	_, ok := LookupSlash(BuildCatalog(params, nil, nil), "sidebar")
 	require.False(t, ok)
-
-	params = base()
-	params.WindowWidth = 120
-	_, ok = LookupSlash(BuildCatalog(params, nil, nil), "sidebar")
-	require.True(t, ok)
 
 	// No queue: the queue toggle is gone.
 	params = base()
@@ -214,7 +209,6 @@ func TestCatalogItemFieldsPreserved(t *testing.T) {
 		aliases  []string
 	}{
 		"new_session":          {group: commandGroupSession, shortcut: "ctrl+n", aliases: []string{"clear"}},
-		"toggle_sidebar":       {group: commandGroupView, shortcut: "ctrl+b"},
 		"switch_model":         {group: commandGroupAgent, shortcut: "ctrl+l"},
 		"switch_theme":         {group: commandGroupView, drill: true},
 		"worktrees":            {group: commandGroupProject, drill: true, aliases: []string{"worktree"}},

@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/logo"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/version"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -194,9 +195,9 @@ func firstScreenModelName(model *workspace.AgentModel) string {
 	return model.ModelCfg.Model
 }
 
-// firstScreenView renders the static part of the home screen: the wordmark,
-// the context line and any deviation-only hints. The prompt itself is
-// rendered with the textarea in the editor rectangle.
+// firstScreenView renders the static part of the home screen: the block
+// wordmark, the version line, the context line and any deviation-only hints.
+// The prompt itself is rendered with the textarea in the editor rectangle.
 func (m *UI) firstScreenView(width, height int) string {
 	if height <= 0 || width <= 0 {
 		return ""
@@ -205,11 +206,12 @@ func (m *UI) firstScreenView(width, height int) string {
 	offset, column := firstScreenMetrics(width)
 	pad := strings.Repeat(" ", offset+firstScreenAxisIndent)
 
-	wordmark := "c r u s h"
-	leftPad := max(0, (column-ansi.StringWidth(wordmark))/2)
-	lines := []string{"", strings.Repeat(" ", offset+leftPad) + s.Wordmark.Render(wordmark)}
+	lines := m.firstScreenWordmark(width)
+	versionLine := firstScreenCentered(offset, column, "crush "+version.Version, s.ContextParent.Render("crush "+version.Version))
+	lines = append(lines, "", versionLine)
 	if m.width >= firstScreenTinyWidth {
-		lines = append(lines, "", pad+m.firstScreenContext())
+		context := m.firstScreenContext()
+		lines = append(lines, "", firstScreenCentered(offset, column, context, context))
 	}
 	if width >= firstScreenNarrowWidth {
 		// Quick starts are deviation-only, and they wear the same
@@ -224,38 +226,96 @@ func (m *UI) firstScreenView(width, height int) string {
 			lines = append(lines, "", pad+strings.Join(rows, "  ·  "))
 		}
 	}
+	// Sit the wordmark just above the prompt rather than at the top of the
+	// screen, leaving one quiet row before the editor.
+	if leading := height - len(lines) - 1; leading > 0 {
+		lines = append(make([]string, leading), lines...)
+	}
 	return firstScreenFill(lines, width, height)
 }
 
-// firstScreenChip renders the connected-state status line. The glyph carries
-// the state: an open ring means no model yet, a turning arc means connecting,
-// a half ring is the three-frame fill as the ring closes, and a filled ring
-// names the agent and model. Contextual keys live on the hint row, not here.
-// The column argument selects the narrow model-only status.
+// firstScreenWordmark renders the block-font Crush wordmark, centred across
+// the available width and painted with the shared logo gradient tokens. When
+// the terminal is too narrow for the block letterforms it falls back to the
+// small gradient wordmark so the header never overflows.
+func (m *UI) firstScreenWordmark(width int) []string {
+	if width <= 0 {
+		return nil
+	}
+	s := m.com.Styles
+	gradient := func(line string) string {
+		return styles.ApplyForegroundGrad(
+			s.FirstScreen.Wordmark,
+			line,
+			s.Header.LogoGradFromColor,
+			s.Header.LogoGradToColor,
+		)
+	}
+
+	raw := ansi.Strip(logo.Render(true, logo.Opts{WordmarkColor: s.Header.LogoGradFromColor}))
+	rawLines := strings.Split(raw, "\n")
+	wordWidth := 0
+	for _, line := range rawLines {
+		wordWidth = max(wordWidth, ansi.StringWidth(line))
+	}
+	if wordWidth > width {
+		small := "crush"
+		left := max(0, (width-ansi.StringWidth(small))/2)
+		return []string{strings.Repeat(" ", left) + gradient(small)}
+	}
+	left := max(0, (width-wordWidth)/2)
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		lines = append(lines, strings.Repeat(" ", left)+gradient(line))
+	}
+	return lines
+}
+
+// firstScreenCentered left-pads a rendered line so it is centred inside
+// the home column.
+func firstScreenCentered(offset, column int, plain, rendered string) string {
+	return strings.Repeat(" ", offset+max(0, (column-ansi.StringWidth(plain))/2)) + rendered
+}
+
+// firstScreenChip renders the prompt metadata row: the current mode, then
+// the connected model. The glyph carries only transient states: an open ring
+// means no model yet, a turning arc means connecting, and a half ring is the
+// three-frame fill as the ring closes. Contextual keys live on the hint row,
+// not here. The column argument selects the narrow model-only status.
 func (m *UI) firstScreenChip(column int) string {
 	s := m.com.Styles.FirstScreen
 	narrow := column < firstScreenNarrowWidth
 
-	glyph, state := s.Dot.Render(ensoOpen), "no model yet"
+	var left string
 	model := m.selectedLargeModel()
 	switch {
+	case m.homeConnectFrames > 0:
+		left = s.Dot.Render(ensoHalf) + "  " + s.Status.Render("connecting")
 	case m.homeConnecting:
-		glyph, state = s.Dot.Render(m.ensoArcFrame()), "connecting"
+		left = s.Dot.Render(m.ensoArcFrame()) + "  " + s.Status.Render("connecting")
 	case model != nil:
-		glyph, state = s.Dot.Render(ensoFull), firstScreenModelName(model)
-		if model.Agent != "" && !narrow {
-			state = titlecase(model.Agent) + " · " + state
+		name := firstScreenModelName(model)
+		if narrow {
+			left = s.Status.Render(name)
+		} else {
+			left = s.Status.Render(firstScreenAgentLabel(m.mode)) + " " + s.ContextParent.Render("·") + " " + s.Status.Render(name)
 		}
+	default:
+		left = s.Dot.Render(ensoOpen) + "  " + s.Status.Render("no model yet")
 	}
-	if m.homeConnectFrames > 0 {
-		glyph = s.Dot.Render(ensoHalf)
-	}
-
-	left := glyph + "  " + s.Status.Render(state)
 	if mode := m.permModeCached(); mode != permission.PermissionModeNormal {
 		left = s.Warn.Render("! ") + left
 	}
 	return left
+}
+
+// firstScreenAgentLabel names the current input mode the way the landing
+// metadata row introduces it: Build for code, Plan for planning.
+func firstScreenAgentLabel(mode uiInputMode) string {
+	if mode == uiInputModePlan {
+		return "Plan"
+	}
+	return "Build"
 }
 
 // firstScreenHints renders the one hint row under the status line. It shows at
@@ -281,7 +341,7 @@ func (m *UI) firstScreenHints(column int) string {
 	if m.selectedLargeModel() == nil {
 		return key("ctrl+l", "set up")
 	}
-	return key("tab", "agents") + "  " + s.HintText.Render("·") + "  " + key("ctrl+p", "commands")
+	return key("shift+tab", "mode") + "  " + s.HintText.Render("·") + "  " + key("ctrl+p", "commands")
 }
 
 // firstScreenBusy renders the ensō arc and the elapsed time while the
@@ -326,9 +386,10 @@ func (m *UI) homeAnimating() bool {
 	return m.homeConnectFrames > 0 || m.homeConnecting || m.isAgentBusy()
 }
 
-// firstScreenEditorView renders the filled prompt surface and the chip. When
-// background colours are disabled the surface degrades to rules above and
-// below the input.
+// firstScreenEditorView renders the filled prompt surface, its metadata row
+// and the hints. The green bar runs down the whole surface, and the hints sit
+// below it, right-aligned to the box. When background colours are disabled the
+// surface degrades to rules above and below the input.
 func (m *UI) firstScreenEditorView(width int) string {
 	if width <= 0 {
 		return ""
@@ -336,11 +397,20 @@ func (m *UI) firstScreenEditorView(width int) string {
 	s := m.com.Styles.FirstScreen
 	offset, column := firstScreenMetrics(width)
 	// The surface hangs two columns left of the axis; the chrome under
-	// it (chip, busy line, notice) is text and starts on the axis.
+	// it (notice) is text and starts on the axis.
 	pad := strings.Repeat(" ", offset)
 	textPad := pad + strings.Repeat(" ", firstScreenAxisIndent)
 	narrow := column < firstScreenNarrowWidth
 	surface := s.Surface.Width(column)
+
+	bar := s.Bar.Render(homeBar) + " "
+	if m.focus != uiFocusEditor {
+		bar = s.BarInactive.Render(homeBar) + " "
+	}
+	metadata := m.firstScreenChip(column)
+	if m.isAgentBusy() {
+		metadata = m.firstScreenBusy()
+	}
 
 	var lines []string
 	if m.isTransparent {
@@ -354,28 +424,25 @@ func (m *UI) firstScreenEditorView(width int) string {
 		if !narrow {
 			lines = append(lines, pad+rule)
 		}
+		lines = append(lines, textPad+metadata)
 	} else {
 		surfaceBg := s.Surface.GetBackground()
 		surfaceLine := func(line string) string {
 			return common.PaintBackground(surface.Render(line), surfaceBg)
 		}
 		if !narrow {
-			lines = append(lines, pad+surfaceLine(""))
+			lines = append(lines, pad+surfaceLine(bar))
 		}
 		for _, line := range strings.Split(m.textarea.View(), "\n") {
 			lines = append(lines, pad+surfaceLine(line))
 		}
+		lines = append(lines, pad+surfaceLine(bar+metadata))
 		if !narrow {
-			lines = append(lines, pad+surfaceLine(""))
+			lines = append(lines, pad+surfaceLine(bar))
 		}
 	}
-	if m.isAgentBusy() {
-		lines = append(lines, textPad+m.firstScreenBusy())
-	} else {
-		lines = append(lines, textPad+m.firstScreenChip(column))
-	}
 	if hints := m.firstScreenHints(column); hints != "" {
-		lines = append(lines, textPad+hints)
+		lines = append(lines, pad+firstScreenRightAligned(column, hints))
 	}
 	if m.firstScreenNotice != "" {
 		lines = append(lines, textPad+s.Notice.Render(m.firstScreenNotice))
@@ -383,28 +450,23 @@ func (m *UI) firstScreenEditorView(width int) string {
 	return strings.Join(lines, "\n")
 }
 
-// homeFooter renders the bottom-anchored footer: the working directory on the
-// left and the version on the right. Narrow terminals keep the directory only.
-// Long directories are ANSI-truncated with an ellipsis so the footer never
-// overflows its width and the version stays visible.
+// firstScreenRightAligned left-pads a line so it ends at the home column's
+// right edge.
+func firstScreenRightAligned(column int, line string) string {
+	return strings.Repeat(" ", max(0, column-ansi.StringWidth(line))) + line
+}
+
+// homeFooter renders the bottom-anchored footer: just the version, flush
+// right. The working directory lives on the context line instead.
 func (m *UI) homeFooter(width int) string {
 	if width <= 0 {
 		return ""
 	}
 	s := m.com.Styles.FirstScreen
-	left := "  " + s.ContextParent.Render(home.Short(m.com.Workspace.WorkingDir()))
-	if width < firstScreenNarrowWidth {
-		return ansi.Truncate(left, width, "…")
-	}
 	right := s.HintKey.Render(version.Version) + "  "
 	rightW := ansi.StringWidth(right)
-	avail := width - rightW - 1
-	if avail < 1 {
-		// Too narrow for the version, a gap, and any directory: keep the
-		// directory only rather than overflow the status rect.
-		return ansi.Truncate(left, width, "…")
+	if rightW > width {
+		return ansi.Truncate(s.HintKey.Render(version.Version), width, "")
 	}
-	left = ansi.Truncate(left, avail, "…")
-	gap := max(1, width-ansi.StringWidth(left)-rightW)
-	return left + strings.Repeat(" ", gap) + right
+	return strings.Repeat(" ", width-rightW) + right
 }

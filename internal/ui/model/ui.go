@@ -42,7 +42,6 @@ import (
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/keybind"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
@@ -60,6 +59,7 @@ import (
 	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/logo"
 	"github.com/charmbracelet/crush/internal/ui/notification"
+	"github.com/charmbracelet/crush/internal/ui/sessionnav"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/version"
@@ -454,20 +454,6 @@ type UI struct {
 		yesInitializeSelected bool
 	}
 
-	// lspStates / lspDiagnostics memoize the workspace LSP state and
-	// per-server severity counts (each probe behind them is a synchronous
-	// HTTP round-trip in client/server mode, and the sidebar, landing view,
-	// and compact header render them every frame). LSP events refresh them
-	// off-thread with a TTL backstop; see lsp.go.
-	lspStates        map[string]workspace.LSPClientInfo
-	lspDiagnostics   map[string]lsp.DiagnosticCounts
-	lspFetchInFlight bool
-	// lspRefreshQueued records that an LSP event arrived while a fetch was
-	// already in flight; applyLSPStates re-dispatches so the freshest state
-	// still lands.
-	lspRefreshQueued bool
-	lspCheckedAt     time.Time
-
 	// mcpStates memoizes the workspace MCP state (a synchronous probe in
 	// client/server mode) and its off-thread refresh bookkeeping. MCP
 	// state_changed events refresh it off-thread with a TTL backstop and a
@@ -496,9 +482,6 @@ type UI struct {
 	skillItems    []skillStatusItem
 	skillItemsCfg *config.Config
 
-	// sidebarLogo keeps a cached version of the sidebar sidebarLogo.
-	sidebarLogo string
-
 	// Sidebar scroll state for virtual scrolling.
 	sidebarOffset           int  // current scroll offset in lines
 	sidebarScrollable       bool // true when sidebar content exceeds available height
@@ -509,7 +492,6 @@ type UI struct {
 	sidebarTotalLines       int    // total lines in sidebarContent
 	sidebarContentHeight    int    // available height for sidebar content
 	sidebarContentWidth     int    // available width for sidebar content
-	sidebarDrawLogo         string // logo to render (may differ from sidebarLogo for short heights)
 
 	// Notification state
 	notifyBackend       notification.Backend
@@ -611,10 +593,39 @@ type UI struct {
 	// rather than once per frame.
 	subAgentsRunning int
 
-	// peekOpen reports whether the subagent peek pane is showing. Its
-	// content is re-derived from the current selection every frame, so
-	// only the open state needs remembering.
-	peekOpen bool
+	// allSessions is every session the workspace knows about, loaded once
+	// per session switch so the session family can be derived without a
+	// database read during a render.
+	allSessions    []session.Session
+	sessionsLoaded bool
+
+	// forestCache memoizes sessionForest() until the next session list
+	// lands, so layout and rendering do not rebuild the family per frame.
+	forestCache  sessionnav.Forest
+	forestCached bool
+
+	// navStack is the session navigation history, newest last, and navPos
+	// is the index of the session being viewed. Back and forward history
+	// share the one slice, so navigating anywhere truncates the entries
+	// past the current position.
+	navStack []string
+	navPos   int
+
+	// pickerOpen reports whether the subagent family picker is showing,
+	// pickerSelected is the session its rows highlight, and pickerShowAll
+	// widens it past the running subagents when the user asks for every
+	// one.
+	pickerOpen     bool
+	pickerSelected string
+	pickerShowAll  bool
+
+	// sessionTabs is the open session strip in visit order, and
+	// activeSessionTab is the tab for the session being viewed.
+	// closedSessionTabs remembers recently closed tabs, newest last,
+	// so ctrl+shift+t can restore them.
+	sessionTabs       []string
+	activeSessionTab  int
+	closedSessionTabs []string
 
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
@@ -704,7 +715,6 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		completions:         comp,
 		attachments:         attachments,
 		frames:              newFrameCache(frameCacheTTL, frameCacheMaxEntries),
-		lspStates:           make(map[string]workspace.LSPClientInfo),
 		mcpStates:           make(map[string]mcp.ClientInfo),
 		notifyBackend:       notification.NoopBackend{},
 		notifyWindowFocused: true,
@@ -764,7 +774,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	ui.setState(desiredState, desiredFocus)
 	if ui.isHome() {
 		// The home screen asks one question, so keep its input quiet too.
-		ui.textarea.Placeholder = homePlaceholder
+		ui.textarea.Placeholder = ui.composerPlaceholder()
 	}
 
 	opts := com.Config().Options
@@ -807,13 +817,14 @@ func (m *UI) Init() tea.Cmd {
 		if cmd := m.firstScreenProbeCmd(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		if m.state == uiLanding {
+			// Seed the landing tab strip from this folder's recent
+			// sessions, if any.
+			cmds = append(cmds, m.loadSessionList())
+		}
 	}
 	// load the user commands async
 	cmds = append(cmds, m.loadCustomCommands())
-	// Prime the memoized LSP state off-thread.
-	if cmd := m.requestLSPRefresh(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
 	// load initial session if specified
 	initialSession := m.loadInitialSession()
 	if initialSession != nil {
@@ -1127,10 +1138,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.applyBusyState(msg)...)
 	case promptQueueMsg:
 		cmds = append(cmds, m.applyPromptQueue(msg)...)
-	case lspStatesMsg:
-		if cmd := m.applyLSPStates(msg); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
 	case agentModelChangedMsg:
 		// The coordinator model changed (selection, thinking, reasoning):
 		// re-fetch the memoized ready/model state off-thread.
@@ -1175,6 +1182,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
+		m.syncActiveTab()
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
 		// Session switch: the memoized busy state and queued prompts
@@ -1191,7 +1199,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.dispatchPromptQueueRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-		cmds = append(cmds, m.startLSPs(msg.lspFilePaths()))
 		msgs := msg.messages
 		if cmd := m.setSessionMessages(msgs); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -1215,11 +1222,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sessionFilesUpdatesMsg:
 		m.sessionFiles = msg.sessionFiles
-		var paths []string
-		for _, f := range msg.sessionFiles {
-			paths = append(paths, f.LatestVersion.Path)
-		}
-		cmds = append(cmds, m.startLSPs(paths))
 
 	case modeSwitchedMsg:
 		m.modeSwitching = false
@@ -1227,6 +1229,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
+
+	case sessionListLoadedMsg:
+		m.applySessionList(msg.sessions)
 
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
@@ -1290,7 +1295,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pubsub.Event[session.Session]:
 		if msg.Type == pubsub.DeletedEvent {
-			if m.session != nil && m.session.ID == msg.Payload.ID {
+			if cmd := m.handleSessionDeletedEvent(msg.Payload.ID); cmd != nil {
+				cmds = append(cmds, cmd)
+			} else if m.session != nil && m.session.ID == msg.Payload.ID {
 				if cmd := m.newSession(); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
@@ -1353,17 +1360,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.renderPills()
 	case pubsub.Event[history.File]:
 		cmds = append(cmds, m.handleFileEvent(msg.Payload))
-	case pubsub.Event[app.LSPEvent]:
-		// Refresh the memoized LSP state off-thread: LSPGetStates is a
-		// synchronous HTTP round-trip in client/server mode and diagnostics
-		// events can arrive per edited file.
-		if cmd := m.requestLSPRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case pubsub.Event[workspace.LSPEvent]:
-		if cmd := m.requestLSPRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
 	case pubsub.Event[skills.Event]:
 		m.skillStates = msg.Payload.States
 		m.invalidateSkillItems()
@@ -1474,12 +1470,22 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case DelayedClickMsg:
 		// Handle delayed single-click action (e.g., expansion).
 		if _, sessionID := m.chat.HandleDelayedClick(msg); sessionID != "" {
-			cmds = append(cmds, m.loadSession(sessionID))
+			cmds = append(cmds, m.navigateToSession(sessionID))
 		}
 	case tea.MouseClickMsg:
 		// Pass mouse events to dialogs first if any are open.
 		if m.dialog.HasDialogs() {
 			if cmd := m.handleDialogMsg(msg); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return m, tea.Batch(cmds...)
+		}
+
+		// The tab strip sits above the transcript; a click there
+		// activates a tab (or starts a new session) instead of
+		// landing in the chat below it.
+		if handled, cmd := m.handleTabStripClick(msg); handled {
+			if cmd != nil {
 				cmds = append(cmds, cmd)
 			}
 			return m, tea.Batch(cmds...)
@@ -1858,7 +1864,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Update the session's directory in place so the worktree picker
 		// and branch label reflect the move before the reload lands, then
 		// reload the session and re-read the branch. Other sessions keep
-		// running in their own directories; no LSP is stopped globally.
+		// running in their own directories.
 		// A queued move is not applied yet, so leave the session alone.
 		if !msg.Queued && m.session != nil && m.session.ID == msg.SessionID {
 			m.session.Directory = msg.Dir
@@ -1970,6 +1976,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.state == uiChat {
 		if cmd := m.ensureAnimating(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		if m.isAgentBusy() || m.subAgentsRunning > 0 {
+			m.homeFrame++
 		}
 	}
 	if m.isHome() {
@@ -2700,6 +2709,12 @@ func (m *UI) applyAction(action dialog.Action) tea.Cmd {
 		// Keep the palette in the stack: a sub-dialog shows the trail of
 		// how it was reached, and esc returns one level to the palette.
 		if cmd := m.openDialog(msg.DialogID); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	// Skill selector message.
+	case dialog.ActionOpenSkillSelector:
+		if cmd := m.openSkillSelectorDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 
@@ -3790,7 +3805,7 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return m.newSession()
 	case "details":
-		if !m.isCompact {
+		if m.state != uiChat || !m.hasSession() {
 			return nil
 		}
 		m.detailsOpen = !m.detailsOpen
@@ -3801,19 +3816,6 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		return m.togglePillsExpanded()
-	case "toggle_sidebar":
-		if !m.canToggleSidebar() {
-			return nil
-		}
-		return m.toggleCompactMode()
-	case "peek":
-		if m.state != uiChat || !m.hasSession() || m.focus != uiFocusMain || m.chat == nil {
-			return nil
-		}
-		if _, ok := m.chat.SelectedChildSessionID(); ok {
-			m.peekOpen = !m.peekOpen
-		}
-		return nil
 	case "focus_sidebar":
 		if m.state == uiChat && !m.isCompact && m.hasSession() && m.sidebarScrollable {
 			m.focus = uiFocusSidebar
@@ -3854,12 +3856,63 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			m.chat.ToggleExpandedSelectedItem()
 		}
 		return nil
+	case "session_parent":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToParent()
+	case "session_sibling_prev":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToSibling(-1)
+	case "session_sibling_next":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateToSibling(1)
+	case "session_children_picker":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		m.toggleSubagentPicker()
+		return nil
+	case "session_back":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateBack()
+	case "session_forward":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.navigateForward()
+	case "session_tab_next":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.cycleSessionTab(1)
+	case "session_tab_prev":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.cycleSessionTab(-1)
+	case "session_tab_close":
+		if m.state != uiChat || !m.hasSession() || len(m.sessionTabs) == 0 {
+			return nil
+		}
+		return m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
+	case "session_tab_reopen":
+		if m.state != uiChat || !m.hasSession() {
+			return nil
+		}
+		return m.reopenClosedTab()
 	case "open":
 		if m.chat == nil {
 			return nil
 		}
 		if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-			return m.loadSession(sessionID)
+			return m.navigateToSession(sessionID)
 		}
 		return nil
 	case "editor_open_editor":
@@ -3904,6 +3957,15 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return nil
 	case "editor_escape":
+		// In a subagent session esc returns to the parent, but only on an
+		// empty composer and while nothing is streaming, so a half-typed
+		// prompt and an interrupt are both still reachable.
+		if m.state == uiChat && m.hasSession() && !m.isAgentBusy() &&
+			m.textarea.Value() == "" {
+			if cmd := m.navigateToParent(); cmd != nil {
+				return cmd
+			}
+		}
 		return m.handleHistoryEscape(nil)
 	case "editor_history_prev":
 		return m.handleHistoryUp(nil)
@@ -3967,15 +4029,10 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				cmds = append(cmds, cmd)
 			}
 			return true
-		case key.Matches(msg, m.keyMap.Chat.Details) && m.isCompact:
+		case key.Matches(msg, m.keyMap.Chat.Details) && m.state == uiChat && m.hasSession():
 			m.detailsOpen = !m.detailsOpen
 			m.updateLayoutAndSize()
 			return true
-		case key.Matches(msg, m.keyMap.Chat.ToggleSidebar):
-			if m.canToggleSidebar() {
-				cmds = append(cmds, m.toggleCompactMode())
-				return true
-			}
 		case key.Matches(msg, m.keyMap.Chat.EndFollow):
 			if m.state == uiChat && m.hasSession() {
 				m.chat.ScrollToBottomAndSelectLast()
@@ -4054,23 +4111,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 
-	// The peek pane captures esc to close and enter to drill in. It is a
-	// tree surface, so it only does so while the transcript has focus; the
-	// composer keeps enter and esc for sending and interrupting.
-	if m.peekOpen && m.state == uiChat && m.hasSession() && m.focus == uiFocusMain {
-		switch {
-		case key.Matches(msg, m.keyMap.Chat.Cancel):
-			m.peekOpen = false
-			return tea.Batch(cmds...)
-		case key.Matches(msg, m.keyMap.Chat.Open):
-			m.peekOpen = false
-			if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-				cmds = append(cmds, m.loadSession(sessionID))
-			}
-			return tea.Batch(cmds...)
-		}
-	}
-
 	// Tab always toggles focus between editor and chat, even when
 	// an inline editor is active. This lets users collapse the
 	// question form to view chat.
@@ -4104,6 +4144,24 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			if m.activeInline.HeightChanged() {
 				m.updateLayoutAndSize()
 			}
+		}
+		return tea.Batch(cmds...)
+	}
+
+	// The subagent picker captures its keys while open, ahead of the
+	// interrupt and focus handlers below.
+	if handled, cmd := m.handlePickerKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
+	}
+
+	// Session tab keys cycle, close, reopen, and select tabs from either
+	// focus zone.
+	if handled, cmd := m.handleTabKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		return tea.Batch(cmds...)
 	}
@@ -4157,10 +4215,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		case m.textarea.Value() == "" && key.Matches(msg, firstScreenQuickDiffKey) &&
 			m.firstScreenProbe.GitStatus != "" && m.firstScreenProbe.GitStatus != "clean":
 			m.textarea.SetValue("Review the unstaged diff and explain the changes.")
-			return tea.Batch(cmds...)
-		case m.textarea.Value() == "" && key.Matches(msg, firstScreenQuickDiagKey) &&
-			m.lspErrorCount() > 0:
-			m.textarea.SetValue("Fix the LSP diagnostics in this workspace.")
 			return tea.Batch(cmds...)
 		case key.Matches(msg, m.keyMap.Editor.SendMessage):
 			value := strings.TrimSpace(m.textarea.Value())
@@ -4483,12 +4537,16 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				// Any text modification becomes the current draft.
 				m.updateHistoryDraft(curValue)
 
-				// Typing "/" on an empty session prompt opens command
-				// completion. The slash itself goes through the normal edit
-				// path (height, history, cursor) so nothing is bypassed.
+				// Typing "/" after start-of-text or whitespace in the session
+				// composer opens command completion at the trigger. The slash
+				// itself goes through the normal edit path (height, history,
+				// cursor) so nothing is bypassed. Dispatch stays offset-0
+				// (submit path); mid-prompt selection inserts text only.
 				if msg.String() == "/" && m.state == uiChat && m.homeDock == nil &&
-					!m.bangMode && m.textarea.Value() == "/" {
-					m.openSlashCompletions()
+					!m.bangMode {
+					if idx, ok := slashTriggerIndex(m.textarea.Value(), textareaCursorOffset(m.textarea)); ok {
+						m.openSlashCompletionsAt(idx)
+					}
 				}
 
 				// After updating textarea, check if we need to filter completions.
@@ -4497,16 +4555,18 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					newValue := m.textarea.Value()
 					newIdx := len(newValue)
 
-					// Command mode filters on the leading slash: any
-					// whitespace after it ends the command, whether the
+					// Command mode filters on the slash at the trigger index:
+					// any whitespace after it ends the command, whether the
 					// user accepted an argument or is writing prose.
 					if m.completions.Mode() == completions.ModeCommand {
-						head := ""
-						if strings.HasPrefix(newValue, "/") {
-							head = newValue[1:]
+						start := m.completionsStartIndex
+						if len(newValue) == 0 || start < 0 || start >= len(newValue) ||
+							newValue[start] != '/' {
+							m.closeCompletions()
+							return tea.Batch(cmds...)
 						}
-						if len(newValue) == 0 || !strings.HasPrefix(newValue, "/") ||
-							strings.IndexFunc(head, unicode.IsSpace) >= 0 {
+						head := newValue[start+1:]
+						if strings.IndexFunc(head, unicode.IsSpace) >= 0 {
 							m.closeCompletions()
 							return tea.Batch(cmds...)
 						}
@@ -4563,12 +4623,22 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			case key.Matches(msg, m.keyMap.Chat.Open):
 				if sessionID, ok := m.chat.SelectedChildSessionID(); ok {
-					cmds = append(cmds, m.loadSession(sessionID))
+					cmds = append(cmds, m.navigateToSession(sessionID))
 				}
-			case key.Matches(msg, m.keyMap.Chat.Peek):
-				if _, ok := m.chat.SelectedChildSessionID(); ok {
-					m.peekOpen = !m.peekOpen
+			case key.Matches(msg, m.keyMap.Chat.ParentSession):
+				cmds = append(cmds, m.navigateToParent())
+			case key.Matches(msg, m.keyMap.Chat.PrevSibling):
+				cmds = append(cmds, m.navigateToSibling(-1))
+			case key.Matches(msg, m.keyMap.Chat.NextSibling):
+				cmds = append(cmds, m.navigateToSibling(1))
+			case key.Matches(msg, m.keyMap.Chat.OpenChildren):
+				if m.state == uiChat && m.hasSession() {
+					m.toggleSubagentPicker()
 				}
+			case key.Matches(msg, m.keyMap.Chat.NavHistoryBack):
+				cmds = append(cmds, m.navigateBack())
+			case key.Matches(msg, m.keyMap.Chat.NavHistoryForward):
+				cmds = append(cmds, m.navigateForward())
 			case key.Matches(msg, m.keyMap.Chat.Expand):
 				m.chat.ToggleExpandedSelectedItem()
 			case key.Matches(msg, m.keyMap.Chat.Up):
@@ -4678,7 +4748,7 @@ func (m *UI) canScrollPartialDraw(scr uv.Screen) bool {
 	if m.dialog.HasDialogs() || m.composerAutocompleteVisible() {
 		return false
 	}
-	if m.isCompact && m.detailsOpen {
+	if m.detailsOpen {
 		return false
 	}
 	sb, ok := scr.(uv.ScreenBuffer)
@@ -4718,6 +4788,9 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	switch m.state {
 	case uiOnboarding, uiLanding:
+		if layout.tabs.Dy() > 0 {
+			uv.NewStyledString(m.renderLandingSessionTabs(layout.tabs.Dx())).Draw(scr, layout.tabs)
+		}
 		main := uv.NewStyledString(m.firstScreenView(layout.main.Dx(), layout.main.Dy()))
 		main.Draw(scr, layout.main)
 
@@ -4750,6 +4823,15 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			m.chat.Draw(scr, layout.main)
 		}
 		if !partial {
+			if layout.tabs.Dy() > 0 {
+				uv.NewStyledString(m.renderSessionTabs(layout.tabs.Dx())).Draw(scr, layout.tabs)
+			}
+			if layout.breadcrumb.Dy() > 0 {
+				uv.NewStyledString(m.renderBreadcrumb(layout.breadcrumb.Dx())).Draw(scr, layout.breadcrumb)
+			}
+			if layout.picker.Dy() > 0 {
+				uv.NewStyledString(m.renderSubagentPicker(layout.picker.Dx())).Draw(scr, layout.picker)
+			}
 			if layout.pills.Dy() > 0 && m.pillsView != "" {
 				uv.NewStyledString(m.pillsView).Draw(scr, layout.pills)
 			}
@@ -4799,9 +4881,13 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 				m.inlineCursor = nil
 			}
 
-			// Draw details overlay in compact mode when open
-			if m.isCompact && m.detailsOpen {
-				m.drawSessionDetails(scr, layout.sessionDetails)
+			// Draw the catalog overlay whenever it is open, in both layouts.
+			if m.detailsOpen {
+				detailsArea := layout.main
+				if m.isCompact {
+					detailsArea = layout.sessionDetails
+				}
+				m.drawSessionDetails(scr, detailsArea)
 			}
 		}
 	}
@@ -4816,9 +4902,17 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			uv.NewStyledString(m.homeFooter(layout.status.Dx())).Draw(scr, layout.status)
 		}
 		m.status.SetMode(m.mode, m.permModeCached())
-		// In compact mode the sidebar is hidden, so the model, mode, context,
-		// cost, and cwd:branch move into an always-on status strip.
-		m.status.SetInfoStrip(m.compactStatusStrip())
+		// The compact layout hides the rail, so it keeps the full strip.
+		// In the full layout the rail holds the model, so the status bar
+		// carries only context usage and cost.
+		switch {
+		case m.isCompact:
+			m.status.SetInfoStrip(m.compactStatusStrip())
+		case m.state == uiChat && m.hasSession():
+			m.status.SetInfoStrip(m.chatStatusStrip())
+		default:
+			m.status.SetInfoStrip("")
+		}
 		m.status.Draw(scr, layout.status)
 	}
 
@@ -4853,24 +4947,6 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		})
 	}
 
-	// The peek pane is a transient surface over the bottom of the
-	// transcript, above the composer. Dialogs still draw over it.
-	if m.state == uiChat && m.peekOpen {
-		if view, ok := m.peekView(layout.main.Dx()); ok {
-			h := lipgloss.Height(view)
-			w := lipgloss.Width(view)
-			x := layout.main.Min.X
-			y := layout.editor.Min.Y - h - 1
-			if y < layout.main.Min.Y {
-				y = layout.main.Min.Y
-			}
-			uv.NewStyledString(view).Draw(scr, image.Rectangle{
-				Min: image.Pt(x, y),
-				Max: image.Pt(x+w, y+h),
-			})
-		}
-	}
-
 	// This needs to come last to overlay on top of everything. We always pass
 	// the full screen bounds because the dialogs will position themselves
 	// accordingly.
@@ -4895,7 +4971,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			// Don't show cursor if editor is not visible
 			return nil
 		}
-		if m.detailsOpen && m.isCompact {
+		if m.detailsOpen {
 			// Don't show cursor if details overlay is open
 			return nil
 		}
@@ -5041,7 +5117,6 @@ func (m *UI) ShortHelp() []key.Binding {
 		}
 	}
 
-	tab := k.Tab
 	commands := k.Commands
 	if m.focus == uiFocusEditor && m.textarea.Value() == "" {
 		commands.SetHelp("/ or ctrl+p", "commands")
@@ -5050,52 +5125,12 @@ func (m *UI) ShortHelp() []key.Binding {
 	switch m.state {
 	case uiInitialize:
 	case uiChat:
-		// The composer footer owns the esc interrupt hint, so the status
-		// bar does not repeat it here.
-
-		switch m.focus {
-		case uiFocusEditor:
-			tab.SetHelp("tab", "focus chat")
-		default:
-			tab.SetHelp("tab", "focus editor")
-		}
-
-		// No models key here: the chip next to the prompt owns ctrl+l,
-		// and a key appears once, next to the thing it acts on.
-		binds = append(
-			binds,
-			tab,
-			k.ShiftTab,
-			commands,
-		)
-		binds = append(binds, m.leaderChordBindings()...)
-
-		if m.canToggleSidebar() {
-			binds = append(binds, k.Chat.ToggleSidebar)
-		}
-
-		switch m.focus {
-		case uiFocusEditor:
-			binds = append(
-				binds,
-				k.Editor.Newline,
-			)
-		case uiFocusSidebar:
-			binds = append(
-				binds,
-				k.Chat.UpDown,
-				k.Chat.FocusChat,
-			)
-		case uiFocusMain:
-			binds = append(
-				binds,
-				k.Chat.UpDown,
-				k.Chat.UpDownOneItem,
-				k.Chat.PageUp,
-				k.Chat.PageDown,
-				k.Chat.Copy,
-			)
-		}
+		// The status bar shows only the keys that explain the screen:
+		// mode, commands, the catalog overlay, and full help. Everything
+		// else stays in FullHelp behind ctrl+g.
+		details := k.Chat.Details
+		details.SetHelp("ctrl+d", "details")
+		return []key.Binding{k.ShiftTab, commands, details, k.Help}
 	default:
 		// TODO: other states
 		// if m.session == nil {
@@ -5183,9 +5218,9 @@ func (m *UI) FullHelp() [][]key.Binding {
 		if hasSession {
 			mainBinds = append(mainBinds, k.Chat.NewSession, k.Chat.EndFollow)
 		}
-		if m.canToggleSidebar() {
-			mainBinds = append(mainBinds, k.Chat.ToggleSidebar)
-		}
+		details := k.Chat.Details
+		details.SetHelp("ctrl+d", "toggle details")
+		mainBinds = append(mainBinds, details, k.Chat.Background)
 
 		if leaderBinds := m.leaderChordBindings(); len(leaderBinds) > 0 {
 			mainBinds = append(mainBinds, leaderBinds...)
@@ -5397,17 +5432,14 @@ func (m *UI) toggleCompactMode() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// canToggleSidebar reports whether the sidebar can be shown right now, i.e.
-// a chat session is active and the terminal is large enough for the full
-// layout.
-func (m *UI) canToggleSidebar() bool {
-	return m.state == uiChat && m.hasSession() &&
-		m.width >= compactModeWidthBreakpoint &&
-		m.height >= compactModeHeightBreakpoint
-}
-
 // updateLayoutAndSize updates the layout and sizes of UI components.
 func (m *UI) updateLayoutAndSize() {
+	// The viewed session always owns a tab, including sessions created
+	// directly on the home screen and those restored before load messages.
+	if m.state == uiChat && m.hasSession() {
+		m.syncActiveTab()
+	}
+
 	// Determine if we should be in compact mode
 	if m.state == uiChat {
 		if m.forceCompactMode {
@@ -5549,14 +5581,6 @@ func (m *UI) updateSize() {
 		resizable.SetWidth(m.layout.editor.Dx())
 	}
 	m.renderPills()
-
-	// Handle different app states
-	switch m.state {
-	case uiChat:
-		if !m.isCompact {
-			m.cacheSidebarLogo(m.layout.sidebar.Dx())
-		}
-	}
 }
 
 // generateLayout calculates the layout rectangles for all UI components based
@@ -5629,12 +5653,16 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		uiLayout.main = appRect
 
 	case uiOnboarding, uiLanding:
-		// Both home states share one component. The static column sits
-		// above the prompt surface, which rests near the optical centre
-		// instead of being pinned to the bottom of the terminal.
+		// Both home states share one component. A seeded tab strip takes
+		// the very top row, full width. The static column sits above the
+		// prompt surface, which rests just below the optical centre.
+		if len(m.sessionTabs) > 0 && area.Dx() >= 44 && area.Dy() > 3 {
+			uiLayout.tabs = image.Rect(area.Min.X, area.Min.Y, area.Max.X, area.Min.Y+1)
+			appRect.Min.Y = max(appRect.Min.Y, uiLayout.tabs.Max.Y)
+		}
 		homeEditorHeight := max(m.textarea.Height()+firstScreenEditorMargin, editorHeight+1)
 		available := appRect.Dy()
-		top := max(0, available*2/5-homeEditorHeight/2)
+		top := max(0, available*3/5-homeEditorHeight/2)
 		top = min(top, max(0, available-homeEditorHeight))
 		editorTop := appRect.Min.Y + top
 		editorBottom := min(appRect.Max.Y, editorTop+homeEditorHeight)
@@ -5725,6 +5753,44 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		}
 	}
 
+	// Carve the tab strip from the very top of the transcript, above the
+	// breadcrumb, whenever tabs exist and the pane can carry them.
+	if m.state == uiChat && m.hasSession() && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
+		var tabsRect, mainRect image.Rectangle
+		layout.Vertical(
+			layout.Len(1),
+			layout.Fill(1),
+		).Split(uiLayout.main).Assign(&tabsRect, &mainRect)
+		uiLayout.tabs = tabsRect
+		uiLayout.main = mainRect
+	}
+
+	// Carve the breadcrumb from the top of the transcript and the picker
+	// from its bottom, so both surfaces shrink the chat instead of
+	// covering it. The breadcrumb only exists outside compact mode.
+	if m.state == uiChat && !m.isCompact {
+		if m.breadcrumbLabel() != "" && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
+			var breadcrumbRect, mainRect image.Rectangle
+			layout.Vertical(
+				layout.Len(1),
+				layout.Fill(1),
+			).Split(uiLayout.main).Assign(&breadcrumbRect, &mainRect)
+			uiLayout.breadcrumb = breadcrumbRect
+			uiLayout.main = mainRect
+		}
+	}
+	if m.state == uiChat && m.pickerOpen {
+		if pickerHeight := m.pickerHeight(); pickerHeight > 0 && uiLayout.main.Dy() > pickerHeight {
+			var mainRect, pickerRect image.Rectangle
+			layout.Vertical(
+				layout.Len(uiLayout.main.Dy()-pickerHeight),
+				layout.Fill(1),
+			).Split(uiLayout.main).Assign(&mainRect, &pickerRect)
+			uiLayout.main = mainRect
+			uiLayout.picker = pickerRect
+		}
+	}
+
 	// While the first send docks, the editor and the transcript interpolate
 	// between their home and chat positions.
 	m.applyHomeDock(&uiLayout)
@@ -5754,6 +5820,17 @@ type uiLayout struct {
 
 	// session details is the area for the session details overlay in compact mode.
 	sessionDetails uv.Rectangle
+
+	// breadcrumb is the one-row parent path carved from the top of main
+	// while viewing a subagent session.
+	breadcrumb uv.Rectangle
+
+	// picker is the subagent family picker rows carved from the bottom of
+	// main while the picker is open.
+	picker uv.Rectangle
+
+	// tabs is the one-row session tab strip carved from the top of main.
+	tabs uv.Rectangle
 }
 
 func (m *UI) openEditor(value string) tea.Cmd {
@@ -6421,7 +6498,7 @@ func (m *UI) clipPlaceholder(text string) string {
 func (m *UI) composerPlaceholder() string {
 	switch {
 	case m.homePrompt:
-		return homePlaceholder
+		return m.clipPlaceholder(fmt.Sprintf("Ask anything… %q", m.askExample))
 	case m.bangMode:
 		return m.clipPlaceholder(fmt.Sprintf("Run a command %q", m.shellExample))
 	default:
@@ -6450,7 +6527,6 @@ func (m *UI) renderEditorView(width int) string {
 		meta := m.composerMetadataRow(contentWidth)
 		metaBox := m.com.Styles.Editor.ComposerBody.
 			Width(contentWidth).
-			PaddingTop(1).
 			Render(meta)
 		rows = append(rows, metaBox)
 	}
@@ -6462,11 +6538,6 @@ func (m *UI) renderEditorView(width int) string {
 		return frame
 	}
 	return frame + "\n" + m.composerFooterRow(width)
-}
-
-// cacheSidebarLogo renders and caches the sidebar logo at the specified width.
-func (m *UI) cacheSidebarLogo(width int) {
-	m.sidebarLogo = renderLogo(m.com.Styles, true, m.com.IsHyper(), width)
 }
 
 // applyThemeForProvider swaps the active theme to the one associated with
@@ -6524,9 +6595,6 @@ func (m *UI) previewTheme(s styles.Styles) {
 func (m *UI) refreshStyles() {
 	t := m.com.Styles
 	m.invalidateSkillItems()
-	if m.layout.sidebar.Dx() > 0 {
-		m.cacheSidebarLogo(m.layout.sidebar.Dx())
-	}
 	m.applyTextareaStyles()
 	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Match)
 	m.attachments.SetStyles(t.Attachments)
@@ -6682,7 +6750,6 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	cmds = append(cmds, func() tea.Msg {
 		for _, path := range m.sessionFileReads {
 			m.com.Workspace.FileTrackerRecordRead(ctx, m.session.ID, path)
-			m.com.Workspace.LSPStart(ctx, path)
 		}
 		return nil
 	})
@@ -7690,10 +7757,6 @@ func (m *UI) newSession() tea.Cmd {
 	agenttools.ResetCache()
 	return tea.Batch(
 		planCmd,
-		func() tea.Msg {
-			m.com.Workspace.LSPStopAll(context.Background())
-			return nil
-		},
 		m.loadPromptHistory(),
 		m.reportCurrentSession(""),
 	)
@@ -8003,11 +8066,10 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
 	maxItemsPerSection := max(0, remainingHeight-3)                           // Account for section title and spacing
 
-	lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
 	mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
 	skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
-	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
+	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", mcpSection, " ", skillsSection)
 	if len(subAgents) > 0 {
 		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
 	}

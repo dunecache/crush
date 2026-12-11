@@ -238,6 +238,7 @@ func newBaseToolMessageItem(
 		result:                   result,
 		status:                   status,
 		hasCappedWidth:           hasCappedWidth,
+		isCompact:                toolCall.Name != tools.QuestionToolName,
 	}
 	t.anim = anim.New(anim.Settings{
 		ID:          toolCall.ID,
@@ -332,6 +333,27 @@ func (t *baseToolMessageItem) SetCompact(compact bool) {
 	t.Bump()
 }
 
+// compact reports whether the item currently renders as a one-line row.
+// A user-expanded item wins over the default compact rendering, so its
+// expansion survives streaming updates.
+func (t *baseToolMessageItem) compact() bool {
+	if !t.isCompact || t.expandedContent {
+		return false
+	}
+	// Errors, cancellations, permission prompts, and live output carry
+	// information the user must see without expanding the row.
+	if t.result != nil && t.result.IsError {
+		return false
+	}
+	if t.status == ToolStatusCanceled || t.status == ToolStatusAwaitingPermission {
+		return false
+	}
+	if t.liveOutput != "" {
+		return false
+	}
+	return true
+}
+
 // ID returns the unique identifier for this tool message item.
 func (t *baseToolMessageItem) ID() string {
 	return t.toolCall.ID
@@ -396,7 +418,7 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 	if t.result != nil && t.result.IsError && strings.TrimSpace(t.toolCall.Input) == "" {
 		width = cappedMessageWidth(width)
 		header := toolHeader(t.sty, t.computeStatus(), prettifyToolName(t.toolCall.Name), width, nil)
-		if t.isCompact {
+		if t.compact() {
 			return compactToolContent(t.sty, header, &ToolRenderOpts{Result: t.result}, width)
 		}
 		return joinToolParts(header, toolErrorContent(t.sty, t.result, width))
@@ -406,7 +428,7 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 		Result:          t.result,
 		Anim:            t.anim,
 		ExpandedContent: t.expandedContent,
-		Compact:         t.isCompact,
+		Compact:         t.compact(),
 		IsSpinning:      t.isSpinning(),
 		Status:          t.computeStatus(),
 		Elapsed:         t.elapsed(),
@@ -423,7 +445,7 @@ func (t *baseToolMessageItem) Render(width int) string {
 	useCache := !t.isSpinning() && !t.isHighlighted()
 	var key uint64
 	switch {
-	case t.isCompact:
+	case t.compact():
 		key = 2
 	case t.focused:
 		key = 1
@@ -436,7 +458,7 @@ func (t *baseToolMessageItem) Render(width int) string {
 		}
 	}
 	var prefix string
-	if t.isCompact {
+	if t.compact() {
 		prefix = t.sty.Messages.ToolCallCompact.Render()
 	} else if t.focused {
 		prefix = t.sty.Messages.ToolCallFocused.Render()

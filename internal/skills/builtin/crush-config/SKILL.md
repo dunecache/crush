@@ -1,6 +1,6 @@
 ---
 name: crush-config
-description: Use when the user needs help configuring Crush — writing crushrc (the Bash config format) or crush.json, setting up providers, models, LSPs, MCP servers, hooks, skills, permissions, or changing Crush behavior.
+description: Use when the user needs help configuring Crush — writing crushrc (the Bash config format) or crush.json, setting up providers, models, MCP servers, hooks, skills, permissions, or changing Crush behavior.
 ---
 
 # Crush Configuration
@@ -32,7 +32,7 @@ on conflicts) and Crush logs a warning.
 
 A `crushrc` is a plain Bash script executed at load time with the same embedded
 shell the `shell` tool uses. It builds config by calling builtins (`provider`,
-`model`, `mcp`, `lsp`, `hook`, `permissions`, `option`). Statements run top to
+`model`, `mcp`, `hook`, `permissions`, `option`). Statements run top to
 bottom; later statements win, and `remove`/`reset` operate on anything defined
 earlier or pulled in via `source`.
 
@@ -57,7 +57,7 @@ Values are ordinary Bash — quote and expand normally (`"$VAR"`, `$(cmd)`,
 running Crush (it is the literal `devel` for local builds):
 
 ```bash
-[[ "$CRUSH_VERSION" != devel ]] && lsp add gopls --command gopls
+[[ "$CRUSH_VERSION" != devel ]] && option auto-summarize false
 ```
 
 ## Commands
@@ -134,22 +134,6 @@ mcp add github --type http \
 mcp add filesystem --command node --args /path/to/mcp-server.js
 ```
 
-### lsp
-
-```bash
-lsp add <name> --command CMD [flags]
-lsp remove <name>                     # alias: rm
-```
-
-Flags: `--args ARG` (repeatable), `--env KEY VALUE` (repeatable),
-`--filetypes TYPE` (repeatable), `--root-markers MARKER` (repeatable),
-`--timeout N`, `--disabled BOOL`, `--init-options JSON`, `--options JSON`.
-
-```bash
-lsp add go --command gopls --env GOPATH "$HOME/go"
-lsp add typescript --command typescript-language-server --args --stdio
-```
-
 ### hooks
 
 ```bash
@@ -182,8 +166,7 @@ option <key> [value]
 option reset <list-key>    # clear a list option back to empty
 ```
 
-- **Boolean keys** (value optional, defaults `true`): `debug`, `debug-lsp`,
-  `auto-lsp`, `progress`.
+- **Boolean keys** (value optional, defaults `true`): `debug`, `progress`.
 - **Boolean keys phrased positively** (stored as the negated field): `metrics`,
   `auto-summarize`, `provider-auto-update`,
   `default-providers`, `subagents`. Example: `option metrics false` disables
@@ -371,7 +354,6 @@ user-invocable: true
   "models": {},
   "providers": {},
   "mcp": {},
-  "lsp": {},
   "hooks": {},
   "options": {},
   "permissions": {}
@@ -388,7 +370,6 @@ The `$schema` property enables IDE autocomplete but is optional.
 | `model add openai/gpt-x --name X`    | append to `providers.openai.models[]`                  |
 | `model large openai/gpt-x`           | `models.large = {"provider":"openai","model":"gpt-x"}` |
 | `mcp add gh --type http --url U`     | `mcp.gh = {"type":"http","url":"U"}`                   |
-| `lsp add go --command gopls`         | `lsp.go = {"command":"gopls"}`                         |
 | `hook add PreToolUse --command C`    | append to `hooks.PreToolUse[]`                         |
 | `permissions allow read glob`        | `permissions.allowed_tools = ["read","glob"]`          |
 | `permissions deny shell`             | `options.disabled_tools = ["shell"]`                   |
@@ -411,7 +392,6 @@ time (in `crushrc`, everything is native Bash so this table does not apply):
 | Provider `api_key`, `base_url`, `api_endpoint`, `extra_headers` | yes                                |
 | Provider `extra_body`                                           | **no** (JSON passthrough)          |
 | MCP `command`, `args`, `env`, `headers`, `url`                  | yes                                |
-| LSP `command`, `args`, `env`                                    | yes                                |
 | Hook `command`                                                  | runs via `sh -c`, not the resolver |
 
 Supported constructs: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`,

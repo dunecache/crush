@@ -30,8 +30,6 @@ type CommandType uint
 func (c CommandType) String() string { return []string{"System", "User", "MCP"}[c] }
 
 const (
-	sidebarCompactModeBreakpoint = 120
-
 	// commandsDialogMaxHeight lets the grouped palette show several
 	// sections at once instead of scrolling past one or two. It still
 	// clamps to the terminal, like every other dialog.
