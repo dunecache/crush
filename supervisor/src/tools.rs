@@ -1,4 +1,4 @@
-//! Tool registry and the shell tool.
+//! Tool registry: the shell tool plus the file tools.
 //!
 //! Ports Go's `internal/agent/tools/shell.go` execution flow, its
 //! safe-command list (`tools/safe.go`) and deny list
@@ -11,10 +11,26 @@
 //! formatted by a tool-side port of Go's `formatOutput` /
 //! `TruncateOutput` / `shell.Describe` (distinct from the bang
 //! endpoint's `supervisor::format_output`).
+//!
+//! The file tools (`read`/`write`/`edit`/`grep`/`glob`) port Go's
+//! `read.go`/`write.go`/`edit.go` (+ `edit_whitespace.go` fallback),
+//! `grep.go` (+ `rg.go`) and `glob.go` (doublestar fallback walk):
+//! every entry registers a `permission_check` classifying the call
+//! the way Go's per-tool `permissions.Request` calls do — `read`
+//! inside the workspace root is safe, outside prompts; `write` and
+//! `edit` always prompt; `grep` and `glob` never prompt (safe).
+//! The `read`-before-`write`/`edit` filetracker rules port to an
+//! in-memory per-session map on the registry. Grep prefers the
+//! `rg` subprocess (`--json`, Go `getRgSearchCmd` argv) and falls
+//! back to a walk+`regex` search; glob is a hand-rolled walk with a
+//! hand-rolled doublestar-style matcher (choice recorded in the
+//! Task 4 report). Relative paths resolve against the workspace
+//! directory through one shared helper for every tool.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -36,6 +52,29 @@ pub const MAX_OUTPUT_LENGTH: usize = 30_000;
 pub const SHELL_NO_OUTPUT: &str = "no output";
 /// Go `DefaultAutoBackgroundAfter`, in seconds.
 const DEFAULT_AUTO_BACKGROUND_AFTER_SECS: i64 = 60;
+
+/// Go `ReadToolName` / `WriteToolName` / `EditToolName`.
+pub const READ_TOOL_NAME: &str = "read";
+/// Go `WriteToolName`.
+pub const WRITE_TOOL_NAME: &str = "write";
+/// Go `EditToolName`.
+pub const EDIT_TOOL_NAME: &str = "edit";
+/// Go `GrepToolName` / `GlobToolName`.
+pub const GREP_TOOL_NAME: &str = "grep";
+/// Go `GlobToolName`.
+pub const GLOB_TOOL_NAME: &str = "glob";
+/// Go `MaxViewSize` (200KB): read content-section cap.
+const MAX_VIEW_SIZE: usize = 200 * 1024;
+/// Go `DefaultReadLimit`.
+const DEFAULT_READ_LIMIT: i64 = 200;
+/// Go `MaxLineLength`: per-line truncation in the read tool.
+const MAX_LINE_LENGTH: usize = 2000;
+/// Go `defaultSearchLimit` (grep/glob default limit).
+const DEFAULT_SEARCH_LIMIT: i64 = 100;
+/// Go `maxGrepContentWidth`.
+const MAX_GREP_CONTENT_WIDTH: usize = 500;
+/// Go fallback grep walk match cap (`len(matches) >= 200` stop).
+const FALLBACK_GREP_MATCH_CAP: usize = 200;
 
 // --- Shell parameters ---------------------------------------------------------
 
@@ -111,16 +150,173 @@ fn shell_timeout_value(value: &Value) -> Option<i64> {
     }
 }
 
+// --- File-tool parameter parsing ----------------------------------------------
+//
+// Same contract as the shell parser: failures name the offending
+// field. Semantic empties (missing `path`/`pattern`) are left to
+// the executors, which answer with Go's exact texts.
+
+/// Parses call input JSON into an object for the file tools.
+fn parse_file_object(tool: &str, input: &str) -> Result<Map<String, Value>, String> {
+    let value: Value =
+        serde_json::from_str(input).map_err(|e| format!("invalid {tool} parameters: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err(format!("invalid {tool} parameters: expected a JSON object"));
+    };
+    Ok(obj.clone())
+}
+
+fn file_string(
+    tool: &str,
+    obj: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    match obj.get(field) {
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!(
+            "invalid {tool} parameter: {field} must be a string"
+        )),
+        None => Ok(None),
+    }
+}
+
+fn file_bool(
+    tool: &str,
+    obj: &Map<String, Value>,
+    field: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match obj.get(field) {
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!(
+            "invalid {tool} parameter: {field} must be a boolean"
+        )),
+        None => Ok(default),
+    }
+}
+
+fn file_int(
+    tool: &str,
+    obj: &Map<String, Value>,
+    field: &str,
+    default: i64,
+) -> Result<i64, String> {
+    match obj.get(field) {
+        Some(v) => shell_timeout_value(v)
+            .ok_or_else(|| format!("invalid {tool} parameter: {field} must be an integer")),
+        None => Ok(default),
+    }
+}
+
+/// Parsed `read` parameters (Go `ReadParams`).
+#[derive(Debug, Clone)]
+struct ReadParams {
+    path: String,
+    offset: i64,
+    limit: i64,
+}
+
+fn parse_read_params(input: &str) -> Result<ReadParams, String> {
+    let obj = parse_file_object(READ_TOOL_NAME, input)?;
+    Ok(ReadParams {
+        path: file_string(READ_TOOL_NAME, &obj, "path")?.unwrap_or_default(),
+        offset: file_int(READ_TOOL_NAME, &obj, "offset", 0)?,
+        limit: file_int(READ_TOOL_NAME, &obj, "limit", 0)?,
+    })
+}
+
+/// Parsed `write` parameters (Go `WriteParams`).
+#[derive(Debug, Clone)]
+struct WriteParams {
+    path: String,
+    content: String,
+}
+
+fn parse_write_params(input: &str) -> Result<WriteParams, String> {
+    let obj = parse_file_object(WRITE_TOOL_NAME, input)?;
+    Ok(WriteParams {
+        path: file_string(WRITE_TOOL_NAME, &obj, "path")?.unwrap_or_default(),
+        content: file_string(WRITE_TOOL_NAME, &obj, "content")?.unwrap_or_default(),
+    })
+}
+
+/// Parsed `edit` parameters (Go `EditParams`).
+#[derive(Debug, Clone)]
+struct EditParams {
+    path: String,
+    old_string: String,
+    new_string: String,
+    replace_all: bool,
+}
+
+fn parse_edit_params(input: &str) -> Result<EditParams, String> {
+    let obj = parse_file_object(EDIT_TOOL_NAME, input)?;
+    Ok(EditParams {
+        path: file_string(EDIT_TOOL_NAME, &obj, "path")?.unwrap_or_default(),
+        old_string: file_string(EDIT_TOOL_NAME, &obj, "oldString")?.unwrap_or_default(),
+        new_string: file_string(EDIT_TOOL_NAME, &obj, "newString")?.unwrap_or_default(),
+        replace_all: file_bool(EDIT_TOOL_NAME, &obj, "replaceAll", false)?,
+    })
+}
+
+/// Parsed `grep` parameters (Go `GrepParams`; `caseSensitive`
+/// defaults to true per its `UnmarshalJSON`).
+#[derive(Debug, Clone)]
+struct GrepParams {
+    pattern: String,
+    path: Option<String>,
+    include: String,
+    literal: bool,
+    case_sensitive: bool,
+    limit: i64,
+}
+
+fn parse_grep_params(input: &str) -> Result<GrepParams, String> {
+    let obj = parse_file_object(GREP_TOOL_NAME, input)?;
+    Ok(GrepParams {
+        pattern: file_string(GREP_TOOL_NAME, &obj, "pattern")?.unwrap_or_default(),
+        path: file_string(GREP_TOOL_NAME, &obj, "path")?,
+        include: file_string(GREP_TOOL_NAME, &obj, "include")?.unwrap_or_default(),
+        literal: file_bool(GREP_TOOL_NAME, &obj, "literal", false)?,
+        case_sensitive: file_bool(GREP_TOOL_NAME, &obj, "caseSensitive", true)?,
+        limit: file_int(GREP_TOOL_NAME, &obj, "limit", 0)?,
+    })
+}
+
+/// Parsed `glob` parameters (Go `GlobParams`).
+#[derive(Debug, Clone)]
+struct GlobParams {
+    pattern: String,
+    path: Option<String>,
+    hidden: bool,
+    limit: i64,
+}
+
+fn parse_glob_params(input: &str) -> Result<GlobParams, String> {
+    let obj = parse_file_object(GLOB_TOOL_NAME, input)?;
+    Ok(GlobParams {
+        pattern: file_string(GLOB_TOOL_NAME, &obj, "pattern")?.unwrap_or_default(),
+        path: file_string(GLOB_TOOL_NAME, &obj, "path")?,
+        hidden: file_bool(GLOB_TOOL_NAME, &obj, "hidden", false)?,
+        limit: file_int(GLOB_TOOL_NAME, &obj, "limit", 0)?,
+    })
+}
+
 // --- Registry -----------------------------------------------------------------
 
 /// The production tool registry: every tool entry with its schema,
-/// permission check, and executor. Currently the `shell` tool (file
-/// tools follow in P4 Task 4 behind the same dispatcher shape).
+/// permission check, and executor (`shell` plus the Task 4 file
+/// tools, behind the same dispatcher shape).
 pub struct ToolRegistry {
     workspace_id: String,
     registry: Registry,
     background: Arc<BackgroundShellManager>,
     broker: Broker,
+    /// Filetracker port: `(session_id, resolved path)` → last read
+    /// time, backing Go's must-read-before-write/edit rules. Reads
+    /// record on successful text reads; writes and edits record
+    /// after they land. In-memory per registry (one workspace).
+    reads: Arc<Mutex<HashMap<(String, String), SystemTime>>>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -146,7 +342,23 @@ impl ToolRegistry {
             registry,
             background,
             broker,
+            reads: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn record_read(&self, session_id: &str, path: &Path) {
+        let key = (session_id.to_string(), path.display().to_string());
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.insert(key, SystemTime::now());
+        }
+    }
+
+    fn last_read(&self, session_id: &str, path: &Path) -> Option<SystemTime> {
+        let key = (session_id.to_string(), path.display().to_string());
+        self.reads
+            .lock()
+            .ok()
+            .and_then(|reads| reads.get(&key).copied())
     }
 
     /// The workspace's synced config snapshot, read fresh per call
@@ -172,16 +384,24 @@ impl ToolRegistry {
     fn resolve_workdir(&self, workdir: Option<&str>) -> PathBuf {
         let base = self.workspace_dir();
         match workdir {
-            Some(raw) if !raw.trim().is_empty() => {
-                let path = PathBuf::from(raw);
-                if path.is_absolute() {
-                    path
-                } else {
-                    base.join(path)
-                }
-            }
+            Some(raw) if !raw.trim().is_empty() => resolve_against(&base, raw),
             _ => base,
         }
+    }
+
+    /// Shared path resolution for every tool (Go
+    /// `filepathext.SmartJoin`): a relative path joins the workspace
+    /// directory, an absolute path stands alone; the result is
+    /// lexically cleaned (no symlink evaluation, matching Go's
+    /// `filepath.Abs` outside-check semantics).
+    fn resolve_path(&self, raw: &str) -> PathBuf {
+        resolve_against(&self.workspace_dir(), raw)
+    }
+
+    /// Absolute (lexically cleaned) workspace directory, the root
+    /// for inside/outside permission classification.
+    fn workspace_root_abs(&self) -> PathBuf {
+        absolutize(&self.workspace_dir())
     }
 
     fn spill_dir(&self) -> PathBuf {
@@ -200,8 +420,14 @@ impl ToolRegistry {
     }
 
     async fn execute_one(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
-        if call.name != SHELL_TOOL_NAME {
-            return error_result(call, &format!("unknown tool: {}", call.name));
+        match call.name.as_str() {
+            READ_TOOL_NAME => return self.execute_read(ctx, call),
+            WRITE_TOOL_NAME => return self.execute_write(ctx, call),
+            EDIT_TOOL_NAME => return self.execute_edit(ctx, call),
+            GREP_TOOL_NAME => return self.execute_grep(ctx, call).await,
+            GLOB_TOOL_NAME => return self.execute_glob(call),
+            SHELL_TOOL_NAME => {}
+            _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
         let params = match parse_shell_params(&call.input) {
             Ok(params) => params,
@@ -371,6 +597,2469 @@ impl ToolRegistry {
             }
         }
     }
+
+    // --- File tool executors ---------------------------------------------------
+
+    fn execute_read(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let params = match parse_read_params(&call.input) {
+            Ok(params) => params,
+            Err(err) => return error_result(call, &err),
+        };
+        if params.path.is_empty() {
+            return error_result(call, "file_path is required");
+        }
+        let file_path = self.resolve_path(&params.path);
+        if ctx.session_id.is_empty() {
+            return error_result(
+                call,
+                "session ID is required for accessing files outside working directory",
+            );
+        }
+        let info = match std::fs::metadata(&file_path) {
+            Ok(info) => info,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return error_result(call, &read_missing_message(&file_path));
+            }
+            Err(err) => return error_result(call, &format!("Failed to access file: {err}")),
+        };
+        if info.is_dir() {
+            return error_result(
+                call,
+                &format!("Path is a directory, not a file: {}", file_path.display()),
+            );
+        }
+        let limit = if params.limit <= 0 {
+            DEFAULT_READ_LIMIT
+        } else {
+            params.limit
+        };
+        let offset = params.offset.max(0);
+
+        if let Some(ext_mime) = image_mime_for_path(&file_path) {
+            if info.len() > MAX_VIEW_SIZE as u64 {
+                return error_result(
+                    call,
+                    &format!(
+                        "Image file is too large ({} bytes). Maximum size is {} bytes",
+                        info.len(),
+                        MAX_VIEW_SIZE
+                    ),
+                );
+            }
+            let data = match std::fs::read(&file_path) {
+                Ok(data) => data,
+                Err(err) => {
+                    return error_result(call, &format!("Failed to read image file: {err}"));
+                }
+            };
+            let mime_type = sniff_image_mime(&data).unwrap_or_else(|| ext_mime.to_string());
+            return proto::ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: String::new(),
+                data: base64_encode(&data),
+                mime_type,
+                metadata: String::new(),
+                is_error: false,
+                finished_at_ms: now_millis(),
+            };
+        }
+
+        let (lines, has_more) = match read_text_lines(&file_path, offset, limit) {
+            Ok(outcome) => outcome,
+            Err(ReadTextError::TooLarge { size, max }) => {
+                return error_result(
+                    call,
+                    &format!(
+                        "Content section is too large ({size} bytes). Maximum size is {max} bytes"
+                    ),
+                );
+            }
+            Err(ReadTextError::InvalidUtf8) => {
+                return error_result(call, "File content is not valid UTF-8");
+            }
+            Err(ReadTextError::Io(err)) => {
+                return error_result(call, &format!("Failed to read file: {err}"));
+            }
+        };
+        let content = lines.join("\n");
+        let mut output = String::from("<file>\n");
+        output.push_str(&add_line_numbers(&lines, offset + 1));
+        if has_more {
+            output.push_str(&format!(
+                "\n\n(File has more lines. Use 'offset' parameter to read beyond line {})",
+                offset + lines.len() as i64
+            ));
+        }
+        output.push_str("\n</file>\n");
+        self.record_read(&ctx.session_id, &file_path);
+        let mut meta = Map::new();
+        meta.insert(
+            "path".to_string(),
+            Value::String(file_path.display().to_string()),
+        );
+        meta.insert("content".to_string(), Value::String(content));
+        text_result(call, output, metadata_string(meta))
+    }
+
+    fn execute_write(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let params = match parse_write_params(&call.input) {
+            Ok(params) => params,
+            Err(err) => return error_result(call, &err),
+        };
+        if params.path.is_empty() {
+            return error_result(call, "file_path is required");
+        }
+        if ctx.session_id.is_empty() {
+            return error_result(call, "session_id is required");
+        }
+        let file_path = self.resolve_path(&params.path);
+        let mut old_bytes: Vec<u8> = Vec::new();
+        match std::fs::metadata(&file_path) {
+            Ok(info) if info.is_dir() => {
+                return error_result(
+                    call,
+                    &format!("Path is a directory, not a file: {}", file_path.display()),
+                );
+            }
+            Ok(info) => {
+                match self.freshness_error(
+                    ctx,
+                    &file_path,
+                    info.modified().unwrap_or(SystemTime::now()),
+                ) {
+                    Some(FreshnessError::NotRead) => {
+                        return error_result(
+                            call,
+                            &format!(
+                                "you must read the file before writing it. Use the read tool first: {}",
+                                file_path.display()
+                            ),
+                        );
+                    }
+                    Some(FreshnessError::Modified(modified, last_read)) => {
+                        return error_result(
+                            call,
+                            &format!(
+                                "File {} has been modified since it was last read.\nLast modification: {}\nLast read: {}\n\nPlease read the file again before modifying it.",
+                                file_path.display(),
+                                format_rfc3339_utc(modified),
+                                format_rfc3339_utc(last_read)
+                            ),
+                        );
+                    }
+                    None => {}
+                }
+                if let Ok(bytes) = std::fs::read(&file_path) {
+                    if bytes == params.content.as_bytes() {
+                        return error_result(
+                            call,
+                            &format!(
+                                "File {} already contains the exact content. No changes made.",
+                                file_path.display()
+                            ),
+                        );
+                    }
+                    old_bytes = bytes;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return error_result(call, &format!("Failed to check file: {err}")),
+        }
+        let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
+        let (diff, additions, removals) = generate_diff(
+            &old_content,
+            &params.content,
+            &diff_name(&file_path, &self.workspace_dir()),
+        );
+        if let Err(inner) = write_file_with_parents(&file_path, params.content.as_bytes()) {
+            return error_result(call, &format!("Failed to write file: {inner}"));
+        }
+        self.record_read(&ctx.session_id, &file_path);
+        let content = format!(
+            "<result>\nFile successfully written: {}\n</result>",
+            file_path.display()
+        );
+        let mut meta = Map::new();
+        meta.insert("diff".to_string(), Value::String(diff));
+        meta.insert("additions".to_string(), Value::from(additions));
+        meta.insert("removals".to_string(), Value::from(removals));
+        text_result(call, content, metadata_string(meta))
+    }
+
+    fn execute_edit(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let params = match parse_edit_params(&call.input) {
+            Ok(params) => params,
+            Err(err) => return error_result(call, &err),
+        };
+        if params.path.is_empty() {
+            return error_result(call, "file_path is required");
+        }
+        let file_path = self.resolve_path(&params.path);
+        match self.edit_apply(ctx, call, &file_path, &params) {
+            Ok((inner, meta)) => {
+                let content = format!("<result>\n{inner}\n</result>\n");
+                text_result(call, content, metadata_string(meta))
+            }
+            Err(result) => *result,
+        }
+    }
+
+    /// Go `NewEditTool` dispatch: empty `oldString` creates,
+    /// empty `newString` deletes, otherwise replaces. Returns the
+    /// unwrapped success text and the metadata map, or the exact
+    /// error `ToolResult` Go's text-error response carries.
+    fn edit_apply(
+        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+        file_path: &Path,
+        params: &EditParams,
+    ) -> Result<(String, Map<String, Value>), Box<proto::ToolResult>> {
+        let err = |msg: String| Box::new(error_result(call, &msg));
+        if params.old_string.is_empty() {
+            // createNewFile
+            match std::fs::metadata(file_path) {
+                Ok(info) if info.is_dir() => {
+                    return Err(err(format!(
+                        "path is a directory, not a file: {}",
+                        file_path.display()
+                    )));
+                }
+                Ok(_) => {
+                    return Err(err(format!("file already exists: {}", file_path.display())));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(err(format!("Failed to access file: {e}"))),
+            }
+            if ctx.session_id.is_empty() {
+                return Err(err(
+                    "session ID is required for creating a new file".to_string()
+                ));
+            }
+            let (_, additions, removals) = generate_diff(
+                "",
+                &params.new_string,
+                &diff_name(file_path, &self.workspace_dir()),
+            );
+            write_file_with_parents(file_path, params.new_string.as_bytes())
+                .map_err(|inner| err(format!("Failed to write file: {inner}")))?;
+            self.record_read(&ctx.session_id, file_path);
+            let mut meta = Map::new();
+            meta.insert("additions".to_string(), Value::from(additions));
+            meta.insert("removals".to_string(), Value::from(removals));
+            if !params.new_string.is_empty() {
+                meta.insert(
+                    "new_content".to_string(),
+                    Value::String(params.new_string.clone()),
+                );
+            }
+            return Ok((format!("File created: {}", file_path.display()), meta));
+        }
+
+        // deleteContent / replaceContent share loadExistingFile.
+        let session_error = if params.new_string.is_empty() {
+            "session ID is required for deleting content"
+        } else {
+            "session ID is required for editing a file"
+        };
+        let info = match std::fs::metadata(file_path) {
+            Ok(info) => info,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(err(format!("file not found: {}", file_path.display())));
+            }
+            Err(e) => return Err(err(format!("Failed to access file: {e}"))),
+        };
+        if info.is_dir() {
+            return Err(err(format!(
+                "path is a directory, not a file: {}",
+                file_path.display()
+            )));
+        }
+        if ctx.session_id.is_empty() {
+            return Err(err(session_error.to_string()));
+        }
+        match self.freshness_error(ctx, file_path, info.modified().unwrap_or(SystemTime::now())) {
+            Some(FreshnessError::NotRead) => {
+                return Err(err(
+                    "you must read the file before editing it. Use the read tool first".to_string(),
+                ));
+            }
+            Some(FreshnessError::Modified(modified, last_read)) => {
+                return Err(err(format!(
+                    "file {} has been modified since it was last read (mod time: {}, last read: {})",
+                    file_path.display(),
+                    format_rfc3339_utc(modified),
+                    format_rfc3339_utc(last_read)
+                )));
+            }
+            None => {}
+        }
+        let raw = std::fs::read(file_path).map_err(|e| err(format!("Failed to read file: {e}")))?;
+        let raw_text = String::from_utf8_lossy(&raw).into_owned();
+        let (old_content, is_crlf) = to_unix_line_endings(&raw_text);
+
+        let (result, whitespace_corrected) = match find_and_replace(
+            &old_content,
+            &params.old_string,
+            &params.new_string,
+            params.replace_all,
+        ) {
+            Ok(outcome) => outcome,
+            Err(msg) => return Err(err(msg)),
+        };
+        if !params.new_string.is_empty() && result == old_content {
+            return Err(err(
+                "new content is the same as old content. No changes made.".to_string(),
+            ));
+        }
+        let (_, additions, removals) = generate_diff(
+            &old_content,
+            &result,
+            &diff_name(file_path, &self.workspace_dir()),
+        );
+        let write_content = if is_crlf {
+            to_windows_line_endings(&result)
+        } else {
+            result
+        };
+        std::fs::write(file_path, write_content.as_bytes())
+            .map_err(|e| err(format!("Failed to write file: failed to write file: {e}")))?;
+        self.record_read(&ctx.session_id, file_path);
+        let mut message = if params.new_string.is_empty() {
+            format!("Content deleted from file: {}", file_path.display())
+        } else {
+            format!("Content replaced in file: {}", file_path.display())
+        };
+        if whitespace_corrected {
+            message.push('\n');
+            message.push_str(WHITESPACE_CORRECTED_NOTE);
+        }
+        let mut meta = Map::new();
+        meta.insert("additions".to_string(), Value::from(additions));
+        meta.insert("removals".to_string(), Value::from(removals));
+        if !old_content.is_empty() {
+            meta.insert("old_content".to_string(), Value::String(old_content));
+        }
+        if !write_content.is_empty() {
+            meta.insert("new_content".to_string(), Value::String(write_content));
+        }
+        Ok((message, meta))
+    }
+
+    async fn execute_grep(&self, _ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let params = match parse_grep_params(&call.input) {
+            Ok(params) => params,
+            Err(err) => return error_result(call, &err),
+        };
+        if params.pattern.is_empty() {
+            return error_result(call, "pattern is required");
+        }
+        let search_pattern = if params.literal {
+            escape_regex_pattern(&params.pattern)
+        } else {
+            params.pattern.clone()
+        };
+        let limit = if params.limit <= 0 {
+            DEFAULT_SEARCH_LIMIT as usize
+        } else {
+            params.limit as usize
+        };
+        let search_path = match &params.path {
+            Some(raw) if !raw.is_empty() => self.resolve_path(raw),
+            _ => self.workspace_dir(),
+        };
+        let outcome = search_files(
+            &search_pattern,
+            &search_path,
+            &params.include,
+            limit,
+            params.case_sensitive,
+        )
+        .await;
+        let (matches, truncated) = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => return error_result(call, &format!("error searching files: {err}")),
+        };
+        let mut output = String::new();
+        if matches.is_empty() {
+            output.push_str("No files found");
+        } else {
+            output.push_str(&format!("Found {} matches\n", matches.len()));
+            let mut current_file = String::new();
+            for m in &matches {
+                if current_file != m.path {
+                    if !current_file.is_empty() {
+                        output.push('\n');
+                    }
+                    current_file = m.path.clone();
+                    output.push_str(&format!("{m_path}:\n", m_path = m.path));
+                }
+                if m.line_num > 0 {
+                    let line_text = truncate_grep_line(&m.text);
+                    if m.char_num > 0 {
+                        output.push_str(&format!(
+                            "  Line {}, Char {}: {}\n",
+                            m.line_num, m.char_num, line_text
+                        ));
+                    } else {
+                        output.push_str(&format!("  Line {}: {}\n", m.line_num, line_text));
+                    }
+                } else {
+                    output.push_str(&format!("  {}\n", m.path));
+                }
+            }
+            if truncated {
+                output.push_str(
+                    "\n(Results are truncated. Consider using a more specific path or pattern.)",
+                );
+            }
+        }
+        let mut meta = Map::new();
+        meta.insert("number_of_matches".to_string(), Value::from(matches.len()));
+        meta.insert("truncated".to_string(), Value::Bool(truncated));
+        text_result(call, output, metadata_string(meta))
+    }
+
+    fn execute_glob(&self, call: &ToolCall) -> proto::ToolResult {
+        let params = match parse_glob_params(&call.input) {
+            Ok(params) => params,
+            Err(err) => return error_result(call, &err),
+        };
+        if params.pattern.is_empty() {
+            return error_result(call, "pattern is required");
+        }
+        let limit = if params.limit <= 0 {
+            DEFAULT_SEARCH_LIMIT as usize
+        } else {
+            params.limit as usize
+        };
+        let search_path = match &params.path {
+            Some(raw) if !raw.is_empty() => self.resolve_path(raw),
+            _ => self.workspace_dir(),
+        };
+        let (files, truncated) =
+            match glob_files(&params.pattern, &search_path, limit, params.hidden) {
+                Ok(outcome) => outcome,
+                Err(err) => return error_result(call, &format!("error finding files: {err}")),
+            };
+        let mut output = if files.is_empty() {
+            "No files found".to_string()
+        } else {
+            let mut out = files.join("\n");
+            if truncated {
+                out.push_str(
+                    "\n\n(Results are truncated. Consider using a more specific path or pattern.)",
+                );
+            }
+            out
+        };
+        if output.is_empty() {
+            output.push_str("No files found");
+        }
+        let mut meta = Map::new();
+        meta.insert("number_of_files".to_string(), Value::from(files.len()));
+        meta.insert("truncated".to_string(), Value::Bool(truncated));
+        text_result(call, output, metadata_string(meta))
+    }
+
+    /// Filetracker freshness verdict for write/edit (Go
+    /// `LastReadTime` checks): never read, or modified (truncated
+    /// to seconds) after the last read.
+    fn freshness_error(
+        &self,
+        ctx: &ToolCtx,
+        file_path: &Path,
+        modified: SystemTime,
+    ) -> Option<FreshnessError> {
+        match self.last_read(&ctx.session_id, file_path) {
+            None => Some(FreshnessError::NotRead),
+            Some(last_read) => {
+                let modified = truncate_to_second(modified);
+                (modified > last_read).then_some(FreshnessError::Modified(modified, last_read))
+            }
+        }
+    }
+}
+
+impl ToolRegistry {
+    /// Permission classification for the file tools, mirroring
+    /// each Go tool's `permissions.Request` calls:
+    ///
+    /// | tool  | prompts when                                   |
+    /// |-------|----------------------------------------------|
+    /// | read  | path is outside the workspace root only        |
+    /// | write | always (any path)                              |
+    /// | edit  | always (create/delete/replace arms alike)      |
+    /// | grep  | never (safe)                                 |
+    /// | glob  | never (safe)                                 |
+    ///
+    /// The gate remains fail-closed: a `safe=false` req prompts,
+    /// and unparseable inputs still classify (lenient reads)
+    /// rather than bypassing.
+    fn file_permission_check(&self, ctx: &ToolCtx, call: &ToolCall) -> Option<PermissionCheckReq> {
+        let input: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
+        let get_str = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let get_bool =
+            |key: &str, default: bool| input.get(key).and_then(Value::as_bool).unwrap_or(default);
+        let get_int = |key: &str| input.get(key).and_then(Value::as_i64).unwrap_or(0);
+        let make_req = |action: &str,
+                        description: String,
+                        params: Value,
+                        path: String,
+                        safe: bool|
+         -> PermissionCheckReq {
+            PermissionCheckReq {
+                session_id: ctx.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                description,
+                action: action.to_string(),
+                params,
+                path,
+                danger: String::new(),
+                grant_key: String::new(),
+                safe,
+                dangerous: false,
+                hook_approved: false,
+            }
+        };
+        let existing_content = |resolved: &Path| -> String {
+            match std::fs::read(resolved) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(_) => String::new(),
+            }
+        };
+        match call.name.as_str() {
+            READ_TOOL_NAME => {
+                let raw = get_str("path");
+                let resolved = self.resolve_path(&raw);
+                let outside = is_outside_root(&self.workspace_root_abs(), &absolutize(&resolved));
+                let params = serde_json::json!({
+                    "path": raw,
+                    "offset": get_int("offset"),
+                    "limit": get_int("limit"),
+                });
+                Some(make_req(
+                    "read",
+                    format!(
+                        "Read file outside working directory: {}",
+                        resolved.display()
+                    ),
+                    params,
+                    resolved.display().to_string(),
+                    !outside,
+                ))
+            }
+            WRITE_TOOL_NAME => {
+                let resolved = self.resolve_path(&get_str("path"));
+                let old_content = if resolved.is_file() {
+                    existing_content(&resolved)
+                } else {
+                    String::new()
+                };
+                let params = content_params(&resolved, &old_content, &get_str("content"));
+                let prompt_path = path_or_prefix(&resolved, &self.workspace_dir());
+                Some(make_req(
+                    "write",
+                    format!("Create file {}", resolved.display()),
+                    params,
+                    prompt_path.display().to_string(),
+                    false,
+                ))
+            }
+            EDIT_TOOL_NAME => {
+                let resolved = self.resolve_path(&get_str("path"));
+                let old_string = get_str("oldString");
+                let new_string = get_str("newString");
+                let (description, old_content, new_content) = if old_string.is_empty() {
+                    (
+                        format!("Create file {}", resolved.display()),
+                        String::new(),
+                        new_string.clone(),
+                    )
+                } else if resolved.is_file() {
+                    let raw =
+                        String::from_utf8_lossy(&std::fs::read(&resolved).unwrap_or_default())
+                            .into_owned();
+                    let (unix, is_crlf) = to_unix_line_endings(&raw);
+                    let prospective = match find_and_replace(
+                        &unix,
+                        &old_string,
+                        &new_string,
+                        get_bool("replaceAll", false),
+                    ) {
+                        Ok((result, _)) => {
+                            if is_crlf {
+                                to_windows_line_endings(&result)
+                            } else {
+                                result
+                            }
+                        }
+                        Err(_) => new_string.clone(),
+                    };
+                    let description = if new_string.is_empty() {
+                        format!("Delete content from file {}", resolved.display())
+                    } else {
+                        format!("Replace content in file {}", resolved.display())
+                    };
+                    (description, unix, prospective)
+                } else {
+                    let description = if new_string.is_empty() {
+                        format!("Delete content from file {}", resolved.display())
+                    } else {
+                        format!("Replace content in file {}", resolved.display())
+                    };
+                    (description, String::new(), new_string.clone())
+                };
+                let params = content_params(&resolved, &old_content, &new_content);
+                let prompt_path = path_or_prefix(&resolved, &self.workspace_dir());
+                Some(make_req(
+                    "write",
+                    description,
+                    params,
+                    prompt_path.display().to_string(),
+                    false,
+                ))
+            }
+            GREP_TOOL_NAME => {
+                let raw_path = get_str("path");
+                let search_path = if raw_path.is_empty() {
+                    self.workspace_dir()
+                } else {
+                    self.resolve_path(&raw_path)
+                };
+                let params = serde_json::json!({
+                    "pattern": get_str("pattern"),
+                    "path": raw_path,
+                    "include": get_str("include"),
+                    "literal": get_bool("literal", false),
+                    "caseSensitive": get_bool("caseSensitive", true),
+                    "limit": get_int("limit"),
+                });
+                Some(make_req(
+                    "search",
+                    format!("Search file contents: {}", get_str("pattern")),
+                    params,
+                    search_path.display().to_string(),
+                    true,
+                ))
+            }
+            GLOB_TOOL_NAME => {
+                let raw_path = get_str("path");
+                let search_path = if raw_path.is_empty() {
+                    self.workspace_dir()
+                } else {
+                    self.resolve_path(&raw_path)
+                };
+                let params = serde_json::json!({
+                    "pattern": get_str("pattern"),
+                    "path": raw_path,
+                    "hidden": get_bool("hidden", false),
+                    "limit": get_int("limit"),
+                });
+                Some(make_req(
+                    "find",
+                    format!("Find files: {}", get_str("pattern")),
+                    params,
+                    search_path.display().to_string(),
+                    true,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Filetracker freshness verdict (Go `filetracker.LastReadTime`).
+enum FreshnessError {
+    NotRead,
+    Modified(SystemTime, SystemTime),
+}
+
+// --- Read helpers (port of Go readTextFile/addLineNumbers) ----------------------
+
+enum ReadTextError {
+    TooLarge { size: usize, max: usize },
+    InvalidUtf8,
+    Io(std::io::Error),
+}
+
+/// Go `readTextFile`: skip `offset` lines, collect up to `limit`
+/// (each `\n`/`\r`-trimmed, truncated past `MaxLineLength`),
+/// enforce the content-size cap, and peek for one more line to
+/// report `has_more`. Lines come back as strings; any line whose
+/// (post-truncation) bytes are not valid UTF-8 fails the read the
+/// way Go's `utf8.ValidString` check does.
+fn read_text_lines(
+    file_path: &Path,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<String>, bool), ReadTextError> {
+    let file = std::fs::File::open(file_path).map_err(ReadTextError::Io)?;
+    let mut reader = BufReader::new(file);
+    let mut skipped: i64 = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    while skipped < offset {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(ReadTextError::Io)?;
+        if n == 0 {
+            return Ok((Vec::new(), false));
+        }
+        skipped += 1;
+    }
+    let limit_usize = usize::try_from(limit).unwrap_or(0);
+    let mut lines: Vec<String> = Vec::new();
+    let mut invalid_utf8 = false;
+    let mut content_size: usize = 0;
+    loop {
+        if lines.len() >= limit_usize {
+            break;
+        }
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(ReadTextError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let at_eof = !buf.ends_with(b"\n");
+        let mut raw: &[u8] = &buf;
+        if raw.ends_with(b"\n") {
+            raw = &raw[..raw.len() - 1];
+        }
+        if raw.ends_with(b"\r") {
+            raw = &raw[..raw.len() - 1];
+        }
+        let line_text: String = if raw.len() > MAX_LINE_LENGTH {
+            // Truncate at a UTF-8 boundary (Go: valid-UTF8 prefix
+            // of the first MaxLineLength bytes) and mark it.
+            let mut end = MAX_LINE_LENGTH;
+            while end > 0 && std::str::from_utf8(&raw[..end]).is_err() {
+                end -= 1;
+            }
+            let mut text = String::from_utf8_lossy(&raw[..end]).into_owned();
+            text.push_str("...");
+            text
+        } else {
+            match std::str::from_utf8(raw) {
+                Ok(s) => s.to_string(),
+                Err(_) => {
+                    invalid_utf8 = true;
+                    String::from_utf8_lossy(raw).into_owned()
+                }
+            }
+        };
+        let mut projected = content_size + line_text.len();
+        if !lines.is_empty() {
+            projected += 1;
+        }
+        if projected > MAX_VIEW_SIZE {
+            return Err(ReadTextError::TooLarge {
+                size: projected,
+                max: MAX_VIEW_SIZE,
+            });
+        }
+        content_size = projected;
+        lines.push(line_text);
+        if at_eof {
+            break;
+        }
+    }
+    let mut has_more = false;
+    if lines.len() == limit_usize && limit_usize > 0 {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(ReadTextError::Io)?;
+        has_more = n > 0;
+    }
+    if invalid_utf8 {
+        return Err(ReadTextError::InvalidUtf8);
+    }
+    Ok((lines, has_more))
+}
+
+/// Go `addLineNumbers`: `%6d|line` per line (wider numbers simply
+/// overflow the padding), trailing `\r` trimmed.
+fn add_line_numbers(lines: &[String], start_line: i64) -> String {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            format!("{:>6}|{}", start_line + i as i64, line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Go missing-file error: up to three similarly named neighbours
+/// in the same directory (case-insensitive containment either way).
+fn read_missing_message(file_path: &Path) -> String {
+    let dir = file_path.parent().unwrap_or(Path::new(""));
+    let base = file_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let base_lower = base.to_lowercase();
+    let mut suggestions: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let lower = name.to_lowercase();
+            if lower.contains(&base_lower) || base_lower.contains(&lower) {
+                suggestions.push(dir.join(&name).display().to_string());
+                if suggestions.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if suggestions.is_empty() {
+        format!("File not found: {}", file_path.display())
+    } else {
+        format!(
+            "File not found: {}\n\nDid you mean one of these?\n{}",
+            file_path.display(),
+            suggestions.join("\n")
+        )
+    }
+}
+
+/// Go `getImageMimeType` by extension.
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("png") => Some("image/png"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Go `sniffImageMimeType`: magic-byte sniffing for the four
+/// supported image formats; `None` keeps the extension type.
+fn sniff_image_mime(data: &[u8]) -> Option<String> {
+    if data.len() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+        return Some("image/jpeg".to_string());
+    }
+    if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Some("image/png".to_string());
+    }
+    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        return Some("image/gif".to_string());
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("image/webp".to_string());
+    }
+    None
+}
+
+/// Standard-alphabet base64 (Go `[]byte` JSON spelling used for
+/// binary proto data).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Go `writeFileWithParents`: create missing parents (0755),
+/// then write the file (0644 on create). Error strings carry
+/// Go's inner wrappers; callers prefix `Failed to write file: `.
+fn write_file_with_parents(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create parent directories: {e}"))?;
+    }
+    write_file_0644(path, data).map_err(|e| format!("failed to write file: {e}"))
+}
+
+fn write_file_0644(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(path)?;
+        file.write_all(data)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
+}
+
+/// Go `diff.GenerateDiff` filename argument:
+/// `strings.TrimPrefix(filePath, workingDir)` trimmed of a
+/// leading `/`.
+fn diff_name(file_path: &Path, working_dir: &Path) -> String {
+    let rendered = file_path.display().to_string();
+    let root = working_dir.display().to_string();
+    let trimmed = rendered.strip_prefix(&root).unwrap_or(&rendered);
+    trimmed.trim_start_matches('/').to_string()
+}
+
+/// Go `fsext.ToUnixLineEndings`.
+fn to_unix_line_endings(content: &str) -> (String, bool) {
+    if content.contains("\r\n") {
+        (content.replace("\r\n", "\n"), true)
+    } else {
+        (content.to_string(), false)
+    }
+}
+
+/// Go `fsext.ToWindowsLineEndings`.
+fn to_windows_line_endings(content: &str) -> String {
+    if content.contains("\r\n") {
+        content.to_string()
+    } else {
+        content.replace('\n', "\r\n")
+    }
+}
+
+// --- Diff (bounded port of Go diff.GenerateDiff) -------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Context,
+    Remove,
+    Add,
+}
+
+/// Lines for diffing: a trailing newline terminates the last line
+/// rather than producing an extra empty one.
+fn diff_lines(content: &str) -> Vec<&str> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = content.split('\n').collect();
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+/// Computes a unified diff (3 lines of context) plus the
+/// additions/removals counts Go's `GenerateDiff` reports. Uses an
+/// LCS alignment when the table is modest (≤ ~4M cells); larger
+/// inputs fall back to a multiset alignment (counts stay exact for
+/// the multiset difference). The filename loses a leading `/`,
+/// matching Go.
+fn generate_diff(old: &str, new: &str, file_name: &str) -> (String, i64, i64) {
+    let file_name = file_name.trim_start_matches('/');
+    let old_lines = diff_lines(old);
+    let new_lines = diff_lines(new);
+    let cells = (old_lines.len() + 1).saturating_mul(new_lines.len() + 1);
+    let ops: Vec<(DiffOp, &str)> = if cells <= 4_000_000 {
+        lcs_alignment(&old_lines, &new_lines)
+    } else {
+        multiset_alignment(&old_lines, &new_lines)
+    };
+    let additions = ops.iter().filter(|(op, _)| *op == DiffOp::Add).count() as i64;
+    let removals = ops.iter().filter(|(op, _)| *op == DiffOp::Remove).count() as i64;
+    if additions == 0 && removals == 0 {
+        return (String::new(), 0, 0);
+    }
+    // Unified hunks with 3 context lines around each change run.
+    let mut out = String::new();
+    out.push_str(&format!("--- a/{file_name}\n+++ b/{file_name}\n"));
+    // Line numbers of each op in old/new coordinates.
+    let mut coords: Vec<(usize, usize)> = Vec::with_capacity(ops.len());
+    let (mut old_no, mut new_no) = (0usize, 0usize);
+    for (op, _) in &ops {
+        coords.push((old_no, new_no));
+        match op {
+            DiffOp::Context => {
+                old_no += 1;
+                new_no += 1;
+            }
+            DiffOp::Remove => old_no += 1,
+            DiffOp::Add => new_no += 1,
+        }
+    }
+    let change_idx: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, (op, _))| *op != DiffOp::Context)
+        .map(|(i, _)| i)
+        .collect();
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for &idx in &change_idx {
+        let start = idx.saturating_sub(3);
+        let end = (idx + 3).min(ops.len() - 1);
+        if let Some(last) = hunks.last_mut()
+            && start <= last.1 + 1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            hunks.push((start, end));
+        }
+    }
+    for (start, end) in hunks {
+        let (old_start, new_start) = coords[start];
+        let old_count = ops[start..=end]
+            .iter()
+            .filter(|(op, _)| *op != DiffOp::Add)
+            .count();
+        let new_count = ops[start..=end]
+            .iter()
+            .filter(|(op, _)| *op != DiffOp::Remove)
+            .count();
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start + 1,
+            old_count,
+            new_start + 1,
+            new_count
+        ));
+        for (op, line) in &ops[start..=end] {
+            let prefix = match op {
+                DiffOp::Context => ' ',
+                DiffOp::Remove => '-',
+                DiffOp::Add => '+',
+            };
+            out.push(prefix);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    (out, additions, removals)
+}
+
+fn lcs_alignment<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(DiffOp, &'a str)> {
+    let (n, m) = (old.len(), new.len());
+    let mut table = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut ops = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            ops.push((DiffOp::Context, old[i]));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            ops.push((DiffOp::Remove, old[i]));
+            i += 1;
+        } else {
+            ops.push((DiffOp::Add, new[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push((DiffOp::Remove, old[i]));
+        i += 1;
+    }
+    while j < m {
+        ops.push((DiffOp::Add, new[j]));
+        j += 1;
+    }
+    ops
+}
+
+fn multiset_alignment<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(DiffOp, &'a str)> {
+    let mut ops = Vec::new();
+    // Common lines (multiset intersection) become context in old
+    // order is not well-defined without an alignment; the fallback
+    // emits removals then additions for the symmetric difference.
+    let mut new_counts: HashMap<&str, usize> = HashMap::new();
+    for &line in new {
+        *new_counts.entry(line).or_default() += 1;
+    }
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for &line in old {
+        *old_counts.entry(line).or_default() += 1;
+    }
+    for &line in old {
+        let count = new_counts.get_mut(line).and_then(|c| {
+            if *c > 0 {
+                *c -= 1;
+                Some(())
+            } else {
+                None
+            }
+        });
+        if count.is_none() {
+            ops.push((DiffOp::Remove, line));
+        }
+    }
+    let mut remaining: Vec<(&str, usize)> = Vec::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for &line in new {
+        let used = seen.entry(line).or_default();
+        let total_old = old_counts.get(line).copied().unwrap_or(0);
+        if *used >= total_old {
+            remaining.push((line, 1));
+        }
+        *used += 1;
+    }
+    for (line, _) in remaining {
+        ops.push((DiffOp::Add, line));
+    }
+    ops
+}
+
+// --- Edit find-and-replace + whitespace fallback --------------------------------
+//
+// Bounded port of Go `edit.go` `findAndReplace` and all of
+// `edit_whitespace.go` (normalized matching, indentation
+// adaptation, mismatch diagnosis). Returns the new content and
+// whether the whitespace-normalized fallback produced it.
+
+const WHITESPACE_CORRECTED_NOTE: &str = "Note: old_string did not match exactly. The edit was applied to whitespace-equivalent text in the file and new_string was re-indented to match the file's style. Verify the result.";
+
+fn find_and_replace(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, bool), String> {
+    if replace_all {
+        if content.contains(old) {
+            return Ok((content.replace(old, new), false));
+        }
+    } else {
+        match content.find(old) {
+            None => {}
+            Some(index) => {
+                if content.rfind(old) != Some(index) {
+                    return Err("old_string appears multiple times in the file. Please provide more context to ensure a unique match, or set replace_all to true".to_string());
+                }
+                let mut out = String::with_capacity(content.len() + new.len());
+                out.push_str(&content[..index]);
+                out.push_str(new);
+                out.push_str(&content[index + old.len()..]);
+                return Ok((out, false));
+            }
+        }
+    }
+    if let Some(result) = normalized_replace(content, old, new, replace_all) {
+        return Ok((result, true));
+    }
+    Err(not_found_error(content, old))
+}
+
+fn not_found_error(content: &str, old: &str) -> String {
+    let mut msg =
+        "old_string not found in file. Make sure it matches exactly, including whitespace and line breaks".to_string();
+    if let Some(hint) = diagnose_mismatch(content, old) {
+        msg.push_str("\n\n");
+        msg.push_str(&hint);
+    }
+    msg
+}
+
+/// Collapse every whitespace run to a single space (Go
+/// `normalizeWS` over `strings.Fields`).
+fn normalize_ws(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn join_normalized(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|l| normalize_ws(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct NormMatch {
+    start_line: usize,
+    end_line: usize,
+}
+
+/// Go `findNormalizedMatches`: whole-line ranges whose
+/// whitespace-collapsed text equals the collapsed search text.
+fn find_normalized_matches(content: &str, old: &str) -> Vec<NormMatch> {
+    let content_lines: Vec<&str> = content.split('\n').collect();
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    let norm_old = join_normalized(&old_lines);
+    if norm_old.trim().is_empty() {
+        return Vec::new();
+    }
+    let norm_content_lines: Vec<String> = content_lines.iter().map(|l| normalize_ws(l)).collect();
+    let norm_content = norm_content_lines.join("\n");
+    let mut matches = Vec::new();
+    let mut search_from = 0usize;
+    while search_from <= norm_content.len() {
+        let Some(rel) = norm_content[search_from..].find(&norm_old) else {
+            break;
+        };
+        let abs_idx = search_from + rel;
+        let end = abs_idx + norm_old.len();
+        let bytes = norm_content.as_bytes();
+        let at_line_start = abs_idx == 0 || bytes[abs_idx - 1] == b'\n';
+        let at_line_end = end == norm_content.len() || bytes[end] == b'\n';
+        if !at_line_start || !at_line_end {
+            search_from = abs_idx + 1;
+            continue;
+        }
+        let start_line = line_at_offset(&norm_content_lines, abs_idx);
+        let end_line = start_line + old_lines.len() - 1;
+        if end_line >= content_lines.len() {
+            break;
+        }
+        matches.push(NormMatch {
+            start_line,
+            end_line,
+        });
+        search_from = end + 1;
+    }
+    matches
+}
+
+fn line_at_offset(lines: &[String], offset: usize) -> usize {
+    let mut pos = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if pos + line.len() >= offset {
+            return i;
+        }
+        pos += line.len() + 1;
+    }
+    lines.len().saturating_sub(1)
+}
+
+/// Go `normalizedReplace`: unique (or all, with replaceAll)
+/// normalized match, with `new` re-indented to the file's style.
+fn normalized_replace(content: &str, old: &str, new: &str, replace_all: bool) -> Option<String> {
+    let matches = find_normalized_matches(content, old);
+    if matches.is_empty() {
+        return None;
+    }
+    if !replace_all && matches.len() > 1 {
+        return None;
+    }
+    let content_lines: Vec<&str> = content.split('\n').collect();
+    let file_unit = detect_indent_unit(&content_lines);
+    let mut result: Vec<String> = content_lines.iter().map(|s| s.to_string()).collect();
+    for m in matches.iter().rev() {
+        let actual = content_lines[m.start_line..=m.end_line].join("\n");
+        let adapted = adapt_indentation(&actual, old, new, &file_unit);
+        let adapted_lines: Vec<String> = adapted.split('\n').map(str::to_string).collect();
+        let mut next: Vec<String> = Vec::with_capacity(
+            result.len() - (m.end_line - m.start_line + 1) + adapted_lines.len(),
+        );
+        next.extend_from_slice(&result[..m.start_line]);
+        next.extend(adapted_lines);
+        next.extend_from_slice(&result[m.end_line + 1..]);
+        result = next;
+    }
+    Some(result.join("\n"))
+}
+
+/// Go `adaptIndentation`.
+fn adapt_indentation(actual: &str, old: &str, new: &str, file_unit: &str) -> String {
+    if file_unit.is_empty() {
+        return new.to_string();
+    }
+    let actual_lines: Vec<&str> = actual.split('\n').collect();
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    let new_lines: Vec<&str> = new.split('\n').collect();
+    let mut source_unit = detect_indent_unit(&old_lines);
+    if source_unit.is_empty() {
+        source_unit = detect_indent_unit(&new_lines);
+    }
+    if source_unit.is_empty() {
+        source_unit = file_unit.to_string();
+    }
+    let base_depth = first_indent_depth(&actual_lines, file_unit);
+    let old_base_depth = first_indent_depth(&old_lines, &source_unit);
+    let depth_offset = base_depth - old_base_depth;
+    if source_unit == file_unit && depth_offset == 0 {
+        return new.to_string();
+    }
+    new_lines
+        .iter()
+        .map(|line| {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                return (*line).to_string();
+            }
+            let leading = &line[..line.len() - trimmed.len()];
+            let depth = (measure_depth(leading, &source_unit) + depth_offset).max(0);
+            format!("{}{}", file_unit.repeat(depth as usize), trimmed)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn first_indent_depth(lines: &[&str], unit: &str) -> i64 {
+    for line in lines {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let leading = &line[..line.len() - trimmed.len()];
+        return measure_depth(leading, unit);
+    }
+    0
+}
+
+/// Go `detectIndentUnit`: tab wins; otherwise the smallest
+/// leading-space run; empty when undeterminable.
+fn detect_indent_unit(lines: &[&str]) -> String {
+    let mut min_spaces: usize = 0;
+    let mut has_tabs = false;
+    for line in lines {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let leading = &line[..line.len() - trimmed.len()];
+        if leading.contains('\t') {
+            has_tabs = true;
+            break;
+        }
+        if !leading.is_empty() && (min_spaces == 0 || leading.len() < min_spaces) {
+            min_spaces = leading.len();
+        }
+    }
+    if has_tabs {
+        return "\t".to_string();
+    }
+    if min_spaces > 0 {
+        return " ".repeat(min_spaces);
+    }
+    String::new()
+}
+
+fn measure_depth(leading: &str, unit: &str) -> i64 {
+    if unit.is_empty() {
+        return 0;
+    }
+    if unit == "\t" {
+        return leading.matches('\t').count() as i64;
+    }
+    (leading.matches(' ').count() / unit.len()) as i64
+}
+
+/// Go `visualizeWS`: tabs become `→`, leading spaces become `·`.
+fn visualize_ws(line: &str) -> String {
+    let replaced = line.replace('\t', "→");
+    let leading = replaced.len() - replaced.trim_start_matches(' ').len();
+    if leading > 0 {
+        format!("{}{}", "·".repeat(leading), &replaced[leading..])
+    } else {
+        replaced
+    }
+}
+
+fn format_whitespace_hint(content_lines: &[&str], start: usize, end: usize) -> String {
+    let mut out = String::from(
+        "A whitespace-normalized match was found, so the text exists but with different whitespace (tabs vs spaces, or different indentation).\n",
+    );
+    out.push_str(&format!(
+        "Actual file content (lines {}-{}):\n",
+        start + 1,
+        end + 1
+    ));
+    let capped_end = end.min(content_lines.len().saturating_sub(1));
+    if start <= capped_end {
+        for (offset, line) in content_lines[start..=capped_end].iter().enumerate() {
+            out.push_str(&format!(
+                "{:>6}|{}\n",
+                start + offset + 1,
+                visualize_ws(line)
+            ));
+        }
+    }
+    out.push_str("Use the exact whitespace shown above (→ = tab, · = space).");
+    out
+}
+
+/// Go `diagnoseMismatch`: whitespace hint first, then the
+/// closest trimmed-line window when at least half its lines match.
+fn diagnose_mismatch(content: &str, old: &str) -> Option<String> {
+    let content_lines: Vec<&str> = content.split('\n').collect();
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    if old_lines.is_empty() {
+        return None;
+    }
+    let matches = find_normalized_matches(content, old);
+    if let Some(first) = matches.first() {
+        return Some(format_whitespace_hint(
+            &content_lines,
+            first.start_line,
+            first.end_line,
+        ));
+    }
+    diagnose_best_line_match(&content_lines, &old_lines)
+}
+
+fn diagnose_best_line_match(content_lines: &[&str], old_lines: &[&str]) -> Option<String> {
+    let mut trimmed_old: Vec<String> = old_lines.iter().map(|l| l.trim().to_string()).collect();
+    while trimmed_old.first().is_some_and(|l| l.is_empty()) {
+        trimmed_old.remove(0);
+    }
+    while trimmed_old.last().is_some_and(|l| l.is_empty()) {
+        trimmed_old.pop();
+    }
+    if trimmed_old.is_empty() || content_lines.len() < trimmed_old.len() {
+        return None;
+    }
+    let window = trimmed_old.len();
+    let mut best_score = 0usize;
+    let mut best_start: Option<usize> = None;
+    for start in 0..=(content_lines.len() - window) {
+        let score = (0..window)
+            .filter(|j| content_lines[start + j].trim() == trimmed_old[*j])
+            .count();
+        if score > best_score {
+            best_score = score;
+            best_start = Some(start);
+        }
+    }
+    let best_start = best_start?;
+    if best_score < window.div_ceil(2) {
+        return None;
+    }
+    let end_line = best_start + window - 1;
+    let ctx_start = best_start.saturating_sub(1);
+    let ctx_end = (end_line + 1).min(content_lines.len() - 1);
+    let mut out = format!(
+        "No exact match found. Closest match at lines {}-{} ({}/{} lines match after trimming whitespace):\n",
+        best_start + 1,
+        end_line + 1,
+        best_score,
+        window
+    );
+    for (offset, line) in content_lines[ctx_start..=ctx_end].iter().enumerate() {
+        out.push_str(&format!(
+            "{:>6}|{}\n",
+            ctx_start + offset + 1,
+            visualize_ws(line)
+        ));
+    }
+    out.push_str("Use the exact text shown above (→ = tab, · = space).");
+    Some(out)
+}
+
+// --- Grep: rg subprocess with walk+regex fallback ------------------------------
+
+#[derive(Debug, Clone)]
+struct GrepMatch {
+    path: String,
+    modtime: SystemTime,
+    line_num: i64,
+    char_num: i64,
+    text: String,
+}
+
+/// Go `escapeRegexPattern` (literal mode pre-escapes the pattern
+/// for both backends; `rg` never sees `-F`).
+fn escape_regex_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Go `globToRegex` for the fallback include filter: `.`→`\.`,
+/// `*`→`.*`, `?`→`.`, then `{a,b}`→`(a|b)`.
+fn glob_to_regex(glob_pattern: &str) -> String {
+    let mut out = glob_pattern
+        .replace('.', "\\.")
+        .replace('*', ".*")
+        .replace('?', ".");
+    while let Some(open) = out.find('{') {
+        let Some(close_rel) = out[open..].find('}') else {
+            break;
+        };
+        let close = open + close_rel;
+        let inner = out[open + 1..close].replace(',', "|");
+        out = format!("{}({}){}", &out[..open], inner, &out[close + 1..]);
+    }
+    out
+}
+
+/// Width-caps a grep line at Go's 500 columns with a `...` tail
+/// (`ansi.Truncate` over display width).
+fn truncate_grep_line(text: &str) -> String {
+    if display_width(text) <= MAX_GREP_CONTENT_WIDTH {
+        return text.to_string();
+    }
+    let budget = MAX_GREP_CONTENT_WIDTH - 3;
+    let mut width = 0usize;
+    let mut end = text.len();
+    for (idx, c) in text.char_indices() {
+        let w = char_width(c);
+        if width + w > budget {
+            end = idx;
+            break;
+        }
+        width += w;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Go `searchFiles`: rg first, regex fallback on error, then a
+/// stable newest-first sort and limit truncation.
+async fn search_files(
+    pattern: &str,
+    root: &Path,
+    include: &str,
+    limit: usize,
+    case_sensitive: bool,
+) -> Result<(Vec<GrepMatch>, bool), String> {
+    let mut matches = match search_with_rg(pattern, root, include, case_sensitive).await {
+        Ok(matches) => matches,
+        Err(_) => {
+            let pattern = pattern.to_string();
+            let root = root.to_path_buf();
+            let include = include.to_string();
+            tokio::task::spawn_blocking(move || {
+                search_files_with_regex(&pattern, &root, &include, case_sensitive)
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        }
+    };
+    matches.sort_by_key(|m| std::cmp::Reverse(m.modtime));
+    let truncated = matches.len() > limit;
+    matches.truncate(limit);
+    Ok((matches, truncated))
+}
+
+/// Go `searchWithRipgrep` + `getRgSearchCmd`: `rg --json -H -n -0`
+/// with `-i`, `--glob include`, search path, and `--ignore-file`
+/// for root `.gitignore`/`.crushignore` when present. Exit 1 is an
+/// empty result; every other failure falls back.
+async fn search_with_rg(
+    pattern: &str,
+    path: &Path,
+    include: &str,
+    case_sensitive: bool,
+) -> Result<Vec<GrepMatch>, String> {
+    let mut args: Vec<String> = vec![
+        "--json".to_string(),
+        "-H".to_string(),
+        "-n".to_string(),
+        "-0".to_string(),
+    ];
+    if !case_sensitive {
+        args.push("-i".to_string());
+    }
+    args.push(pattern.to_string());
+    if !include.is_empty() {
+        args.push("--glob".to_string());
+        args.push(include.to_string());
+    }
+    args.push(path.display().to_string());
+    for ignore in [".gitignore", ".crushignore"] {
+        let ignore_path = path.join(ignore);
+        if ignore_path.is_file() {
+            args.push("--ignore-file".to_string());
+            args.push(ignore_path.display().to_string());
+        }
+    }
+    let output = tokio::process::Command::new("rg")
+        .args(&args)
+        .output()
+        .await
+        .map_err(|_| "ripgrep not found in $PATH".to_string())?;
+    if output.status.code() == Some(1) {
+        return Ok(Vec::new());
+    }
+    if !output.status.success() {
+        return Err(format!("ripgrep exited {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut matches = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("match") {
+            continue;
+        }
+        let data = value.get("data").cloned().unwrap_or(Value::Null);
+        let path_text = data
+            .get("path")
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let metadata = std::fs::metadata(&path_text);
+        let Ok(metadata) = metadata else {
+            continue;
+        };
+        let char_num = data
+            .get("submatches")
+            .and_then(Value::as_array)
+            .and_then(|subs| subs.first())
+            .and_then(|sub| sub.get("start"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            + 1;
+        matches.push(GrepMatch {
+            path: to_slash(Path::new(&path_text)),
+            modtime: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            line_num: data.get("line_number").and_then(Value::as_i64).unwrap_or(0),
+            char_num,
+            text: data
+                .get("lines")
+                .and_then(|l| l.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        });
+    }
+    Ok(matches)
+}
+
+/// Go `searchFilesWithRegex`: walk + compiled regex, `.git` and
+/// fast-ignore dirs pruned, dotfiles skipped, binary detection,
+/// include filter, stop at 200 matches.
+fn search_files_with_regex(
+    pattern: &str,
+    root: &Path,
+    include: &str,
+    case_sensitive: bool,
+) -> Result<Vec<GrepMatch>, String> {
+    let full_pattern = if case_sensitive {
+        pattern.to_string()
+    } else {
+        format!("(?i){pattern}")
+    };
+    let regex =
+        regex::Regex::new(&full_pattern).map_err(|e| format!("invalid regex pattern: {e}"))?;
+    let include_regex = if include.is_empty() {
+        None
+    } else {
+        Some(
+            regex::Regex::new(&glob_to_regex(include))
+                .map_err(|e| format!("invalid include pattern: {e}"))?,
+        )
+    };
+    if std::fs::metadata(root).is_err() {
+        return Ok(Vec::new());
+    }
+    let mut matches: Vec<GrepMatch> = Vec::new();
+    walk_entries(
+        root,
+        WalkMode::GrepFallback,
+        &mut |full, _rel, is_dir, modified| {
+            if is_dir {
+                return true;
+            }
+            if let Some(re) = &include_regex
+                && !re.is_match(&full.display().to_string())
+            {
+                return true;
+            }
+            if !is_text_file(full) {
+                return true;
+            }
+            let Ok(file) = std::fs::File::open(full) else {
+                return true;
+            };
+            let mut reader = BufReader::new(file);
+            let mut buf: Vec<u8> = Vec::new();
+            let mut line_num: i64 = 0;
+            loop {
+                buf.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                line_num += 1;
+                let mut raw: &[u8] = &buf;
+                if raw.ends_with(b"\n") {
+                    raw = &raw[..raw.len() - 1];
+                }
+                if raw.ends_with(b"\r") {
+                    raw = &raw[..raw.len() - 1];
+                }
+                let line = String::from_utf8_lossy(raw).into_owned();
+                if let Some(m) = regex.find(&line) {
+                    matches.push(GrepMatch {
+                        path: to_slash(full),
+                        modtime: modified,
+                        line_num,
+                        char_num: m.start() as i64 + 1,
+                        text: line,
+                    });
+                    if matches.len() >= FALLBACK_GREP_MATCH_CAP {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
+    );
+    Ok(matches)
+}
+
+/// Go `isTextFile`: content sniffing over the first 512 bytes.
+/// Binary signatures (Go's `http.DetectContentType`) and control
+/// bytes outside the text set end the search for that file.
+fn is_text_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = [0u8; 512];
+    let n = match file.read(&mut buffer) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    let head = &buffer[..n];
+    const BINARY_SIGNATURES: &[&[u8]] = &[
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"GIF87a",
+        b"GIF89a",
+        b"%PDF-",
+        b"PK\x03\x04",
+        b"\x7fELF",
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+    ];
+    for sig in BINARY_SIGNATURES {
+        if head.starts_with(sig) {
+            return false;
+        }
+    }
+    head.iter()
+        .all(|b| *b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t' | 0x0c) || *b >= 0x80)
+}
+
+// --- Glob matcher (doublestar-style, hand-rolled) -------------------------------
+
+/// Splits off the literal directory prefix of a glob pattern
+/// (Go `filepathext.SplitGlobPrefix`) so walks can start scoped.
+fn split_glob_prefix(pattern: &str) -> (String, String) {
+    let segments: Vec<&str> = pattern.split('/').collect();
+    let mut literal: Vec<&str> = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.contains(['*', '?', '[', '{', '\\']) {
+            return (literal.join("/"), segments[i..].join("/"));
+        }
+        literal.push(seg);
+    }
+    if literal.is_empty() {
+        return (String::new(), pattern.to_string());
+    }
+    let parent = literal[..literal.len() - 1].join("/");
+    (parent, literal[literal.len() - 1].to_string())
+}
+
+/// Expands `{a,b}` alternations (nested braces supported,
+/// expansions capped) outside character classes.
+fn expand_braces(pattern: &str) -> Vec<String> {
+    const CAP: usize = 64;
+    fn expand(pattern: &str, out: &mut Vec<String>) {
+        if out.len() >= CAP {
+            return;
+        }
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut in_class = false;
+        let mut open: Option<usize> = None;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '\\' => i += 1,
+                '[' if !in_class => in_class = true,
+                ']' if in_class => in_class = false,
+                '{' if !in_class => {
+                    open = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(open) = open else {
+            out.push(pattern.to_string());
+            return;
+        };
+        // Find the matching close, splitting top-level commas.
+        let mut depth = 0i32;
+        let mut in_class = false;
+        let mut alternatives: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut close: Option<usize> = None;
+        for (idx, &c) in chars.iter().enumerate().skip(open) {
+            match c {
+                '[' if !in_class => {
+                    in_class = true;
+                    if depth >= 1 {
+                        current.push(c);
+                    }
+                }
+                ']' if in_class => {
+                    in_class = false;
+                    if depth >= 1 {
+                        current.push(c);
+                    }
+                }
+                '{' if !in_class => {
+                    depth += 1;
+                    if depth > 1 {
+                        current.push(c);
+                    }
+                }
+                '}' if !in_class => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(idx);
+                        break;
+                    }
+                    current.push(c);
+                }
+                ',' if !in_class && depth == 1 => {
+                    alternatives.push(std::mem::take(&mut current));
+                }
+                _ => {
+                    if depth >= 1 {
+                        current.push(c);
+                    }
+                }
+            }
+        }
+        let Some(close) = close else {
+            out.push(pattern.to_string());
+            return;
+        };
+        alternatives.push(current);
+        let prefix: String = chars[..open].iter().collect();
+        let suffix: String = chars[close + 1..].iter().collect();
+        for alt in &alternatives {
+            expand(&format!("{prefix}{alt}{suffix}"), out);
+            if out.len() >= CAP {
+                return;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    expand(pattern, &mut out);
+    if out.is_empty() {
+        out.push(pattern.to_string());
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+enum SegTok {
+    Star,
+    Quest,
+    Char(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+/// Tokenizes one path segment (Go `path.Match` syntax: `*`, `?`,
+/// `[...]` with `^`/`!` negation and ranges, `\` escapes).
+/// `None` on a malformed class (Go `ErrBadPattern`).
+fn tokenize_segment(pattern: &str) -> Option<Vec<SegTok>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut toks: Vec<SegTok> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if !matches!(toks.last(), Some(SegTok::Star)) {
+                    toks.push(SegTok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(SegTok::Quest);
+                i += 1;
+            }
+            '\\' => {
+                if i + 1 < chars.len() {
+                    toks.push(SegTok::Char(chars[i + 1]));
+                    i += 2;
+                } else {
+                    toks.push(SegTok::Char('\\'));
+                    i += 1;
+                }
+            }
+            '[' => {
+                let mut j = i + 1;
+                let mut negated = false;
+                if j < chars.len() && (chars[j] == '^' || chars[j] == '!') {
+                    negated = true;
+                    j += 1;
+                }
+                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut first = true;
+                let closed;
+                loop {
+                    if j >= chars.len() {
+                        return None;
+                    }
+                    let c = chars[j];
+                    if c == ']' && !first {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    first = false;
+                    let lo = if c == '\\' && j + 1 < chars.len() {
+                        j += 1;
+                        chars[j]
+                    } else {
+                        c
+                    };
+                    j += 1;
+                    if j < chars.len()
+                        && chars[j] == '-'
+                        && j + 1 < chars.len()
+                        && chars[j + 1] != ']'
+                    {
+                        j += 1;
+                        let hi = if chars[j] == '\\' && j + 1 < chars.len() {
+                            j += 1;
+                            chars[j]
+                        } else {
+                            chars[j]
+                        };
+                        j += 1;
+                        if hi < lo {
+                            return None;
+                        }
+                        ranges.push((lo, hi));
+                    } else {
+                        ranges.push((lo, lo));
+                    }
+                }
+                let _ = closed;
+                toks.push(SegTok::Class { negated, ranges });
+                i = j;
+            }
+            c => {
+                toks.push(SegTok::Char(c));
+                i += 1;
+            }
+        }
+    }
+    Some(toks)
+}
+
+fn seg_tok_matches(tok: &SegTok, c: char) -> bool {
+    match tok {
+        SegTok::Quest => true,
+        SegTok::Char(expected) => *expected == c,
+        SegTok::Class { negated, ranges } => {
+            let hit = ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+            hit != *negated
+        }
+        SegTok::Star => false,
+    }
+}
+
+/// Matches one segment; `None` when the pattern is malformed.
+fn segment_match(pattern: &str, text: &str) -> Option<bool> {
+    let toks = tokenize_segment(pattern)?;
+    let text_chars: Vec<char> = text.chars().collect();
+    let (mut ti, mut si) = (0usize, 0usize);
+    let (mut star_ti, mut star_si) = (usize::MAX, 0usize);
+    while si < text_chars.len() {
+        if ti < toks.len() && seg_tok_matches(&toks[ti], text_chars[si]) {
+            ti += 1;
+            si += 1;
+        } else if ti < toks.len() && matches!(toks[ti], SegTok::Star) {
+            star_ti = ti;
+            star_si = si;
+            ti += 1;
+        } else if star_ti != usize::MAX {
+            ti = star_ti + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return Some(false);
+        }
+    }
+    while ti < toks.len() && matches!(toks[ti], SegTok::Star) {
+        ti += 1;
+    }
+    Some(ti == toks.len())
+}
+
+/// Doublestar-style path match: `**` segments span zero or more
+/// directories, every other segment matches exactly one.
+fn glob_path_match(pattern: &str, rel: &str) -> bool {
+    fn rec(pat: &[&str], path: &[&str], memo: &mut HashMap<(usize, usize), bool>) -> bool {
+        if let Some(v) = memo.get(&(pat.len(), path.len())) {
+            return *v;
+        }
+        let key = (pat.len(), path.len());
+        let result = compute(pat, path, memo);
+        memo.insert(key, result);
+        result
+    }
+    fn compute(pat: &[&str], path: &[&str], memo: &mut HashMap<(usize, usize), bool>) -> bool {
+        if pat.is_empty() {
+            return path.is_empty();
+        }
+        if pat[0] == "**" {
+            for skip in 0..=path.len() {
+                if rec(&pat[1..], &path[skip..], memo) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if path.is_empty() {
+            return false;
+        }
+        segment_match(pat[0], path[0]).unwrap_or(false) && rec(&pat[1..], &path[1..], memo)
+    }
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = rel.split('/').collect();
+    let mut memo = HashMap::new();
+    rec(&pat_segs, &path_segs, &mut memo)
+}
+
+// --- Ignore files (bounded port of fsext gitignore matching) --------------------
+
+/// Directories the Go walker always prunes (`fastIgnoreDirs`).
+const FAST_IGNORE_DIRS: &[&str] = &[
+    ".git",
+    ".svn",
+    ".hg",
+    ".bzr",
+    ".vscode",
+    ".idea",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".cache",
+    ".tmp",
+    ".Trash",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".crush",
+    "OrbStack",
+    ".local",
+    ".share",
+];
+
+/// Go `fsext.SkipHidden` common names, pruned by glob when
+/// `hidden=false`.
+const COMMON_IGNORED_DIRS: &[&str] = &[
+    ".crush",
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "target",
+    ".git",
+    ".idea",
+    ".vscode",
+    "__pycache__",
+    "bin",
+    "obj",
+    "out",
+    "coverage",
+    "logs",
+    "generated",
+    "bower_components",
+    "jspm_packages",
+];
+
+#[derive(Debug, Clone)]
+struct IgnorePattern {
+    domain: Vec<String>,
+    parts: Vec<String>,
+    inclusion: bool,
+    dir_only: bool,
+    is_glob: bool,
+}
+
+fn parse_ignore_pattern(line: &str, domain: &[String]) -> IgnorePattern {
+    let mut p = line;
+    let mut inclusion = false;
+    if let Some(rest) = p.strip_prefix('!') {
+        inclusion = true;
+        p = rest;
+    }
+    if !p.ends_with("\\ ") {
+        p = p.trim_end_matches(' ');
+    }
+    let mut dir_only = false;
+    if let Some(rest) = p.strip_suffix('/') {
+        dir_only = true;
+        p = rest;
+    }
+    let is_glob = p.contains('/');
+    IgnorePattern {
+        domain: domain.to_vec(),
+        parts: p.split('/').map(str::to_string).collect(),
+        inclusion,
+        dir_only,
+        is_glob,
+    }
+}
+
+fn parse_ignore_content(content: &str, domain: &[String]) -> Vec<IgnorePattern> {
+    let mut out = Vec::new();
+    for line in content.split('\n') {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        out.push(parse_ignore_pattern(line, domain));
+    }
+    out
+}
+
+fn load_ignore_patterns(dir: &Path, domain: &[String]) -> Vec<IgnorePattern> {
+    let mut out = Vec::new();
+    for name in [".gitignore", ".crushignore"] {
+        if let Ok(content) = std::fs::read_to_string(dir.join(name)) {
+            out.extend(parse_ignore_content(&content, domain));
+        }
+    }
+    out
+}
+
+/// 0 = no match, 1 = exclude, 2 = include (Go `matchResult`).
+fn ignore_pattern_match(pat: &IgnorePattern, path: &[String], is_dir: bool) -> u8 {
+    if path.len() <= pat.domain.len() {
+        return 0;
+    }
+    if path[..pat.domain.len()] != pat.domain[..] {
+        return 0;
+    }
+    let rest = &path[pat.domain.len()..];
+    let matched = if pat.is_glob {
+        ignore_glob_match(&pat.parts, rest, is_dir, pat.dir_only)
+    } else {
+        ignore_simple_match(&pat.parts, rest, is_dir, pat.dir_only)
+    };
+    if !matched {
+        0
+    } else if pat.inclusion {
+        2
+    } else {
+        1
+    }
+}
+
+fn ignore_simple_match(parts: &[String], path: &[String], is_dir: bool, dir_only: bool) -> bool {
+    for (i, name) in path.iter().enumerate() {
+        match segment_match(&parts[0], name) {
+            None => return false,
+            Some(false) => continue,
+            Some(true) => {
+                if dir_only && !is_dir && i == path.len() - 1 {
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Port of Go `ignorePattern.globMatch` (`**` handling included).
+fn ignore_glob_match(parts: &[String], path: &[String], is_dir: bool, dir_only: bool) -> bool {
+    let mut matched = false;
+    let mut can_traverse = false;
+    let mut rest: &[String] = path;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            can_traverse = false;
+            continue;
+        }
+        if part == "**" {
+            if i == parts.len() - 1 {
+                break;
+            }
+            can_traverse = true;
+            continue;
+        }
+        if part.contains("**") {
+            return false;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        if can_traverse {
+            can_traverse = false;
+            while !rest.is_empty() {
+                let e = &rest[0];
+                rest = &rest[1..];
+                match segment_match(part, e) {
+                    None => return false,
+                    Some(true) => {
+                        matched = true;
+                        break;
+                    }
+                    Some(false) => {
+                        if rest.is_empty() {
+                            matched = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            match segment_match(part, &rest[0]) {
+                Some(true) => {}
+                _ => return false,
+            }
+            matched = true;
+            rest = &rest[1..];
+        }
+    }
+    if matched && dir_only && !is_dir && rest.is_empty() {
+        matched = false;
+    }
+    matched
+}
+
+fn is_ignored(patterns: &[IgnorePattern], path: &[String], is_dir: bool) -> bool {
+    for pat in patterns.iter().rev() {
+        let result = ignore_pattern_match(pat, path, is_dir);
+        if result > 0 {
+            return result == 1;
+        }
+    }
+    false
+}
+
+// --- Shared tree walk -------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkMode {
+    GrepFallback,
+    Glob { include_hidden: bool },
+}
+
+/// Visits entries under `root` (files and directories; symlinked
+/// directories are visited as leaves, never descended). The
+/// visitor returns false to stop the walk. `rel` components are
+/// relative to `root` (a file root reports its file name).
+/// Pruning: fast-ignore dirs always; dot entries per mode;
+/// `.gitignore`/`.crushignore` hierarchy (patterns from every
+/// ancestor directory down from the root).
+fn walk_entries<F>(root: &Path, mode: WalkMode, visit: &mut F)
+where
+    F: FnMut(&Path, &[String], bool, SystemTime) -> bool,
+{
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !root_meta.is_dir() {
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let modified = root_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let _ = visit(root, &[name], false, modified);
+        return;
+    }
+    let mut patterns: Vec<IgnorePattern> = Vec::new();
+    walk_dir(root, &[], &mut patterns, mode, visit);
+}
+
+fn walk_dir<F>(
+    dir: &Path,
+    rel: &[String],
+    patterns: &mut Vec<IgnorePattern>,
+    mode: WalkMode,
+    visit: &mut F,
+) -> bool
+where
+    F: FnMut(&Path, &[String], bool, SystemTime) -> bool,
+{
+    let checkpoint = patterns.len();
+    patterns.extend(load_ignore_patterns(dir, rel));
+    let Ok(read) = std::fs::read_dir(dir) else {
+        patterns.truncate(checkpoint);
+        return true;
+    };
+    let mut entries: Vec<(String, PathBuf)> = read
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut cont = true;
+    for (name, full) in &entries {
+        if !cont {
+            break;
+        }
+        let mut child_rel: Vec<String> = rel.to_vec();
+        child_rel.push(name.clone());
+        let Ok(meta) = std::fs::symlink_metadata(full) else {
+            continue;
+        };
+        let is_dir = meta.file_type().is_dir();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if FAST_IGNORE_DIRS.contains(&name.as_str()) && is_dir {
+            continue;
+        }
+        match mode {
+            WalkMode::GrepFallback => {
+                if name.starts_with('.') {
+                    continue;
+                }
+            }
+            WalkMode::Glob {
+                include_hidden: false,
+            } => {
+                let dot_component = child_rel.iter().any(|c| c.starts_with('.'));
+                let common = child_rel
+                    .iter()
+                    .any(|c| COMMON_IGNORED_DIRS.contains(&c.as_str()));
+                if dot_component || common {
+                    continue;
+                }
+            }
+            WalkMode::Glob {
+                include_hidden: true,
+            } => {}
+        }
+        if is_ignored(patterns, &child_rel, is_dir) {
+            continue;
+        }
+        if !visit(full, &child_rel, is_dir, modified) {
+            cont = false;
+            break;
+        }
+        if is_dir {
+            cont = walk_dir(full, &child_rel, patterns, mode, visit);
+        }
+    }
+    patterns.truncate(checkpoint);
+    cont
+}
+
+// --- Glob ---------------------------------------------------------------------------
+
+/// Go `globFiles` doublestar semantics over a scoped walk:
+/// collect path matches (hidden rules per `include_hidden`),
+/// newest-first, capped at the limit with truncation reported.
+fn glob_files(
+    pattern: &str,
+    root: &Path,
+    limit: usize,
+    include_hidden: bool,
+) -> Result<(Vec<String>, bool), String> {
+    if let Err(e) = std::fs::symlink_metadata(root) {
+        // Go doublestar fallback: "fastwalk error: lstat <path>: …".
+        let reason = if e.kind() == std::io::ErrorKind::NotFound {
+            "no such file or directory".to_string()
+        } else {
+            e.to_string()
+        };
+        return Err(format!(
+            "fastwalk error: lstat {}: {reason}",
+            root.display()
+        ));
+    }
+    let (walk_root, rest) = if pattern.starts_with('/') {
+        let trimmed = pattern.trim_start_matches('/');
+        let (prefix, rest) = split_glob_prefix(trimmed);
+        let base = if prefix.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from("/").join(prefix)
+        };
+        (base, rest)
+    } else {
+        let (prefix, rest) = split_glob_prefix(pattern);
+        let base = if prefix.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(prefix)
+        };
+        (base, rest)
+    };
+    let patterns = expand_braces(&rest);
+    let pool = (limit.saturating_mul(20)).max(1000);
+    let mut found: Vec<(String, SystemTime)> = Vec::new();
+    let mut stopped_early = false;
+    walk_entries(
+        &walk_root,
+        WalkMode::Glob { include_hidden },
+        &mut |full, rel, _is_dir, modified| {
+            let rel_str = rel.join("/");
+            if patterns.iter().any(|p| glob_path_match(p, &rel_str)) {
+                found.push((to_slash(full), modified));
+                if found.len() >= pool {
+                    stopped_early = true;
+                    return false;
+                }
+            }
+            true
+        },
+    );
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    let truncated = found.len() > limit || stopped_early;
+    found.truncate(limit);
+    Ok((found.into_iter().map(|(p, _)| p).collect(), truncated))
 }
 
 impl ToolDispatcher for ToolRegistry {
@@ -390,14 +3079,23 @@ impl ToolDispatcher for ToolRegistry {
     }
 
     fn tool_defs(&self) -> Vec<ToolDef> {
-        vec![shell_tool_def_with_blocked(&resolve_blocked_commands(
-            &self.workspace_snapshot(),
-        ))]
+        vec![
+            shell_tool_def_with_blocked(&resolve_blocked_commands(&self.workspace_snapshot())),
+            read_tool_def(),
+            write_tool_def(),
+            edit_tool_def(),
+            grep_tool_def(),
+            glob_tool_def(),
+        ]
     }
 
     fn permission_check(&self, ctx: &ToolCtx, call: &ToolCall) -> Option<PermissionCheckReq> {
-        if call.name != SHELL_TOOL_NAME {
-            return None;
+        match call.name.as_str() {
+            READ_TOOL_NAME | WRITE_TOOL_NAME | EDIT_TOOL_NAME | GREP_TOOL_NAME | GLOB_TOOL_NAME => {
+                return self.file_permission_check(ctx, call);
+            }
+            SHELL_TOOL_NAME => {}
+            _ => return None,
         }
         let snapshot = self.workspace_snapshot();
         let input: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
@@ -450,6 +3148,107 @@ impl ToolDispatcher for ToolRegistry {
             dangerous: check.matched,
             hook_approved: false,
         })
+    }
+}
+
+/// Lexically cleans a path (Go `filepath.Clean`): `.` segments
+/// drop out, `..` cancels the previous normal segment (kept at the
+/// root of an absolute path and at the front of a relative one).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_normal =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if last_normal {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Joins `raw` onto `base` when relative (Go `SmartJoin`), then
+/// lexically cleans the result.
+fn resolve_against(base: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    normalize_lexical(&joined)
+}
+
+/// Makes `path` absolute against the process cwd and lexically
+/// cleans it (Go `filepath.Abs`).
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize_lexical(path)
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        normalize_lexical(&cwd.join(path))
+    }
+}
+
+/// Whether the absolute `path` escapes the absolute workspace
+/// `root` (Go `filepath.Rel` starting with `..`).
+fn is_outside_root(root_abs: &Path, path_abs: &Path) -> bool {
+    !path_abs.starts_with(root_abs)
+}
+
+/// Go `fsext.PathOrPrefix`: the root itself when `path` is inside
+/// it, otherwise the path.
+fn path_or_prefix(path: &Path, root: &Path) -> PathBuf {
+    if absolutize(path).starts_with(absolutize(root)) {
+        root.to_path_buf()
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Formats a `SystemTime` as RFC 3339 in UTC (Go
+/// `time.Format(time.RFC3339)` over a UTC time; the supervisor
+/// carries no timezone database). The civil-date conversion is
+/// Howard Hinnant's days-from-civil inverse.
+fn format_rfc3339_utc(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (day_secs / 3600, (day_secs % 3600) / 60, day_secs % 60);
+    // Civil from days (epoch 1970-01-01), algorithm by Howard Hinnant.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Go `modTime.Truncate(time.Second)`: drop sub-second precision.
+fn truncate_to_second(time: SystemTime) -> SystemTime {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => UNIX_EPOCH + Duration::from_secs(d.as_secs()),
+        Err(_) => time,
     }
 }
 
@@ -519,6 +3318,48 @@ fn shell_metadata(
     Value::Object(map).to_string()
 }
 
+/// Serializes a file-tool metadata map (Go's typed response
+/// metadata structs) into the proto `metadata` JSON string.
+fn metadata_string(map: Map<String, Value>) -> String {
+    Value::Object(map).to_string()
+}
+
+/// Slashes a path the way Go `filepath.ToSlash` does on this
+/// platform (separator → `/`; a no-op on Unix).
+fn to_slash(path: &Path) -> String {
+    let rendered = path.display().to_string();
+    #[cfg(windows)]
+    {
+        return rendered.replace('\\', "/");
+    }
+    #[allow(unreachable_code)]
+    rendered
+}
+
+/// Go `WritePermissionsParams`/`EditPermissionsParams` JSON:
+/// `old_content`/`new_content` carry `omitempty`, empty strings
+/// are dropped.
+fn content_params(path: &Path, old_content: &str, new_content: &str) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "path".to_string(),
+        Value::String(path.display().to_string()),
+    );
+    if !old_content.is_empty() {
+        map.insert(
+            "old_content".to_string(),
+            Value::String(old_content.to_string()),
+        );
+    }
+    if !new_content.is_empty() {
+        map.insert(
+            "new_content".to_string(),
+            Value::String(new_content.to_string()),
+        );
+    }
+    Value::Object(map)
+}
+
 /// Go result content for a completed command: the formatted output
 /// plus the `<cwd>` suffix, or `ShellNoOutput` when empty (no suffix).
 fn content_with_cwd(formatted: &str, working_dir: &Path) -> String {
@@ -579,6 +3420,153 @@ fn shell_tool_def_with_blocked(blocked: &[String]) -> ToolDef {
                 }
             },
             "required": ["description", "command"]
+        }),
+    }
+}
+
+/// The `read` entry's model-facing definition (Go `NewReadTool`
+/// schema from `ReadParams` + `read.md.tpl`).
+fn read_tool_def() -> ToolDef {
+    ToolDef {
+        name: READ_TOOL_NAME.to_string(),
+        description: "Read a file by path with line numbers; supports offset and line limit (default 200, max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP); returns an error for directories, so use glob to list files.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The path to the file to read"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "The line number to start reading from (0-based)"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "The number of lines to read (defaults to 200)"
+                }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+/// The `write` entry's model-facing definition (Go `write.md`).
+fn write_tool_def() -> ToolDef {
+    ToolDef {
+        name: WRITE_TOOL_NAME.to_string(),
+        description: "Create or overwrite a file with given content; auto-creates parent dirs. Cannot append. Read the file first to avoid conflicts. For surgical changes use edit.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The path to the file to write"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "The content to write to the file"
+                }
+            },
+            "required": ["path", "content"]
+        }),
+    }
+}
+
+/// The `edit` entry's model-facing definition (Go `edit.md`).
+fn edit_tool_def() -> ToolDef {
+    ToolDef {
+        name: EDIT_TOOL_NAME.to_string(),
+        description: "Edit a file by exact find-and-replace; can also create or delete content. If oldString differs from the file only in whitespace, the matching lines are still edited and newString is re-indented to the file's style; the response says when this happened, so verify the result. For large edits use write.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The absolute path to the file to modify"
+                },
+                "oldString": {
+                    "type": "string",
+                    "description": "The text to replace"
+                },
+                "newString": {
+                    "type": "string",
+                    "description": "The text to replace it with"
+                },
+                "replaceAll": {
+                    "type": "boolean",
+                    "description": "Replace all occurrences of old_string (default false)"
+                }
+            },
+            "required": ["path", "oldString", "newString"]
+        }),
+    }
+}
+
+/// The `grep` entry's model-facing definition (Go `grep.md.tpl`).
+fn grep_tool_def() -> ToolDef {
+    ToolDef {
+        name: GREP_TOOL_NAME.to_string(),
+        description: "Search file contents by regex or literal text; returns matching file paths sorted by modification time (at most `limit` matches, default 100); respects .gitignore. Matching is case-sensitive by default; set `caseSensitive: false` to ignore case. Use glob to filter by filename, not contents.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Regular expression or literal text to match in file contents."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "File or directory to search. Defaults to the current working directory."
+                },
+                "include": {
+                    "type": "string",
+                    "description": "Glob pattern to filter files (for example, \"*.js\" or \"*.{ts,tsx}\")"
+                },
+                "literal": {
+                    "type": "boolean",
+                    "description": "Treat pattern as exact text instead of a regular expression (default: false)."
+                },
+                "caseSensitive": {
+                    "type": "boolean",
+                    "description": "Use case-sensitive matching (default: true)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of matching lines to return (default: 100)"
+                }
+            },
+            "required": ["pattern"]
+        }),
+    }
+}
+
+/// The `glob` entry's model-facing definition (Go `glob.md.tpl`).
+fn glob_tool_def() -> ToolDef {
+    ToolDef {
+        name: GLOB_TOOL_NAME.to_string(),
+        description: "Find files by name/pattern (glob syntax), sorted by modification time. Returns at most `limit` results (default 100); set `hidden: true` to include hidden files and directories. Use grep to search file contents.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Glob pattern to match files against"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Directory to search. Defaults to the current working directory."
+                },
+                "hidden": {
+                    "type": "boolean",
+                    "description": "Include hidden files and directories (default: false)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of matching files to return (default: 100)"
+                }
+            },
+            "required": ["pattern"]
         }),
     }
 }
@@ -3277,8 +6265,10 @@ mod tests {
     fn shell_tool_def_schema_requires_description_and_command() {
         let h = harness("defschema");
         let defs = h.dispatcher.tool_defs();
-        assert_eq!(defs.len(), 1, "{defs:?}");
-        let def = &defs[0];
+        let def = defs
+            .iter()
+            .find(|d| d.name == "shell")
+            .expect("shell def present");
         assert_eq!(def.name, "shell");
         assert_eq!(
             def.input_schema["required"],
@@ -3295,5 +6285,970 @@ mod tests {
             def.description.contains("Execute shell commands"),
             "description carries the shell.md.tpl core text"
         );
+    }
+
+    // --- File tools (Task 4): read/write/edit/grep/glob ------------------------
+
+    fn file_call(name: &str, id: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    async fn dispatch_tool(
+        h: &Harness,
+        name: &str,
+        input: serde_json::Value,
+    ) -> crate::proto::ToolResult {
+        let results = h
+            .dispatcher
+            .dispatch(&ctx(h), &[file_call(name, "c1", input)])
+            .await;
+        assert_eq!(results.len(), 1, "one result: {results:?}");
+        results.into_iter().next().expect("one result")
+    }
+
+    fn tool_check(
+        h: &Harness,
+        name: &str,
+        input: serde_json::Value,
+    ) -> crate::gate::PermissionCheckReq {
+        h.dispatcher
+            .permission_check(&ctx(h), &file_call(name, "c1", input))
+            .unwrap_or_else(|| panic!("{name} must register a permission check"))
+    }
+
+    fn write_ws(h: &Harness, rel: &str, content: &str) -> PathBuf {
+        let path = h.ws_path.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        std::fs::write(&path, content).expect("write fixture file");
+        path
+    }
+
+    #[tokio::test]
+    async fn file_tools_read_offset_limit_line_numbers() {
+        let h = harness("readslice");
+        let path = write_ws(&h, "a.txt", "alpha\nbeta\ngamma\ndelta\n");
+        let result = dispatch_tool(
+            &h,
+            "read",
+            serde_json::json!({"path": "a.txt", "offset": 1, "limit": 2}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            result.content,
+            "<file>\n     2|beta\n     3|gamma\n\n(File has more lines. Use 'offset' parameter to read beyond line 3)\n</file>\n",
+            "Go read rendering: line-numbered slice plus has-more note"
+        );
+        let meta = metadata(&result);
+        assert_eq!(meta["path"], path.display().to_string(), "{meta}");
+        assert_eq!(meta["content"], "beta\ngamma", "{meta}");
+
+        // Default limit is 200 lines; offset past the slice continues.
+        let mut big = String::new();
+        for i in 1..=250 {
+            big.push_str(&format!("line{i}\n"));
+        }
+        write_ws(&h, "big.txt", &big);
+        let first = dispatch_tool(&h, "read", serde_json::json!({"path": "big.txt"})).await;
+        assert!(!first.is_error, "{first:?}");
+        assert!(
+            first.content.contains("   200|line200"),
+            "{}",
+            first.content
+        );
+        assert!(
+            first.content.contains("read beyond line 200"),
+            "has-more note: {}",
+            &first.content[first.content.len().saturating_sub(120)..]
+        );
+        let rest = dispatch_tool(
+            &h,
+            "read",
+            serde_json::json!({"path": "big.txt", "offset": 200, "limit": 100}),
+        )
+        .await;
+        assert!(!rest.is_error, "{rest:?}");
+        assert!(rest.content.contains("   201|line201"), "{}", rest.content);
+        assert!(rest.content.contains("   250|line250"), "{}", rest.content);
+        assert!(
+            !rest.content.contains("has more lines"),
+            "tail slice has no has-more note: {}",
+            rest.content
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_read_missing_dir_and_empty() {
+        let h = harness("readerrors");
+        write_ws(&h, "hello.txt", "hi\n");
+        std::fs::create_dir_all(h.ws_path.join("subdir")).expect("subdir");
+        let missing = dispatch_tool(&h, "read", serde_json::json!({"path": "nope.txt"})).await;
+        assert!(missing.is_error, "{missing:?}");
+        assert_eq!(
+            missing.content,
+            format!("File not found: {}", h.ws_path.join("nope.txt").display()),
+            "Go missing-file text"
+        );
+        let near = dispatch_tool(&h, "read", serde_json::json!({"path": "hello"})).await;
+        assert!(near.is_error, "{near:?}");
+        assert!(
+            near.content.contains("Did you mean one of these?"),
+            "suggestion block: {}",
+            near.content
+        );
+        assert!(
+            near.content
+                .contains(&h.ws_path.join("hello.txt").display().to_string()),
+            "suggestion names the near match: {}",
+            near.content
+        );
+        let dir = dispatch_tool(&h, "read", serde_json::json!({"path": "subdir"})).await;
+        assert!(dir.is_error, "{dir:?}");
+        assert_eq!(
+            dir.content,
+            format!(
+                "Path is a directory, not a file: {}",
+                h.ws_path.join("subdir").display()
+            )
+        );
+        write_ws(&h, "empty.txt", "");
+        let empty = dispatch_tool(&h, "read", serde_json::json!({"path": "empty.txt"})).await;
+        assert!(!empty.is_error, "{empty:?}");
+        assert_eq!(empty.content, "<file>\n\n</file>\n", "empty file rendering");
+    }
+
+    #[tokio::test]
+    async fn file_tools_read_image_returns_binary() {
+        let h = harness("readimage");
+        // PNG signature plus filler: enough for the extension/size path.
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend_from_slice(b"filler");
+        std::fs::write(h.ws_path.join("pic.png"), &bytes).expect("write png fixture");
+        let result = dispatch_tool(&h, "read", serde_json::json!({"path": "pic.png"})).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.mime_type, "image/png", "{result:?}");
+        assert!(
+            result.data.starts_with("iVBORw0KGg"),
+            "base64 of PNG magic: {}",
+            &result.data[..result.data.len().min(24)]
+        );
+        assert!(result.content.is_empty(), "image result carries no text");
+    }
+
+    #[tokio::test]
+    async fn file_tools_write_read_roundtrip_overwrite_and_parents() {
+        let h = harness("writeround");
+        let nested = h.ws_path.join("a/b/c.txt");
+        let written = dispatch_tool(
+            &h,
+            "write",
+            serde_json::json!({"path": "a/b/c.txt", "content": "one\ntwo\n"}),
+        )
+        .await;
+        assert!(!written.is_error, "{written:?}");
+        assert_eq!(
+            written.content,
+            format!(
+                "<result>\nFile successfully written: {}\n</result>",
+                nested.display()
+            ),
+            "Go write success wrapping"
+        );
+        let meta = metadata(&written);
+        assert_eq!(meta["additions"], 2, "{meta}");
+        assert_eq!(meta["removals"], 0, "{meta}");
+        assert!(
+            meta["diff"].as_str().expect("diff").contains("+one"),
+            "{meta}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&nested).expect("nested file"),
+            "one\ntwo\n"
+        );
+
+        let read_back = dispatch_tool(&h, "read", serde_json::json!({"path": "a/b/c.txt"})).await;
+        assert!(!read_back.is_error, "{read_back:?}");
+        assert!(read_back.content.contains("one"), "{}", read_back.content);
+
+        let overwritten = dispatch_tool(
+            &h,
+            "write",
+            serde_json::json!({"path": "a/b/c.txt", "content": "one\nthree\n"}),
+        )
+        .await;
+        assert!(!overwritten.is_error, "{overwritten:?}");
+        let meta = metadata(&overwritten);
+        assert_eq!(meta["additions"], 1, "{meta}");
+        assert_eq!(meta["removals"], 1, "{meta}");
+
+        let same = dispatch_tool(
+            &h,
+            "write",
+            serde_json::json!({"path": "a/b/c.txt", "content": "one\nthree\n"}),
+        )
+        .await;
+        assert!(same.is_error, "{same:?}");
+        assert!(
+            same.content.contains("already contains the exact content"),
+            "{}",
+            same.content
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_write_and_edit_require_prior_read() {
+        let h = harness("mustread");
+        let path = write_ws(&h, "tool.txt", "original\n");
+        let write = dispatch_tool(
+            &h,
+            "write",
+            serde_json::json!({"path": "tool.txt", "content": "changed\n"}),
+        )
+        .await;
+        assert!(write.is_error, "{write:?}");
+        assert_eq!(
+            write.content,
+            format!(
+                "you must read the file before writing it. Use the read tool first: {}",
+                path.display()
+            )
+        );
+        let edit = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "tool.txt", "oldString": "original", "newString": "changed"}),
+        )
+        .await;
+        assert!(edit.is_error, "{edit:?}");
+        assert_eq!(
+            edit.content,
+            "you must read the file before editing it. Use the read tool first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("fixture unchanged"),
+            "original\n",
+            "refused writes leave the file untouched"
+        );
+        // After a read tool call both operations are allowed.
+        let read = dispatch_tool(&h, "read", serde_json::json!({"path": "tool.txt"})).await;
+        assert!(!read.is_error, "{read:?}");
+        let edited = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "tool.txt", "oldString": "original", "newString": "changed"}),
+        )
+        .await;
+        assert!(!edited.is_error, "{edited:?}");
+    }
+
+    #[tokio::test]
+    async fn file_tools_edit_single_replace_all_and_errors() {
+        let h = harness("editbasic");
+        let path = write_ws(&h, "e.txt", "alpha\nbeta\ngamma\n");
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "e.txt"})).await;
+        let replaced = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "e.txt", "oldString": "beta", "newString": "BETA"}),
+        )
+        .await;
+        assert!(!replaced.is_error, "{replaced:?}");
+        assert_eq!(
+            replaced.content,
+            format!(
+                "<result>\nContent replaced in file: {}\n</result>\n",
+                path.display()
+            )
+        );
+        let meta = metadata(&replaced);
+        assert_eq!(meta["additions"], 1, "{meta}");
+        assert_eq!(meta["removals"], 1, "{meta}");
+        assert_eq!(meta["old_content"], "alpha\nbeta\ngamma\n", "{meta}");
+        assert_eq!(meta["new_content"], "alpha\nBETA\ngamma\n", "{meta}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("edited"),
+            "alpha\nBETA\ngamma\n"
+        );
+
+        // Not found: error, file unchanged.
+        let missing = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "e.txt", "oldString": "absent", "newString": "x"}),
+        )
+        .await;
+        assert!(missing.is_error, "{missing:?}");
+        assert!(
+            missing.content.starts_with(
+                "old_string not found in file. Make sure it matches exactly, including whitespace and line breaks"
+            ),
+            "{}",
+            missing.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("unchanged"),
+            "alpha\nBETA\ngamma\n"
+        );
+
+        // Multi-match without replaceAll errors; with it, replaces all.
+        let multi_path = write_ws(&h, "m.txt", "x x x\n");
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "m.txt"})).await;
+        let multi = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "m.txt", "oldString": "x", "newString": "y"}),
+        )
+        .await;
+        assert!(multi.is_error, "{multi:?}");
+        assert!(
+            multi
+                .content
+                .contains("old_string appears multiple times in the file"),
+            "{}",
+            multi.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&multi_path).expect("unchanged"),
+            "x x x\n"
+        );
+        let all = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "m.txt", "oldString": "x", "newString": "y", "replaceAll": true}),
+        )
+        .await;
+        assert!(!all.is_error, "{all:?}");
+        assert_eq!(
+            std::fs::read_to_string(&multi_path).expect("replaced"),
+            "y y y\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_edit_create_delete_and_whitespace_fallback() {
+        let h = harness("editarms");
+        // Create arm: empty oldString creates a new file (with parents).
+        let created = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "fresh/n.txt", "oldString": "", "newString": "fresh\n"}),
+        )
+        .await;
+        assert!(!created.is_error, "{created:?}");
+        let made = h.ws_path.join("fresh/n.txt");
+        assert_eq!(
+            created.content,
+            format!("<result>\nFile created: {}\n</result>\n", made.display())
+        );
+        assert_eq!(std::fs::read_to_string(&made).expect("created"), "fresh\n");
+        // Create over an existing file is an error.
+        let again = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "fresh/n.txt", "oldString": "", "newString": "again\n"}),
+        )
+        .await;
+        assert!(again.is_error, "{again:?}");
+        assert!(
+            again
+                .content
+                .contains(&format!("file already exists: {}", made.display())),
+            "{}",
+            again.content
+        );
+
+        // Delete arm: empty newString removes the matched content.
+        let del_path = write_ws(&h, "d.txt", "keep\ndrop\nkeep2\n");
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "d.txt"})).await;
+        let deleted = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "d.txt", "oldString": "drop\n", "newString": ""}),
+        )
+        .await;
+        assert!(!deleted.is_error, "{deleted:?}");
+        assert_eq!(
+            std::fs::read_to_string(&del_path).expect("deleted"),
+            "keep\nkeep2\n"
+        );
+
+        // Whitespace fallback: tab-indented block matched from a
+        // space-indented oldString, re-indented to the file style.
+        let ws_path = write_ws(&h, "w.txt", "\tfoo();\n\tbar();\n");
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "w.txt"})).await;
+        let fell_back = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({
+                "path": "w.txt",
+                "oldString": "  foo();\n  bar();",
+                "newString": "  baz();\n  qux();"
+            }),
+        )
+        .await;
+        assert!(!fell_back.is_error, "{fell_back:?}");
+        assert!(
+            fell_back.content.contains(
+                "Note: old_string did not match exactly. The edit was applied to whitespace-equivalent text"
+            ),
+            "whitespace note: {}",
+            fell_back.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ws_path).expect("fallback applied"),
+            "\tbaz();\n\tqux();\n",
+            "newString re-indented to the file's tabs"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_edit_preserves_crlf_line_endings() {
+        let h = harness("editcrlf");
+        let path = write_ws(&h, "c.txt", "alpha\r\nbeta\r\ngamma\r\n");
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "c.txt"})).await;
+        let edited = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "c.txt", "oldString": "beta", "newString": "BETA"}),
+        )
+        .await;
+        assert!(!edited.is_error, "{edited:?}");
+        assert_eq!(
+            std::fs::read(&path).expect("edited bytes"),
+            b"alpha\r\nBETA\r\ngamma\r\n",
+            "CRLF files stay CRLF (Go loadExistingFile round-trip)"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_params_errors_name_the_field() {
+        let h = harness("paramerrors");
+        let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+            ("read", serde_json::json!({"path": 123}), "path"),
+            (
+                "read",
+                serde_json::json!({"path": "x", "offset": "soon"}),
+                "offset",
+            ),
+            (
+                "write",
+                serde_json::json!({"path": "x", "content": 5}),
+                "content",
+            ),
+            (
+                "edit",
+                serde_json::json!({"path": "x", "oldString": "a", "newString": "b", "replaceAll": "yes"}),
+                "replaceAll",
+            ),
+            (
+                "grep",
+                serde_json::json!({"pattern": "x", "limit": "many"}),
+                "limit",
+            ),
+            (
+                "grep",
+                serde_json::json!({"pattern": "x", "caseSensitive": "no"}),
+                "caseSensitive",
+            ),
+            (
+                "glob",
+                serde_json::json!({"pattern": "x", "hidden": "yes"}),
+                "hidden",
+            ),
+        ];
+        for (tool, input, field) in cases {
+            let result = dispatch_tool(&h, tool, input.clone()).await;
+            assert!(result.is_error, "{tool} {input}: {result:?}");
+            assert!(
+                result.content.contains(field),
+                "{tool} error must name {field}: {}",
+                result.content
+            );
+        }
+        // Semantic Go texts for empty required fields.
+        let no_path = dispatch_tool(&h, "read", serde_json::json!({})).await;
+        assert!(
+            no_path.is_error && no_path.content == "file_path is required",
+            "{no_path:?}"
+        );
+        let no_pattern = dispatch_tool(&h, "grep", serde_json::json!({})).await;
+        assert!(
+            no_pattern.is_error && no_pattern.content == "pattern is required",
+            "{no_pattern:?}"
+        );
+        let unknown = dispatch_tool(&h, "frobnicate", serde_json::json!({})).await;
+        assert!(unknown.is_error, "{unknown:?}");
+        assert_eq!(unknown.content, "unknown tool: frobnicate");
+    }
+
+    #[test]
+    fn file_tools_permission_classification_table() {
+        let h = harness("permtable");
+        // read: inside the workspace is allowed without a prompt,
+        // outside prompts (mirrors Go read.go).
+        let inside = tool_check(&h, "read", serde_json::json!({"path": "src/main.rs"}));
+        assert!(inside.safe && !inside.dangerous, "read inside: {inside:?}");
+        assert_eq!(inside.action, "read");
+        let outside_abs = std::env::temp_dir().join("crush-sup-outside-read.txt");
+        let outside = tool_check(
+            &h,
+            "read",
+            serde_json::json!({"path": outside_abs.display().to_string(), "offset": 2, "limit": 5}),
+        );
+        assert!(
+            !outside.safe && !outside.dangerous,
+            "read outside: {outside:?}"
+        );
+        assert!(
+            outside
+                .description
+                .starts_with("Read file outside working directory: "),
+            "{}",
+            outside.description
+        );
+        assert_eq!(outside.params["offset"], 2, "{}", outside.params);
+        let outside_rel = tool_check(&h, "read", serde_json::json!({"path": "../outside.txt"}));
+        assert!(
+            !outside_rel.safe,
+            "read ../ escapes the root: {outside_rel:?}"
+        );
+
+        // write/edit always prompt (safe=false), inside or outside,
+        // with Go's description and PathOrPrefix path field.
+        let w_in = tool_check(
+            &h,
+            "write",
+            serde_json::json!({"path": "a.txt", "content": "x"}),
+        );
+        assert!(
+            !w_in.safe && w_in.action == "write",
+            "write inside: {w_in:?}"
+        );
+        assert_eq!(
+            w_in.description,
+            format!("Create file {}", h.ws_path.join("a.txt").display())
+        );
+        assert_eq!(
+            w_in.path,
+            h.ws_path.display().to_string(),
+            "inside collapses to the root"
+        );
+        let w_out_path = std::env::temp_dir().join("crush-sup-outside-write.txt");
+        let w_out = tool_check(
+            &h,
+            "write",
+            serde_json::json!({"path": w_out_path.display().to_string(), "content": "x"}),
+        );
+        assert!(!w_out.safe, "write outside: {w_out:?}");
+        assert_eq!(w_out.path, w_out_path.display().to_string());
+
+        let e_replace = tool_check(
+            &h,
+            "edit",
+            serde_json::json!({"path": "a.txt", "oldString": "a", "newString": "b"}),
+        );
+        assert!(
+            !e_replace.safe && e_replace.action == "write",
+            "{e_replace:?}"
+        );
+        assert!(
+            e_replace
+                .description
+                .starts_with("Replace content in file "),
+            "{}",
+            e_replace.description
+        );
+        let e_create = tool_check(
+            &h,
+            "edit",
+            serde_json::json!({"path": "a.txt", "oldString": "", "newString": "b"}),
+        );
+        assert!(
+            e_create.description.starts_with("Create file "),
+            "{}",
+            e_create.description
+        );
+        let e_delete = tool_check(
+            &h,
+            "edit",
+            serde_json::json!({"path": "a.txt", "oldString": "a", "newString": ""}),
+        );
+        assert!(
+            e_delete
+                .description
+                .starts_with("Delete content from file "),
+            "{}",
+            e_delete.description
+        );
+
+        // grep/glob never prompt in Go: registered checks are safe.
+        let g = tool_check(&h, "grep", serde_json::json!({"pattern": "needle"}));
+        assert!(g.safe && !g.dangerous, "grep: {g:?}");
+        let gl = tool_check(&h, "glob", serde_json::json!({"pattern": "**/*.rs"}));
+        assert!(gl.safe && !gl.dangerous, "glob: {gl:?}");
+        // Unknown tools register no check (the gate fails closed).
+        assert!(
+            h.dispatcher
+                .permission_check(
+                    &ctx(&h),
+                    &file_call("frobnicate", "c1", serde_json::json!({}))
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn file_tools_registry_includes_every_tool() {
+        let h = harness("registry");
+        let defs = h.dispatcher.tool_defs();
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        for expected in ["shell", "read", "write", "edit", "grep", "glob"] {
+            assert!(
+                names.contains(&expected),
+                "registry is missing {expected}: {names:?}"
+            );
+        }
+        let find = |name: &str| defs.iter().find(|d| d.name == name).expect("def present");
+        assert_eq!(
+            find("read").input_schema["required"],
+            serde_json::json!(["path"])
+        );
+        assert_eq!(
+            find("write").input_schema["required"],
+            serde_json::json!(["path", "content"])
+        );
+        assert_eq!(
+            find("edit").input_schema["required"],
+            serde_json::json!(["path", "oldString", "newString"])
+        );
+        assert_eq!(
+            find("grep").input_schema["required"],
+            serde_json::json!(["pattern"])
+        );
+        assert_eq!(
+            find("glob").input_schema["required"],
+            serde_json::json!(["pattern"])
+        );
+        assert!(
+            find("read").description.contains("Read a file by path"),
+            "{}",
+            find("read").description
+        );
+    }
+
+    fn grep_tree(h: &Harness) {
+        write_ws(h, "a.rs", "fn main() {}\nneedle here\n");
+        write_ws(h, "sub/b.rs", "Needle caps\nanother needle\n");
+        write_ws(h, "sub/c.txt", "needle txt\n");
+        write_ws(h, ".git/hidden.rs", "needle git\n");
+        write_ws(h, ".hidden.rs", "needle hidden\n");
+        let mut binary = vec![0u8, 1, 2, 0];
+        binary.extend_from_slice(b"BINNEEDLE\0more");
+        std::fs::write(h.ws_path.join("bin.dat"), binary).expect("binary fixture");
+    }
+
+    #[tokio::test]
+    async fn file_tools_grep_regex_literal_case_include_limit() {
+        let h = harness("grepbasic");
+        grep_tree(&h);
+        // Default regex search: nested dirs included, .git / hidden /
+        // binary skipped.
+        let found = dispatch_tool(&h, "grep", serde_json::json!({"pattern": "needle"})).await;
+        assert!(!found.is_error, "{found:?}");
+        assert!(
+            found.content.starts_with("Found 3 matches\n"),
+            "{}",
+            found.content
+        );
+        assert!(
+            found.content.contains(&format!(
+                "{}:\n  Line 2, Char 1: needle here",
+                h.ws_path.join("a.rs").display()
+            )),
+            "a.rs group: {}",
+            found.content
+        );
+        assert!(
+            found.content.contains("another needle"),
+            "{}",
+            found.content
+        );
+        assert!(found.content.contains("needle txt"), "{}", found.content);
+        assert!(
+            !found.content.contains("hidden.rs"),
+            ".git must be skipped: {}",
+            found.content
+        );
+        assert!(
+            !found.content.contains("needle hidden"),
+            "hidden file skipped: {}",
+            found.content
+        );
+        let meta = metadata(&found);
+        assert_eq!(meta["number_of_matches"], 3, "{meta}");
+        assert_eq!(meta["truncated"], false, "{meta}");
+
+        // Regex vs literal: "needle.*here" is a regex by default.
+        let regexed =
+            dispatch_tool(&h, "grep", serde_json::json!({"pattern": "needle.*here"})).await;
+        assert!(
+            !regexed.is_error && regexed.content.starts_with("Found 1 matches"),
+            "{regexed:?}"
+        );
+        let literal = dispatch_tool(
+            &h,
+            "grep",
+            serde_json::json!({"pattern": "needle.*here", "literal": true}),
+        )
+        .await;
+        assert!(!literal.is_error, "{literal:?}");
+        assert_eq!(
+            literal.content, "No files found",
+            "literal treats . * literally"
+        );
+
+        // caseSensitive=false matches "Needle caps" too (4 lines).
+        let insensitive = dispatch_tool(
+            &h,
+            "grep",
+            serde_json::json!({"pattern": "NEEDLE", "caseSensitive": false}),
+        )
+        .await;
+        assert!(!insensitive.is_error, "{insensitive:?}");
+        assert_eq!(
+            metadata(&insensitive)["number_of_matches"],
+            4,
+            "{}",
+            insensitive.content
+        );
+
+        // include filter restricts to *.txt (only sub/c.txt). The
+        // *.txt form (not *.rs) keeps this backend-independent:
+        // rg's --glob whitelists hidden *.rs/dotfile matches while
+        // the walk fallback skips them (Go has the same split).
+        let included = dispatch_tool(
+            &h,
+            "grep",
+            serde_json::json!({"pattern": "needle", "include": "*.txt"}),
+        )
+        .await;
+        assert!(!included.is_error, "{included:?}");
+        assert_eq!(
+            metadata(&included)["number_of_matches"],
+            1,
+            "{}",
+            included.content
+        );
+        assert!(
+            included.content.contains("needle txt"),
+            "{}",
+            included.content
+        );
+
+        // limit caps results and flags truncation.
+        let capped = dispatch_tool(
+            &h,
+            "grep",
+            serde_json::json!({"pattern": "needle", "limit": 2}),
+        )
+        .await;
+        assert!(!capped.is_error, "{capped:?}");
+        let meta = metadata(&capped);
+        assert_eq!(meta["number_of_matches"], 2, "{meta}");
+        assert_eq!(meta["truncated"], true, "{meta}");
+        assert!(
+            capped.content.contains(
+                "(Results are truncated. Consider using a more specific path or pattern.)"
+            ),
+            "{}",
+            capped.content
+        );
+
+        // Binary files are skipped even when the bytes would match.
+        let binary = dispatch_tool(&h, "grep", serde_json::json!({"pattern": "BINNEEDLE"})).await;
+        assert!(!binary.is_error, "{binary:?}");
+        assert_eq!(binary.content, "No files found", "binary skipped");
+
+        // Invalid regex surfaces the Go error prefix.
+        let invalid = dispatch_tool(&h, "grep", serde_json::json!({"pattern": "["})).await;
+        assert!(invalid.is_error, "{invalid:?}");
+        assert!(
+            invalid
+                .content
+                .starts_with("error searching files: invalid regex pattern:"),
+            "{}",
+            invalid.content
+        );
+    }
+
+    #[test]
+    fn file_tools_grep_fallback_walk_regex_direct() {
+        // Pins the no-rg fallback (searchFilesWithRegex) directly:
+        // nested dirs searched, .git/hidden/binary skipped,
+        // include-glob filter and case-insensitivity applied.
+        let h = harness("grepfallback");
+        grep_tree(&h);
+        let all = search_files_with_regex("needle", &h.ws_path, "", true).expect("fallback search");
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all.iter().all(|m| !m.path.contains(".git")), "{all:?}");
+        assert!(all.iter().all(|m| !m.path.contains(".hidden")), "{all:?}");
+        let a = all
+            .iter()
+            .find(|m| m.path.ends_with("a.rs"))
+            .expect("a.rs match");
+        assert_eq!((a.line_num, a.char_num), (2, 1));
+        assert_eq!(a.text, "needle here");
+
+        let txt_only =
+            search_files_with_regex("needle", &h.ws_path, "*.txt", true).expect("include filter");
+        assert_eq!(txt_only.len(), 1, "{txt_only:?}");
+        assert!(txt_only[0].path.ends_with("c.txt"), "{txt_only:?}");
+
+        let insensitive =
+            search_files_with_regex("NEEDLE", &h.ws_path, "", false).expect("insensitive");
+        assert_eq!(insensitive.len(), 4, "{insensitive:?}");
+
+        let binary =
+            search_files_with_regex("BINNEEDLE", &h.ws_path, "", true).expect("binary search");
+        assert!(binary.is_empty(), "binary skipped: {binary:?}");
+
+        let invalid = search_files_with_regex("[", &h.ws_path, "", true)
+            .expect_err("invalid regex must error");
+        assert!(invalid.starts_with("invalid regex pattern:"), "{invalid}");
+    }
+
+    #[tokio::test]
+    async fn file_tools_glob_recursion_hidden_limit() {
+        let h = harness("globbasic");
+        write_ws(&h, "top.rs", "");
+        write_ws(&h, "src/main.rs", "");
+        write_ws(&h, "src/lib.rs", "");
+        write_ws(&h, "src/nested/deep.rs", "");
+        write_ws(&h, "notes.txt", "");
+        write_ws(&h, ".hidden.rs", "");
+        write_ws(&h, ".hdir/inner.rs", "");
+        write_ws(&h, ".git/config.rs", "");
+
+        let all = dispatch_tool(&h, "glob", serde_json::json!({"pattern": "**/*.rs"})).await;
+        assert!(!all.is_error, "{all:?}");
+        for rel in ["top.rs", "src/main.rs", "src/lib.rs", "src/nested/deep.rs"] {
+            assert!(
+                all.content
+                    .contains(&h.ws_path.join(rel).display().to_string()),
+                "{rel} missing: {}",
+                all.content
+            );
+        }
+        assert!(
+            !all.content.contains(".hidden"),
+            "hidden skipped: {}",
+            all.content
+        );
+        assert!(
+            !all.content.contains(".git"),
+            ".git skipped: {}",
+            all.content
+        );
+        assert!(
+            !all.content.contains("notes.txt"),
+            "*.rs only: {}",
+            all.content
+        );
+        let meta = metadata(&all);
+        assert_eq!(meta["number_of_files"], 4, "{meta}");
+        assert_eq!(meta["truncated"], false, "{meta}");
+        // Results are sorted newest-first (Go sortByModTime).
+        let mut previous: Option<SystemTime> = None;
+        for line in all.content.lines() {
+            let modified = std::fs::metadata(line)
+                .expect("listed path exists")
+                .modified()
+                .expect("mtime");
+            if let Some(prev) = previous {
+                assert!(prev >= modified, "newest-first order broken at {line}");
+            }
+            previous = Some(modified);
+        }
+
+        let shallow = dispatch_tool(&h, "glob", serde_json::json!({"pattern": "*.rs"})).await;
+        assert!(!shallow.is_error, "{shallow:?}");
+        assert_eq!(
+            metadata(&shallow)["number_of_files"],
+            1,
+            "{}",
+            shallow.content
+        );
+        assert!(
+            shallow
+                .content
+                .contains(&h.ws_path.join("top.rs").display().to_string()),
+            "{}",
+            shallow.content
+        );
+
+        let scoped = dispatch_tool(&h, "glob", serde_json::json!({"pattern": "src/*.rs"})).await;
+        assert_eq!(
+            metadata(&scoped)["number_of_files"],
+            2,
+            "{}",
+            scoped.content
+        );
+
+        let hidden = dispatch_tool(
+            &h,
+            "glob",
+            serde_json::json!({"pattern": "**/*.rs", "hidden": true}),
+        )
+        .await;
+        assert!(!hidden.is_error, "{hidden:?}");
+        assert!(
+            hidden.content.contains(".hidden.rs"),
+            "hidden=true includes dotfiles: {}",
+            hidden.content
+        );
+        assert!(
+            hidden.content.contains(".hdir/inner.rs"),
+            "hidden=true includes dot-dirs: {}",
+            hidden.content
+        );
+        assert!(
+            !hidden.content.contains(".git/"),
+            ".git stays skipped: {}",
+            hidden.content
+        );
+        assert_eq!(
+            metadata(&hidden)["number_of_files"],
+            6,
+            "{}",
+            hidden.content
+        );
+
+        let capped = dispatch_tool(
+            &h,
+            "glob",
+            serde_json::json!({"pattern": "**/*.rs", "limit": 2}),
+        )
+        .await;
+        assert!(!capped.is_error, "{capped:?}");
+        let meta = metadata(&capped);
+        assert_eq!(meta["number_of_files"], 2, "{meta}");
+        assert_eq!(meta["truncated"], true, "{meta}");
+        assert!(
+            capped.content.contains(
+                "(Results are truncated. Consider using a more specific path or pattern.)"
+            ),
+            "{}",
+            capped.content
+        );
+
+        let none = dispatch_tool(&h, "glob", serde_json::json!({"pattern": "zzz/**/*.qq"})).await;
+        assert!(!none.is_error, "{none:?}");
+        assert_eq!(none.content, "No files found");
     }
 }

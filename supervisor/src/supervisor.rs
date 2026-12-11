@@ -5581,7 +5581,14 @@ mod tests {
                 .iter()
                 .map(|t| t.name.clone())
                 .collect::<Vec<_>>(),
-            vec!["shell".to_string()],
+            vec![
+                "shell".to_string(),
+                "read".to_string(),
+                "write".to_string(),
+                "edit".to_string(),
+                "grep".to_string(),
+                "glob".to_string(),
+            ],
             "step-1 tools from the production registry"
         );
     }
