@@ -1242,7 +1242,9 @@ async fn google_stream_close_without_finish_reason_ends_without_finish() {
 }
 
 #[tokio::test]
-async fn google_safety_finish_reason_passes_through_verbatim() {
+async fn google_safety_finish_reason_maps_to_content_filter() {
+    // Go safety group -> content_filter; the verbatim uppercase
+    // reason would bypass the supervisor's mapping entirely.
     let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"SAFETY\"}]}\n\n";
     let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
     let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
@@ -1251,7 +1253,63 @@ async fn google_safety_finish_reason_passes_through_verbatim() {
         parts,
         vec![
             ProviderPart::Text("partial".to_string()),
-            ProviderPart::finish("SAFETY"),
+            ProviderPart::finish("content_filter"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_recitation_finish_reason_maps_to_error() {
+    // Go recitation group -> error (the supervisor's
+    // banner/error finish arm).
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"RECITATION\"}]}\n\n";
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("partial".to_string()),
+            ProviderPart::finish("error"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_other_finish_reason_maps_to_other() {
+    // Uppercase OTHER -> other, the spelling the supervisor's
+    // banner arm handles; verbatim OTHER would end the turn as
+    // a normal completion with no banner.
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"OTHER\"}]}\n\n";
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("partial".to_string()),
+            ProviderPart::finish("other"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_function_call_overrides_safety_finish_to_tool_use() {
+    // Go stream ordering: accumulated tool calls force the
+    // tool-calls finish regardless of the mapped reason.
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call-1\",\"name\":\"do\",\"args\":{\"x\":1}}}]},\"finishReason\":\"SAFETY\"}]}\n\n";
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::ToolCall {
+                id: "call-1".to_string(),
+                name: "do".to_string(),
+                input: "{\"x\":1}".to_string(),
+            },
+            ProviderPart::finish("tool_use"),
         ]
     );
 }

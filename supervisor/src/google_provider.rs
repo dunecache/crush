@@ -607,14 +607,26 @@ fn map_usage(usage: &Map<String, Value>) -> Usage {
 }
 
 /// Maps a Google `finishReason` onto the supervisor's finish
-/// vocabulary: `STOP` ends the turn and `MAX_TOKENS` truncates;
-/// every other reason (`SAFETY`, `RECITATION`, ...) passes
-/// through verbatim for the supervisor to map.
+/// vocabulary, mirroring Go's `mapFinishReason` groups with the
+/// spellings the supervisor's own finish mapping handles:
+/// `STOP` ends the turn, `MAX_TOKENS` truncates, the safety
+/// group becomes `content_filter`, the recitation group
+/// becomes `error`, `OTHER` stays `other` (the supervisor maps
+/// both `error` and `other` to its banner/error finish), and
+/// anything unrecognized collapses to `unknown` as in Go.
+/// Verbatim uppercase reasons would bypass that mapping
+/// entirely (persisted as-is, no banner, success outcome), so
+/// they must never reach the supervisor unmapped.
 fn map_finish_reason(reason: &str) -> String {
     match reason {
         "STOP" => "end_turn".to_string(),
         "MAX_TOKENS" => "max_tokens".to_string(),
-        other => other.to_string(),
+        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => {
+            "content_filter".to_string()
+        }
+        "RECITATION" | "LANGUAGE" | "MALFORMED_FUNCTION_CALL" => "error".to_string(),
+        "OTHER" => "other".to_string(),
+        _ => "unknown".to_string(),
     }
 }
 
@@ -634,10 +646,39 @@ mod tests {
     fn finish_reason_mapping_matches_the_supervisor_contract() {
         assert_eq!(map_finish_reason("STOP"), "end_turn");
         assert_eq!(map_finish_reason("MAX_TOKENS"), "max_tokens");
-        assert_eq!(map_finish_reason("SAFETY"), "SAFETY");
-        assert_eq!(map_finish_reason("RECITATION"), "RECITATION");
-        assert_eq!(map_finish_reason("OTHER"), "OTHER");
-        assert_eq!(map_finish_reason("weird_new_reason"), "weird_new_reason");
+        // Go safety group -> content_filter (supervisor arm).
+        for reason in [
+            "SAFETY",
+            "BLOCKLIST",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "IMAGE_SAFETY",
+        ] {
+            assert_eq!(map_finish_reason(reason), "content_filter", "{reason}");
+        }
+        // Go recitation group -> error (supervisor banner arm).
+        for reason in ["RECITATION", "LANGUAGE", "MALFORMED_FUNCTION_CALL"] {
+            assert_eq!(map_finish_reason(reason), "error", "{reason}");
+        }
+        // Uppercase OTHER must land on the supervisor's
+        // error/other banner arm, not pass through verbatim.
+        assert_eq!(map_finish_reason("OTHER"), "other");
+        assert_eq!(map_finish_reason("weird_new_reason"), "unknown");
+    }
+
+    #[test]
+    fn function_call_forces_tool_use_even_over_safety() {
+        // Go (`stream.go`): any accumulated tool call overrides
+        // the mapped finish reason unconditionally — safety
+        // included — so tool dispatch still happens.
+        let mut state = ChunkState::default();
+        consume_parts(
+            &mut state,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"c1","name":"do","args":{}}}]},"finishReason":"SAFETY"}]}"#,
+        );
+        let parts = state.finish_parts();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1], ProviderPart::finish("tool_use"));
     }
 
     #[test]
