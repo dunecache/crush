@@ -4561,6 +4561,63 @@ fn peel_wrapper(argv: &[String]) -> Option<Vec<String>> {
     None
 }
 
+/// The word [`resolve_argv`] peels to as argv0, when at least one
+/// wrapper peel (`env`/`nohup`/`nice`/`timeout`, see
+/// [`peel_wrapper`]) applies: mirrors the string peel over the
+/// filtered word list so callers can judge the target word's own
+/// segments (expansion, literal value) instead of its text alone.
+fn peeled_argv0_word<'a>(words: &[&'a Word]) -> Option<&'a Word> {
+    let mut current: Vec<usize> = (0..words.len()).collect();
+    let mut peeled_any = false;
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        let &first_idx = current.first()?;
+        let Some(wrapper) = COMMAND_WRAPPERS
+            .iter()
+            .find(|w| w.name == normalize_command(&words[first_idx].text))
+        else {
+            break;
+        };
+        let mut pos = 1usize;
+        let mut operands_skipped = 0usize;
+        let mut target_pos: Option<usize> = None;
+        while pos < current.len() {
+            let tok = &words[current[pos]].text;
+            if tok == "--" {
+                target_pos = (pos + 1 < current.len()).then_some(pos + 1);
+                break;
+            }
+            if is_flag_token(tok) {
+                let consumes_value = wrapper
+                    .value_flags
+                    .iter()
+                    .any(|f| *f == flag_name(tok))
+                    && !tok.contains('=');
+                pos += 1;
+                if consumes_value {
+                    if pos >= current.len() {
+                        return None;
+                    }
+                    pos += 1;
+                }
+            } else if operands_skipped < wrapper.skip_operands {
+                operands_skipped += 1;
+                pos += 1;
+            } else {
+                target_pos = Some(pos);
+                break;
+            }
+        }
+        let target_pos = target_pos?;
+        current = current[target_pos..].to_vec();
+        peeled_any = true;
+    }
+    if peeled_any {
+        current.first().map(|&idx| words[idx])
+    } else {
+        None
+    }
+}
+
 // --- Safe-command list (port of tools/safe.go) ----------------------------------
 
 /// One read-only command form that may run without a prompt
@@ -4870,11 +4927,21 @@ fn is_safe_read_only(command: &str, extra: &[SafeCommand]) -> bool {
         }
         let argv: Vec<String> = stmt.words.iter().map(|w| w.text.clone()).collect();
         let resolved = resolve_argv(&argv);
-        !resolved.is_empty()
+        // The safe tables match against the bash literal values
+        // too (segment-recomputed), mirroring the dangerous
+        // check's dual matching.
+        let literal_argv: Vec<String> = stmt.words.iter().map(|w| w.literal()).collect();
+        let literal_resolved = resolve_argv(&literal_argv);
+        (!resolved.is_empty()
             && builtin
                 .iter()
                 .chain(extra.iter())
-                .any(|sc| sc.matches(&resolved))
+                .any(|sc| sc.matches(&resolved)))
+            || (!literal_resolved.is_empty()
+                && builtin
+                    .iter()
+                    .chain(extra.iter())
+                    .any(|sc| sc.matches(&literal_resolved)))
     })
 }
 
@@ -5223,10 +5290,15 @@ fn text_has_expansion(text: &str) -> bool {
 }
 
 /// Whether this word, in command position, would undergo brace or
-/// glob expansion at runtime: quoted or backslash-escaped words
-/// stay literal, so they never count.
+/// glob expansion at runtime. Detection runs over the word's
+/// unquoted skeleton (literal segments placeholdered out), so
+/// expansion counts only where bash performs it: `c\u{rl,}` still
+/// expands its unquoted `{rl,}` even though the word contains an
+/// escape, while `"cu{rl,}"` and `cu\{rl,\}` stay literal. (The
+/// previous whole-word `quoted`/`backslash` flags missed exactly
+/// the mixed-segment spellings.)
 fn word_has_expansion(word: &Word) -> bool {
-    !word.quoted && !word.backslash && text_has_expansion(&word.text)
+    text_has_expansion(&word.expansion_skeleton())
 }
 
 /// Static dangerous-command scan (Go `shell.CheckCommand` with
@@ -5331,32 +5403,51 @@ fn check_command_at_depth(command: &str, blocked: &[String], depth: usize) -> Co
         }
         // Expanded argv: unquoted words that expanded to nothing
         // (a bare `$VAR`) drop out, as in Go's `expand.Fields`.
-        let argv: Vec<String> = stmt
+        // Blocked-name matching consults both the lexer's text
+        // argv and the per-word bash literal values recomputed
+        // from the segments, so every spelling of a name
+        // (`'cu'rl`, `"cu"rl`, `cu\rl`, `$'curl'`) names it.
+        let words: Vec<&Word> = stmt
             .words
             .iter()
             .filter(|w| !(w.text.is_empty() && w.dynamic && !w.quoted))
-            .map(|w| w.text.clone())
             .collect();
+        let argv: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
+        let literal_argv: Vec<String> = words.iter().map(|w| w.literal()).collect();
         let resolved = resolve_argv(&argv);
+        let literal_resolved = resolve_argv(&literal_argv);
         let Some(argv0) = resolved.first() else {
             continue;
         };
         let name = normalize_command(argv0);
-        if blocked_set.contains(&name) || ARG_RULES.iter().any(|r| r.matches(&resolved)) {
+        let literal_name = literal_resolved
+            .first()
+            .map(|value| normalize_command(value))
+            .unwrap_or_default();
+        let blocked_name = if blocked_set.contains(&name) {
+            Some(name.clone())
+        } else if blocked_set.contains(&literal_name) {
+            Some(literal_name.clone())
+        } else {
+            None
+        };
+        if blocked_name.is_some()
+            || ARG_RULES
+                .iter()
+                .any(|r| r.matches(&resolved) || r.matches(&literal_resolved))
+        {
             return CommandCheck {
                 matched: true,
-                reason: name,
+                reason: blocked_name.unwrap_or(name),
             };
         }
-        // Wrapper-peeled argv0 (`nice cu{rl,}`): the expansion
-        // rides the text the peel exposes, so re-test it here —
-        // only when peeling changed argv0 (an unpeeled quoted
-        // literal name was already judged, quote-aware, above).
-        let peeled = resolved
-            .first()
-            .zip(argv.first())
-            .is_some_and(|(resolved0, argv0)| resolved0 != argv0);
-        if peeled && resolved.first().is_some_and(|a| text_has_expansion(a)) {
+        // Wrapper-peeled argv0 (`nice cu{rl,}`): the peel exposes a
+        // later word as the command, so re-test that word's own
+        // segments for expansion (an unpeeled argv0 was already
+        // judged, segment-aware, above).
+        if let Some(target) = peeled_argv0_word(&words)
+            && word_has_expansion(target)
+        {
             return CommandCheck {
                 matched: true,
                 reason: EXPANSION_COMMAND_REASON.to_string(),
@@ -5609,9 +5700,30 @@ fn shell_grant_key(command: &str, dangerous: bool) -> String {
 // anything it cannot model (heredoc bodies, exotic quoting) simply
 // scans conservatively — safe costs a prompt, danger stays vague.
 
+/// One lexed run of a word, by how bash would treat its characters
+/// for the expansions the danger scan keys on: unquoted characters
+/// undergo brace/glob expansion, escaped and quoted characters are
+/// literal. `$'…'` (ANSI-C) decoded text lands in `DoubleQuoted`
+/// segments: quoted, so never expansion, with the decoded literal
+/// preserved for argv0 matching. Tracking is per segment, not
+/// per word: `c\u{rl,}` mixes escaped and unquoted runs, and the
+/// unquoted `{rl,}` still expands in bash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    Unquoted,
+    Escaped,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Word {
     text: String,
+    /// Per-segment breakdown of `text` in lex order (consecutive
+    /// same-kind runs merged by the lexer). Concatenating the
+    /// segment texts yields the bash literal value of the word;
+    /// `text` is kept in sync by the lexer's push helper.
+    segments: Vec<(SegmentKind, String)>,
     dynamic: bool,
     substitution: bool,
     /// Raw inner command text of each `$(...)` / backtick /
@@ -5630,6 +5742,48 @@ struct Word {
     backslash: bool,
     quoted: bool,
     starts_quoted: bool,
+}
+
+impl Word {
+    /// The bash literal value of this word: quote removal over
+    /// every segment (single-quoted literal content, double-quoted
+    /// with only `$ \`` `"` `\` newline treated as escapes —
+    /// applied at lex time — unquoted `\<char>` collapsed to the
+    /// char, `$'…'` decoded). For lexer-produced words this equals
+    /// `text`; it is recomputed from the segments so matching can
+    /// consult the literal independently of the raw spelling.
+    fn literal(&self) -> String {
+        if self.segments.is_empty() {
+            return self.text.clone();
+        }
+        let mut out = String::new();
+        for (_, segment) in &self.segments {
+            out.push_str(segment);
+        }
+        out
+    }
+
+    /// The word with every non-unquoted character replaced by a
+    /// placeholder: brace/glob metacharacters survive only where
+    /// bash would expand them (unquoted runs), while a brace group
+    /// spanning quoted segments (`c{u'r',l}`) still reads as one
+    /// group. Escaped braces (`\{`) are placeholders, hence literal.
+    fn expansion_skeleton(&self) -> String {
+        if self.segments.is_empty() {
+            return self.text.clone();
+        }
+        let mut out = String::new();
+        for (kind, segment) in &self.segments {
+            if *kind == SegmentKind::Unquoted {
+                out.push_str(segment);
+            } else {
+                for _ in segment.chars() {
+                    out.push('\u{1}');
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5714,6 +5868,20 @@ impl Lexer {
 
     fn begin_word(&mut self) {
         self.word_active = true;
+    }
+
+    /// Appends one literal character to the word under
+    /// construction, recording its segment kind (merging into the
+    /// trailing run of the same kind). Every lexer path that
+    /// contributes a character to `word.text` goes through here so
+    /// `text` and `segments` never drift.
+    fn push_char(&mut self, kind: SegmentKind, c: char) {
+        self.begin_word();
+        self.word.text.push(c);
+        match self.word.segments.last_mut() {
+            Some((last_kind, segment)) if *last_kind == kind => segment.push(c),
+            _ => self.word.segments.push((kind, c.to_string())),
+        }
     }
 
     fn begin_quoted(&mut self) {
@@ -5955,15 +6123,29 @@ impl Lexer {
                 self.word.dynamic = true;
             }
             Some('\'') if !in_double => {
-                // `$'…'`: Go rejects it as non-literal.
+                // `$'…'` ANSI-C quoting: decode the escapes to the
+                // literal value bash computes and segment-track it
+                // as quoted text, so argv0 matching sees the real
+                // name (`$'curl'`, `$'\x63url'` both name curl).
+                // The word stays marked `backslash` so the safe
+                // list still refuses it (Go rejects `$'…'` as
+                // non-literal there); danger matching is unaffected.
                 self.word.quoted = true;
+                self.word.backslash = true;
                 self.bump();
-                while let Some(c) = self.bump() {
-                    if c == '\'' {
-                        break;
+                loop {
+                    match self.bump() {
+                        None => return Err(()),
+                        Some('\'') => break,
+                        Some('\\') => {
+                            let decoded = self.consume_ansi_escape()?;
+                            for c in decoded.chars() {
+                                self.push_char(SegmentKind::DoubleQuoted, c);
+                            }
+                        }
+                        Some(c) => self.push_char(SegmentKind::DoubleQuoted, c),
                     }
                 }
-                self.word.dynamic = true;
             }
             Some('"') if !in_double => {
                 // `$"…"`: likewise non-literal.
@@ -5986,10 +6168,102 @@ impl Lexer {
                 self.word.dynamic = true;
             }
             _ => {
-                self.word.text.push('$');
+                let kind = if in_double {
+                    SegmentKind::DoubleQuoted
+                } else {
+                    SegmentKind::Unquoted
+                };
+                self.push_char(kind, '$');
             }
         }
         Ok(())
+    }
+
+    /// Decodes one ANSI-C escape inside a `$'…'` span (the
+    /// backslash is consumed; the escape letter is current on
+    /// entry) to the characters bash substitutes: the simple
+    /// one-letter escapes, `\xHH` (≤2 hex), `\uHHHH` (≤4),
+    /// `\UHHHHHHHH` (≤8), `\nnn` octal (≤3 digits total), `\cX`
+    /// control, and `\<newline>` (line continuation, empty). An
+    /// unrecognized escape keeps its backslash, as in bash
+    /// (`$'\q'` is `\q`); a `\x`/`\u` with no hex digits likewise
+    /// stays literal.
+    fn consume_ansi_escape(&mut self) -> Result<String, ()> {
+        let Some(c) = self.bump() else {
+            return Err(());
+        };
+        let simple = match c {
+            'a' => Some('\u{7}'),
+            'b' => Some('\u{8}'),
+            'e' | 'E' => Some('\u{1b}'),
+            'f' => Some('\u{c}'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\u{b}'),
+            '\\' => Some('\\'),
+            '\'' => Some('\''),
+            '"' => Some('"'),
+            '?' => Some('?'),
+            '\n' => Some('\0'),
+            _ => None,
+        };
+        if let Some(decoded) = simple {
+            // `\0` here is only the line-continuation sentinel
+            // (a real NUL escape is `\000`, handled by octal).
+            return Ok(if decoded == '\0' && c == '\n' {
+                String::new()
+            } else {
+                decoded.to_string()
+            });
+        }
+        match c {
+            'x' | 'u' | 'U' => {
+                let max_digits = match c {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut value: u32 = 0;
+                let mut digits = 0usize;
+                while digits < max_digits
+                    && matches!(self.peek(), Some(d) if d.is_ascii_hexdigit())
+                {
+                    value = value * 16 + self.bump().expect("hex digit peeked").to_digit(16).expect("hex digit");
+                    digits += 1;
+                }
+                if digits == 0 {
+                    return Ok(format!("\\{c}"));
+                }
+                Ok(char::from_u32(value)
+                    .unwrap_or('\u{fffd}')
+                    .to_string())
+            }
+            'c' => {
+                let Some(control) = self.bump() else {
+                    return Err(());
+                };
+                let value = (control as u32) & 0x1f;
+                Ok(char::from_u32(value)
+                    .unwrap_or('\u{fffd}')
+                    .to_string())
+            }
+            '0'..='7' => {
+                let mut value = c.to_digit(8).expect("octal digit") as i64;
+                let mut digits = 1usize;
+                while digits < 3
+                    && matches!(self.peek(), Some(d) if ('0'..='7').contains(&d))
+                {
+                    value = value * 8
+                        + self.bump().expect("octal digit peeked").to_digit(8).expect("octal digit") as i64;
+                    digits += 1;
+                }
+                Ok(char::from_u32(value as u32)
+                    .unwrap_or('\u{fffd}')
+                    .to_string())
+            }
+            _ => Ok(format!("\\{c}")),
+        }
     }
 
     /// Consumes a backtick substitution segment (opening backtick
@@ -6030,7 +6304,19 @@ impl Lexer {
                     self.begin_word();
                     self.word.backslash = true;
                     match self.bump() {
-                        Some(next) => self.word.text.push(next),
+                        // Bash double quotes: backslash escapes only
+                        // `$`, `` ` ``, `"`, `\`, and newline; before
+                        // any other character it stays literal, so
+                        // `"cu\rl"` is the literal name `cu\rl`, not
+                        // `curl`. Segment-tracked either way.
+                        Some('\n') => {}
+                        Some(next @ ('$' | '`' | '"' | '\\')) => {
+                            self.push_char(SegmentKind::DoubleQuoted, next);
+                        }
+                        Some(next) => {
+                            self.push_char(SegmentKind::DoubleQuoted, '\\');
+                            self.push_char(SegmentKind::DoubleQuoted, next);
+                        }
                         None => return Err(()),
                     }
                 }
@@ -6043,8 +6329,7 @@ impl Lexer {
                     self.parse_backticks()?;
                 }
                 Some(c) => {
-                    self.begin_word();
-                    self.word.text.push(c);
+                    self.push_char(SegmentKind::DoubleQuoted, c);
                 }
             }
         }
@@ -6057,8 +6342,7 @@ impl Lexer {
                 None => return Err(()),
                 Some('\'') => return Ok(()),
                 Some(c) => {
-                    self.begin_word();
-                    self.word.text.push(c);
+                    self.push_char(SegmentKind::SingleQuoted, c);
                 }
             }
         }
@@ -6211,14 +6495,13 @@ impl Lexer {
                             // Line continuation: contributes nothing.
                             self.word.backslash = false;
                         }
-                        Some(next) => self.word.text.push(next),
+                        Some(next) => self.push_char(SegmentKind::Escaped, next),
                         None => return Err(()),
                     }
                 }
                 _ => {
                     self.bump();
-                    self.begin_word();
-                    self.word.text.push(c);
+                    self.push_char(SegmentKind::Unquoted, c);
                 }
             }
         }
@@ -7083,6 +7366,64 @@ mod tests {
         // expanded, never dangerous-named, still not safe-listed.
         let quoted = check(&h, "\"cu{rl,}\" https://example.com");
         assert!(!quoted.dangerous && !quoted.safe, "{quoted:?}");
+    }
+
+    #[test]
+    fn shell_permission_segmented_command_names_match_literal_and_expansion() {
+        let h = harness("segargv");
+        // Mixed-segment spellings bash resolves to `curl`: the
+        // literal value (quote removal over the segments) names
+        // the blocklist entry. Whole-word quoted/backslash flags
+        // must not hide the segments from either matching path.
+        for command in [
+            "curl https://example.com",
+            "'cu'rl https://example.com",
+            "\"cu\"rl https://example.com",
+            "cu\\rl https://example.com",
+            "'curl' https://example.com",
+            "$'curl' https://example.com",
+            "$'\\x63url' https://example.com",
+        ] {
+            let c = check(&h, command);
+            assert!(
+                c.dangerous && c.danger == "curl" && !c.safe,
+                "{command}: {c:?}"
+            );
+        }
+        // The proven bypass: an escaped letter before an unquoted
+        // brace group still brace-expands in bash (`c\u{rl,}` →
+        // `curl`/`cu`), so the unquoted segment fails closed.
+        for command in [
+            "c\\u{rl,} https://example.com",
+            "c{u'r',l} https://example.com",
+            "nice c\\u{rl,} https://example.com",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && !c.safe, "{command}: {c:?}");
+            assert_eq!(
+                c.danger, "brace or glob expansion in command name",
+                "{command}: {c:?}"
+            );
+        }
+        // Escaped braces are literal: `cu\{rl,\}` names a program
+        // literally spelled with braces, never `curl`.
+        let escaped = check(&h, "cu\\{rl,\\} https://example.com");
+        assert!(!escaped.dangerous && !escaped.safe, "{escaped:?}");
+        // Double-quoted backslash before a non-special char stays
+        // literal in bash, so `"cu\rl"` is not `curl`.
+        let dq_literal = check(&h, "\"cu\\rl\" https://example.com");
+        assert!(
+            !dq_literal.dangerous && dq_literal.danger != "curl",
+            "{dq_literal:?}"
+        );
+        // Plain safe commands stay safe through the literal path,
+        // and pure arithmetic stays non-preempting (unchanged).
+        assert!(check(&h, "ls").safe, "plain ls stays safe");
+        let arith = check(&h, "echo $((1+1))");
+        assert!(
+            !arith.dangerous && arith.danger.is_empty(),
+            "plain arithmetic unchanged: {arith:?}"
+        );
     }
 
     #[test]
