@@ -169,9 +169,11 @@ jobs:
   # GoReleaser archives. Every entry builds on a native runner except
   # darwin/x86_64, which is cross-compiled from the arm64 macOS runner
   # via `rustup target add` (the macOS SDK and clang are multi-arch,
-  # so no custom linker env is needed). Goreleaser-only targets with
-  # no native GitHub-hosted runner (linux/386, linux/armv7,
-  # windows/386 and arm, the BSDs, android) are not built here.
+  # so no custom linker env is needed). No Windows supervisor asset:
+  # the crate is unix-only (unix sockets/fd, flock, getuid) and Windows
+  # uses the Go server by design (supervisorMode windows stub).
+  # Goreleaser-only targets with no native GitHub-hosted runner
+  # (linux/386, linux/armv7, the BSDs, android) are not built here.
   supervisor-assets:
     needs: release
     if: ${{ !contains(github.repository, '-internal') }}
@@ -199,10 +201,6 @@ jobs:
             arch: aarch64
             target: aarch64-apple-darwin
             runner: macos-latest
-          - os: windows
-            arch: x86_64
-            target: x86_64-pc-windows-msvc
-            runner: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -255,9 +253,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           bin="crush-supervisor"
-          case "$TARGET" in
-            *windows-msvc*|*windows-gnu*) bin="crush-supervisor.exe" ;;
-          esac
           asset="crush-supervisor_${TAG}_${OS_NAME}_${ARCH_NAME}.tar.gz"
           tar -czf "$asset" -C dist "$bin"
           tar tzf "$asset"

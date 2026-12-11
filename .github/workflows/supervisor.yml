@@ -51,13 +51,13 @@ jobs:
           fi
       - name: Cargo test
         shell: bash
-        run: cargo test --manifest-path supervisor/Cargo.toml
+        run: cargo test --locked --manifest-path supervisor/Cargo.toml
       - name: Cargo clippy
         shell: bash
-        run: cargo clippy --manifest-path supervisor/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path supervisor/Cargo.toml --all-targets -- -D warnings
       - name: Migration drift check
         shell: bash
         run: diff -r internal/db/migrations supervisor/src/migrations
       - name: Release build smoke
         shell: bash
-        run: cargo build --release --manifest-path supervisor/Cargo.toml
+        run: cargo build --release --locked --manifest-path supervisor/Cargo.toml

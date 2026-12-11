@@ -19,8 +19,7 @@ Usage: scripts/build-supervisor.sh [target-triple]
 
 Builds crush-supervisor in release mode (cargo build --release --locked
 --manifest-path supervisor/Cargo.toml), strips the binary, stages it as
-dist/crush-supervisor (dist/crush-supervisor.exe for windows-msvc/gnu
-targets), and prints the staged path.
+dist/crush-supervisor, and prints the staged path.
 
 With no argument, builds for the host triple. Pass a target triple
 (e.g. x86_64-unknown-linux-gnu) to cross-compile; its std must already
@@ -44,13 +43,6 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 target="${1:-}"
 
-# The target triple used for output naming: the explicit argument, or
-# the host triple when building without --target.
-effective_target="$target"
-if [[ -z "$effective_target" ]]; then
-	effective_target="$(rustc -vV | awk '/^host:/ {print $2}')"
-fi
-
 build_args=(--release --locked --manifest-path supervisor/Cargo.toml)
 if [[ -n "$target" ]]; then
 	build_args+=(--target "$target")
@@ -66,11 +58,6 @@ else
 fi
 
 bin_name="crush-supervisor"
-case "$effective_target" in
-	*windows-msvc* | *windows-gnu*)
-		bin_name="crush-supervisor.exe"
-		;;
-esac
 
 src="${src_dir}/release/${bin_name}"
 if [[ ! -f "$src" ]]; then
@@ -82,7 +69,7 @@ mkdir -p dist
 cp "$src" "dist/${bin_name}"
 
 if command -v strip >/dev/null 2>&1; then
-	strip "dist/${bin_name}"
+	strip "dist/${bin_name}" || echo "::warning::strip failed, shipping unstripped"
 fi
 
 echo "${PWD}/dist/${bin_name}"
