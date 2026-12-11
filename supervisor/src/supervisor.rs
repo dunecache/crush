@@ -2427,6 +2427,198 @@ impl Supervisor {
         }
     }
 
+    /// Runs one codemode (`execute`) program on a dedicated JS thread,
+    /// bridging catalog calls to the gated dispatch (hooks →
+    /// permissions → dispatch, decision-B uncatchable stops) and
+    /// fetches to the shared reqwest transport in a tokio worker,
+    /// under a deadline child token so prompt waits count toward the
+    /// execution deadline and in-flight work cancels at expiry. The
+    /// JS thread blocks on each reply (polling the interrupt flag);
+    /// gate stops abort the program uncatchably and surface in the
+    /// outcome's execution for terminal mapping by the caller.
+    pub async fn run_codemode(
+        &self,
+        ctx: &ToolCtx,
+        session_id: &str,
+        code: &str,
+        opts: &crate::codemode::ExecuteOptions,
+    ) -> CodemodeOutcome {
+        let dispatcher = self
+            .tool_dispatcher
+            .clone()
+            .expect("codemode requires a tool dispatcher");
+        let timeout = if opts.timeout.is_zero() {
+            crate::codemode::DEFAULT_TIMEOUT
+        } else {
+            opts.timeout
+        };
+        let max_response_bytes = if opts.max_response_bytes == 0 {
+            crate::codemode::DEFAULT_MAX_RESPONSE_BYTES
+        } else {
+            opts.max_response_bytes
+        };
+        let deadline = Instant::now() + timeout;
+
+        // Catalog membership: the effective per-run tool set (agent
+        // allowlist/plan surface minus disabled tools), minus the
+        // execute exclusions, in dispatcher-definition order. The
+        // gate re-checks membership per call regardless.
+        let defs = dispatcher.tool_defs();
+        let def_names: HashSet<String> = defs.iter().map(|def| def.name.clone()).collect();
+        let agent_name = if ctx.agent_name.is_empty() {
+            self.main_agent()
+        } else {
+            ctx.agent_name.clone()
+        };
+        let snapshot = self.config_snapshot_value();
+        let disabled = snapshot_disabled_tools(&snapshot);
+        let effective: HashSet<String> = if def_names.is_empty() {
+            HashSet::new()
+        } else if let Some(allow) = &ctx.tool_allow {
+            allow
+                .iter()
+                .filter(|name| def_names.contains(*name) && !disabled.contains(*name))
+                .cloned()
+                .collect()
+        } else {
+            effective_tool_set(&snapshot, &agent_name, &def_names)
+        };
+        let catalog_names: Vec<String> = defs
+            .iter()
+            .map(|def| def.name.clone())
+            .filter(|name| {
+                effective.contains(name)
+                    && !matches!(name.as_str(), "execute" | "subagent" | "question")
+            })
+            .collect();
+
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let child = ctx.run_token.child();
+        {
+            let flag = Arc::clone(&interrupt);
+            let child_watch = child.clone();
+            let run_token = ctx.run_token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(timeout) => {
+                        flag.store(true, Ordering::SeqCst);
+                        child_watch.cancel();
+                    }
+                    _ = run_token.cancelled() => {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    _ = child_watch.cancelled() => {}
+                }
+            });
+        }
+
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<BridgeRequest>();
+        {
+            let supervisor = self.clone();
+            let worker_ctx = ctx.clone();
+            let worker_child = child.clone();
+            let worker_dispatcher = Arc::clone(&dispatcher);
+            let worker_session = session_id.to_string();
+            tokio::spawn(async move {
+                while let Some(request) = req_rx.recv().await {
+                    match request {
+                        BridgeRequest::Catalog { name, args, reply } => {
+                            let input =
+                                serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                            let call = ToolCall {
+                                id: String::new(),
+                                name,
+                                input,
+                            };
+                            let mut gated_ctx = worker_ctx.clone();
+                            gated_ctx.run_token = worker_child.clone();
+                            let dispatched = supervisor
+                                .gated_dispatch(
+                                    &worker_dispatcher,
+                                    &gated_ctx,
+                                    &worker_session,
+                                    std::slice::from_ref(&call),
+                                    &worker_child,
+                                )
+                                .await;
+                            let _ = reply.send(codemode_catalog_reply(dispatched));
+                        }
+                        BridgeRequest::Fetch { request, reply } => {
+                            let fetched = codemode_fetch(
+                                request,
+                                max_response_bytes,
+                                deadline,
+                                &worker_child,
+                            )
+                            .await;
+                            let _ = reply.send(fetched);
+                        }
+                    }
+                }
+            });
+        }
+
+        let catalog: Vec<crate::codemode::CatalogTool> = catalog_names
+            .into_iter()
+            .map(|name| {
+                let tx = req_tx.clone();
+                let flag = Arc::clone(&interrupt);
+                crate::codemode::CatalogTool {
+                    name: name.clone(),
+                    run: Arc::new(move |args| {
+                        let tx = tx.clone();
+                        let flag = flag.clone();
+                        let name = name.clone();
+                        bridge_blocking(&tx, &flag, move |reply| BridgeRequest::Catalog {
+                            name,
+                            args,
+                            reply,
+                        })
+                    }),
+                }
+            })
+            .collect();
+        let fetch_fn: crate::codemode::FetchFn = {
+            let tx = req_tx.clone();
+            let flag = Arc::clone(&interrupt);
+            Arc::new(move |request| {
+                let tx = tx.clone();
+                let flag = flag.clone();
+                bridge_blocking(&tx, &flag, move |reply| BridgeRequest::Fetch {
+                    request,
+                    reply,
+                })
+            })
+        };
+
+        let code_owned = code.to_string();
+        let opts_owned = *opts;
+        let handle = tokio::task::spawn_blocking(move || {
+            crate::codemode::execute_bridged(
+                &code_owned,
+                &opts_owned,
+                interrupt,
+                catalog,
+                Some(fetch_fn),
+            )
+        });
+        match handle.await {
+            Ok((execution, error)) => CodemodeOutcome { execution, error },
+            Err(_) => CodemodeOutcome {
+                execution: crate::codemode::Execution {
+                    output: String::new(),
+                    tool_calls: Vec::new(),
+                    files: Vec::new(),
+                    metadata: Value::Null,
+                    stop_reason: None,
+                    stop_kind: None,
+                },
+                error: Some("codemode: execution interrupted: worker panicked".to_string()),
+            },
+        }
+    }
+
     /// Resolves the session working directory for `session_id`
     /// (Go `SessionDir`): the DB session row's `directory`, falling
     /// back to the workspace base when the row is missing, the
@@ -6164,6 +6356,206 @@ struct GatedDispatch {
     cancelled: bool,
 }
 
+/// Outcome of one [`Supervisor::run_codemode`] execution: the codemode
+/// execution (partial on gate stops, with stop reason/kind recorded)
+/// plus any execution error text.
+#[derive(Debug)]
+pub struct CodemodeOutcome {
+    pub execution: crate::codemode::Execution,
+    pub error: Option<String>,
+}
+
+/// One bridged catalog/fetch request from the JS thread to the tokio
+/// worker (see [`Supervisor::run_codemode`]); replies ride a std
+/// channel because the JS thread blocks synchronously awaiting them.
+enum BridgeRequest {
+    Catalog {
+        name: String,
+        args: Value,
+        reply: std::sync::mpsc::Sender<Result<crate::codemode::CatalogResult, String>>,
+    },
+    Fetch {
+        request: crate::codemode::FetchRequest,
+        reply: std::sync::mpsc::Sender<Result<crate::codemode::FetchResponseData, String>>,
+    },
+}
+
+/// Sends one bridge request and blocks the JS thread for its reply,
+/// polling the interrupt flag so a deadline/run-token stop abandons
+/// the wait (the reply, when it lands, goes nowhere).
+fn bridge_blocking<T>(
+    tx: &tokio::sync::mpsc::UnboundedSender<BridgeRequest>,
+    interrupt: &AtomicBool,
+    build: impl FnOnce(std::sync::mpsc::Sender<Result<T, String>>) -> BridgeRequest,
+) -> Result<T, String> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    tx.send(build(reply_tx))
+        .map_err(|_| "codemode: execution stopped: interrupted".to_string())?;
+    loop {
+        if interrupt.load(Ordering::SeqCst) {
+            return Err("codemode: execution stopped: interrupted".to_string());
+        }
+        match reply_rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("codemode: execution stopped: interrupted".to_string());
+            }
+        }
+    }
+}
+
+/// Maps one gated single-call dispatch onto a catalog reply: a hook
+/// halt or a stop-turn refusal becomes an uncatchable stop (decision
+/// B); everything else is a plain result the JS side returns or
+/// throws catchably.
+fn codemode_catalog_reply(
+    dispatched: GatedDispatch,
+) -> Result<crate::codemode::CatalogResult, String> {
+    if dispatched.cancelled {
+        return Err("codemode: execution stopped: interrupted".to_string());
+    }
+    let Some(result) = dispatched.results.into_iter().next() else {
+        return Err("codemode: execution stopped: interrupted".to_string());
+    };
+    if dispatched.halt_turn {
+        return Ok(crate::codemode::CatalogResult {
+            output: result.content,
+            metadata: None,
+            files: Vec::new(),
+            is_error: true,
+            stop: true,
+            stop_kind: Some(crate::codemode::StopKind::Halt),
+        });
+    }
+    if dispatched.stop_turn {
+        return Ok(crate::codemode::CatalogResult {
+            output: result.content,
+            metadata: None,
+            files: Vec::new(),
+            is_error: true,
+            stop: true,
+            stop_kind: Some(crate::codemode::StopKind::DenyStop),
+        });
+    }
+    let (metadata, files) = match result.metadata.as_str() {
+        "" => (None, Vec::new()),
+        raw => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => {
+                let files = files_from_metadata(&value);
+                (Some(value), files)
+            }
+            Err(_) => (None, Vec::new()),
+        },
+    };
+    Ok(crate::codemode::CatalogResult {
+        output: result.content,
+        metadata,
+        files,
+        is_error: result.is_error,
+        stop: false,
+        stop_kind: None,
+    })
+}
+
+/// Go `filesFromMetadata` (`execute_catalog.go`): a `files` string
+/// array plus any `path`/`filePath` strings, in that order.
+fn files_from_metadata(metadata: &Value) -> Vec<String> {
+    let mut files = Vec::new();
+    if let Some(items) = metadata.get("files").and_then(Value::as_array) {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                files.push(s.to_string());
+            }
+        }
+    }
+    for key in ["path", "filePath"] {
+        if let Some(s) = metadata.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            files.push(s.to_string());
+        }
+    }
+    files
+}
+
+/// Executes one bridged fetch through the shared reqwest transport:
+/// the request races the deadline child token and the remaining
+/// deadline timeout, and the body read stops just past the cap (the
+/// codemode layer applies the truncation marker).
+async fn codemode_fetch(
+    request: crate::codemode::FetchRequest,
+    max_response_bytes: usize,
+    deadline: Instant,
+    token: &CancellationToken,
+) -> Result<crate::codemode::FetchResponseData, String> {
+    let client = crate::transport::Transport::shared().client.clone();
+    let method_str = if request.method.is_empty() {
+        "GET"
+    } else {
+        request.method.as_str()
+    };
+    let method = reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|e| e.to_string())?;
+    let mut builder = client.request(method, request.url.as_str());
+    for (name, value) in &request.headers {
+        let name =
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
+        let value = reqwest::header::HeaderValue::from_str(value).map_err(|e| e.to_string())?;
+        builder = builder.header(name, value);
+    }
+    if !request.body.is_empty() {
+        builder = builder.body(request.body.clone());
+    }
+    builder = builder.timeout(deadline.saturating_duration_since(Instant::now()));
+    let mut response = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err("codemode: execution stopped: interrupted".to_string()),
+        sent = builder.send() => sent.map_err(|e| e.to_string())?,
+    };
+    let status = response.status();
+    let status_text = match status.canonical_reason() {
+        Some(reason) => format!("{} {}", status.as_u16(), reason),
+        None => status.as_u16().to_string(),
+    };
+    let final_url = response.url().clone();
+    let redirected = final_url.as_str() != request.url.as_str();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err("codemode: execution stopped: interrupted".to_string()),
+            chunk = response.chunk() => chunk.map_err(|e| e.to_string())?,
+        };
+        match chunk {
+            Some(chunk) => {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > max_response_bytes {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    Ok(crate::codemode::FetchResponseData {
+        status: status.as_u16(),
+        status_text,
+        url: final_url.to_string(),
+        redirected,
+        headers,
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
 /// The plan agent's read-only tool surface (Go `resolvePlanTools`,
 /// `config.go`): delegation plus exploration, never mutation. The
 /// coordinator additionally strips `question` for subagents and
@@ -8239,6 +8631,603 @@ mod tests {
             "no permission check registered for tool shell"
         );
         assert_eq!(provider.call_count(), 1, "fail-closed deny stops the turn");
+    }
+
+    // --- Codemode bridge (Task 2): gated catalog + fetch -------------------
+
+    /// Sets `flag` when dropped while `token` is cancelled: observes a
+    /// dispatch future dropped mid-flight by the gate's token race.
+    struct CancelFlagGuard {
+        token: CancellationToken,
+        flag: Arc<AtomicBool>,
+    }
+
+    impl Drop for CancelFlagGuard {
+        fn drop(&mut self) {
+            if self.token.is_cancelled() {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Dispatcher double for codemode bridge tests: advertises shell
+    /// plus the excluded execute/subagent/question defs, records calls,
+    /// optionally prompts (normal mode) or sleeps past any deadline.
+    #[derive(Default)]
+    struct CodemodeTestDispatcher {
+        seen: Mutex<Vec<ToolCall>>,
+        delay: Duration,
+        cancelled: Arc<AtomicBool>,
+        prompt: bool,
+    }
+
+    impl ToolDispatcher for CodemodeTestDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            calls: &'a [ToolCall],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<proto::ToolResult>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .expect("seen mutex")
+                    .extend(calls.iter().cloned());
+                if !self.delay.is_zero() {
+                    let _guard = CancelFlagGuard {
+                        token: ctx.run_token.clone(),
+                        flag: Arc::clone(&self.cancelled),
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = ctx.run_token.cancelled() => {
+                            self.cancelled.store(true, Ordering::SeqCst);
+                            return calls
+                                .iter()
+                                .map(|call| proto::ToolResult {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    content: "cancelled".to_string(),
+                                    data: String::new(),
+                                    mime_type: String::new(),
+                                    metadata: String::new(),
+                                    is_error: true,
+                                    finished_at_ms: 0,
+                                })
+                                .collect();
+                        }
+                        _ = tokio::time::sleep(self.delay) => {}
+                    }
+                }
+                calls
+                    .iter()
+                    .map(|call| proto::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "ran".to_string(),
+                        data: String::new(),
+                        mime_type: String::new(),
+                        metadata: r#"{"files":["a.txt","b.txt"],"path":"p.txt"}"#.to_string(),
+                        is_error: false,
+                        finished_at_ms: 0,
+                    })
+                    .collect()
+            })
+        }
+
+        fn tool_defs(&self) -> Vec<ToolDef> {
+            ["shell", "execute", "subagent", "question"]
+                .iter()
+                .map(|name| ToolDef {
+                    name: (*name).to_string(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                })
+                .collect()
+        }
+
+        fn permission_check(
+            &self,
+            ctx: &ToolCtx,
+            call: &ToolCall,
+        ) -> Option<crate::gate::PermissionCheckReq> {
+            Some(crate::gate::PermissionCheckReq {
+                session_id: ctx.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                description: String::new(),
+                action: "execute".to_string(),
+                params: Value::Null,
+                path: ".".to_string(),
+                danger: String::new(),
+                grant_key: String::new(),
+                safe: !self.prompt,
+                dangerous: false,
+                hook_approved: false,
+            })
+        }
+    }
+
+    fn codemode_test_ctx(h: &Harness) -> ToolCtx {
+        ToolCtx {
+            workspace_id: h.ws_id.clone(),
+            session_id: "s1".to_string(),
+            run_token: CancellationToken::new(),
+            session_dir: PathBuf::new(),
+            agent_name: "coder".to_string(),
+            tool_allow: None,
+            message_id: String::new(),
+            is_subagent: false,
+        }
+    }
+
+    fn codemode_test_opts() -> crate::codemode::ExecuteOptions {
+        crate::codemode::ExecuteOptions {
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_catalog_success_and_exclusions() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodecat", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(CodemodeTestDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let ctx = codemode_test_ctx(&h);
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"tools.shell({command: "echo hi"})"#,
+                &codemode_test_opts(),
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.execution.output, "ran");
+        let seen = dispatcher.seen.lock().expect("seen mutex").clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].name, "shell");
+        assert_eq!(seen[0].id, "", "catalog calls carry the Go empty id");
+        assert_eq!(seen[0].input, r#"{"command":"echo hi"}"#);
+        assert_eq!(outcome.execution.tool_calls.len(), 1);
+        assert_eq!(outcome.execution.tool_calls[0].name, "shell");
+        assert_eq!(
+            outcome.execution.tool_calls[0].args,
+            serde_json::json!({"command": "echo hi"})
+        );
+        assert!(!outcome.execution.tool_calls[0].is_error);
+        assert_eq!(
+            outcome.execution.files,
+            vec![
+                "a.txt".to_string(),
+                "b.txt".to_string(),
+                "p.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            outcome.execution.metadata["shell"]["path"],
+            serde_json::json!("p.txt")
+        );
+        assert!(outcome.execution.stop_reason.is_none());
+        assert!(outcome.execution.stop_kind.is_none());
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"[typeof tools.shell, typeof tools.execute, typeof tools.subagent, typeof tools.question].join(",")"#,
+                &codemode_test_opts(),
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(
+            outcome.execution.output,
+            "function,undefined,undefined,undefined"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_hook_deny_is_catchable() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"command": "cat >/dev/null; echo '{\"decision\":\"deny\",\"reason\":\"nope-mode\"}'"}
+            ]}
+        });
+        let h = harness_gated("codemodehooked", provider, Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(CodemodeTestDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let ctx = codemode_test_ctx(&h);
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"try { tools.shell({command: "ls"}) } catch (e) { return "caught:" + e.message } return "after";"#,
+                &codemode_test_opts(),
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(
+            outcome.execution.output.starts_with("caught:"),
+            "{outcome:?}"
+        );
+        assert!(
+            outcome.execution.output.contains("nope-mode"),
+            "{outcome:?}"
+        );
+        assert!(
+            dispatcher.seen.lock().expect("seen mutex").is_empty(),
+            "hook-denied call must never dispatch"
+        );
+        assert!(outcome.execution.tool_calls[0].is_error);
+        assert!(outcome.execution.stop_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_hook_halt_is_uncatchable() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"command": "echo '{\"decision\":\"deny\",\"halt\":true,\"reason\":\"halted-by-hook\"}'"}
+            ]}
+        });
+        let h = harness_gated("codemodehalt", provider, Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(CodemodeTestDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let ctx = codemode_test_ctx(&h);
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"try { tools.shell({command: "ls"}) } catch (e) { return "caught"; } return "after";"#,
+                &codemode_test_opts(),
+            )
+            .await;
+        let err = outcome.error.expect("halt must abort the program");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert_eq!(
+            outcome.execution.stop_kind,
+            Some(crate::codemode::StopKind::Halt)
+        );
+        let reason = outcome
+            .execution
+            .stop_reason
+            .expect("halt carries a reason");
+        assert!(reason.contains("Turn halted by hook"), "{reason}");
+        assert!(reason.contains("halted-by-hook"), "{reason}");
+        assert!(
+            dispatcher.seen.lock().expect("seen mutex").is_empty(),
+            "halted call must never dispatch"
+        );
+        assert!(outcome.execution.tool_calls[0].is_error);
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_permission_deny_stop_is_uncatchable() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodedeny", provider, None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(CodemodeTestDispatcher {
+            prompt: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let ctx = codemode_test_ctx(&h);
+        let task = tokio::spawn(async move {
+            supervisor
+                .run_codemode(
+                    &ctx,
+                    "s1",
+                    r#"try { tools.shell({command: "ls"}) } catch (e) { return "caught"; } return "after";"#,
+                    &codemode_test_opts(),
+                )
+                .await
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let requests = permission_requests(&events);
+        assert_eq!(requests.len(), 1, "one prompt: {events:?}");
+        assert_eq!(
+            requests[0]["tool_call_id"], "",
+            "catalog prompts carry the Go empty tool call id: {requests:?}"
+        );
+        let id = requests[0]["id"].as_str().expect("prompt id").to_string();
+        assert!(broker.deny(&id), "deny resolves");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("execution settles after deny")
+            .expect("task ok");
+        let err = outcome.error.expect("deny-stop must abort the program");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert_eq!(
+            outcome.execution.stop_kind,
+            Some(crate::codemode::StopKind::DenyStop)
+        );
+        let reason = outcome
+            .execution
+            .stop_reason
+            .expect("deny carries a reason");
+        assert!(reason.contains("User denied permission"), "{reason}");
+        assert!(
+            dispatcher.seen.lock().expect("seen mutex").is_empty(),
+            "denied call must never dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_deadline_cancels_inflight_dispatch() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodeprdeadline", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let dispatcher = Arc::new(CodemodeTestDispatcher {
+            delay: Duration::from_secs(10),
+            cancelled: Arc::clone(&cancelled),
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let ctx = codemode_test_ctx(&h);
+        let opts = crate::codemode::ExecuteOptions {
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"try { tools.shell({command: "sleep 10"}) } catch (e) { return "caught"; } return "after";"#,
+                &opts,
+            )
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "deadline must release promptly: {:?}",
+            start.elapsed()
+        );
+        let err = outcome.error.expect("deadline must stop execution");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "in-flight dispatch observes the deadline cancel"
+        );
+        assert_eq!(dispatcher.seen.lock().expect("seen mutex").len(), 1);
+        assert!(outcome.execution.stop_reason.is_none());
+    }
+
+    /// One HTTP request captured by the codemode fetch mock below.
+    #[derive(Debug, Clone)]
+    struct CapturedFetch {
+        request_line: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    /// Loopback mock for codemode fetch: `/text`, `/json`, `/big`
+    /// (100 bytes), `/redir` (302 to `/text`). Returns base URL and
+    /// every captured request in arrival order.
+    async fn spawn_fetch_mock() -> (String, Arc<Mutex<Vec<CapturedFetch>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fetch mock");
+        let addr = listener.local_addr().expect("fetch mock addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break buf.len(),
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = find_header_end(&buf) {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+                let mut content_length = 0usize;
+                let mut headers = Vec::new();
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or_default().to_string();
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        let name = name.trim().to_ascii_lowercase();
+                        let value = value.trim().to_string();
+                        if name == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                while buf.len() < head_end.min(buf.len()) + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[head_end.min(buf.len())..]).into_owned();
+                cap.lock().expect("capture mutex").push(CapturedFetch {
+                    request_line: request_line.clone(),
+                    headers,
+                    body,
+                });
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let (status, reason, extra, payload) = if path == "/redir" {
+                    (302, "Found", "location: /text\r\n", String::new())
+                } else if path == "/json" {
+                    (
+                        200,
+                        "OK",
+                        "content-type: application/json\r\nx-test: yes\r\n",
+                        r#"{"a":1,"b":"x"}"#.to_string(),
+                    )
+                } else if path == "/big" {
+                    (200, "OK", "x-test: yes\r\n", "a".repeat(100))
+                } else {
+                    (200, "OK", "x-test: yes\r\n", "hello world".to_string())
+                };
+                let head_out = format!(
+                    "HTTP/1.1 {status} {reason}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(head_out.as_bytes()).await;
+                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_fetch_loopback() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodefetch", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let (base, captured) = spawn_fetch_mock().await;
+        let supervisor = h.supervisor.clone();
+        let ctx = codemode_test_ctx(&h);
+        let opts = codemode_test_opts();
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(
+                    r#"const r = fetch("{base}/text"); return [r.ok, r.status, r.statusText, r.headers["X-Test"], r.text()].join("|");"#
+                ),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.execution.output, "true|200|200 OK|yes|hello world");
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(
+                    r#"const r = fetch("{base}/json"); return r.json().b + ":" + String(r.ok);"#
+                ),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.execution.output, "x:true");
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(
+                    r#"const r = fetch("{base}/text", {{ method: "POST", headers: {{ "X-Test": "yes" }}, body: "payload" }}); return r.text();"#
+                ),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.execution.output, "hello world");
+        let captured = captured.lock().expect("capture mutex").clone();
+        let post = captured
+            .iter()
+            .find(|c| c.request_line.starts_with("POST"))
+            .expect("POST captured");
+        assert_eq!(post.body, "payload");
+        assert!(
+            post.headers
+                .iter()
+                .any(|(name, value)| name == "x-test" && value == "yes"),
+            "forwarded header: {:?}",
+            post.headers
+        );
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(
+                    r#"const r = fetch("{base}/redir"); return [String(r.redirected), r.url.endsWith("/text"), r.text()].join("|");"#
+                ),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.execution.output, "true|true|hello world");
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_fetch_truncation_and_missing_url() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodefetchcap", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let (base, _captured) = spawn_fetch_mock().await;
+        let supervisor = h.supervisor.clone();
+        let ctx = codemode_test_ctx(&h);
+        let opts = crate::codemode::ExecuteOptions {
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 10,
+            ..Default::default()
+        };
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(r#"const r = fetch("{base}/big"); return r.text();"#),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(
+            outcome.execution.output.starts_with("aaaaaaaaaa"),
+            "{outcome:?}"
+        );
+        assert!(
+            outcome.execution.output.contains("[response truncated]"),
+            "{outcome:?}"
+        );
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"try { fetch() } catch (e) { return e.message }"#,
+                &codemode_test_opts(),
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.execution.output, "fetch: missing URL");
     }
 
     #[tokio::test]

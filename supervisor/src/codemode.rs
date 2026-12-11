@@ -1,9 +1,13 @@
 //! JavaScript sandbox behind the execute tool (rquickjs engine core).
 //!
 //! A fresh engine is built per call on the calling thread. The program has
-//! access to the `console` and `tools` globals only in this core; the tool
-//! catalog bridge and `fetch` are layered on by later tasks through the
-//! install functions below.
+//! access to the `console`, `tools`, and `fetch` globals only: catalog
+//! calls invoke synchronous [`CatalogTool`] closures and `fetch` invokes
+//! a synchronous [`FetchFn`], both supplied per execution by
+//! [`execute_bridged`] (the supervisor bridges them to its gated
+//! dispatch and reqwest transport; unit tests supply fakes). Gate stops
+//! abort execution uncatchably through the engine interrupt handler
+//! (design decision B).
 //!
 //! Semantics mirror Go `internal/codemode`: the program is compiled first
 //! as a concise async expression, falling back to a block body; the
@@ -11,7 +15,7 @@
 //! lines and the formatted result are joined and truncated.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +25,8 @@ use rquickjs::context::{EvalOptions, intrinsic};
 use rquickjs::function::{Func, Rest};
 use rquickjs::promise::MaybePromise;
 use rquickjs::{
-    Array, CatchResultExt, CaughtError, Context, Object, Persistent, Runtime, Type, Value,
+    Array, CatchResultExt, CaughtError, Context, Exception, Object, Persistent, Runtime, Type,
+    Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +62,7 @@ pub struct ExecuteOptions {
     pub timeout: Duration,
     /// Bounds the text returned to the caller.
     pub max_output: usize,
-    /// Bounds one fetch response body. Reserved for the fetch bridge.
+    /// Bounds one fetch response body.
     pub max_response_bytes: usize,
 }
 
@@ -101,14 +106,140 @@ pub struct ToolCallRecord {
 pub struct Execution {
     /// Console text followed by the program's formatted return value.
     pub output: String,
-    /// Tool calls made by the program, in order. Populated by the catalog
-    /// bridge (later task); empty in the engine core.
+    /// Tool calls made by the program, in order.
     pub tool_calls: Vec<ToolCallRecord>,
-    /// Files touched by tool calls, de-duplicated. Populated by the catalog
-    /// bridge (later task); empty in the engine core.
+    /// Files touched by tool calls, de-duplicated.
     pub files: Vec<String>,
-    /// Merged tool metadata. Populated by the catalog bridge (later task).
+    /// Merged tool metadata (per-tool keyed). Null when no tool reported any.
     pub metadata: serde_json::Value,
+    /// Reason text when a gate stop aborted execution (decision B).
+    pub stop_reason: Option<String>,
+    /// Kind of gate stop that aborted execution, when any.
+    pub stop_kind: Option<StopKind>,
+}
+
+/// Kind of gate stop that aborts execution uncatchably (decision B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopKind {
+    /// A PreToolUse hook halted the turn.
+    Halt,
+    /// The user denied a permission prompt with stop-turn semantics.
+    DenyStop,
+}
+
+/// Synchronous catalog tool invoked on the JS thread (Go `codemode.Tool`).
+/// Implementations supplied by the supervisor bridge to the gated
+/// dispatch; unit tests supply fakes directly.
+pub struct CatalogTool {
+    pub name: String,
+    pub run: Arc<dyn Fn(serde_json::Value) -> Result<CatalogResult, String> + Send + Sync>,
+}
+
+/// Result of one catalog call (Go `codemode.Result` plus decision-B stop).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogResult {
+    pub output: String,
+    pub metadata: Option<serde_json::Value>,
+    pub files: Vec<String>,
+    pub is_error: bool,
+    pub stop: bool,
+    pub stop_kind: Option<StopKind>,
+}
+
+impl CatalogResult {
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            metadata: None,
+            files: Vec::new(),
+            is_error: false,
+            stop: false,
+            stop_kind: None,
+        }
+    }
+
+    pub fn error(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            metadata: None,
+            files: Vec::new(),
+            is_error: true,
+            stop: false,
+            stop_kind: None,
+        }
+    }
+
+    pub fn stop(output: impl Into<String>, kind: StopKind) -> Self {
+        Self {
+            output: output.into(),
+            metadata: None,
+            files: Vec::new(),
+            is_error: true,
+            stop: true,
+            stop_kind: Some(kind),
+        }
+    }
+}
+
+/// One fetch request forwarded by the JS `fetch` global (Go `runFetch`
+/// arguments after `fetchURL`/`fetchInit` parsing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Captured fetch response handed back to the JS thread; `text()` and
+/// `json()` read from `text` synchronously (Go pre-reads the body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchResponseData {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub redirected: bool,
+    pub headers: Vec<(String, String)>,
+    pub text: String,
+}
+
+/// Synchronous fetch implementation invoked on the JS thread.
+pub type FetchFn = Arc<dyn Fn(FetchRequest) -> Result<FetchResponseData, String> + Send + Sync>;
+
+/// Shared mutable bridge bookkeeping, owned by the JS thread.
+#[derive(Default)]
+struct BridgeState {
+    tool_calls: Vec<ToolCallRecord>,
+    files: Vec<String>,
+    seen_files: HashSet<String>,
+    metadata: BTreeMap<String, serde_json::Value>,
+    stop_reason: Option<String>,
+    stop_kind: Option<StopKind>,
+}
+
+impl BridgeState {
+    fn into_execution_parts(
+        self,
+    ) -> (
+        Vec<ToolCallRecord>,
+        Vec<String>,
+        serde_json::Value,
+        Option<String>,
+        Option<StopKind>,
+    ) {
+        let metadata = if self.metadata.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(self.metadata.into_iter().collect())
+        };
+        (
+            self.tool_calls,
+            self.files,
+            metadata,
+            self.stop_reason,
+            self.stop_kind,
+        )
+    }
 }
 
 /// Error text when the interrupt flag or the deadline stopped execution.
@@ -133,10 +264,43 @@ pub fn execute(
     opts: &ExecuteOptions,
     interrupt: Arc<AtomicBool>,
 ) -> Result<Execution, String> {
+    let (exec, err) = execute_bridged(code, opts, interrupt, Vec::new(), None);
+    match err {
+        None => Ok(exec),
+        Some(e) => Err(e),
+    }
+}
+
+/// Compile and run `code` with the `tools` catalog and `fetch` bridges
+/// installed, returning the (possibly partial) execution alongside any
+/// error so gate stops keep their recorded tool calls and stop info.
+pub fn execute_bridged(
+    code: &str,
+    opts: &ExecuteOptions,
+    interrupt: Arc<AtomicBool>,
+    catalog: Vec<CatalogTool>,
+    fetch: Option<FetchFn>,
+) -> (Execution, Option<String>) {
     let opts = opts.effective();
     let deadline = Instant::now() + opts.timeout;
+    let state: Rc<RefCell<BridgeState>> = Rc::new(RefCell::new(BridgeState::default()));
 
-    let runtime = Runtime::new().map_err(|e| format!("codemode: {e}"))?;
+    let runtime = match Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            return (
+                Execution {
+                    output: String::new(),
+                    tool_calls: Vec::new(),
+                    files: Vec::new(),
+                    metadata: serde_json::Value::Null,
+                    stop_reason: None,
+                    stop_kind: None,
+                },
+                Some(format!("codemode: {e}")),
+            );
+        }
+    };
     runtime.set_memory_limit(MEMORY_LIMIT);
 
     let flag = Arc::clone(&interrupt);
@@ -197,50 +361,95 @@ pub fn execute(
         .with::<intrinsic::Proxy>()
         .with::<intrinsic::WeakRef>()
         .with::<intrinsic::Eval>()
-        .build(&runtime)
-        .map_err(|e| format!("codemode: {e}"))?;
+        .build(&runtime);
+    let context = match context {
+        Ok(context) => context,
+        Err(e) => {
+            return (
+                Execution {
+                    output: String::new(),
+                    tool_calls: Vec::new(),
+                    files: Vec::new(),
+                    metadata: serde_json::Value::Null,
+                    stop_reason: None,
+                    stop_kind: None,
+                },
+                Some(format!("codemode: {e}")),
+            );
+        }
+    };
 
     // Any engine panic (should not happen) becomes an error, never an abort.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        context.with(|ctx| run_program(&ctx, code, &interrupt, deadline, &unhandled_rejections))
+        context.with(|ctx| {
+            run_program(
+                &ctx,
+                code,
+                catalog,
+                fetch,
+                &interrupt,
+                deadline,
+                opts.max_response_bytes,
+                &unhandled_rejections,
+                &state,
+            )
+        })
     }));
     // Release held promise references while runtime/context are alive.
     context.with(|_ctx| {
         unhandled_rejections.borrow_mut().clear();
     });
-    let output = match outcome {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) => return Err(err),
+    let (output, error) = match outcome {
+        Ok(Ok(output)) => (output, None),
+        Ok(Err(err)) => (String::new(), Some(err)),
         Err(payload) => {
             let detail = payload
                 .downcast_ref::<String>()
                 .cloned()
                 .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
                 .unwrap_or_else(|| "internal error".to_string());
-            return Err(format!("codemode: execution interrupted: {detail}"));
+            (
+                String::new(),
+                Some(format!("codemode: execution interrupted: {detail}")),
+            )
         }
     };
 
-    Ok(Execution {
-        output: truncate_output(&output, opts.max_output),
-        tool_calls: Vec::new(),
-        files: Vec::new(),
-        metadata: serde_json::Value::Null,
-    })
+    let shared = std::mem::take(&mut *state.borrow_mut());
+    let (tool_calls, files, metadata, stop_reason, stop_kind) = shared.into_execution_parts();
+    (
+        Execution {
+            output: truncate_output(&output, opts.max_output),
+            tool_calls,
+            files,
+            metadata,
+            stop_reason,
+            stop_kind,
+        },
+        error,
+    )
 }
 
 /// Run the program inside the context and return the joined, truncated
 /// output (Go `Execute` body after runtime setup).
+#[allow(clippy::too_many_arguments)]
 fn run_program(
     ctx: &rquickjs::Ctx<'_>,
     code: &str,
-    interrupt: &AtomicBool,
+    catalog: Vec<CatalogTool>,
+    fetch: Option<FetchFn>,
+    interrupt: &Arc<AtomicBool>,
     deadline: Instant,
+    max_response_bytes: usize,
     unhandled_rejections: &UnhandledRejections,
+    state: &Rc<RefCell<BridgeState>>,
 ) -> Result<String, String> {
     let opts_output_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     install_console(ctx, &opts_output_lines).map_err(|e| format!("codemode: {e}"))?;
-    install_tools(ctx).map_err(|e| format!("codemode: {e}"))?;
+    install_tools(ctx, catalog, state, interrupt, deadline)
+        .map_err(|e| format!("codemode: {e}"))?;
+    install_fetch(ctx, fetch, interrupt, deadline, max_response_bytes)
+        .map_err(|e| format!("codemode: {e}"))?;
 
     let promise = eval_program(ctx, code, interrupt, deadline)?;
 
@@ -378,11 +587,354 @@ fn install_console<'js>(
     ctx.globals().set("console", console)
 }
 
-/// Install the `tools` global. The engine core installs an empty object;
-/// the catalog bridge (later task) populates it with tool functions.
-fn install_tools(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
+/// Install the `tools` global: one JS function per catalog tool (Go
+/// `installTools`/`runTool`). Plain errors throw catchable JS `Error`s;
+/// gate stops (`stop=true`) and calls that return after the execution
+/// stopped abort through the engine interrupt handler, which QuickJS
+/// raises as an uncatchable exception (decision B).
+fn install_tools<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    catalog: Vec<CatalogTool>,
+    state: &Rc<RefCell<BridgeState>>,
+    interrupt: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> rquickjs::Result<()> {
     let tools = Object::new(ctx.clone())?;
+    for tool in catalog {
+        let name = tool.name.clone();
+        let run = Arc::clone(&tool.run);
+        let state = Rc::clone(state);
+        let interrupt = Arc::clone(interrupt);
+        let func = Func::from(move |jctx: rquickjs::Ctx<'js>, args: Rest<Value<'js>>| {
+            run_catalog_tool(&jctx, &name, &run, &args.0, &state, &interrupt, deadline)
+        });
+        tools.set(tool.name.as_str(), func)?;
+    }
     ctx.globals().set("tools", tools)
+}
+
+/// Go `runTool`: marshal args, invoke the tool, record the call, then
+/// return the output string, throw a catchable error, or abort.
+fn run_catalog_tool<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    name: &str,
+    run: &Arc<dyn Fn(serde_json::Value) -> Result<CatalogResult, String> + Send + Sync>,
+    args: &[Value<'js>],
+    state: &Rc<RefCell<BridgeState>>,
+    interrupt: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<Value<'js>, rquickjs::Error> {
+    let call_args = export_args(args);
+    match run(call_args.clone()) {
+        Err(err) => {
+            state.borrow_mut().tool_calls.push(ToolCallRecord {
+                name: name.to_string(),
+                args: call_args,
+                is_error: true,
+            });
+            if stopped_error(interrupt, deadline).is_some() {
+                Err(abort_unstoppable(ctx))
+            } else {
+                Err(js_throw(ctx, &err))
+            }
+        }
+        Ok(res) => {
+            let is_error = res.is_error || res.stop;
+            {
+                let mut state = state.borrow_mut();
+                state.tool_calls.push(ToolCallRecord {
+                    name: name.to_string(),
+                    args: call_args,
+                    is_error,
+                });
+                if res.stop {
+                    state.stop_reason = Some(res.output.clone());
+                    state.stop_kind = Some(res.stop_kind.unwrap_or(StopKind::Halt));
+                } else if !res.is_error {
+                    if let Some(metadata) = &res.metadata {
+                        state.metadata.insert(name.to_string(), metadata.clone());
+                    }
+                    for file in &res.files {
+                        if state.seen_files.insert(file.clone()) {
+                            state.files.push(file.clone());
+                        }
+                    }
+                }
+            }
+            if res.stop {
+                interrupt.store(true, Ordering::SeqCst);
+                Err(abort_unstoppable(ctx))
+            } else if res.is_error {
+                if stopped_error(interrupt, deadline).is_some() {
+                    Err(abort_unstoppable(ctx))
+                } else {
+                    Err(js_throw(ctx, &res.output))
+                }
+            } else {
+                Ok(rquickjs::String::from_str(ctx.clone(), &res.output)?.into())
+            }
+        }
+    }
+}
+
+/// Go `exportArgs`: no argument, `undefined`/`null`, or a non-object
+/// first argument yields no args (Rust `Null`); an object argument is
+/// converted to JSON.
+fn export_args(args: &[Value<'_>]) -> serde_json::Value {
+    let Some(arg) = args.first() else {
+        return serde_json::Value::Null;
+    };
+    if arg.type_of() != Type::Object {
+        return serde_json::Value::Null;
+    }
+    match value_to_json(arg, 0, &mut FormatState::new()) {
+        Ok(JsonConv::Value(value)) if value.is_object() => value,
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// Throw a catchable JS `Error` carrying `msg` (Go `throwError`).
+fn js_throw(ctx: &rquickjs::Ctx<'_>, msg: &str) -> rquickjs::Error {
+    match Exception::from_message(ctx.clone(), msg) {
+        Ok(ex) => ctx.throw(ex.into_value()),
+        Err(e) => e,
+    }
+}
+
+/// Abort execution with QuickJS's uncatchable interrupted exception.
+///
+/// Setting the interrupt flag alone is not enough: the engine polls the
+/// handler only periodically, so statements after the current call could
+/// still run. Evaluating a polling loop forces the poll inside this
+/// host call; the handler (flag/deadline) makes QuickJS throw its
+/// uncatchable `interrupted` error, which stays pending and propagates
+/// through the outer program past any JS `try/catch`.
+fn abort_unstoppable(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Error {
+    let _ = ctx.eval::<(), _>("for (;;) {}");
+    rquickjs::Error::Exception
+}
+
+/// Install the `fetch` global (Go `installFetch`/`runFetch`): synchronous
+/// calls returning an object whose `text()`/`json()` read the captured,
+/// capped body.
+fn install_fetch<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    fetch: Option<FetchFn>,
+    interrupt: &Arc<AtomicBool>,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> rquickjs::Result<()> {
+    let interrupt = Arc::clone(interrupt);
+    let func = Func::from(move |jctx: rquickjs::Ctx<'js>, args: Rest<Value<'js>>| {
+        run_fetch(
+            &jctx,
+            fetch.as_ref(),
+            &args.0,
+            &interrupt,
+            deadline,
+            max_response_bytes,
+        )
+    });
+    ctx.globals().set("fetch", func)
+}
+
+fn run_fetch<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    fetch: Option<&FetchFn>,
+    args: &[Value<'js>],
+    interrupt: &Arc<AtomicBool>,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<Value<'js>, rquickjs::Error> {
+    let url = fetch_url(args.first());
+    if url.is_empty() {
+        return Err(js_throw(ctx, "fetch: missing URL"));
+    }
+    let (method, headers, body) = fetch_init(args.get(1));
+    let Some(fetch_fn) = fetch else {
+        return Err(js_throw(ctx, "fetch: no fetch client configured"));
+    };
+    let data = match fetch_fn(FetchRequest {
+        url,
+        method,
+        headers,
+        body,
+    }) {
+        Ok(data) => data,
+        Err(err) => {
+            if stopped_error(interrupt, deadline).is_some() {
+                return Err(abort_unstoppable(ctx));
+            }
+            return Err(js_throw(ctx, &err));
+        }
+    };
+    build_fetch_response(ctx, data, max_response_bytes)
+}
+
+fn build_fetch_response<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    data: FetchResponseData,
+    max_response_bytes: usize,
+) -> Result<Value<'js>, rquickjs::Error> {
+    let text = cap_fetch_text(data.text.as_bytes(), max_response_bytes);
+    let response = Object::new(ctx.clone())?;
+    response.set("ok", (200..300).contains(&data.status))?;
+    response.set("status", data.status)?;
+    response.set("statusText", data.status_text.as_str())?;
+    response.set("url", data.url.as_str())?;
+    response.set("redirected", data.redirected)?;
+    response.set("headers", header_object(ctx, &data.headers)?)?;
+    let text_value = text.clone();
+    response.set("text", Func::from(move || text_value.clone()))?;
+    response.set(
+        "json",
+        Func::from(move |jctx: rquickjs::Ctx<'js>| jctx.json_parse(text.clone())),
+    )?;
+    Ok(Value::from_object(response))
+}
+
+/// Go `headerObject`: values under one key joined with `", "`. Keys are
+/// canonicalized (Go's `http.Header` map keys are canonical MIME form),
+/// which also repairs lowercase transports (reqwest).
+fn header_object<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    headers: &[(String, String)],
+) -> rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    let mut joined: Vec<(String, String)> = Vec::new();
+    for (key, value) in headers {
+        let key = canonical_header_key(key);
+        if let Some((_, existing)) = joined.iter_mut().find(|(k, _)| *k == key) {
+            existing.push_str(", ");
+            existing.push_str(value);
+        } else {
+            joined.push((key, value.clone()));
+        }
+    }
+    for (key, value) in joined {
+        obj.set(key.as_str(), value.as_str())?;
+    }
+    Ok(obj)
+}
+
+/// Canonical MIME header key form (`x-test` → `X-Test`).
+fn canonical_header_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = true;
+    for ch in key.chars() {
+        if ch == '-' {
+            upper = true;
+            out.push(ch);
+        } else if upper {
+            out.push(ch.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Go `fetchURL`: a string, or an object's `url` (falling back to
+/// `href`) stringified; anything else is empty.
+fn fetch_url(v: Option<&Value<'_>>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    match v.type_of() {
+        Type::Undefined | Type::Uninitialized | Type::Null => String::new(),
+        Type::Object => {
+            let Some(obj) = v.clone().into_object() else {
+                return String::new();
+            };
+            let url = get_value_prop(&obj, "url").filter(not_null_undefined);
+            let url = match url {
+                Some(url) => Some(url),
+                None => get_value_prop(&obj, "href").filter(not_null_undefined),
+            };
+            url.map(|url| js_string(&url)).unwrap_or_default()
+        }
+        _ => js_string(v),
+    }
+}
+
+fn not_null_undefined(v: &Value<'_>) -> bool {
+    !v.is_null() && !v.is_undefined()
+}
+
+/// Go `fetchInit`: method defaults to `GET`; headers object entries and
+/// a stringified body are forwarded when present.
+fn fetch_init(v: Option<&Value<'_>>) -> (String, Vec<(String, String)>, String) {
+    let method = "GET".to_string();
+    let Some(obj) = v
+        .filter(|value| value.type_of() == Type::Object)
+        .and_then(|value| value.clone().into_object())
+    else {
+        return (method, Vec::new(), String::new());
+    };
+    let method = get_value_prop(&obj, "method")
+        .filter(not_null_undefined)
+        .map(|value| js_string(&value))
+        .unwrap_or(method);
+    let mut headers = Vec::new();
+    if let Some(headers_value) = get_value_prop(&obj, "headers").filter(not_null_undefined)
+        && let Some(headers_obj) = headers_value.clone().into_object()
+    {
+        for item in headers_obj.props::<String, Value<'_>>() {
+            match item {
+                Ok((key, value)) => headers.push((key, js_string(&value))),
+                Err(_) => {
+                    let _ = obj.ctx().catch();
+                }
+            }
+        }
+    }
+    let body = get_value_prop(&obj, "body")
+        .filter(not_null_undefined)
+        .map(|value| js_string(&value))
+        .unwrap_or_default();
+    (method, headers, body)
+}
+
+fn get_value_prop<'js>(obj: &Object<'js>, key: &str) -> Option<Value<'js>> {
+    match obj.get::<_, Value<'_>>(key) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            // Clear any pending exception from a throwing getter.
+            let _ = obj.ctx().catch();
+            None
+        }
+    }
+}
+
+/// JS `String(value)` conversion (Go `v.String()`), bounded.
+fn js_string(v: &Value<'_>) -> String {
+    value_display(v, 0, &mut FormatState::new())
+}
+
+const TRUNCATED_RESPONSE_MARKER: &str = "\n\n[response truncated]";
+
+/// Cap a fetch body at `max` bytes with the Go truncated marker,
+/// trimming to a valid UTF-8 boundary (Go `runFetch` tail + `trimUTF8`).
+pub(crate) fn cap_fetch_text(data: &[u8], max: usize) -> String {
+    let truncated = data.len() > max;
+    let slice = if truncated { &data[..max] } else { data };
+    let mut text = trim_utf8(slice);
+    if truncated {
+        text.push_str(TRUNCATED_RESPONSE_MARKER);
+    }
+    text
+}
+
+fn trim_utf8(data: &[u8]) -> String {
+    let mut end = data.len();
+    while end > 0 && std::str::from_utf8(&data[..end]).is_err() {
+        end -= 1;
+    }
+    // SAFETY of semantics: the loop above leaves a valid UTF-8 prefix.
+    std::str::from_utf8(&data[..end])
+        .map(str::to_string)
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,5 +1648,301 @@ mod tests {
         assert_eq!(run_ok("typeof exports"), "undefined");
         assert_eq!(run_ok("typeof setTimeout"), "undefined");
         assert_eq!(run_ok("typeof setInterval"), "undefined");
+    }
+
+    // --- Task 2 bridges: fake catalog/fetch --------------------------------
+
+    fn bridged(
+        code: &str,
+        catalog: Vec<CatalogTool>,
+        fetch: Option<FetchFn>,
+    ) -> (Execution, Option<String>) {
+        let o = ExecuteOptions {
+            timeout: Duration::from_secs(5),
+            ..ExecuteOptions::default()
+        };
+        execute_bridged(code, &o, Arc::new(AtomicBool::new(false)), catalog, fetch)
+    }
+
+    fn bridged_ok(code: &str, catalog: Vec<CatalogTool>, fetch: Option<FetchFn>) -> Execution {
+        let (exec, err) = bridged(code, catalog, fetch);
+        assert!(err.is_none(), "execution should succeed: {err:?}");
+        exec
+    }
+
+    fn fake_tool<F>(name: &str, f: F) -> CatalogTool
+    where
+        F: Fn(serde_json::Value) -> Result<CatalogResult, String> + Send + Sync + 'static,
+    {
+        CatalogTool {
+            name: name.to_string(),
+            run: Arc::new(f),
+        }
+    }
+
+    fn fake_fetch<F>(f: F) -> FetchFn
+    where
+        F: Fn(FetchRequest) -> Result<FetchResponseData, String> + Send + Sync + 'static,
+    {
+        Arc::new(f)
+    }
+
+    fn fetch_data(text: &str) -> FetchResponseData {
+        FetchResponseData {
+            status: 200,
+            status_text: "200 OK".to_string(),
+            url: "http://example.test/".to_string(),
+            redirected: false,
+            headers: vec![("X-Test".to_string(), "yes".to_string())],
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn catalog_tool_returns_output_string_and_records() {
+        let seen_args = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_args);
+        let catalog = vec![fake_tool("echo", move |args| {
+            seen_clone.lock().expect("seen mutex").push(args);
+            Ok(CatalogResult::ok("ok"))
+        })];
+        let exec = bridged_ok("tools.echo({ msg: \"hi\" })", catalog, None);
+        assert_eq!(exec.output, "ok");
+        assert_eq!(
+            seen_args.lock().expect("seen mutex")[0],
+            serde_json::json!({"msg": "hi"})
+        );
+        assert_eq!(exec.tool_calls.len(), 1);
+        assert_eq!(exec.tool_calls[0].name, "echo");
+        assert_eq!(exec.tool_calls[0].args, serde_json::json!({"msg": "hi"}));
+        assert!(!exec.tool_calls[0].is_error);
+        assert!(exec.stop_reason.is_none());
+        assert!(exec.stop_kind.is_none());
+    }
+
+    #[test]
+    fn catalog_tool_no_args_and_dashed_name() {
+        let catalog = vec![fake_tool("do-thing", |args| {
+            assert_eq!(args, serde_json::Value::Null);
+            Ok(CatalogResult::ok("done"))
+        })];
+        let exec = bridged_ok(r#"tools["do-thing"]()"#, catalog, None);
+        assert_eq!(exec.output, "done");
+        assert_eq!(exec.tool_calls[0].name, "do-thing");
+        assert_eq!(exec.tool_calls[0].args, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn catalog_error_result_throws_catchable() {
+        let catalog = vec![fake_tool("fail", |_| Ok(CatalogResult::error("boom")))];
+        let exec = bridged_ok(
+            r#"try { tools.fail() } catch (e) { return "caught:" + e.message }"#,
+            catalog,
+            None,
+        );
+        assert_eq!(exec.output, "caught:boom");
+        assert!(exec.tool_calls[0].is_error);
+    }
+
+    #[test]
+    fn catalog_closure_error_throws_catchable() {
+        let catalog = vec![fake_tool("bad", |_| Err("kaput".to_string()))];
+        let exec = bridged_ok(
+            r#"try { tools.bad() } catch (e) { return e.message }"#,
+            catalog,
+            None,
+        );
+        assert_eq!(exec.output, "kaput");
+        assert!(exec.tool_calls[0].is_error);
+    }
+
+    #[test]
+    fn catalog_stop_result_aborts_despite_try_catch() {
+        let marks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let marks_clone = Arc::clone(&marks);
+        let catalog = vec![
+            fake_tool("stopper", |_| {
+                Ok(CatalogResult::stop("halted-by-gate", StopKind::Halt))
+            }),
+            fake_tool("mark", move |_| {
+                marks_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(CatalogResult::ok("marked"))
+            }),
+        ];
+        let code =
+            r#"try { tools.stopper() } catch (e) { tools.mark() } tools.mark(); return "done";"#;
+        let (exec, err) = bridged(code, catalog, None);
+        let err = err.expect("stop should abort execution with an error");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert_eq!(
+            marks.load(Ordering::SeqCst),
+            0,
+            "no statement after the stop (catch body included) may run"
+        );
+        assert_eq!(exec.stop_kind, Some(StopKind::Halt));
+        assert_eq!(exec.stop_reason.as_deref(), Some("halted-by-gate"));
+        assert_eq!(exec.tool_calls.len(), 1);
+        assert!(exec.tool_calls[0].is_error);
+    }
+
+    #[test]
+    fn catalog_files_deduplicated_and_metadata_merged() {
+        let catalog = vec![
+            fake_tool("one", |_| {
+                Ok(CatalogResult {
+                    output: "1".to_string(),
+                    metadata: Some(serde_json::json!({"n": 1})),
+                    files: vec!["a".to_string(), "b".to_string()],
+                    is_error: false,
+                    stop: false,
+                    stop_kind: None,
+                })
+            }),
+            fake_tool("two", |_| {
+                Ok(CatalogResult {
+                    output: "2".to_string(),
+                    metadata: Some(serde_json::json!({"n": 2})),
+                    files: vec!["b".to_string(), "c".to_string()],
+                    is_error: false,
+                    stop: false,
+                    stop_kind: None,
+                })
+            }),
+        ];
+        let exec = bridged_ok("tools.one(); tools.two(); return \"ok\";", catalog, None);
+        assert_eq!(exec.files, vec!["a", "b", "c"]);
+        assert_eq!(
+            exec.metadata,
+            serde_json::json!({"one": {"n": 1}, "two": {"n": 2}})
+        );
+    }
+
+    #[test]
+    fn catalog_call_past_deadline_returns_stopped() {
+        // The host call itself takes longer than the execution deadline
+        // and then fails: the failure must surface as an uncatchable
+        // stop, not a catchable JS throw the program could swallow.
+        let catalog = vec![fake_tool("slow", |_| {
+            std::thread::sleep(Duration::from_millis(250));
+            Err("late failure".to_string())
+        })];
+        let fast = ExecuteOptions {
+            timeout: Duration::from_millis(50),
+            ..ExecuteOptions::default()
+        };
+        let start = Instant::now();
+        let (_exec, err) = execute_bridged(
+            r#"try { tools.slow() } catch (e) { return "caught" } return "done";"#,
+            &fast,
+            Arc::new(AtomicBool::new(false)),
+            catalog,
+            None,
+        );
+        let err = err.expect("past-deadline call should stop execution");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn fetch_text_sync_and_fields() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        let fetch = fake_fetch(move |req| {
+            cap_clone.lock().expect("capture mutex").push(req);
+            Ok(fetch_data("hello world"))
+        });
+        let exec = bridged_ok(
+            r#"const r = fetch("http://example.test/"); return [r.ok, r.status, r.statusText, r.url, r.redirected, r.headers["X-Test"], r.text()].join("|");"#,
+            Vec::new(),
+            Some(fetch),
+        );
+        assert_eq!(
+            exec.output,
+            "true|200|200 OK|http://example.test/|false|yes|hello world"
+        );
+        let captured = captured.lock().expect("capture mutex");
+        assert_eq!(captured[0].url, "http://example.test/");
+        assert_eq!(captured[0].method, "GET");
+    }
+
+    #[test]
+    fn fetch_json_sync() {
+        let fetch = fake_fetch(|_| Ok(fetch_data(r#"{"a":1,"b":"x"}"#)));
+        let exec = bridged_ok(
+            r#"const r = fetch("http://example.test/"); const body = r.json(); return body.b;"#,
+            Vec::new(),
+            Some(fetch),
+        );
+        assert_eq!(exec.output, "x");
+    }
+
+    #[test]
+    fn fetch_json_parse_error_throws_catchable() {
+        let fetch = fake_fetch(|_| Ok(fetch_data("not json")));
+        let exec = bridged_ok(
+            r#"const r = fetch("http://example.test/"); try { r.json(); return "no-throw"; } catch (e) { return "threw"; }"#,
+            Vec::new(),
+            Some(fetch),
+        );
+        assert_eq!(exec.output, "threw");
+    }
+
+    #[test]
+    fn fetch_missing_url_throws() {
+        let fetch = fake_fetch(|_| Ok(fetch_data("unreached")));
+        let exec = bridged_ok(
+            r#"try { fetch() } catch (e) { return e.message }"#,
+            Vec::new(),
+            Some(fetch.clone()),
+        );
+        assert_eq!(exec.output, "fetch: missing URL");
+        let exec = bridged_ok(
+            r#"try { fetch({}) } catch (e) { return e.message }"#,
+            Vec::new(),
+            Some(fetch),
+        );
+        assert_eq!(exec.output, "fetch: missing URL");
+    }
+
+    #[test]
+    fn fetch_url_object_and_init_forwarding() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        let fetch = fake_fetch(move |req| {
+            cap_clone.lock().expect("capture mutex").push(req);
+            Ok(fetch_data("ok"))
+        });
+        let exec = bridged_ok(
+            r#"const r = fetch({ href: "http://example.test/submit" }, { method: "POST", headers: { "X-Test": "yes" }, body: "payload" }); return r.text();"#,
+            Vec::new(),
+            Some(fetch),
+        );
+        assert_eq!(exec.output, "ok");
+        let captured = captured.lock().expect("capture mutex");
+        assert_eq!(captured[0].url, "http://example.test/submit");
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].body, "payload");
+        assert_eq!(
+            captured[0].headers,
+            vec![("X-Test".to_string(), "yes".to_string())]
+        );
+    }
+
+    #[test]
+    fn fetch_response_cap_truncates_with_marker() {
+        let capped = cap_fetch_text(&[b'a'; 100], 10);
+        assert!(capped.starts_with("aaaaaaaaaa"), "{capped:?}");
+        assert!(capped.contains("[response truncated]"), "{capped:?}");
+        assert!(capped.len() < 100, "{capped:?}");
+        // Under the cap the text passes through untouched.
+        assert_eq!(cap_fetch_text(b"hello", 10), "hello");
+        // A cap landing mid-codepoint trims to a UTF-8 boundary.
+        let capped = cap_fetch_text("ééé".as_bytes(), 3);
+        assert!(capped.contains("[response truncated]"), "{capped:?}");
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
     }
 }
