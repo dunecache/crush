@@ -1,26 +1,44 @@
 # Rust Execution Supervisor — Design
 
 Status: **P5 implemented (default flipped; Go fallback retained one
-release)**. Subagents/lifecycle/compaction landed; OpenAI-compat +
-Anthropic providers (Bedrock/Google-family still provider follow-ons).
+release)**. Subagents/lifecycle/compaction landed; providers complete
+except Vertex auth — Anthropic, OpenAI-compatible, Google AI Studio
+(API-key), Azure OpenAI, OpenAI Responses, and AWS Bedrock
+InvokeModel clients have landed (OpenRouter/Vercel serve through the
+OpenAI-compatible client with gateway default bases).
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
 
 Known limitations / follow-ons (honest status):
 
-- Real providers landed in P2: the retry engine (header-driven,
-  shorten-only 8s cap, auth/overflow exclusions, interruptible waits,
-  `agent_retry` events) plus OpenAI-compatible and Anthropic streaming
-  clients, resolved per run from the synced workspace config snapshot.
-  The stub provider remains only behind `CRUSH_SUPERVISOR_STUB` for
-  tests. Bedrock stays deferred (SigV4/eventstream port — still a
-  provider follow-on after P5), as do the
-  Google-family/Azure/Vercel/OpenRouter clients and the OpenAI
-  Responses API — additive `Provider` impls within the P2 seam. A
-  workspace whose selected provider has no Rust client fails runs fast
-  with a not-configured error (naming the provider when a provider
-  id is known).
+- Real providers landed in P2, and the provider follow-ons have
+  since completed: the retry engine (header-driven, shorten-only 8s
+  cap, auth/overflow exclusions, interruptible waits, `agent_retry`
+  events) plus Anthropic, OpenAI-compatible, Google AI Studio
+  (API-key), Azure OpenAI, OpenAI Responses, and AWS Bedrock
+  InvokeModel (SigV4/eventstream) streaming clients, resolved per
+  run from the synced workspace config snapshot.
+  OpenRouter/Vercel resolve through the OpenAI-compatible client
+  with their gateway default bases (`https://openrouter.ai/api/v1`,
+  `https://ai-gateway.vercel.sh/v1`) when no `base_url` is
+  configured. The stub provider remains only behind
+  `CRUSH_SUPERVISOR_STUB` for tests. Limitations: **Responses
+  selection is heuristic** — `provider_options.api`
+  (`responses`/`chat`) wins, else model-id prefixes (`gpt-5`, `o1`,
+  `o3`, `o4`) select Responses and everything else Chat (Go instead
+  negotiates via catalog model type; the supervisor snapshot
+  carries no capability data). **Vertex AI auth is deferred** —
+  google entries with oauth-only credentials or a Vertex-shaped
+  (`projects/`) base fail fast as not-configured; only the AI
+  Studio API-key path resolves. **Bedrock is env-creds only** —
+  bearer (`AWS_BEARER_TOKEN_BEDROCK`) or SigV4 keys come from the
+  process environment, never from snapshot fields; with none set,
+  resolution fails not-configured naming the missing AWS
+  credentials. A workspace whose selected provider has no Rust
+  client (or no default base) fails runs fast with a
+  not-configured error (naming the provider when a provider id is
+  known).
 - Shell + background jobs landed in P3: a shell process core (capped
   per-stream output buffers with spill-to-file under the workspace
   data dir's `shell-output/`, process-group bounded kills), the
@@ -83,7 +101,10 @@ Known limitations / follow-ons (honest status):
   `model` override's `#effort` segment is parsed but not applied
   (discarded during child model resolution); TCP authentication
   beyond the bind gate (trust-model bullet below) is still pending;
-  Bedrock/Google-family providers remain follow-ons (P2 bullet).
+  the provider follow-ons (Google-family/Azure/Responses/Bedrock +
+  OpenRouter/Vercel defaults) have since landed — see the P2 bullet
+  for the remaining provider limitations (Responses heuristic,
+  Vertex deferred, Bedrock env-creds only).
   Fan-out: consecutive `subagent` calls in one step are gated
   serially (hooks/permissions per call), then executed
   concurrently with results in call order; non-subagent tools
@@ -216,7 +237,8 @@ existing client/server seam so the Go TUI keeps working throughout.
   Google, Azure, Vercel) and pins the streaming contract (tool calls
   dispatched only on `FinishReasonToolCalls`; single terminal finish
   part with usage; error parts abort). Bedrock is **not** ported there
-  either (SigV4/eventstream); this project inherits that gap, not new debt.
+  either (SigV4/eventstream); this project inherits that gap, not new debt
+  (Rust has since shipped its own Bedrock client — see Status).
 - **Tool surface is large:** shell, edit, write, read, grep, glob, search,
   LSP helpers, MCP tools, question/skill (`internal/agent/tools/`).
   Hooks run before permission checks (`hooked_tool.go`); Rust must
@@ -284,7 +306,8 @@ the Go seams it replaces, so parity tests port 1:1:
 4. **Providers.** HTTP+SSE clients ported from `liteprovider`
    contracts, starting with OpenAI-compatible and Anthropic (error-body
    fixtures for 400/401/429/500 incl. non-JSON bodies); Google/Azure/
-   Vercel/OpenRouter follow; Bedrock deferred explicitly. Auth-refresh
+   Vercel/OpenRouter follow; Bedrock deferred explicitly (since shipped
+   — see Status). Auth-refresh
    (401) stays a Go/config concern surfaced via callbacks in v1 —
    provider calls never retry 401 locally.
 5. **Tools + shell supervisor.** Port `internal/agent/tools/`
