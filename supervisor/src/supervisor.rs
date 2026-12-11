@@ -36,7 +36,8 @@ use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db};
 use crate::events;
 use crate::gate::{
-    GateDecision, HookOutcome, HookRunner, PermissionBroker, PermissionMode, QuestionBroker,
+    GateDecision, HookOutcome, HookRunner, PermissionBroker, PermissionMode, PreToolUseOutcome,
+    QuestionBroker,
 };
 use crate::proto;
 use crate::provider::{
@@ -661,6 +662,15 @@ pub struct RunOptions {
     pub tool_allow: Option<Vec<String>>,
     pub agent_label: String,
     pub provider_override: Option<Arc<dyn Provider>>,
+    /// True for a subagent child run: PreToolUse hooks are
+    /// suppressed for the child's own tool calls (Go
+    /// `wrapToolsWithHooks(..., isSubAgent=true)`).
+    pub is_subagent: bool,
+    /// When set (a detached-report wake turn), the turn's user
+    /// message persists as this single `SubAgentReport` part
+    /// instead of a text part (Go `createUserMessage` with
+    /// `call.Report`).
+    pub report_part: Option<proto::SubAgentReport>,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -669,6 +679,8 @@ impl std::fmt::Debug for RunOptions {
             .field("tool_allow", &self.tool_allow)
             .field("agent_label", &self.agent_label)
             .field("provider_override", &self.provider_override.is_some())
+            .field("is_subagent", &self.is_subagent)
+            .field("report_part", &self.report_part.is_some())
             .finish()
     }
 }
@@ -834,16 +846,22 @@ impl Supervisor {
     }
 
     /// Creates a child session linked to `parent_session_id` (Go
-    /// `CreateTaskSession`): title from the subagent description,
-    /// directory inherited from the parent session.
+    /// `CreateTaskSession`): deterministic id from the parent
+    /// assistant message + tool call (Go
+    /// `CreateAgentToolSessionID`), title from the subagent
+    /// description, directory inherited from the parent session.
+    /// The child also inherits the parent's automatic approval
+    /// (Go `InheritAutoApproval`): nobody would be there to answer
+    /// the subagent's permission prompts otherwise.
     pub(crate) fn create_child_session(
         &self,
+        session_id: &str,
         parent_session_id: &str,
         title: &str,
         directory: Option<&str>,
     ) -> Result<db::Session, String> {
         let params = db::CreateSessionParams {
-            id: new_uuid(),
+            id: session_id.to_string(),
             parent_session_id: Some(parent_session_id.to_string()),
             title: title.to_string(),
             message_count: 0,
@@ -852,7 +870,154 @@ impl Supervisor {
             cost: 0.0,
             directory: directory.map(str::to_string),
         };
-        self.with_db(|db| db.create_session(&params).map_err(|e| e.to_string()))
+        let child = self.with_db(|db| db.create_session(&params).map_err(|e| e.to_string()))?;
+        if self
+            .inner
+            .permission_broker
+            .is_auto_approved(parent_session_id)
+        {
+            self.inner
+                .permission_broker
+                .auto_approve_session(session_id);
+            let _ = self
+                .inner
+                .registry
+                .auto_approve_session(&self.inner.workspace_id, session_id);
+        }
+        Ok(child)
+    }
+
+    /// Adds `delta` to a session's accumulated cost (subagent cost
+    /// rollup into the parent, Go `updateParentSessionCost`).
+    pub(crate) fn add_session_cost(&self, session_id: &str, delta: f64) {
+        let _ = self.with_db(|db| -> Result<(), db::DbError> {
+            if let Some(session) = db.get_session(session_id)? {
+                db.update_session(&db::UpdateSessionParams {
+                    id: session.id.clone(),
+                    parent_session_id: session.parent_session_id.clone(),
+                    title: session.title.clone(),
+                    message_count: session.message_count,
+                    prompt_tokens: session.prompt_tokens,
+                    completion_tokens: session.completion_tokens,
+                    cost: session.cost + delta,
+                    summary_message_id: session.summary_message_id.clone(),
+                    channel: session.channel.clone(),
+                    directory: session.directory.clone(),
+                })?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Usage totals for one child session (Go `childUsage`):
+    /// `(input_tokens, output_tokens, cached_tokens, cost_usd)`.
+    /// Cached tokens have no source field in the Rust finish part
+    /// yet (Go sums `FinishPart.CachedTokens`); reported as 0.
+    pub(crate) fn child_usage(&self, session_id: &str) -> (i64, i64, i64, f64) {
+        match self.with_db(|db| db.get_session(session_id)) {
+            Ok(Some(session)) => (
+                session.prompt_tokens,
+                session.completion_tokens,
+                0,
+                session.cost,
+            ),
+            _ => (0, 0, 0, 0.0),
+        }
+    }
+
+    /// Whether `report` already sits in the parent's transcript
+    /// (Go `reportRecorded`): the dedup guard between the wake
+    /// turn and the record fallback.
+    pub(crate) fn report_recorded(
+        &self,
+        parent_session_id: &str,
+        report: &proto::SubAgentReport,
+    ) -> bool {
+        match self.with_db(|db| db.list_messages(parent_session_id)) {
+            Ok(rows) => rows.iter().rev().any(|row| {
+                let msg = db_message_to_proto(row.clone());
+                msg.parts.iter().any(|part| {
+                    matches!(part, proto::ContentPart::SubAgentReport(existing) if existing == report)
+                })
+            }),
+            Err(_) => false,
+        }
+    }
+
+    /// Delivers a detached subagent's report by starting a parent
+    /// turn (Go `runReport`): when the parent session is idle the
+    /// turn runs with the report as its user message (prompt text
+    /// = `PromptText`, persisted part = the report alone);
+    /// returns false when the parent is busy, leaving the caller to
+    /// record the report into the transcript so it folds into the
+    /// next turn. No `RunComplete` is published (empty run id).
+    pub(crate) async fn run_report_turn(
+        &self,
+        parent_session_id: &str,
+        report: &proto::SubAgentReport,
+    ) -> Result<bool, String> {
+        let accepted = self.begin_accepted(parent_session_id);
+        let registered = {
+            let mut state = self.inner.lock();
+            if state.workspace_token().is_cancelled()
+                || state.active.contains_key(parent_session_id)
+            {
+                None
+            } else {
+                let workspace_token = state.workspace_token();
+                let session_token = workspace_token.child();
+                let run_token = session_token.child();
+                let turn_uid = self.inner.next_turn_uid();
+                state.active.insert(
+                    parent_session_id.to_string(),
+                    ActiveRun {
+                        session_token,
+                        run_token: run_token.clone(),
+                        started_at: Instant::now(),
+                        run_id: String::new(),
+                        turn_uid,
+                    },
+                );
+                Some(run_token)
+            }
+        };
+        let Some(run_token) = registered else {
+            accepted.close();
+            self.inner.sync_busy_flag(parent_session_id);
+            return Ok(false);
+        };
+        accepted.close();
+        self.inner.sync_busy_flag(parent_session_id);
+        let opts = RunOptions {
+            tool_allow: None,
+            agent_label: self.main_agent(),
+            provider_override: None,
+            is_subagent: false,
+            report_part: Some(report.clone()),
+        };
+        let _rc = self
+            .run_active(
+                &run_token,
+                parent_session_id,
+                &report.prompt_text(),
+                "",
+                true,
+                &[],
+                &opts,
+            )
+            .await;
+        {
+            let mut state = self.inner.lock();
+            let ours = state
+                .active
+                .get(parent_session_id)
+                .is_some_and(|active| Arc::ptr_eq(&active.run_token.inner, &run_token.inner));
+            if ours {
+                state.active.remove(parent_session_id);
+            }
+        }
+        self.inner.sync_busy_flag(parent_session_id);
+        Ok(true)
     }
 
     /// The session working directory for `session_id` (Go
@@ -1259,16 +1424,25 @@ impl Supervisor {
                 continue;
             }
             let input_value: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
-            let pre = hooks
-                .run_pre_tool_use_detailed(
-                    session_id,
-                    &call.name,
-                    &call.id,
-                    input_value,
-                    &session_dir,
-                    token,
-                )
-                .await;
+            // Subagents run without hook interception (Go
+            // `wrapToolsWithHooks(..., isSubAgent=true)`): the
+            // user's hook must not fire N times per delegated turn.
+            // The top-level subagent call itself is still hooked
+            // from the parent side.
+            let pre = if ctx.is_subagent {
+                PreToolUseOutcome::default()
+            } else {
+                hooks
+                    .run_pre_tool_use_detailed(
+                        session_id,
+                        &call.name,
+                        &call.id,
+                        input_value,
+                        &session_dir,
+                        token,
+                    )
+                    .await
+            };
             match &pre.outcome {
                 HookOutcome::Deny(reason) => {
                     slots[idx] = Some(error_tool_result(
@@ -2280,6 +2454,8 @@ impl Supervisor {
             tool_allow: None,
             agent_label: self.main_agent(),
             provider_override: None,
+            is_subagent: false,
+            report_part: None,
         };
         let rc = self
             .run_active(
@@ -2527,8 +2703,13 @@ impl Supervisor {
         );
 
         // The user message is persisted before the first provider
-        // call (and before any folded follow-up, as in Go).
-        let user_parts = user_message_parts(prompt, hidden_user_message, attachments);
+        // call (and before any folded follow-up, as in Go). A
+        // report wake turn persists the report part alone (Go
+        // `createUserMessage` with `call.Report`).
+        let user_parts = match &opts.report_part {
+            Some(report) => vec![proto::ContentPart::SubAgentReport(report.clone())],
+            None => user_message_parts(prompt, hidden_user_message, attachments),
+        };
         let user_msg = match self.persist_message(session_id, "user", user_parts, "", "") {
             Ok(msg) => msg,
             Err(err) => return error_complete(session_id, run_id, &err),
@@ -2982,6 +3163,8 @@ impl Supervisor {
                         opts.agent_label.clone()
                     },
                     tool_allow: opts.tool_allow.clone(),
+                    message_id: assistant_msg.id.clone(),
+                    is_subagent: opts.is_subagent,
                 };
                 // Every call passes the hook + permission gate in
                 // order before the dispatcher sees the survivors;

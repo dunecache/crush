@@ -3360,24 +3360,34 @@ fn subagent_tool_background_notice_and_report_over_wire() {
         .expect("child session id")
         .to_string();
     let label = meta["label"].as_str().expect("dispatch label").to_string();
-    assert!(label.starts_with("agent-"), "label: {label}");
+    assert!(label.ends_with("-agent-c1"), "named label: {label}");
 
     let (parent_id, title) = session_linkage(&path, &child_sid);
     assert_eq!(parent_id.as_deref(), Some(sid.as_str()));
     assert_eq!(title, "wire bg");
 
-    // Stop the parent loop (it would keep spawning background
-    // children on the replayed stub script); the detached child
-    // continues under its entry token regardless.
-    cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
-
-    // The detached child settles without the parent advancing and
-    // records its report into the parent session.
+    // Stop the parent loop from spawning more background children
+    // on the replayed stub script (fire-and-forget: under the stub
+    // each settling child wakes the parent with a report turn, so
+    // the session legitimately cycles busy and never reads idle).
+    // The already-detached children continue under their entry
+    // tokens; the first to settle records its report (wake turn
+    // when idle, transcript record while busy).
+    let cancel_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/cancel");
+    let (status, resp) = http(&server, "POST", &cancel_path, None).expect("post cancel");
+    assert_eq!(status, 200, "cancel accepted: {resp}");
     let _msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(30), |v| {
         find_subagent_report(v).is_some()
     });
     let report = find_subagent_report(&_msgs).expect("report recorded in parent session");
-    assert_eq!(report["label"], label, "report: {report}");
+    assert!(
+        report["label"]
+            .as_str()
+            .expect("report label")
+            .ends_with("-agent-c1"),
+        "named report label (any dispatch): {report}"
+    );
+    let _ = label;
     assert_eq!(
         report["failed"], true,
         "step-capped child reports failed: {report}"

@@ -726,8 +726,10 @@ pub struct ShellCommand {
     pub exit_code: i64,
 }
 
-/// Result a detached subagent reported back.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Result a detached subagent reported back (Go
+/// `message.SubAgentReport` fields and JSON tags; the trailing
+/// fields are the `enrichReport` enrichment).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubAgentReport {
     pub label: String,
     pub output: String,
@@ -736,6 +738,32 @@ pub struct SubAgentReport {
     /// Provider/model, for display.
     #[serde(default, skip_serializing_if = "str_is_empty")]
     pub model: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub input_tokens: i64,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub output_tokens: i64,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub cached_tokens: i64,
+    #[serde(default, skip_serializing_if = "f64_is_zero")]
+    pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub error: String,
+}
+
+impl SubAgentReport {
+    /// The report as the model reads it (Go `PromptText`).
+    pub fn prompt_text(&self) -> String {
+        format!(
+            "<subagent-report label={:?}>\n{}\n</subagent-report>",
+            self.label, self.output
+        )
+    }
 }
 
 /// One content part of a message. Serializes exactly like Go's

@@ -237,6 +237,15 @@ pub struct ToolCtx {
     pub session_dir: std::path::PathBuf,
     pub agent_name: String,
     pub tool_allow: Option<Vec<String>>,
+    /// Assistant message carrying this batch's tool calls (Go's
+    /// `GetMessageFromContext`); the subagent tool derives its
+    /// deterministic child session id from it.
+    pub message_id: String,
+    /// True for a subagent child run's dispatch batch: PreToolUse
+    /// hooks are suppressed for subagents (Go
+    /// `wrapToolsWithHooks(..., isSubAgent)`); the top-level
+    /// subagent call itself is still hooked from the parent side.
+    pub is_subagent: bool,
 }
 
 /// Executes tool calls for a step that finished with

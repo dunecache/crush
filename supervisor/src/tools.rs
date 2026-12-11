@@ -7075,6 +7075,8 @@ mod tests {
             session_dir: PathBuf::new(),
             agent_name: String::new(),
             tool_allow: None,
+            message_id: String::new(),
+            is_subagent: false,
         }
     }
 
@@ -8707,6 +8709,8 @@ mod tests {
             session_dir: PathBuf::new(),
             agent_name: String::new(),
             tool_allow: None,
+            message_id: String::new(),
+            is_subagent: false,
         };
         let result = dispatch_question_while_pending(
             &h,

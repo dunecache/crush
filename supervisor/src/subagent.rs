@@ -154,7 +154,9 @@ pub fn parse_model_ref(s: &str) -> Result<(String, String, String), String> {
 // --- Background label / notice ----------------------------------------------
 
 /// Go `backgroundLabel`: the call id's tail (after the last `_` or
-/// `-`, capped at the last 6 chars) behind an `agent-` prefix.
+/// `-`, capped at the last 6 chars) behind an `agent-` prefix. The
+/// tail is taken by chars so a multibyte call id cannot slice on a
+/// non-boundary.
 pub fn background_label(call_id: &str) -> String {
     let mut id = call_id;
     if let Some(pos) = id.rfind(['_', '-'])
@@ -162,17 +164,158 @@ pub fn background_label(call_id: &str) -> String {
     {
         id = &id[pos + 1..];
     }
-    if id.len() > 6 {
-        id = &id[id.len() - 6..];
-    }
-    if id.is_empty() {
+    let tail: String = id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail.is_empty() {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64 % 1_000_000)
             .unwrap_or(0);
         return format!("agent-{now_ms}");
     }
-    format!("agent-{id}")
+    format!("agent-{tail}")
+}
+
+/// Go `AgentToolSessionID` (`session.go`): the deterministic child
+/// session id `messageID$$toolCallID` for one dispatched call.
+pub fn agent_tool_session_id(message_id: &str, tool_call_id: &str) -> String {
+    format!("{message_id}$${tool_call_id}")
+}
+
+// --- Subagent namer (Go `subagent_name.go`) ---------------------------------
+
+/// First-name keys cycled in front of dispatch labels (borrowed
+/// from charmbracelet/creeper, Go parity).
+const SUBAGENT_FIRST_NAMES: &[&str] = &[
+    "akiko",
+    "andre",
+    "amy",
+    "alejandra",
+    "alexander",
+    "athena",
+    "benedict",
+    "benoit",
+    "betty",
+    "bianca",
+    "bjorn",
+    "boris",
+    "candice",
+    "candy",
+    "celeste",
+    "carlos",
+    "chuck",
+    "cindy",
+    "cleo",
+    "connie",
+    "constance",
+    "domina",
+    "enzo",
+    "emily",
+    "felipe",
+    "francis",
+    "freddy",
+    "geraldo",
+    "gunnar",
+    "gustavo",
+    "jacopo",
+    "jan",
+    "javier",
+    "joakim",
+    "karen",
+    "kieran",
+    "linda",
+    "luka",
+    "madeline",
+    "maria",
+    "massimo",
+    "mateus",
+    "nancy",
+    "noemie",
+    "mindy",
+    "nicolas",
+    "paulo",
+    "pepper",
+    "rafael",
+    "roberto",
+    "sarah",
+    "sasha",
+    "saskia",
+    "simon",
+    "sofia",
+    "tiago",
+    "valentina",
+    "xochitl",
+];
+
+struct NamerState {
+    order: Vec<usize>,
+    next: usize,
+    shuffled: bool,
+}
+
+/// Go `subagentNamer`: cycles through one shuffle of the first
+/// names, so a name never repeats until every other one was used.
+/// The shuffle is a Fisher–Yates over a time-seeded xorshift (the
+/// supervisor carries no RNG dependency).
+pub struct SubagentNamer {
+    state: Mutex<NamerState>,
+}
+
+impl Default for SubagentNamer {
+    fn default() -> Self {
+        SubagentNamer {
+            state: Mutex::new(NamerState {
+                order: Vec::new(),
+                next: 0,
+                shuffled: false,
+            }),
+        }
+    }
+}
+
+impl SubagentNamer {
+    /// Puts the next first name in front of `label` (Go `name`):
+    /// `"agent-x"` becomes something like `"betty-agent-x"`. An
+    /// empty label stays empty.
+    pub fn name(&self, label: &str) -> String {
+        let label = label.trim();
+        if label.is_empty() {
+            return String::new();
+        }
+        let mut state = self.state.lock().expect("namer mutex");
+        if !state.shuffled {
+            state.order = (0..SUBAGENT_FIRST_NAMES.len()).collect();
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                ^ (std::process::id() as u64) << 32
+                ^ 0x9E37_79B9_7F4A_7C15;
+            if seed == 0 {
+                seed = 0x2545_F491_4F6C_DD1D;
+            }
+            let mut next_u64 = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for i in (1..state.order.len()).rev() {
+                let j = (next_u64() % (i as u64 + 1)) as usize;
+                state.order.swap(i, j);
+            }
+            state.shuffled = true;
+        }
+        let first = SUBAGENT_FIRST_NAMES[state.order[state.next % state.order.len()]];
+        state.next += 1;
+        format!("{first}-{label}")
+    }
 }
 
 /// Go `time.Duration.String()` for the magnitudes the background
@@ -235,9 +378,10 @@ pub fn background_notice_text(label: &str, after: Duration) -> String {
 // --- Variant resolution -----------------------------------------------------
 
 /// The read-only default tool set for a `read` subagent when the
-/// snapshot's `agents.task` carries no `allowed_tools` (brief's
-/// fallback; Go's `SetupAgents` fills the same surface).
-pub const READ_DEFAULT_TOOLS: &[&str] = &["read", "grep", "glob", "skill"];
+/// snapshot's `agents.task` carries no `allowed_tools` (Go
+/// `resolveTaskTools`: the read-only set plus `shell`, plus the
+/// `skill` surface `SetupAgents` keeps).
+pub const READ_DEFAULT_TOOLS: &[&str] = &["read", "grep", "glob", "skill", "shell"];
 
 /// One resolved subagent variant (Go `resolveSubAgent` plus the
 /// `taskAgentConfig`/`customSubagent` branches of `agentTool`).
@@ -378,6 +522,14 @@ pub fn resolve_variant(
             let Some(agent_cfg) = snapshot_agent(snapshot, custom_id) else {
                 return Err(format!("unknown subagent {custom_id:?}"));
             };
+            // Builtin agents are main agents, not custom subagents
+            // (Go `customSubagent` rejects them: no source path) —
+            // unless the snapshot explicitly marks the id custom.
+            let builtin = matches!(custom_id, "coder" | "plan" | "task");
+            let marked_custom = agent_cfg.get("mode").and_then(Value::as_str) == Some("custom");
+            if builtin && !marked_custom {
+                return Err(format!("unknown subagent {custom_id:?}"));
+            }
             // Go `customSubagent` gates on source path + mode, both
             // `json:"-"` in Go and absent from the synced snapshot;
             // honor them when the snapshot does carry them, and the
@@ -387,7 +539,7 @@ pub fn resolve_variant(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mode_ok = match agent_cfg.get("mode").and_then(Value::as_str) {
-                Some(mode) => mode == "subagent" || mode == "all",
+                Some(mode) => mode == "subagent" || mode == "all" || mode == "custom",
                 None => true,
             };
             let source_ok = match agent_cfg.get("source_path") {
@@ -513,6 +665,9 @@ struct EntryInner {
     inline: bool,
     outcome: Option<ChildOutcome>,
     done: Arc<tokio::sync::Notify>,
+    /// Child session cost already rolled up into the parent (Go
+    /// `rolledUpCost`); each settle adds only the new delta.
+    rolled_up_cost: f64,
 }
 
 impl Default for EntryInner {
@@ -527,6 +682,7 @@ impl Default for EntryInner {
             inline: false,
             outcome: None,
             done: Arc::new(tokio::sync::Notify::new()),
+            rolled_up_cost: 0.0,
         }
     }
 }
@@ -577,25 +733,18 @@ impl DispatchedEntry {
         self.run_opts.lock().expect("entry opts mutex").clone()
     }
 
-    /// Starts a new run if idle (Go `claim`). `parent_token` is
-    /// `Some` for a synchronous start (the claim token becomes a
-    /// child of the parent run token, so a parent cancel cascades
-    /// through the token tree) and `None` for a detached start (the
-    /// claim token hangs off the workspace root, outliving the
-    /// parent turn). Returns the claim token and generation.
-    pub fn claim(
-        &self,
-        detached: bool,
-        parent_token: Option<&CancellationToken>,
-    ) -> Option<(CancellationToken, u64)> {
+    /// Starts a new run if idle (Go `claim`). The claim context is
+    /// detached from whatever turn asked for the run — a child of
+    /// the workspace root, always: a subagent outlives the turn
+    /// that started it and is stopped only through `stop` (the
+    /// synchronous inline wait stops it explicitly when the parent
+    /// turn is cancelled). Returns the claim token and generation.
+    pub fn claim(&self) -> Option<(CancellationToken, u64)> {
         let mut inner = self.inner.lock().expect("entry mutex");
         if inner.state == DispatchState::Running {
             return None;
         }
-        let token = match (detached, parent_token) {
-            (false, Some(parent)) => parent.child(),
-            _ => self.workspace_token.child(),
-        };
+        let token = self.workspace_token.child();
         inner.generation += 1;
         inner.state = DispatchState::Running;
         inner.token = Some(token.clone());
@@ -674,6 +823,49 @@ impl DispatchedEntry {
         self.inner.lock().expect("entry mutex").state == DispatchState::Running
     }
 
+    /// Whether run `generation` still has an inline caller (the
+    /// parent-cancel watcher stops only inline runs; a detached
+    /// run outlives the parent turn).
+    pub fn is_inline(&self, generation: u64) -> bool {
+        let inner = self.inner.lock().expect("entry mutex");
+        generation == inner.generation && inner.state == DispatchState::Running && inner.inline
+    }
+
+    /// Claims the child's not-yet-rolled-up cost delta (Go
+    /// `rollUpDispatchCost`): the child's own total is cumulative
+    /// across every run, so only the growth since the last rollup
+    /// is added to the parent.
+    pub fn take_rollup_delta(&self, child_cost: f64) -> f64 {
+        let mut inner = self.inner.lock().expect("entry mutex");
+        let delta = child_cost - inner.rolled_up_cost;
+        if delta > 0.0 {
+            inner.rolled_up_cost = child_cost;
+            delta
+        } else {
+            0.0
+        }
+    }
+
+    /// Run wall time in milliseconds (Go `enrichReport` duration).
+    pub fn duration_ms(&self) -> i64 {
+        let inner = self.inner.lock().expect("entry mutex");
+        match (inner.started, inner.ended) {
+            (Some(started), Some(ended)) => ended.duration_since(started).as_millis() as i64,
+            _ => 0,
+        }
+    }
+
+    /// The settled state's reported status string (Go
+    /// `dispatchState.reported`).
+    pub fn reported_status(&self) -> &'static str {
+        match self.inner.lock().expect("entry mutex").state {
+            DispatchState::Running => "running",
+            DispatchState::Failed => "failed",
+            DispatchState::Stopped => "stopped",
+            DispatchState::Finished => "finished",
+        }
+    }
+
     pub fn outcome(&self) -> Option<ChildOutcome> {
         self.inner.lock().expect("entry mutex").outcome.clone()
     }
@@ -720,6 +912,9 @@ pub struct SubagentRuntime {
     supervisor: Mutex<Option<Supervisor>>,
     entries: Mutex<HashMap<(String, String), Arc<DispatchedEntry>>>,
     background_after: Mutex<Duration>,
+    /// Go `coordinator.names`: hands each new subagent its first
+    /// name (`<first>-agent-<tail>` labels).
+    namer: SubagentNamer,
 }
 
 impl Default for SubagentRuntime {
@@ -728,6 +923,7 @@ impl Default for SubagentRuntime {
             supervisor: Mutex::new(None),
             entries: Mutex::new(HashMap::new()),
             background_after: Mutex::new(SUBAGENT_BACKGROUND_AFTER),
+            namer: SubagentNamer::default(),
         }
     }
 }
@@ -755,6 +951,12 @@ impl SubagentRuntime {
 
     pub fn set_background_after(&self, after: Duration) {
         *self.background_after.lock().expect("runtime mutex") = after;
+    }
+
+    /// The label for a new dispatch from its tool call (Go
+    /// `names.name(backgroundLabel(...))`).
+    fn dispatch_label(&self, call_id: &str) -> String {
+        self.namer.name(&background_label(call_id))
     }
 
     fn register(&self, entry: Arc<DispatchedEntry>) {
@@ -862,12 +1064,37 @@ fn background_metadata(
     Value::Object(map).to_string()
 }
 
+/// Stops an inline run when the parent turn is cancelled (Go
+/// `runSubAgentMaybeBackground`'s `ctx.Done` arm). The claim token
+/// itself is detached from the parent turn, so this watcher is
+/// what makes a synchronous call cascade — and it disarms itself
+/// the moment the run detaches, so a threshold-detached child
+/// survives a later cancel of the parent turn.
+fn spawn_parent_cancel_watcher(
+    entry: Arc<DispatchedEntry>,
+    generation: u64,
+    parent_token: CancellationToken,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = parent_token.cancelled() => {
+                if entry.is_inline(generation) {
+                    entry.stop("the parent turn was cancelled");
+                }
+            }
+            _ = entry.wait_settled(generation) => {}
+        }
+    });
+}
+
 /// Runs one unsettled generation in its own task, then settles the
-/// entry and — when the run was detached — records the report into
-/// the parent session exactly once (Go `runDispatched` +
-/// `reportDispatchResult`/`recordDispatchReport`; P5 records
-/// without waking the parent with a new turn, which Task 2's
-/// send/stop surface owns).
+/// entry and — when the run was detached — delivers the report
+/// exactly once (Go `runDispatched` + `reportDispatchResult`):
+/// rolls the child's cost delta into the parent first, enriches
+/// the report, then wakes the parent with a report turn when it
+/// is idle (falling back to recording the report into the
+/// transcript when the wake fails or the parent is busy; a stopped
+/// run records without waking, as in Go).
 fn run_dispatched(
     runtime: Arc<SubagentRuntime>,
     supervisor: Supervisor,
@@ -881,20 +1108,75 @@ fn run_dispatched(
         let rc = supervisor
             .run_isolated_turn(&entry.session_id, &prompt, token, &opts)
             .await;
+        // Cost rollup before settle (Go `rollUpDispatchCost` runs
+        // ahead of `entry.settle`): only the child's growth since
+        // the last generation is added to the parent.
+        let (_, _, _, child_cost) = supervisor.child_usage(&entry.session_id);
+        let delta = entry.take_rollup_delta(child_cost);
+        if delta > 0.0 {
+            supervisor.add_session_cost(&entry.parent_session_id, delta);
+        }
         let outcome = ChildOutcome::from_run(&rc);
         let (stop_reason, report) = entry.settle(generation, outcome.clone());
         runtime.prune();
         if !report {
             return;
         }
-        let report = report_for(&entry, &outcome, &stop_reason);
-        if let Err(err) = supervisor.record_subagent_report(&entry.parent_session_id, &report) {
-            eprintln!(
-                "Failed to record subagent report for {} in {}: {err}",
-                entry.label, entry.parent_session_id
-            );
+        let mut report = report_for(&entry, &outcome, &stop_reason);
+        enrich_report(&supervisor, &entry, &mut report);
+        if !stop_reason.is_empty() {
+            // A stopped subagent's parent already knows it was
+            // stopped: record the outcome without starting a turn.
+            record_report(&supervisor, &entry, &report);
+            return;
+        }
+        match supervisor
+            .run_report_turn(&entry.parent_session_id, &report)
+            .await
+        {
+            // The wake turn persisted the report as its user
+            // message (or the parent was busy and the turn refused):
+            // record only when the turn did not run and the report
+            // is not already in the transcript (Go `reportRecorded`
+            // dedup between the wake and the record fallback).
+            Ok(true) => {}
+            _ => {
+                if !supervisor.report_recorded(&entry.parent_session_id, &report) {
+                    record_report(&supervisor, &entry, &report);
+                }
+            }
         }
     });
+}
+
+/// Records one report into the parent session (Go
+/// `recordDispatchReport`), logging failures without losing the
+/// outcome silently.
+fn record_report(supervisor: &Supervisor, entry: &DispatchedEntry, report: &proto::SubAgentReport) {
+    if let Err(err) = supervisor.record_subagent_report(&entry.parent_session_id, report) {
+        eprintln!(
+            "Failed to record subagent report for {} in {}: {err}",
+            entry.label, entry.parent_session_id
+        );
+    }
+}
+
+/// Fills the enrichment fields of a settled report (Go
+/// `enrichReport` + `childUsage`): child session id, settled
+/// status, wall-clock duration, and the child's token/cost totals.
+fn enrich_report(
+    supervisor: &Supervisor,
+    entry: &DispatchedEntry,
+    report: &mut proto::SubAgentReport,
+) {
+    report.session_id = entry.session_id.clone();
+    report.status = entry.reported_status().to_string();
+    report.duration_ms = entry.duration_ms();
+    let (input, output, cached, cost) = supervisor.child_usage(&entry.session_id);
+    report.input_tokens = input;
+    report.output_tokens = output;
+    report.cached_tokens = cached;
+    report.cost_usd = cost;
 }
 
 /// Builds the `SubAgentReport` a settled detached run records
@@ -911,6 +1193,7 @@ fn report_for(
             output: format!("Stopped: {stop_reason}."),
             failed: true,
             model: entry.model_display.clone(),
+            ..Default::default()
         };
     }
     let (body, failed) = if outcome.content.is_empty() {
@@ -923,6 +1206,7 @@ fn report_for(
         output: body,
         failed,
         model: entry.model_display.clone(),
+        ..Default::default()
     }
 }
 
@@ -1009,7 +1293,7 @@ pub async fn execute_subagent(
             Some(entry) => entry,
             None => {
                 let entry = Arc::new(DispatchedEntry::new(
-                    background_label(&call.id),
+                    runtime.dispatch_label(&call.id),
                     params.session_id.clone(),
                     ctx.session_id.clone(),
                     resolved.access.clone(),
@@ -1023,7 +1307,16 @@ pub async fn execute_subagent(
     } else {
         let directory = supervisor.session_directory_for(&ctx.session_id);
         let directory_string = directory.display().to_string();
+        // Deterministic child id from the parent assistant message
+        // + this tool call (Go `CreateAgentToolSessionID`), so a
+        // resume after restart re-derives the same session.
+        let child_id = if ctx.message_id.is_empty() {
+            crate::workspace::new_uuid()
+        } else {
+            agent_tool_session_id(&ctx.message_id, &call.id)
+        };
         let child = match supervisor.create_child_session(
+            &child_id,
             &ctx.session_id,
             &resolved.title,
             Some(&directory_string),
@@ -1032,7 +1325,7 @@ pub async fn execute_subagent(
             Err(err) => return error_result(call, &format!("create session: {err}")),
         };
         let entry = Arc::new(DispatchedEntry::new(
-            background_label(&call.id),
+            runtime.dispatch_label(&call.id),
             child.id.clone(),
             ctx.session_id.clone(),
             resolved.access.clone(),
@@ -1047,12 +1340,13 @@ pub async fn execute_subagent(
         tool_allow: Some(resolved.allow.clone()),
         agent_label: resolved.agent_label.clone(),
         provider_override,
+        is_subagent: true,
+        report_part: None,
     };
     entry.set_run_opts(opts.clone());
 
     let background_after = runtime.background_after();
-    let detached_start = params.background;
-    let Some((token, generation)) = entry.claim(detached_start, Some(&ctx.run_token)) else {
+    let Some((token, generation)) = entry.claim() else {
         return error_result(
             call,
             &format!("subagent {:?} is already running", entry.label),
@@ -1086,6 +1380,11 @@ pub async fn execute_subagent(
     }
 
     entry.run_inline(generation);
+    // The claim token is detached from the parent turn; this
+    // watcher is what cascades a parent cancel into the inline
+    // run (and disarms at detach, so a backgrounded child
+    // survives a later parent cancel).
+    spawn_parent_cancel_watcher(entry.clone(), generation, ctx.run_token.clone());
     run_dispatched(
         runtime.clone(),
         supervisor.clone(),
@@ -1246,7 +1545,10 @@ mod tests {
         assert_eq!(resolved.access, "read");
         assert_eq!(resolved.agent_label, "task");
         assert_eq!(resolved.title, "look around");
-        assert_eq!(resolved.allow, vec!["read", "grep", "glob", "skill"]);
+        assert_eq!(
+            resolved.allow,
+            vec!["read", "grep", "glob", "skill", "shell"]
+        );
     }
 
     #[test]
@@ -1384,15 +1686,21 @@ mod tests {
     enum ChildBehavior {
         Text(String),
         Block,
-        Delayed { delay: Duration, text: String },
+        Delayed {
+            delay: Duration,
+            text: String,
+            usage: crate::provider::Usage,
+        },
     }
 
     /// Provider distinguishing parent requests (scripted steps from
-    /// a queue) from child requests (one behavior), recording every
-    /// request.
+    /// a queue, each with an optional pre-parts delay) from child
+    /// requests (a scripted queue when set, else one behavior),
+    /// recording every request.
     struct DistinguishingProvider {
         parent_session: String,
-        parent_steps: Mutex<VecDeque<Vec<ProviderPart>>>,
+        parent_steps: Mutex<VecDeque<(Vec<ProviderPart>, Duration)>>,
+        child_steps: Mutex<VecDeque<Vec<ProviderPart>>>,
         child: ChildBehavior,
         requests: Mutex<Vec<ProviderRequest>>,
     }
@@ -1426,17 +1734,44 @@ mod tests {
                 .push(req.clone());
             let token = ctx.token.clone();
             if req.session_id == self.parent_session {
-                let parts = self
+                let (parts, delay) = self
                     .parent_steps
                     .lock()
                     .expect("steps mutex")
                     .pop_front()
                     .unwrap_or_else(|| {
-                        vec![
-                            ProviderPart::Text("parent done".to_string()),
-                            ProviderPart::finish("end_turn"),
-                        ]
+                        (
+                            vec![
+                                ProviderPart::Text("parent done".to_string()),
+                                ProviderPart::finish("end_turn"),
+                            ],
+                            Duration::ZERO,
+                        )
                     });
+                Box::pin(async move {
+                    let stream: ProviderStream = Box::pin(async_stream::stream! {
+                        if delay > Duration::ZERO {
+                            let elapsed = tokio::select! {
+                                biased;
+                                _ = token.cancelled() => false,
+                                _ = tokio::time::sleep(delay) => true,
+                            };
+                            if !elapsed {
+                                return;
+                            }
+                        }
+                        for part in parts {
+                            yield part;
+                        }
+                    });
+                    Ok(stream)
+                })
+            } else if let Some(parts) = self
+                .child_steps
+                .lock()
+                .expect("child steps mutex")
+                .pop_front()
+            {
                 Box::pin(async move {
                     let stream: ProviderStream = Box::pin(futures_util::stream::iter(parts));
                     Ok(stream)
@@ -1461,9 +1796,10 @@ mod tests {
                             Box::pin(futures_util::stream::pending::<ProviderPart>());
                         Ok(stream)
                     }),
-                    ChildBehavior::Delayed { delay, text } => {
+                    ChildBehavior::Delayed { delay, text, usage } => {
                         let delay = *delay;
                         let text = text.clone();
+                        let usage = usage.clone();
                         Box::pin(async move {
                             let stream: ProviderStream = Box::pin(async_stream::stream! {
                                 let elapsed = tokio::select! {
@@ -1473,7 +1809,10 @@ mod tests {
                                 };
                                 if elapsed {
                                     yield ProviderPart::Text(text);
-                                    yield ProviderPart::finish("end_turn");
+                                    yield ProviderPart::Finish {
+                                        reason: "end_turn".to_string(),
+                                        usage,
+                                    };
                                 }
                             });
                             Ok(stream)
@@ -1601,7 +1940,13 @@ mod tests {
     ) -> Arc<DistinguishingProvider> {
         Arc::new(DistinguishingProvider {
             parent_session: parent_session.to_string(),
-            parent_steps: Mutex::new(steps.into_iter().collect()),
+            parent_steps: Mutex::new(
+                steps
+                    .into_iter()
+                    .map(|parts| (parts, Duration::ZERO))
+                    .collect(),
+            ),
+            child_steps: Mutex::new(VecDeque::new()),
             child,
             requests: Mutex::new(Vec::new()),
         })
@@ -1654,6 +1999,22 @@ mod tests {
         assert_eq!(
             child_row.directory.as_deref(),
             Some(h.data_dir.display().to_string().as_str())
+        );
+        // The child id is deterministic: parent assistant message
+        // id + "$$" + tool call id (Go `CreateAgentToolSessionID`).
+        let assistant_id = db_messages(&h, &h.parent_session)
+            .into_iter()
+            .find(|row| {
+                parts_of(row)
+                    .iter()
+                    .any(|part| part["type"] == "tool_call" && part["data"]["id"] == "c1")
+            })
+            .expect("assistant message carrying c1")
+            .id;
+        assert_eq!(
+            child_session_id,
+            agent_tool_session_id(&assistant_id, "c1"),
+            "deterministic child session id"
         );
 
         // The parent transcript carries the tool call and the
@@ -1819,6 +2180,7 @@ mod tests {
             ChildBehavior::Delayed {
                 delay: Duration::from_millis(400),
                 text: "late answer".to_string(),
+                usage: crate::provider::Usage::default(),
             },
         );
         let h = harness("detach", provider.clone(), None);
@@ -1878,8 +2240,33 @@ mod tests {
         assert!(
             reports[0]["label"]
                 .as_str()
-                .is_some_and(|l| l.starts_with("agent-")),
-            "{reports:?}"
+                .is_some_and(|l| l.ends_with("-agent-c1")),
+            "named label: {reports:?}"
+        );
+
+        // The wake turn ran: a later parent request carries the
+        // report as its prompt (Go `runReport` PromptText).
+        wait_until(
+            || {
+                provider.requests().iter().any(|req| {
+                    req.session_id == h.parent_session
+                        && req.prompt.contains("<subagent-report")
+                        && req.prompt.contains("late answer")
+                })
+            },
+            "wake-turn provider request carrying the report",
+        )
+        .await;
+        // Exactly one report part even after the wake turn.
+        wait_until(
+            || !h.supervisor.is_busy(&h.parent_session),
+            "wake turn to finish",
+        )
+        .await;
+        assert_eq!(
+            subagent_reports(&h, &h.parent_session).len(),
+            1,
+            "wake turn must not duplicate the report"
         );
     }
 
@@ -1894,6 +2281,7 @@ mod tests {
             ChildBehavior::Delayed {
                 delay: Duration::from_millis(200),
                 text: "bg answer".to_string(),
+                usage: crate::provider::Usage::default(),
             },
         );
         let h = harness("bgtrue", provider.clone(), None);
@@ -1994,13 +2382,16 @@ mod tests {
             .parent_steps
             .lock()
             .expect("steps mutex")
-            .push_front(tool_call_step(
-                "c2",
-                serde_json::json!({
-                    "description": "follow",
-                    "prompt": "follow up",
-                    "sessionID": child_session_id,
-                }),
+            .push_front((
+                tool_call_step(
+                    "c2",
+                    serde_json::json!({
+                        "description": "follow",
+                        "prompt": "follow up",
+                        "sessionID": child_session_id,
+                    }),
+                ),
+                Duration::ZERO,
             ));
         let second = tokio::time::timeout(
             Duration::from_secs(10),
@@ -2121,5 +2512,414 @@ mod tests {
             "model reference \"noslash\" is missing a provider/model separator"
         );
         assert!(provider.child_requests().is_empty());
+    }
+
+    // --- Fix round 1 --------------------------------------------------------
+
+    #[test]
+    fn background_label_never_slices_char_boundaries() {
+        // 8 two-byte chars: a byte-based tail would panic here.
+        let label = background_label("call-éééééééé");
+        assert_eq!(label, format!("agent-{}", "é".repeat(6)), "{label}");
+        assert_eq!(background_label("toolcall123456"), "agent-123456");
+    }
+
+    #[test]
+    fn namer_cycles_unique_first_names_in_front_of_label() {
+        let namer = SubagentNamer::default();
+        let first = namer.name("agent-abc123");
+        let second = namer.name("agent-abc123");
+        assert_ne!(first, second, "consecutive names differ within a cycle");
+        for label in [&first, &second] {
+            assert!(label.ends_with("-agent-abc123"), "{label}");
+            let head = label.split('-').next().expect("head");
+            assert!(
+                SUBAGENT_FIRST_NAMES.contains(&head),
+                "head {head} is a known first name: {label}"
+            );
+        }
+        assert_eq!(namer.name(""), "", "empty label stays empty");
+    }
+
+    #[test]
+    fn agent_tool_session_id_format_is_go_shape() {
+        assert_eq!(agent_tool_session_id("msg-1", "c1"), "msg-1$$c1");
+    }
+
+    #[test]
+    fn resolve_rejects_builtin_ids_as_custom_subagents() {
+        let snapshot = serde_json::json!({
+            "agents": {
+                "coder": {"allowed_tools": ["read"]},
+                "task": {"allowed_tools": ["read"]},
+                "plan": {"allowed_tools": ["read"]},
+            }
+        });
+        for id in ["coder", "task", "plan"] {
+            let err =
+                resolve_variant(&snapshot, "coder", id, "", &[]).expect_err("builtin refused");
+            assert_eq!(err, format!("unknown subagent {id:?}"));
+        }
+        // An explicit custom mode marker re-admits the id.
+        let snapshot = serde_json::json!({
+            "agents": {"task": {"allowed_tools": ["read"], "mode": "custom"}}
+        });
+        let resolved =
+            resolve_variant(&snapshot, "coder", "task", "", &[]).expect("marked custom resolves");
+        assert_eq!(resolved.agent_label, "task");
+        assert_eq!(resolved.allow, vec!["read"]);
+    }
+
+    /// C1: a threshold-detached child survives a later cancel of the
+    /// parent turn (the claim token hangs off the workspace root,
+    /// not the parent run token) and still completes + reports.
+    #[tokio::test]
+    async fn threshold_detached_child_survives_parent_cancel_same_turn() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "slow", "prompt": "take your time"}),
+            )],
+            ChildBehavior::Delayed {
+                delay: Duration::from_millis(500),
+                text: "late answer".to_string(),
+                usage: crate::provider::Usage::default(),
+            },
+        );
+        // The parent's second step blocks briefly, keeping the turn
+        // live well past the detach so the cancel lands mid-turn.
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_back((
+                vec![
+                    ProviderPart::Text("after detach".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+                Duration::from_millis(900),
+            ));
+        let h = harness("survive", provider.clone(), None);
+        h.supervisor
+            .set_subagent_background_after(Duration::from_millis(100));
+
+        let sup = h.supervisor.clone();
+        let parent_session = h.parent_session.clone();
+        let handle = tokio::spawn(async move {
+            sup.run(
+                &sup.workspace_token(),
+                &parent_session,
+                "delegate",
+                "run-survive",
+            )
+            .await
+        });
+
+        // Wait for the background handoff notice, then cancel the
+        // parent turn while the child is still running.
+        wait_until(
+            || {
+                tool_results(&h, &h.parent_session).iter().any(|r| {
+                    r["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("moved to the background"))
+                })
+            },
+            "background notice",
+        )
+        .await;
+        h.supervisor.cancel(&h.parent_session);
+
+        let rc = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("parent run ends after cancel")
+            .expect("task joins")
+            .expect("terminal payload");
+        assert!(rc.cancelled, "{rc:?}");
+
+        // The child was NOT cancelled with the parent: it completes
+        // with its real output and records a successful report.
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "surviving child's report",
+        )
+        .await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0]["output"], "late answer", "{reports:?}");
+        assert_ne!(reports[0]["failed"], Value::Bool(true), "{reports:?}");
+    }
+
+    /// I2: PreToolUse hooks fire for the parent's calls but are
+    /// suppressed inside the child run.
+    #[tokio::test]
+    async fn hooks_are_suppressed_inside_subagent_runs() {
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [{
+                "command": "echo '{\"decision\":\"deny\",\"reason\":\"read-denied\"}'",
+                "matcher": "^read$"
+            }]}
+        });
+        let provider = distinguishing(
+            "parent-1",
+            vec![
+                vec![
+                    ProviderPart::ToolCall {
+                        id: "c1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "marker.txt"}).to_string(),
+                    },
+                    ProviderPart::finish("tool_use"),
+                ],
+                tool_call_step(
+                    "c2",
+                    serde_json::json!({"description": "reader", "prompt": "read the marker"}),
+                ),
+            ],
+            ChildBehavior::Text("child read it".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .extend([
+                vec![
+                    ProviderPart::ToolCall {
+                        id: "cc1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "marker.txt"}).to_string(),
+                    },
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![
+                    ProviderPart::Text("child read it".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+            ]);
+        let h = harness("hookchild", provider.clone(), Some(config));
+        std::fs::write(h.data_dir.join("marker.txt"), "marker-content").expect("marker fixture");
+
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-hooks",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+
+        // Parent read was hook-denied.
+        let parent_results = tool_results(&h, &h.parent_session);
+        let denied = parent_results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c1")
+            .expect("parent read result");
+        assert_eq!(denied["is_error"], Value::Bool(true), "{denied}");
+        assert!(
+            denied["content"]
+                .as_str()
+                .expect("content")
+                .contains("read-denied"),
+            "{denied}"
+        );
+        // The subagent call itself returned the child's text.
+        let sub_result = parent_results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c2")
+            .expect("subagent result");
+        assert_eq!(sub_result["content"], "child read it", "{sub_result}");
+
+        // Inside the child run the same read executed (no hook).
+        let child_session_id = provider.child_requests()[0].session_id.clone();
+        let child_results = tool_results(&h, &child_session_id);
+        let child_read = child_results
+            .iter()
+            .find(|r| r["tool_call_id"] == "cc1")
+            .expect("child read result");
+        assert_ne!(child_read["is_error"], Value::Bool(true), "{child_read}");
+        assert!(
+            child_read["content"]
+                .as_str()
+                .expect("content")
+                .contains("marker-content"),
+            "{child_read}"
+        );
+    }
+
+    /// I3: a child session inherits the parent's automatic approval,
+    /// so its write tool executes without a grant round-trip.
+    #[tokio::test]
+    async fn child_inherits_parent_auto_approval() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "write", "description": "writer", "prompt": "write the file"}),
+            )],
+            ChildBehavior::Text("unused".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .extend([
+                vec![
+                ProviderPart::ToolCall {
+                    id: "cc1".to_string(),
+                    name: "write".to_string(),
+                    input:
+                        serde_json::json!({"path": "child-out.txt", "content": "written by child"})
+                            .to_string(),
+                },
+                ProviderPart::finish("tool_use"),
+            ],
+                vec![
+                    ProviderPart::Text("wrote it".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+            ]);
+        let h = harness("autoinherit", provider.clone(), None);
+        h.supervisor
+            .permission_broker()
+            .auto_approve_session(&h.parent_session);
+
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-autoinherit",
+            ),
+        )
+        .await
+        .expect("parent run completes without a permission round-trip")
+        .expect("terminal payload");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+
+        let written = h.data_dir.join("child-out.txt");
+        assert_eq!(
+            std::fs::read_to_string(&written).expect("child wrote the file"),
+            "written by child"
+        );
+        let child_session_id = provider.child_requests()[0].session_id.clone();
+        assert!(
+            h.registry
+                .is_session_auto_approved(&h.ws_id, &child_session_id),
+            "inheritance recorded for the child session"
+        );
+        let results = tool_results(&h, &h.parent_session);
+        let sub_result = results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c1")
+            .expect("subagent result");
+        assert_eq!(sub_result["content"], "wrote it", "{sub_result}");
+    }
+
+    /// I4: the detached report carries enrichment (session, status,
+    /// real token totals, cost) and the settle rollup moves the
+    /// child's cost delta into the parent session.
+    #[tokio::test]
+    async fn detached_report_carries_usage_and_rolls_up_cost() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "metered", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Delayed {
+                delay: Duration::from_millis(400),
+                text: "metered answer".to_string(),
+                usage: crate::provider::Usage {
+                    input_tokens: 11,
+                    output_tokens: 7,
+                    total_tokens: 18,
+                },
+            },
+        );
+        let h = harness("usage", provider.clone(), None);
+
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-usage",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+
+        // While the child runs, stamp a cost onto its session row so
+        // the rollup has a nonzero delta to move.
+        wait_until(
+            || !provider.child_requests().is_empty(),
+            "child request to arrive",
+        )
+        .await;
+        let child_session_id = provider.child_requests()[0].session_id.clone();
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                let session = db
+                    .get_session(&child_session_id)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?
+                    .expect("child session");
+                db.update_session(&crate::db::UpdateSessionParams {
+                    id: session.id.clone(),
+                    parent_session_id: session.parent_session_id.clone(),
+                    title: session.title.clone(),
+                    message_count: session.message_count,
+                    prompt_tokens: session.prompt_tokens,
+                    completion_tokens: session.completion_tokens,
+                    cost: 0.25,
+                    summary_message_id: session.summary_message_id.clone(),
+                    channel: session.channel.clone(),
+                    directory: session.directory.clone(),
+                })
+                .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("stamp child cost");
+
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "metered report to land",
+        )
+        .await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let report = &reports[0];
+        assert_eq!(report["output"], "metered answer", "{report}");
+        assert_eq!(report["session_id"], child_session_id, "{report}");
+        assert_eq!(report["status"], "finished", "{report}");
+        assert_eq!(report["input_tokens"], 11, "{report}");
+        assert_eq!(report["output_tokens"], 7, "{report}");
+        assert_eq!(report["cost_usd"], 0.25, "{report}");
+
+        // The rollup moved the child's cost delta into the parent.
+        let parent_session = h.parent_session.clone();
+        wait_until(
+            || {
+                h.registry
+                    .with_db(&h.ws_id, |db: &Db| {
+                        db.get_session(&parent_session)
+                            .map(|s| s.map(|s| s.cost).unwrap_or_default())
+                            .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))
+                    })
+                    .map(|cost| (cost - 0.25).abs() < 1e-9)
+                    .unwrap_or(false)
+            },
+            "parent cost to absorb the child delta",
+        )
+        .await;
     }
 }

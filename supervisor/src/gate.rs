@@ -521,7 +521,7 @@ impl PermissionBroker {
         self.lock().auto_approved.insert(session_id.to_string());
     }
 
-    fn is_auto_approved(&self, session_id: &str) -> bool {
+    pub(crate) fn is_auto_approved(&self, session_id: &str) -> bool {
         if self.lock().auto_approved.contains(session_id) {
             return true;
         }
