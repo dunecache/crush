@@ -624,6 +624,12 @@ fn run_catalog_tool<'js>(
     interrupt: &Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<Value<'js>, rquickjs::Error> {
+    // Post-stop re-entry guard: microtasks queued before a gate stop
+    // can still fire while the program unwinds; never invoke the tool
+    // (or even record the call) once execution has stopped.
+    if stopped_error(interrupt, deadline).is_some() {
+        return Err(abort_unstoppable(ctx));
+    }
     let call_args = export_args(args);
     match run(call_args.clone()) {
         Err(err) => {
@@ -746,6 +752,11 @@ fn run_fetch<'js>(
     deadline: Instant,
     max_response_bytes: usize,
 ) -> Result<Value<'js>, rquickjs::Error> {
+    // Post-stop re-entry guard (see `run_catalog_tool`): never issue a
+    // fetch once execution has stopped, even from a queued `.then`.
+    if stopped_error(interrupt, deadline).is_some() {
+        return Err(abort_unstoppable(ctx));
+    }
     let url = fetch_url(args.first());
     if url.is_empty() {
         return Err(js_throw(ctx, "fetch: missing URL"));
@@ -1783,6 +1794,53 @@ mod tests {
         assert_eq!(exec.stop_reason.as_deref(), Some("halted-by-gate"));
         assert_eq!(exec.tool_calls.len(), 1);
         assert!(exec.tool_calls[0].is_error);
+    }
+
+    #[test]
+    fn catalog_no_reentry_after_stop_from_queued_then() {
+        // Regression (fix round 1, I1): a `.then` callback queued before
+        // the stop (and a direct call in the same async segment) must
+        // not invoke any catalog tool or fetch while unwinding.
+        let marks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let marks_clone = Arc::clone(&marks);
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetches_clone = Arc::clone(&fetches);
+        let catalog = vec![
+            fake_tool("stopper", |_| {
+                Ok(CatalogResult::stop("halted-by-gate", StopKind::Halt))
+            }),
+            fake_tool("mark", move |_| {
+                marks_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(CatalogResult::ok("marked"))
+            }),
+        ];
+        let fetch = fake_fetch(move |_| {
+            fetches_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(fetch_data("fetched"))
+        });
+        let code = r#"
+            await Promise.resolve();
+            Promise.resolve().then(() => tools.mark());
+            Promise.resolve().then(() => fetch("http://example.test/"));
+            try { tools.stopper() } catch (e) { tools.mark() }
+            tools.mark();
+            return "done";
+        "#;
+        let (exec, err) = bridged(code, catalog, Some(fetch));
+        let err = err.expect("stop should abort execution with an error");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert_eq!(
+            marks.load(Ordering::SeqCst),
+            0,
+            "no catalog tool may run after the stop"
+        );
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            0,
+            "no fetch may run after the stop"
+        );
+        assert_eq!(exec.stop_kind, Some(StopKind::Halt));
+        assert_eq!(exec.tool_calls.len(), 1, "only the stopping call ran");
     }
 
     #[test]

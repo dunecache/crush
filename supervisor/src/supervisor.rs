@@ -2443,10 +2443,19 @@ impl Supervisor {
         code: &str,
         opts: &crate::codemode::ExecuteOptions,
     ) -> CodemodeOutcome {
-        let dispatcher = self
-            .tool_dispatcher
-            .clone()
-            .expect("codemode requires a tool dispatcher");
+        let Some(dispatcher) = self.tool_dispatcher.clone() else {
+            return CodemodeOutcome {
+                execution: crate::codemode::Execution {
+                    output: String::new(),
+                    tool_calls: Vec::new(),
+                    files: Vec::new(),
+                    metadata: Value::Null,
+                    stop_reason: None,
+                    stop_kind: None,
+                },
+                error: Some("codemode: no tool dispatcher configured".to_string()),
+            };
+        };
         let timeout = if opts.timeout.is_zero() {
             crate::codemode::DEFAULT_TIMEOUT
         } else {
@@ -2518,10 +2527,31 @@ impl Supervisor {
             let supervisor = self.clone();
             let worker_ctx = ctx.clone();
             let worker_child = child.clone();
+            let worker_interrupt = Arc::clone(&interrupt);
             let worker_dispatcher = Arc::clone(&dispatcher);
             let worker_session = session_id.to_string();
             tokio::spawn(async move {
                 while let Some(request) = req_rx.recv().await {
+                    // Token-cancelled before handling: refuse without
+                    // gating or dispatching, and raise the JS interrupt
+                    // flag here so the stopped outcome does not depend
+                    // on flag-setting races on the JS side.
+                    if worker_child.is_cancelled() {
+                        worker_interrupt.store(true, Ordering::SeqCst);
+                        match request {
+                            BridgeRequest::Catalog { reply, .. } => {
+                                let _ = reply.send(Err(
+                                    "codemode: execution stopped: interrupted".to_string()
+                                ));
+                            }
+                            BridgeRequest::Fetch { reply, .. } => {
+                                let _ = reply.send(Err(
+                                    "codemode: execution stopped: interrupted".to_string()
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                     match request {
                         BridgeRequest::Catalog { name, args, reply } => {
                             let input =
@@ -2542,7 +2572,20 @@ impl Supervisor {
                                     &worker_child,
                                 )
                                 .await;
-                            let _ = reply.send(codemode_catalog_reply(dispatched));
+                            // Token cancelled while gating/dispatching
+                            // (e.g. permission prompt cancelled by the
+                            // parent token): map to the stopped outcome
+                            // worker-side — set the flag before replying
+                            // so the JS abort is uncatchable regardless
+                            // of watcher timing.
+                            if worker_child.is_cancelled() {
+                                worker_interrupt.store(true, Ordering::SeqCst);
+                                let _ = reply.send(Err(
+                                    "codemode: execution stopped: interrupted".to_string()
+                                ));
+                            } else {
+                                let _ = reply.send(codemode_catalog_reply(dispatched));
+                            }
                         }
                         BridgeRequest::Fetch { request, reply } => {
                             let fetched = codemode_fetch(
@@ -2552,7 +2595,14 @@ impl Supervisor {
                                 &worker_child,
                             )
                             .await;
-                            let _ = reply.send(fetched);
+                            if worker_child.is_cancelled() {
+                                worker_interrupt.store(true, Ordering::SeqCst);
+                                let _ = reply.send(Err(
+                                    "codemode: execution stopped: interrupted".to_string()
+                                ));
+                            } else {
+                                let _ = reply.send(fetched);
+                            }
                         }
                     }
                 }
@@ -6388,6 +6438,11 @@ fn bridge_blocking<T>(
     interrupt: &AtomicBool,
     build: impl FnOnce(std::sync::mpsc::Sender<Result<T, String>>) -> BridgeRequest,
 ) -> Result<T, String> {
+    // Check before send: after a stop, queued JS callbacks must not
+    // enqueue new gated work at all.
+    if interrupt.load(Ordering::SeqCst) {
+        return Err("codemode: execution stopped: interrupted".to_string());
+    }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     tx.send(build(reply_tx))
         .map_err(|_| "codemode: execution stopped: interrupted".to_string())?;
@@ -6479,17 +6534,36 @@ fn files_from_metadata(metadata: &Value) -> Vec<String> {
     files
 }
 
-/// Executes one bridged fetch through the shared reqwest transport:
-/// the request races the deadline child token and the remaining
-/// deadline timeout, and the body read stops just past the cap (the
-/// codemode layer applies the truncation marker).
+/// Executes one bridged fetch on a dedicated reqwest client whose
+/// redirect policy records whether any redirect was followed (Go
+/// `resp.Request.Response != nil` parity — a final-URL string compare
+/// misses redirect-back-to-origin chains and bare-host
+/// normalization). The request races the deadline child token and
+/// the remaining deadline timeout; the body read stops just past the
+/// cap, raw bytes are capped and tail-trimmed before any lossy
+/// conversion, and the codemode layer applies the truncation marker.
 async fn codemode_fetch(
     request: crate::codemode::FetchRequest,
     max_response_bytes: usize,
     deadline: Instant,
     token: &CancellationToken,
 ) -> Result<crate::codemode::FetchResponseData, String> {
-    let client = crate::transport::Transport::shared().client.clone();
+    let redirected_flag = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::clone(&redirected_flag);
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > 10 {
+            attempt.stop()
+        } else {
+            if !attempt.previous().is_empty() {
+                recorded.store(true, Ordering::SeqCst);
+            }
+            attempt.follow()
+        }
+    });
+    let client = reqwest::Client::builder()
+        .redirect(policy)
+        .build()
+        .map_err(|e| e.to_string())?;
     let method_str = if request.method.is_empty() {
         "GET"
     } else {
@@ -6518,7 +6592,7 @@ async fn codemode_fetch(
         None => status.as_u16().to_string(),
     };
     let final_url = response.url().clone();
-    let redirected = final_url.as_str() != request.url.as_str();
+    let redirected = redirected_flag.load(Ordering::SeqCst);
     let headers: Vec<(String, String)> = response
         .headers()
         .iter()
@@ -6546,13 +6620,25 @@ async fn codemode_fetch(
             None => break,
         }
     }
+    // Cap raw bytes before lossy conversion: keep at most cap+1 bytes,
+    // trim only an incomplete UTF-8 tail (a split codepoint at the
+    // cut), then lossy-decode what remains.
+    bytes.truncate(max_response_bytes + 1);
+    let mut end = bytes.len();
+    loop {
+        match std::str::from_utf8(&bytes[..end]) {
+            Ok(_) => break,
+            Err(e) if e.error_len().is_none() => end = e.valid_up_to(),
+            Err(_) => break,
+        }
+    }
     Ok(crate::codemode::FetchResponseData {
         status: status.as_u16(),
         status_text,
         url: final_url.to_string(),
         redirected,
         headers,
-        text: String::from_utf8_lossy(&bytes).into_owned(),
+        text: String::from_utf8_lossy(&bytes[..end]).into_owned(),
     })
 }
 
@@ -9027,8 +9113,10 @@ mod tests {
     }
 
     /// Loopback mock for codemode fetch: `/text`, `/json`, `/big`
-    /// (100 bytes), `/redir` (302 to `/text`). Returns base URL and
-    /// every captured request in arrival order.
+    /// (100 bytes), `/redir` (302 to `/text`), `/origin`↔`/mid`
+    /// (redirect-back-to-origin, stateful), `/binary` (invalid-UTF-8
+    /// bytes). Returns base URL and every captured request in arrival
+    /// order.
     async fn spawn_fetch_mock() -> (String, Arc<Mutex<Vec<CapturedFetch>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -9084,26 +9172,53 @@ mod tests {
                     .nth(1)
                     .unwrap_or_default()
                     .to_string();
-                let (status, reason, extra, payload) = if path == "/redir" {
-                    (302, "Found", "location: /text\r\n", String::new())
-                } else if path == "/json" {
-                    (
-                        200,
-                        "OK",
-                        "content-type: application/json\r\nx-test: yes\r\n",
-                        r#"{"a":1,"b":"x"}"#.to_string(),
-                    )
-                } else if path == "/big" {
-                    (200, "OK", "x-test: yes\r\n", "a".repeat(100))
-                } else {
-                    (200, "OK", "x-test: yes\r\n", "hello world".to_string())
-                };
+                let origin_hits = cap
+                    .lock()
+                    .expect("capture mutex")
+                    .iter()
+                    .filter(|c| c.request_line.split_whitespace().nth(1) == Some("/origin"))
+                    .count();
+                let (status, reason, extra, payload): (u16, &str, String, Vec<u8>) =
+                    if path == "/redir" {
+                        (302, "Found", "location: /text\r\n".to_string(), Vec::new())
+                    } else if path == "/origin" && origin_hits <= 1 {
+                        (302, "Found", "location: /mid\r\n".to_string(), Vec::new())
+                    } else if path == "/mid" {
+                        (
+                            302,
+                            "Found",
+                            "location: /origin\r\n".to_string(),
+                            Vec::new(),
+                        )
+                    } else if path == "/origin" {
+                        (200, "OK", "x-test: yes\r\n".to_string(), b"home".to_vec())
+                    } else if path == "/json" {
+                        (
+                            200,
+                            "OK",
+                            "content-type: application/json\r\nx-test: yes\r\n".to_string(),
+                            r#"{"a":1,"b":"x"}"#.as_bytes().to_vec(),
+                        )
+                    } else if path == "/big" {
+                        (200, "OK", "x-test: yes\r\n".to_string(), vec![b'a'; 100])
+                    } else if path == "/binary" {
+                        let mut payload = vec![0xffu8; 50];
+                        payload.extend_from_slice(b"aaaaaaaaaa");
+                        (200, "OK", "x-test: yes\r\n".to_string(), payload)
+                    } else {
+                        (
+                            200,
+                            "OK",
+                            "x-test: yes\r\n".to_string(),
+                            b"hello world".to_vec(),
+                        )
+                    };
                 let head_out = format!(
                     "HTTP/1.1 {status} {reason}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
                     payload.len()
                 );
                 let _ = sock.write_all(head_out.as_bytes()).await;
-                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
                 let _ = sock.flush().await;
                 let _ = sock.shutdown().await;
             }
@@ -9228,6 +9343,225 @@ mod tests {
             .await;
         assert!(outcome.error.is_none(), "{outcome:?}");
         assert_eq!(outcome.execution.output, "fetch: missing URL");
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_no_reentry_after_stop() {
+        // Regression (fix round 1, I1): `.then` callbacks queued before
+        // a deny-stop must not dispatch tools or issue fetches while
+        // the program unwinds.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodepoststop", provider, None, "normal");
+        seed_session(&h, "s1");
+        let (base, captured) = spawn_fetch_mock().await;
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(CodemodeTestDispatcher {
+            prompt: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let ctx = codemode_test_ctx(&h);
+        let code = r#"
+            await Promise.resolve();
+            Promise.resolve().then(() => tools.shell({command: "fallback"}));
+            Promise.resolve().then(() => fetch("__BASE__/text"));
+            try { tools.shell({command: "ls"}) } catch (e) { return "caught"; }
+            return "after";
+        "#
+        .replace("__BASE__", &base);
+        let task = tokio::spawn(async move {
+            supervisor
+                .run_codemode(&ctx, "s1", &code, &codemode_test_opts())
+                .await
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let requests = permission_requests(&events);
+        assert_eq!(requests.len(), 1, "one prompt: {events:?}");
+        let id = requests[0]["id"].as_str().expect("prompt id").to_string();
+        assert!(broker.deny(&id), "deny resolves");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("execution settles after deny")
+            .expect("task ok");
+        let err = outcome.error.expect("deny-stop must abort the program");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert_eq!(
+            outcome.execution.stop_kind,
+            Some(crate::codemode::StopKind::DenyStop)
+        );
+        assert!(
+            dispatcher.seen.lock().expect("seen mutex").is_empty(),
+            "no catalog call may dispatch after the stop"
+        );
+        assert!(
+            captured.lock().expect("capture mutex").is_empty(),
+            "no fetch may be issued after the stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_parent_cancel_during_prompt_is_uncatchable() {
+        // Fix round 1 minor: cancelling the parent run token while a
+        // permission prompt is pending maps worker-side to a stopped
+        // outcome; JS try/catch must not swallow it.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodeparentcancel", provider, None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(CodemodeTestDispatcher {
+            prompt: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let ctx = codemode_test_ctx(&h);
+        let run_token = ctx.run_token.clone();
+        let task = tokio::spawn(async move {
+            supervisor
+                .run_codemode(
+                    &ctx,
+                    "s1",
+                    r#"try { tools.shell({command: "ls"}) } catch (e) { return "caught"; } return "after";"#,
+                    &codemode_test_opts(),
+                )
+                .await
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        assert_eq!(
+            permission_requests(&events).len(),
+            1,
+            "one prompt: {events:?}"
+        );
+        run_token.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("execution settles after cancel")
+            .expect("task ok");
+        let err = outcome.error.expect("parent cancel must stop execution");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert_ne!(
+            outcome.execution.output, "caught",
+            "post-catch program must not continue after cancel"
+        );
+        assert!(
+            dispatcher.seen.lock().expect("seen mutex").is_empty(),
+            "cancelled call must never dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_no_dispatcher_returns_error() {
+        // Fix round 1 minor: missing dispatcher is an outcome error,
+        // not a panic.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodenodispatch", provider, None, "normal");
+        seed_session(&h, "s1");
+        let mut supervisor = h.supervisor.clone();
+        supervisor.tool_dispatcher = None;
+        let ctx = codemode_test_ctx(&h);
+        let outcome = supervisor
+            .run_codemode(&ctx, "s1", "1", &codemode_test_opts())
+            .await;
+        let err = outcome.error.expect("missing dispatcher must error");
+        assert!(err.contains("no tool dispatcher"), "{err}");
+        assert!(outcome.execution.output.is_empty());
+        assert!(outcome.execution.stop_kind.is_none());
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_fetch_redirect_parity() {
+        // Fix round 1, I2: `redirected` mirrors Go
+        // `resp.Request.Response != nil` via the recording redirect
+        // policy — bare-host normalization is not a redirect, and a
+        // redirect chain back to the origin URL still is.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemoderedir", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let (base, _captured) = spawn_fetch_mock().await;
+        let supervisor = h.supervisor.clone();
+        let ctx = codemode_test_ctx(&h);
+        let opts = codemode_test_opts();
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(
+                    r#"const r = fetch("{base}"); return [String(r.redirected), r.url, r.text()].join("|");"#
+                ),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(
+            outcome.execution.output,
+            format!("false|{base}/|hello world"),
+            "bare host: no redirect, normalized url"
+        );
+
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(
+                    r#"const r = fetch("{base}/origin"); return [String(r.redirected), r.url, r.text()].join("|");"#
+                ),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(
+            outcome.execution.output,
+            format!("true|{base}/origin|home"),
+            "redirect back to origin still counts as redirected"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_fetch_binary_body_capped_as_bytes() {
+        // Fix round 1 minor: raw body bytes are capped (and only an
+        // incomplete UTF-8 tail trimmed) before lossy conversion, so
+        // a binary body over the cap stays bounded with the marker.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodebinarycap", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let (base, _captured) = spawn_fetch_mock().await;
+        let supervisor = h.supervisor.clone();
+        let ctx = codemode_test_ctx(&h);
+        let opts = crate::codemode::ExecuteOptions {
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 10,
+            ..Default::default()
+        };
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                &format!(r#"const r = fetch("{base}/binary"); return r.text();"#),
+                &opts,
+            )
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(
+            outcome.execution.output.contains("[response truncated]"),
+            "{outcome:?}"
+        );
+        assert!(
+            outcome.execution.output.len() < 100,
+            "binary body must stay bounded: {outcome:?}"
+        );
     }
 
     #[tokio::test]
