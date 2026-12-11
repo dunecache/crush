@@ -28,6 +28,13 @@ async fn main() -> ExitCode {
         }
     };
 
+    // TCP gate: refuse unauthenticated non-loopback binds at startup
+    // unless CRUSH_ALLOW_UNAUTHENTICATED_TCP opts in.
+    if let Err(e) = cli::check_tcp_bind_gate(&host, cli::allow_unauthenticated_tcp_from_env()) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+
     if let Some(dir) = &args.data_dir
         && let Err(e) = std::fs::create_dir_all(dir)
     {

@@ -6,6 +6,11 @@ use std::path::{Component, Path, PathBuf};
 /// server's portable `sun_path` bound.
 const MAX_UNIX_SOCKET_PATH_LEN: usize = 104;
 
+/// Environment opt-in for unauthenticated non-loopback TCP binds: a
+/// `Host::Tcp` on a non-loopback address is refused at startup unless
+/// this is set to a Go `strconv.ParseBool` spelling of true.
+pub const ALLOW_UNAUTHENTICATED_TCP_ENV: &str = "CRUSH_ALLOW_UNAUTHENTICATED_TCP";
+
 pub const USAGE: &str = "\
 Usage: crush-supervisor [OPTIONS]
 
@@ -50,6 +55,7 @@ pub enum CliError {
     UnknownFlag(String),
     UnexpectedArgument(String),
     InvalidValue { flag: String, value: String },
+    UnauthenticatedTcpBindRefused(String),
 }
 
 impl fmt::Display for CliError {
@@ -69,6 +75,12 @@ impl fmt::Display for CliError {
             CliError::InvalidValue { flag, value } => {
                 write!(f, "invalid value {value:?} for flag {flag}")
             }
+            CliError::UnauthenticatedTcpBindRefused(addr) => write!(
+                f,
+                "refusing unauthenticated TCP bind on non-loopback address {addr}: \
+                 set {ALLOW_UNAUTHENTICATED_TCP_ENV}=1 to allow unauthenticated \
+                 non-loopback TCP binds (loopback binds are always allowed)"
+            ),
         }
     }
 }
@@ -113,6 +125,33 @@ pub fn parse_host(input: &str) -> Result<Host, CliError> {
         }
         other => Err(CliError::UnsupportedScheme(other.to_string())),
     }
+}
+
+/// Whether an [`ALLOW_UNAUTHENTICATED_TCP_ENV`] value opts in to
+/// unauthenticated non-loopback TCP binds: exactly the Go
+/// `strconv.ParseBool` spellings of true (`1`, `t`, `T`, `true`,
+/// `TRUE`, `True`). Every other value — including unset and values
+/// `ParseBool` would reject — does not opt in.
+pub fn allow_unauthenticated_tcp_value(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "t" | "T" | "true" | "TRUE" | "True"))
+}
+
+/// Reads the unauthenticated-TCP opt-in from the environment.
+pub fn allow_unauthenticated_tcp_from_env() -> bool {
+    allow_unauthenticated_tcp_value(std::env::var(ALLOW_UNAUTHENTICATED_TCP_ENV).ok().as_deref())
+}
+
+/// Startup gate for TCP binds: a non-loopback [`Host::Tcp`] bind is
+/// refused unless `allow_unauthenticated_tcp` opts in. Loopback TCP
+/// and every unix/abstract host are always allowed.
+pub fn check_tcp_bind_gate(host: &Host, allow_unauthenticated_tcp: bool) -> Result<(), CliError> {
+    if let Host::Tcp(addr) = host
+        && !addr.ip().is_loopback()
+        && !allow_unauthenticated_tcp
+    {
+        return Err(CliError::UnauthenticatedTcpBindRefused(addr.to_string()));
+    }
+    Ok(())
 }
 
 /// Makes a relative unix socket path absolute against `cwd` and cleans
@@ -322,6 +361,64 @@ mod tests {
             parse_host("tcp://not-an-address"),
             Err(CliError::InvalidTcpAddress(_))
         ));
+    }
+
+    #[test]
+    fn tcp_gate_refuses_non_loopback_without_env() {
+        for addr in ["0.0.0.0:8080", "[::]:8080", "192.0.2.10:8080"] {
+            let host = parse_host(&format!("tcp://{addr}")).unwrap();
+            let err = check_tcp_bind_gate(&host, false).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(ALLOW_UNAUTHENTICATED_TCP_ENV),
+                "refusal must name the opt-in env for {addr}: {text}"
+            );
+            assert!(text.contains(addr), "refusal must name the addr: {text}");
+            // The same bind is allowed once the env opts in.
+            check_tcp_bind_gate(&host, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn tcp_gate_allows_loopback_and_unix_without_env() {
+        for addr in ["127.0.0.1:8080", "127.0.0.2:8080", "[::1]:8080"] {
+            let host = parse_host(&format!("tcp://{addr}")).unwrap();
+            check_tcp_bind_gate(&host, false).unwrap();
+        }
+        for input in ["unix:///tmp/c.sock", "unix://@abstract"] {
+            let host = parse_host(input).unwrap();
+            check_tcp_bind_gate(&host, false).unwrap();
+            check_tcp_bind_gate(&host, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn tcp_gate_env_spellings_match_go_parse_bool() {
+        for value in ["1", "t", "T", "true", "TRUE", "True"] {
+            assert!(
+                allow_unauthenticated_tcp_value(Some(value)),
+                "{value:?} is a Go ParseBool true spelling"
+            );
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("f"),
+            Some("F"),
+            Some("false"),
+            Some("FALSE"),
+            Some("False"),
+            Some("yes"),
+            Some("on"),
+            Some("bogus"),
+            Some(" true"),
+        ] {
+            assert!(
+                !allow_unauthenticated_tcp_value(value),
+                "{value:?} must not opt in"
+            );
+        }
     }
 
     #[test]

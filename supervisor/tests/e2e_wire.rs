@@ -3472,3 +3472,502 @@ fn compact_summarize_endpoint_persists_summary() {
 
     server.shutdown_and_wait();
 }
+
+// --- Task P5-4: agent e2e gate + TCP bind gate ---------------------------
+//
+// Wire-level ports of the Go `internal/server/e2e_agent_test.go`
+// scenarios that map onto the Rust surface (mock stub provider over
+// real HTTP/SSE). Mapping and skipped cases are recorded in the task
+// report; in short: run/cancel-mid-stream/queue/subagent-sync and
+// subagent-background already have dedicated wire tests above
+// (`agent_run_stub_*`, `agent_cancel_mid_stream_*`,
+// `agent_queue_second_prompt_*`, `subagent_tool_sync_*`,
+// `subagent_tool_background_*`), and the tests below add the
+// remaining Go scenarios: other-client cancel, idle cancel,
+// immediate cancel after 202, request-context independence,
+// survival across workspace claims, and the subagent cancel cascade.
+
+/// Count of `agent_event` frames carrying a non-empty error (Go's
+/// `AgentEventTypeError` with a non-nil Error).
+fn agent_error_count(frames: &[serde_json::Value]) -> usize {
+    frames
+        .iter()
+        .filter(|f| {
+            f["type"] == "agent_event"
+                && f["payload"]["payload"]["type"] == "error"
+                && f["payload"]["payload"]["error"]
+                    .as_str()
+                    .is_some_and(|e| !e.is_empty())
+        })
+        .count()
+}
+
+/// POSTs one agent run and asserts the fire-and-forget 202.
+fn post_agent_run(server: &Server, ws_id: &str, sid: &str, run_id: &str, prompt: &str) {
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"{run_id}","prompt":{prompt:?}}}"#);
+    let (status, resp) = http(server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+}
+
+/// POSTs the per-session cancel endpoint and asserts 200.
+fn post_agent_cancel(server: &Server, ws_id: &str, sid: &str) {
+    let cancel_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/cancel");
+    let (status, resp) = http(server, "POST", &cancel_path, None).expect("post cancel");
+    assert_eq!(status, 200, "cancel accepted: {resp}");
+}
+
+#[test]
+fn tcp_bind_gate_refuses_non_loopback_and_allows_with_env() {
+    // Port0 trick: reserve then release an ephemeral port so the
+    // wildcard bind below has somewhere concrete to land.
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("reserve ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let data_dir =
+        std::env::temp_dir().join(format!("crush-sup-e2e-tcpgate-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+    let spawn = |allow: bool| -> Child {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+        cmd.env("CRUSH_SPAWNED_SERVER", "1")
+            .env_remove("CRUSH_ALLOW_UNAUTHENTICATED_TCP")
+            .arg("--host")
+            .arg(format!("tcp://0.0.0.0:{port}"))
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if allow {
+            cmd.env("CRUSH_ALLOW_UNAUTHENTICATED_TCP", "1");
+        }
+        cmd.spawn().expect("spawn supervisor for tcp gate")
+    };
+
+    // Without the opt-in the non-loopback bind is refused at startup.
+    let mut refused = spawn(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match refused.try_wait().expect("poll refused supervisor") {
+            Some(_) => break,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "non-loopback bind without CRUSH_ALLOW_UNAUTHENTICATED_TCP must be refused at startup"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let mut stderr = String::new();
+    refused
+        .stderr
+        .take()
+        .expect("stderr pipe")
+        .read_to_string(&mut stderr)
+        .expect("read refusal stderr");
+    assert!(
+        stderr.contains("CRUSH_ALLOW_UNAUTHENTICATED_TCP"),
+        "refusal must name the opt-in env: {stderr}"
+    );
+    assert!(
+        stderr.contains("0.0.0.0"),
+        "refusal names the addr: {stderr}"
+    );
+
+    // With the opt-in the same bind serves (reached via loopback).
+    let mut allowed = spawn(true);
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match http_tcp_headers(addr, "GET", "/v1/health", None, "Host: localhost\r\n") {
+            Ok((200, _)) => break,
+            Ok((status, _)) => panic!("tcp gate health answered {status} before ready"),
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "opted-in supervisor never became ready on {addr}"
+                );
+                if let Ok(Some(code)) = allowed.try_wait() {
+                    panic!("opted-in supervisor exited early with {code}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let (status, _) = http_tcp_headers(
+        addr,
+        "POST",
+        "/v1/control",
+        Some(r#"{"command":"shutdown"}"#),
+        "Host: localhost\r\n",
+    )
+    .expect("tcp gate shutdown");
+    assert_eq!(status, 200, "opted-in shutdown must be accepted");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match allowed.try_wait().expect("poll allowed supervisor") {
+            Some(_) => break,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "allowed supervisor did not exit after shutdown"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn gate_cancel_by_other_client_does_not_error_prompter() {
+    // Go: TestE2E_CancelByOtherClientDoesNotErrorPrompter. Client A
+    // prompts; client B (a distinct attached SSE client) cancels;
+    // A observes a cancelled terminal and neither client observes an
+    // agent error event.
+    let mut server = Server::spawn_stub(r#"["slow",{"finish":"end_turn"}]"#, 5000);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (mut sse_a, _h_a) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let (mut sse_b, _h_b) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID_2}"),
+    );
+
+    post_agent_run(&server, &ws_id, &sid, "run-gate-other", "long task");
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    poll_json_until(&server, &agent_path, Duration::from_secs(2), |v| {
+        v["is_busy"] == true
+    });
+
+    // B cancels (its own HTTP connection, distinct from A's prompt).
+    post_agent_cancel(&server, &ws_id, &sid);
+
+    let frames_a = read_frames_until(&mut sse_a, Duration::from_secs(3), |f| {
+        run_complete_count(f, "run-gate-other") == 1
+    });
+    let rc = run_complete_payload(&frames_a, "run-gate-other").expect("cancelled terminal");
+    assert_eq!(rc["cancelled"], true, "A observes the cancelled run: {rc}");
+
+    let extra_a = read_frames_for(&mut sse_a, Duration::from_millis(300));
+    assert_eq!(
+        agent_error_count(&frames_a) + agent_error_count(&extra_a),
+        0,
+        "cancel must not surface an agent error to the prompter"
+    );
+    let frames_b = read_frames_for(&mut sse_b, Duration::from_millis(300));
+    assert_eq!(
+        agent_error_count(&frames_b),
+        0,
+        "cancel must not surface an agent error to the cancelling client"
+    );
+
+    drop(sse_a);
+    drop(sse_b);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn gate_idle_cancel_does_not_poison_next_prompt() {
+    // Go: TestE2E_IdleCancelDoesNotPoisonNextPrompt. An idle cancel
+    // (no active run) is dropped; the next prompt runs to end_turn
+    // and is not marked cancelled.
+    let mut server = Server::spawn_stub(r#"["after idle",{"finish":"end_turn"}]"#, 0);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    post_agent_cancel(&server, &ws_id, &sid);
+
+    post_agent_run(
+        &server,
+        &ws_id,
+        &sid,
+        "run-gate-idle",
+        "hello after idle cancel",
+    );
+    let frames = read_frames_until(&mut sse, Duration::from_secs(3), |f| {
+        run_complete_count(f, "run-gate-idle") == 1
+    });
+    let rc = run_complete_payload(&frames, "run-gate-idle").expect("terminal");
+    assert_eq!(rc["text"], "after idle", "next prompt ran normally: {rc}");
+    assert!(
+        rc.get("cancelled").is_none() || rc["cancelled"] == false,
+        "next prompt is not cancelled: {rc}"
+    );
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let (status, body) = http(&server, "GET", &msgs_path, None).expect("list messages");
+    assert_eq!(status, 200);
+    let msgs = json(&body);
+    let arr = msgs.as_array().expect("messages array");
+    assert!(
+        arr.iter().any(|m| {
+            m["role"] == "assistant" && message_finish_reason(m).as_deref() == Some("end_turn")
+        }),
+        "next prompt ends end_turn: {body}"
+    );
+    assert!(
+        !arr.iter().any(|m| {
+            m["role"] == "assistant" && message_finish_reason(m).as_deref() == Some("canceled")
+        }),
+        "no canceled marker from the idle cancel: {body}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn gate_cancel_immediately_after_202_is_not_lost() {
+    // Go: TestE2E_CancelImmediatelyAfter202IsNotLost (and the
+    // CancelBetweenActiveSetAndAssistantCreate window, which is not
+    // separately observable over the wire). The cancel lands right
+    // after the 202, with no busy synchronization; the turn still
+    // records its user message and ends cancelled.
+    let mut server = Server::spawn_stub(r#"["never seen",{"finish":"end_turn"}]"#, 5000);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    post_agent_run(&server, &ws_id, &sid, "run-gate-race", "race the cancel");
+    post_agent_cancel(&server, &ws_id, &sid);
+
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |f| {
+        run_complete_count(f, "run-gate-race") == 1
+    });
+    let rc = run_complete_payload(&frames, "run-gate-race").expect("cancelled terminal");
+    assert_eq!(rc["cancelled"], true, "immediate cancel is not lost: {rc}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(2), |v| {
+        v.as_array().is_some_and(|a| {
+            a.iter().any(|m| m["role"] == "user")
+                && a.iter().any(|m| {
+                    m["role"] == "assistant"
+                        && message_finish_reason(m).as_deref() == Some("canceled")
+                })
+        })
+    });
+    assert!(
+        msgs.as_array().is_some(),
+        "canceled turn recorded user + canceled assistant: {msgs}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn gate_prompt_request_context_does_not_own_run() {
+    // Go: TestE2E_PromptRequestContextDoesNotOwnRun. The `http`
+    // helper completes the POST response and closes its connection
+    // before returning — the prompting request is retired — yet the
+    // dispatched run is unaffected and completes normally.
+    let mut server = Server::spawn_stub(r#"["outlives",{"finish":"end_turn"}]"#, 600);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    post_agent_run(&server, &ws_id, &sid, "run-gate-ctx", "outlive the request");
+
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |f| {
+        run_complete_count(f, "run-gate-ctx") == 1
+    });
+    let rc = run_complete_payload(&frames, "run-gate-ctx").expect("terminal");
+    assert_eq!(rc["text"], "outlives", "run outlived its request: {rc}");
+    assert!(
+        rc.get("cancelled").is_none() || rc["cancelled"] == false,
+        "retiring the request does not cancel the run: {rc}"
+    );
+    assert!(
+        rc.get("error").is_none() || rc["error"] == "",
+        "retiring the request is not an error: {rc}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn gate_run_survives_prompter_detach_while_other_client_attached() {
+    // Go: TestE2E_AgentRunSurvivesAcrossWorkspaceClaims. A prompts
+    // and detaches; B stays attached, the workspace stays hosted,
+    // and B observes the run finish.
+    let mut server = Server::spawn_stub(r#"["survives",{"finish":"end_turn"}]"#, 1200);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let (sse_a, _h_a) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let (mut sse_b, _h_b) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID_2}"),
+    );
+
+    post_agent_run(&server, &ws_id, &sid, "run-gate-survive", "survive detach");
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    poll_json_until(&server, &agent_path, Duration::from_secs(2), |v| {
+        v["is_busy"] == true
+    });
+
+    // A detaches while the run is in flight.
+    drop(sse_a);
+
+    // The workspace stays hosted for B: it still resolves and the
+    // idle shutdown still declines while B is attached.
+    let ws_path = format!("/v1/workspaces/{ws_id}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (get_status, _) = http(&server, "GET", &ws_path, None).expect("get ws");
+        let (idle_status, _) = http(
+            &server,
+            "POST",
+            "/v1/control",
+            Some(r#"{"command":"shutdown_if_idle"}"#),
+        )
+        .expect("shutdown_if_idle");
+        if get_status == 200 && idle_status == 409 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workspace must stay hosted while B is attached (get={get_status} idle={idle_status})"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let frames = read_frames_until(&mut sse_b, Duration::from_secs(6), |f| {
+        run_complete_count(f, "run-gate-survive") == 1
+    });
+    let rc = run_complete_payload(&frames, "run-gate-survive").expect("terminal");
+    assert_eq!(rc["text"], "survives", "B observes the finish: {rc}");
+    assert!(
+        rc.get("cancelled").is_none() || rc["cancelled"] == false,
+        "A detaching does not cancel the run: {rc}"
+    );
+
+    drop(sse_b);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn gate_subagent_cancel_parent_cascades_to_child() {
+    // Sync subagent cancel over the wire: cancelling the parent
+    // session while its child is running ends the parent run
+    // promptly cancelled and takes the child out of busy state
+    // (the in-process cascade headline is
+    // `parent_cancel_cascades_to_blocked_sync_child`).
+    let input = r#"{"description":"gate child","prompt":"wait for cancel"}"#;
+    let script = format!(
+        r#"[{{"tool_call":{{"id":"c1","name":"subagent","input":{input:?}}}}},{{"finish":"tool_use"}}]"#
+    );
+    let mut server = Server::spawn_stub(&script, 300);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    post_agent_run(
+        &server,
+        &ws_id,
+        &sid,
+        "run-gate-subcancel",
+        "delegate then cancel",
+    );
+
+    // Wait for the child session row to appear (linked to the parent).
+    let child_sid = {
+        let conn =
+            rusqlite::Connection::open(std::path::Path::new(&path).join(".crush").join("crush.db"))
+                .expect("open workspace db");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let found = conn
+                .query_row(
+                    "SELECT id FROM sessions WHERE parent_session_id = ?1 LIMIT 1",
+                    rusqlite::params![sid],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child session was never created for parent {sid}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    let cancelled_at = Instant::now();
+    post_agent_cancel(&server, &ws_id, &sid);
+
+    // Parent goes idle promptly, and so does the child.
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    poll_json_until(&server, &agent_path, Duration::from_secs(5), |v| {
+        v["is_busy"] == false
+    });
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(5),
+        "parent must not hang after cancel"
+    );
+
+    // The child session is not in the top-level session list (only
+    // parentless sessions are listed), so poll its own row: it must
+    // leave busy state after the cascade.
+    let child_path = format!("/v1/workspaces/{ws_id}/sessions/{child_sid}");
+    poll_json_until(&server, &child_path, Duration::from_secs(5), |v| {
+        v["id"] == child_sid && v["is_busy"] == false
+    });
+
+    let (parent_id, title) = session_linkage(&path, &child_sid);
+    assert_eq!(parent_id.as_deref(), Some(sid.as_str()));
+    assert_eq!(title, "gate child");
+
+    server.shutdown_and_wait();
+}
