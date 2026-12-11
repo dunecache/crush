@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/charmbracelet/crush/internal/supervisorbin"
 )
 
 // supervisorEnv selects the server implementation: "rust" (the
@@ -24,6 +26,16 @@ const supervisorBinEnv = "CRUSH_SUPERVISOR_BIN"
 // supervisorBinaryName is the Rust supervisor executable, looked for
 // next to the crush executable when CRUSH_SUPERVISOR_BIN is unset.
 const supervisorBinaryName = "crush-supervisor"
+
+// supervisorEmbedAvailable and supervisorEmbedExtract are the
+// embedded-supervisor seam resolveSupervisorBinary consults between
+// the env override and the sibling lookup. They are variables so
+// tests can stub embed availability and extraction without a real
+// embedded binary.
+var (
+	supervisorEmbedAvailable = supervisorbin.Available
+	supervisorEmbedExtract   = supervisorbin.Extract
+)
 
 // resolveSupervisorMode maps a CRUSH_SUPERVISOR value to the server
 // implementation to run on goos. Unset defaults to rust off Windows
@@ -63,9 +75,12 @@ func supervisorMode() (string, error) {
 	return mode, nil
 }
 
-// resolveSupervisorBinary finds the Rust supervisor executable: the
-// CRUSH_SUPERVISOR_BIN override when set, otherwise a crush-supervisor
-// sibling of the crush executable at rawExe.
+// resolveSupervisorBinary finds the Rust supervisor executable, in
+// order: the CRUSH_SUPERVISOR_BIN override when set, the supervisor
+// embedded in this build (extracted to the cache) when available,
+// otherwise a crush-supervisor sibling of the crush executable at
+// rawExe. A failed extraction falls through to the sibling so an
+// installed supervisor is never masked by a broken cache.
 func resolveSupervisorBinary(rawExe string) (string, error) {
 	if bin := os.Getenv(supervisorBinEnv); bin != "" {
 		// Absolutize against this process's cwd now: a detached
@@ -84,11 +99,29 @@ func resolveSupervisorBinary(rawExe string) (string, error) {
 		}
 		return absBin, nil
 	}
+	var embedErr error
+	if supervisorEmbedAvailable() {
+		extracted, err := supervisorEmbedExtract()
+		if err == nil {
+			return extracted, nil
+		}
+		embedErr = err
+	}
 	sibling := filepath.Join(filepath.Dir(rawExe), supervisorBinaryName)
 	if _, err := os.Stat(sibling); err == nil {
 		return sibling, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
+		if embedErr != nil {
+			return "", fmt.Errorf(
+				"failed to stat %s: %v (embedded supervisor extraction also failed: %v)",
+				sibling, err, embedErr)
+		}
 		return "", fmt.Errorf("failed to stat %s: %v", sibling, err)
+	}
+	if embedErr != nil {
+		return "", fmt.Errorf(
+			"Rust supervisor not found: no %s sibling next to the crush executable (%s), embedded supervisor extraction failed (%v), and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",
+			supervisorBinaryName, sibling, embedErr, supervisorBinEnv, supervisorBinEnv, supervisorEnv)
 	}
 	return "", fmt.Errorf(
 		"Rust supervisor not found: no %s sibling next to the crush executable (%s) and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",

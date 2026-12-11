@@ -50,7 +50,7 @@ fi
 
 cargo build "${build_args[@]}"
 
-target_root="${CARGO_TARGET_DIR:-supervisor/target}"
+target_root="${CARGO_TARGET_DIR:-target}"
 if [[ -n "$target" ]]; then
 	src_dir="${target_root}/${target}"
 else

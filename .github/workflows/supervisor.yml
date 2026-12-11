@@ -25,8 +25,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            supervisor/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('supervisor/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
       - name: Install Rust stable (minimal)

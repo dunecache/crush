@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -285,4 +286,119 @@ func TestSupervisorExecArgs_OmitsExplicitDefaults(t *testing.T) {
 		"/bin/crush-supervisor",
 		"--host", "",
 	}, supervisorExecArgs(cmd, "/bin/crush-supervisor"))
+}
+
+// stubSupervisorEmbed swaps the embedded-supervisor seam for a test
+// and restores the real functions afterwards. It returns a counter
+// of Extract calls.
+func stubSupervisorEmbed(t *testing.T, available bool, extracted string, extractErr error) *int {
+	t.Helper()
+	origAvailable, origExtract := supervisorEmbedAvailable, supervisorEmbedExtract
+	t.Cleanup(func() {
+		supervisorEmbedAvailable, supervisorEmbedExtract = origAvailable, origExtract
+	})
+	calls := new(int)
+	supervisorEmbedAvailable = func() bool { return available }
+	supervisorEmbedExtract = func() (string, error) {
+		*calls++
+		return extracted, extractErr
+	}
+	return calls
+}
+
+// TestResolveSupervisorBinary_EnvBeatsEmbed guards the resolution
+// order: CRUSH_SUPERVISOR_BIN wins over the embedded supervisor,
+// which is not even consulted.
+func TestResolveSupervisorBinary_EnvBeatsEmbed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rust is ignored on Windows")
+	}
+	// Not parallel: it sets env vars and swaps the embed seam.
+	bin := filepath.Join(t.TempDir(), "fake-supervisor")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755))
+	embedded := filepath.Join(t.TempDir(), "embedded", supervisorBinaryName)
+	calls := stubSupervisorEmbed(t, true, embedded, nil)
+	t.Setenv(supervisorBinEnv, bin)
+
+	got, err := resolveSupervisorBinary(filepath.Join(t.TempDir(), "crush"))
+	require.NoError(t, err)
+	require.Equal(t, bin, got)
+	require.Zero(t, *calls, "env override must short-circuit embed extraction")
+}
+
+// TestResolveSupervisorBinary_EmbedBeatsSibling guards the order:
+// with no env override, the embedded supervisor wins over a sibling
+// crush-supervisor next to the crush executable.
+func TestResolveSupervisorBinary_EmbedBeatsSibling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rust is ignored on Windows")
+	}
+	// Not parallel: it sets env vars and swaps the embed seam.
+	dir := t.TempDir()
+	writeFakeSupervisor(t, dir)
+	embedded := filepath.Join(t.TempDir(), "embedded", supervisorBinaryName)
+	calls := stubSupervisorEmbed(t, true, embedded, nil)
+	t.Setenv(supervisorBinEnv, "")
+
+	got, err := resolveSupervisorBinary(filepath.Join(dir, "crush"))
+	require.NoError(t, err)
+	require.Equal(t, embedded, got)
+	require.Equal(t, 1, *calls)
+}
+
+// TestResolveSupervisorBinary_EmbedFailureFallsBackToSibling guards
+// the fallthrough: a failed embed extraction must not hard-fail
+// spawn when a sibling supervisor exists.
+func TestResolveSupervisorBinary_EmbedFailureFallsBackToSibling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rust is ignored on Windows")
+	}
+	// Not parallel: it sets env vars and swaps the embed seam.
+	dir := t.TempDir()
+	sibling := writeFakeSupervisor(t, dir)
+	stubSupervisorEmbed(t, true, "", errors.New("cache unwritable"))
+	t.Setenv(supervisorBinEnv, "")
+
+	got, err := resolveSupervisorBinary(filepath.Join(dir, "crush"))
+	require.NoError(t, err)
+	require.Equal(t, sibling, got)
+}
+
+// TestResolveSupervisorBinary_AggregatesTriedPaths guards the
+// not-found error: it names the sibling tried, the embed failure,
+// the env override, and keeps the CRUSH_SUPERVISOR=go hint verbatim.
+func TestResolveSupervisorBinary_AggregatesTriedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rust is ignored on Windows")
+	}
+	// Not parallel: it sets env vars and swaps the embed seam.
+	dir := t.TempDir()
+	stubSupervisorEmbed(t, true, "", errors.New("cache unwritable"))
+	t.Setenv(supervisorBinEnv, "")
+
+	_, err := resolveSupervisorBinary(filepath.Join(dir, "crush"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, filepath.Join(dir, supervisorBinaryName))
+	require.ErrorContains(t, err, "cache unwritable")
+	require.ErrorContains(t, err, supervisorBinEnv)
+	require.ErrorContains(t, err, "CRUSH_SUPERVISOR=go")
+}
+
+// TestResolveSupervisorBinary_UnavailableEmbedUsesSibling guards the
+// stub-build contract: when no embed is available, extraction is
+// never attempted and the sibling wins exactly as before.
+func TestResolveSupervisorBinary_UnavailableEmbedUsesSibling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rust is ignored on Windows")
+	}
+	// Not parallel: it sets env vars and swaps the embed seam.
+	dir := t.TempDir()
+	sibling := writeFakeSupervisor(t, dir)
+	calls := stubSupervisorEmbed(t, false, "", errors.New("must not be called"))
+	t.Setenv(supervisorBinEnv, "")
+
+	got, err := resolveSupervisorBinary(filepath.Join(dir, "crush"))
+	require.NoError(t, err)
+	require.Equal(t, sibling, got)
+	require.Zero(t, *calls)
 }

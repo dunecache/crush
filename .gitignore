@@ -55,3 +55,10 @@ completions/crush.*sh
 .prettierignore
 .task
 /docs-site
+
+# Cargo workspace build output (root target dir).
+/target/
+
+# Generated embedded supervisor binaries (release CI only).
+/internal/supervisorbin/crush-supervisor_linux_amd64
+/internal/supervisorbin/crush-supervisor_linux_arm64
