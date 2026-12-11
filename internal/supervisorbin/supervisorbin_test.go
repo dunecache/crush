@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,13 +30,17 @@ func TestExtractTo_WritesHashKeyedExecutable(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, data, got)
 
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	// POSIX mode bits are meaningless on Windows (extraction is
+	// stubbed there in production); only assert them on Unix.
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 
-	dirInfo, err := os.Stat(filepath.Dir(path))
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	}
 }
 
 // TestExtractTo_Idempotent guards the second-call path: an existing
