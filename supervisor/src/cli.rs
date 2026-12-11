@@ -24,6 +24,14 @@ Options:
                      `crush server` without CRUSH_SPAWNED_SERVER)
   --debug            Enable debug logging
   -h, --help         Show help
+
+Environment:
+  CRUSH_ALLOW_UNAUTHENTICATED_TCP
+                     Opt in to unauthenticated TCP binds on
+                     non-loopback addresses (truthy: 1, t, T, true,
+                     TRUE, True). Without it, non-loopback TCP
+                     binds are refused at startup; loopback binds
+                     are always allowed.
 ";
 
 /// A parsed server host, mirroring the Go server's host URL handling.

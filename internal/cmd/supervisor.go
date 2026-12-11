@@ -91,8 +91,8 @@ func resolveSupervisorBinary(rawExe string) (string, error) {
 		return "", fmt.Errorf("failed to stat %s: %v", sibling, err)
 	}
 	return "", fmt.Errorf(
-		"Rust supervisor not found: no %s sibling next to the crush executable (%s) and %s is unset: build or install crush-supervisor there, or set %s",
-		supervisorBinaryName, sibling, supervisorBinEnv, supervisorBinEnv)
+		"Rust supervisor not found: no %s sibling next to the crush executable (%s) and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",
+		supervisorBinaryName, sibling, supervisorBinEnv, supervisorBinEnv, supervisorEnv)
 }
 
 // serverSpawnTarget returns the executable and argv prefix a detached

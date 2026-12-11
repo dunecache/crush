@@ -123,6 +123,7 @@ func TestServerSpawnTarget_RustMissing(t *testing.T) {
 	_, _, err := serverSpawnTarget(filepath.Join(t.TempDir(), "crush"))
 	require.ErrorContains(t, err, supervisorBinaryName)
 	require.ErrorContains(t, err, supervisorBinEnv)
+	require.ErrorContains(t, err, "CRUSH_SUPERVISOR=go")
 }
 
 // TestServerSpawnTarget_RustBinMissing reports an unusable override
