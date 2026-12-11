@@ -13,8 +13,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// supervisorEnv selects the server implementation: "go" (the default
-// when unset) or "rust" for the Rust execution supervisor binary.
+// supervisorEnv selects the server implementation: "rust" (the
+// default when unset, off Windows) or "go" to opt out to the Go
+// server.
 const supervisorEnv = "CRUSH_SUPERVISOR"
 
 // supervisorBinEnv overrides where the Rust supervisor binary is found.
@@ -25,13 +26,20 @@ const supervisorBinEnv = "CRUSH_SUPERVISOR_BIN"
 const supervisorBinaryName = "crush-supervisor"
 
 // resolveSupervisorMode maps a CRUSH_SUPERVISOR value to the server
-// implementation to run on goos. The rust value is unsupported on
-// Windows and falls back to go, reported via warnWindows so the
-// caller can log it.
+// implementation to run on goos. Unset defaults to rust off Windows
+// (the P5 flip); "go" is the explicit opt-out. The rust selection is
+// unsupported on Windows and falls back to go: an explicit rust
+// reports warnWindows so the caller can log it, while the unset
+// Windows default stays silently on go.
 func resolveSupervisorMode(goos, value string) (mode string, warnWindows bool, err error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "go":
+	case "go":
 		return "go", false, nil
+	case "":
+		if goos == "windows" {
+			return "go", false, nil
+		}
+		return "rust", false, nil
 	case "rust":
 		if goos == "windows" {
 			return "go", true, nil
@@ -106,7 +114,8 @@ func serverSpawnTarget(rawExe string) (exe string, prefix []string, err error) {
 }
 
 // maybeExecSupervisor replaces this process with the Rust supervisor
-// when CRUSH_SUPERVISOR=rust, so `crush server` runs the supervisor
+// when rust is selected (the unset default off Windows, or
+// CRUSH_SUPERVISOR=rust), so `crush server` runs the supervisor
 // with the same flags. It reports whether the selection was handled;
 // handled=false means the caller runs the Go server as today.
 func maybeExecSupervisor(cmd *cobra.Command) (bool, error) {

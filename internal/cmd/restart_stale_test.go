@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,6 +339,25 @@ func TestRestartIfStale_AcceptsCompatibleSupervisor(t *testing.T) {
 	restarted, err := restartIfStale(versionCheckCmd(t), hostURL)
 	require.NoError(t, err)
 	require.False(t, restarted, "a protocol-1 supervisor must be reused, never stale-killed")
+	require.Empty(t, log.all(), "no shutdown may be issued to a compatible supervisor")
+}
+
+// TestRestartIfStale_UnsetModeAcceptsRustSupervisor guards the flip
+// side of the handshake: after the default flip, a client with no
+// CRUSH_SUPERVISOR selection (rust by default off Windows) accepts a
+// compatible rust supervisor exactly like an explicit rust client.
+func TestRestartIfStale_UnsetModeAcceptsRustSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the unset default is go on Windows")
+	}
+	// Not parallel: it sets the supervisor selection env.
+	t.Setenv(supervisorEnv, "")
+
+	hostURL, log := newControlServer(t, controlServerOpts{vi: rustV1VersionInfo()})
+
+	restarted, err := restartIfStale(versionCheckCmd(t), hostURL)
+	require.NoError(t, err)
+	require.False(t, restarted, "an unset-mode client must accept a rust supervisor")
 	require.Empty(t, log.all(), "no shutdown may be issued to a compatible supervisor")
 }
 

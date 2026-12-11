@@ -18,15 +18,48 @@ func writeFakeSupervisor(t *testing.T, dir string) string {
 	return path
 }
 
-// TestServerSpawnTarget_GoDefault guards the untouched path: with no
-// CRUSH_SUPERVISOR selection the spawn stays `crush server`.
-func TestServerSpawnTarget_GoDefault(t *testing.T) {
-	t.Parallel()
+// TestServerSpawnTarget_DefaultIsRust guards the P5 default flip: with
+// no CRUSH_SUPERVISOR selection the spawn targets the Rust supervisor
+// sibling on non-Windows. Windows keeps the Go spawn unchanged.
+func TestServerSpawnTarget_DefaultIsRust(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Setenv(supervisorEnv, "")
 
-	exe, prefix, err := serverSpawnTarget("crush")
+		exe, prefix, err := serverSpawnTarget("crush")
+		require.NoError(t, err)
+		require.Equal(t, "crush", exe)
+		require.Equal(t, []string{"server"}, prefix)
+		return
+	}
+	// Not parallel: it sets env vars the resolver reads.
+	dir := t.TempDir()
+	sibling := writeFakeSupervisor(t, dir)
+	t.Setenv(supervisorEnv, "")
+	t.Setenv(supervisorBinEnv, "")
+
+	exe, prefix, err := serverSpawnTarget(filepath.Join(dir, "crush"))
 	require.NoError(t, err)
-	require.Equal(t, "crush", exe)
-	require.Equal(t, []string{"server"}, prefix)
+	require.Equal(t, sibling, exe)
+	require.Empty(t, prefix, "the default spawn must exec the Rust supervisor")
+}
+
+// TestSupervisorMode_UnsetDefaultsRust guards the mode resolver itself:
+// unset selects rust off Windows, and the explicit go opt-out still
+// selects the Go server.
+func TestSupervisorMode_UnsetDefaultsRust(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Rust default does not apply on Windows")
+	}
+	// Not parallel: it sets env vars the resolver reads.
+	t.Setenv(supervisorEnv, "")
+	mode, err := supervisorMode()
+	require.NoError(t, err)
+	require.Equal(t, "rust", mode)
+
+	t.Setenv(supervisorEnv, "go")
+	mode, err = supervisorMode()
+	require.NoError(t, err)
+	require.Equal(t, "go", mode)
 }
 
 // TestServerSpawnTarget_GoExplicit is the same guard for the explicit
@@ -155,7 +188,31 @@ func TestResolveSupervisorMode_WindowsIgnoresRust(t *testing.T) {
 	require.Equal(t, "rust", mode)
 	require.False(t, warn)
 
+	// The P5 flip: unset defaults to rust off Windows, while the
+	// explicit go opt-out is preserved.
 	mode, warn, err = resolveSupervisorMode("darwin", "")
+	require.NoError(t, err)
+	require.Equal(t, "rust", mode)
+	require.False(t, warn)
+
+	mode, warn, err = resolveSupervisorMode("linux", "")
+	require.NoError(t, err)
+	require.Equal(t, "rust", mode)
+	require.False(t, warn)
+
+	mode, warn, err = resolveSupervisorMode("linux", "go")
+	require.NoError(t, err)
+	require.Equal(t, "go", mode)
+	require.False(t, warn)
+
+	// Windows stays on the Go server, silently for the unset default
+	// and with a warning only for an explicit rust selection.
+	mode, warn, err = resolveSupervisorMode("windows", "")
+	require.NoError(t, err)
+	require.Equal(t, "go", mode)
+	require.False(t, warn)
+
+	mode, warn, err = resolveSupervisorMode("windows", "go")
 	require.NoError(t, err)
 	require.Equal(t, "go", mode)
 	require.False(t, warn)
