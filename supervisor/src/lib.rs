@@ -1,5 +1,6 @@
 pub mod anthropic_provider;
 pub mod background;
+pub mod bedrock_provider;
 pub mod broker;
 pub mod capped_buffer;
 pub mod config_sync;

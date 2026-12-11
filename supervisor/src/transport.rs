@@ -41,6 +41,13 @@ pub const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Cap on one accumulated SSE event (its joined `data:` payload).
 pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Cap on one AWS eventstream message (its total framed length,
+/// prelude and message CRC included).
+pub const MAX_EVENTSTREAM_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The `Content-Type` an eventstream response must carry.
+pub const EVENTSTREAM_CONTENT_TYPE: &str = "application/vnd.amazon.eventstream";
+
 /// Floor for the wait for the first response byte (Go's
 /// first-part budget): prompt prefill and thinking can take far
 /// longer than the between-bytes idle window.
@@ -117,6 +124,13 @@ pub fn validate_provider_url(url: &str) -> Result<(), ProviderError> {
 /// payload (multi-line data joined with `\n`), or the failure
 /// that ended the stream.
 pub type SseStream = Pin<Box<dyn Stream<Item = Result<String, ProviderError>> + Send>>;
+
+/// One decoded eventstream stream: each item is one translated
+/// event message's payload bytes (for Bedrock `chunk` events, the
+/// base64-decoded Anthropic event JSON; for exception/error
+/// frames, a synthesized Anthropic `error` event JSON), or the
+/// failure that ended the stream.
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, ProviderError>> + Send>>;
 
 /// Shared HTTP transport: one reqwest client per process via
 /// [`Transport::shared`], or a private one via [`Transport::new`].
@@ -296,6 +310,167 @@ impl Transport {
                     }
                 }
                 Err(err) => yield Err(err),
+            }
+        });
+        Ok(stream)
+    }
+
+    /// POSTs `body` as JSON to `url` with `headers`, racing the
+    /// send against `token`, and streams the response's AWS
+    /// eventstream messages, each translated to payload bytes
+    /// (see [`EventStream`]). The watchdog is disabled; see
+    /// [`Transport::post_eventstream_with_budgets`].
+    pub async fn post_eventstream(
+        &self,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+        token: &CancellationToken,
+    ) -> Result<EventStream, ProviderError> {
+        self.post_eventstream_with_budgets(url, headers, body, token, None)
+            .await
+    }
+
+    /// Like [`Transport::post_eventstream`], with request
+    /// watchdog budgets (same semantics as
+    /// [`Transport::post_sse`]). A non-2xx response, and a 2xx
+    /// response whose media type is not
+    /// `application/vnd.amazon.eventstream`, become an HTTP
+    /// [`ProviderError`] built from the (capped) body, exactly
+    /// like the SSE path's error responses.
+    pub async fn post_eventstream_with_budgets(
+        &self,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+        token: &CancellationToken,
+        budgets: Option<TimeoutBudgets>,
+    ) -> Result<EventStream, ProviderError> {
+        validate_provider_url(&url)?;
+        let body_text = serde_json::to_string(&body)
+            .map_err(|err| ProviderError::new(format!("serialize request body: {err}")))?;
+        let mut request = self
+            .client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_text);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let send = request.send();
+        tokio::pin!(send);
+        let mut first_byte_timer: Pin<Box<dyn Future<Output = ()> + Send>> = match budgets {
+            Some(budgets) => Box::pin(tokio::time::sleep(budgets.first_byte)),
+            None => Box::pin(std::future::pending()),
+        };
+        let response = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(cancelled_error()),
+            _ = &mut first_byte_timer => {
+                return Err(timeout_error(
+                    budgets.map(|b| b.first_byte).unwrap_or(Duration::ZERO),
+                    true,
+                ));
+            }
+            result = &mut send => match result {
+                Ok(response) => response,
+                Err(err) => return Err(send_error(err, token)),
+            },
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.read_error(response, token, budgets).await);
+        }
+        let is_eventstream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| {
+                content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case(EVENTSTREAM_CONTENT_TYPE)
+            });
+        if !is_eventstream {
+            // Not an eventstream body: surface it through the
+            // same capped status/body error mapping as an HTTP
+            // error response, instead of feeding non-eventstream
+            // bytes to the frame decoder.
+            return Err(self.read_error(response, token, budgets).await);
+        }
+
+        let token = token.clone();
+        let stream: EventStream = Box::pin(async_stream::stream! {
+            let mut byte_stream = response.bytes_stream();
+            let mut parser = EventStreamParser::default();
+            let mut first_byte_seen = false;
+            loop {
+                let budget = budgets.map(|budgets| {
+                    if first_byte_seen {
+                        budgets.idle
+                    } else {
+                        budgets.first_byte
+                    }
+                });
+                let mut timer: Pin<Box<dyn Future<Output = ()> + Send>> = match budget {
+                    Some(budget) => Box::pin(tokio::time::sleep(budget)),
+                    None => Box::pin(std::future::pending()),
+                };
+                enum Wait {
+                    Cancelled,
+                    TimedOut,
+                    Item(Option<Result<bytes::Bytes, reqwest::Error>>),
+                }
+                let wait = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Wait::Cancelled,
+                    _ = &mut timer => Wait::TimedOut,
+                    item = byte_stream.next() => Wait::Item(item),
+                };
+                match wait {
+                    Wait::Cancelled => {
+                        yield Err(cancelled_error());
+                        break;
+                    }
+                    Wait::TimedOut => {
+                        yield Err(timeout_error(
+                            budget.unwrap_or(Duration::ZERO),
+                            !first_byte_seen,
+                        ));
+                        return;
+                    }
+                    Wait::Item(Some(Ok(chunk))) => {
+                        if !chunk.is_empty() {
+                            first_byte_seen = true;
+                        }
+                        // Payloads decoded ahead of a malformed
+                        // frame drain before its error surfaces
+                        // (Go's `sseTranslatingBody` rule).
+                        let (payloads, error) = parser.push_chunk(&chunk);
+                        for payload in payloads {
+                            yield Ok(payload);
+                        }
+                        if let Some(err) = error {
+                            yield Err(err);
+                            return;
+                        }
+                    }
+                    Wait::Item(Some(Err(err))) => {
+                        yield Err(stream_error(err, &token));
+                        break;
+                    }
+                    Wait::Item(None) => break,
+                }
+            }
+            let (payloads, error) = parser.finish();
+            for payload in payloads {
+                yield Ok(payload);
+            }
+            if let Some(err) = error {
+                yield Err(err);
             }
         });
         Ok(stream)
@@ -716,6 +891,375 @@ impl SseParser {
     }
 }
 
+/// The non-retryable failure for a malformed eventstream frame.
+fn eventstream_error(message: impl Into<String>) -> ProviderError {
+    ProviderError::new(message.into())
+}
+
+/// CRC-32 (IEEE 802.3, reflected) table, generated at compile
+/// time: the eventstream prelude and message CRCs are this CRC
+/// over the preceding frame bytes.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        let index = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = CRC32_TABLE[index] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// One decoded eventstream header value (AWS eventstream header
+/// types 0-9).
+#[derive(Debug, Clone, PartialEq)]
+enum HeaderValue {
+    Bool(bool),
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Bytes(Vec<u8>),
+    Text(String),
+    Timestamp(i64),
+    Uuid([u8; 16]),
+}
+
+impl HeaderValue {
+    /// The header's string form (aws-sdk-go-v2 `HeaderValue.String`):
+    /// strings and byte buffers verbatim, other scalar types in
+    /// their plain decimal form.
+    fn as_string(&self) -> String {
+        match self {
+            HeaderValue::Bool(value) => value.to_string(),
+            HeaderValue::Byte(value) => value.to_string(),
+            HeaderValue::Short(value) => value.to_string(),
+            HeaderValue::Int(value) => value.to_string(),
+            HeaderValue::Long(value) => value.to_string(),
+            HeaderValue::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
+            HeaderValue::Text(value) => value.clone(),
+            HeaderValue::Timestamp(value) => value.to_string(),
+            HeaderValue::Uuid(value) => value.iter().map(|byte| format!("{byte:02x}")).collect(),
+        }
+    }
+}
+
+/// One decoded eventstream message: its headers and payload.
+struct EventStreamMessage {
+    headers: Vec<(String, HeaderValue)>,
+    payload: Vec<u8>,
+}
+
+impl EventStreamMessage {
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .iter()
+            .find(|(header_name, _)| header_name == name)
+            .map(|(_, value)| value.as_string())
+    }
+}
+
+/// Incremental AWS eventstream decoder + Bedrock translator (Go's
+/// `eventstream.Decoder` + `sseTranslatingBody`): buffers bytes
+/// until a whole frame arrives (partial frames across chunks),
+/// verifies both CRCs, and translates each message to the
+/// payload bytes the caller consumes. Malformed or truncated
+/// frames are clean non-retryable errors, never panics, and the
+/// frame length is capped so a hostile peer cannot buffer
+/// without bound.
+#[derive(Default)]
+struct EventStreamParser {
+    buffer: Vec<u8>,
+}
+
+impl EventStreamParser {
+    /// Feeds one network chunk; returns the translated payloads
+    /// of every message the chunk completed, plus the failure
+    /// that ended decoding when the chunk completed a malformed
+    /// frame (payloads decoded ahead of it still surface first).
+    fn push_chunk(&mut self, chunk: &[u8]) -> (Vec<Vec<u8>>, Option<ProviderError>) {
+        self.buffer.extend_from_slice(chunk);
+        let mut payloads = Vec::new();
+        loop {
+            match self.next_message() {
+                Ok(Some(message)) => match translate_eventstream_message(&message) {
+                    Ok(Some(payload)) => payloads.push(payload),
+                    Ok(None) => {}
+                    Err(err) => return (payloads, Some(err)),
+                },
+                Ok(None) => break,
+                Err(err) => return (payloads, Some(err)),
+            }
+        }
+        (payloads, None)
+    }
+
+    /// Flushes at stream end: any buffered partial frame is a
+    /// truncation error (a stream may only end between frames).
+    fn finish(&mut self) -> (Vec<Vec<u8>>, Option<ProviderError>) {
+        let mut payloads = Vec::new();
+        loop {
+            match self.next_message() {
+                Ok(Some(message)) => match translate_eventstream_message(&message) {
+                    Ok(Some(payload)) => payloads.push(payload),
+                    Ok(None) => {}
+                    Err(err) => return (payloads, Some(err)),
+                },
+                Ok(None) => break,
+                Err(err) => return (payloads, Some(err)),
+            }
+        }
+        if self.buffer.is_empty() {
+            (payloads, None)
+        } else {
+            (
+                payloads,
+                Some(eventstream_error(
+                    "truncated eventstream frame at end of stream",
+                )),
+            )
+        }
+    }
+
+    /// Decodes the next whole frame from the buffer, or `None`
+    /// when more bytes are needed. Frame layout: prelude
+    /// (`total_length` u32be, `headers_length` u32be, prelude
+    /// CRC32), headers, payload, message CRC32 over all
+    /// preceding frame bytes. Both CRCs are verified.
+    fn next_message(&mut self) -> Result<Option<EventStreamMessage>, ProviderError> {
+        if self.buffer.len() < 12 {
+            return Ok(None);
+        }
+        let total_length =
+            u32::from_be_bytes(self.buffer[0..4].try_into().expect("4 bytes")) as usize;
+        let headers_length =
+            u32::from_be_bytes(self.buffer[4..8].try_into().expect("4 bytes")) as usize;
+        if !(16..=MAX_EVENTSTREAM_MESSAGE_BYTES).contains(&total_length) {
+            return Err(eventstream_error(format!(
+                "invalid eventstream message length {total_length}"
+            )));
+        }
+        if headers_length > total_length.saturating_sub(16) {
+            return Err(eventstream_error(
+                "eventstream headers length exceeds message length",
+            ));
+        }
+        let prelude_crc = u32::from_be_bytes(self.buffer[8..12].try_into().expect("4 bytes"));
+        if crc32_ieee(&self.buffer[..8]) != prelude_crc {
+            return Err(eventstream_error("eventstream prelude CRC mismatch"));
+        }
+        if self.buffer.len() < total_length {
+            return Ok(None);
+        }
+        let frame: Vec<u8> = self.buffer.drain(..total_length).collect();
+        let message_crc =
+            u32::from_be_bytes(frame[total_length - 4..].try_into().expect("4 bytes"));
+        if crc32_ieee(&frame[..total_length - 4]) != message_crc {
+            return Err(eventstream_error("eventstream message CRC mismatch"));
+        }
+        let headers = parse_eventstream_headers(&frame[12..12 + headers_length])?;
+        let payload = frame[12 + headers_length..total_length - 4].to_vec();
+        Ok(Some(EventStreamMessage { headers, payload }))
+    }
+}
+
+/// Parses one frame's header block: (`name_len` u8, name, type
+/// u8, value) per header, with values per the AWS eventstream
+/// header types (0 bool-true, 1 bool-false, 2 byte, 3 short,
+/// 4 int, 5 long, 6 byte-buffer, 7 string, 8 timestamp,
+/// 9 UUID; length-prefixed values carry a u16be length).
+fn parse_eventstream_headers(data: &[u8]) -> Result<Vec<(String, HeaderValue)>, ProviderError> {
+    fn truncated() -> ProviderError {
+        eventstream_error("truncated eventstream header")
+    }
+    fn take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], ProviderError> {
+        let end = pos.checked_add(len).filter(|end| *end <= data.len());
+        match end {
+            Some(end) => {
+                let slice = &data[*pos..end];
+                *pos = end;
+                Ok(slice)
+            }
+            None => Err(truncated()),
+        }
+    }
+    fn take_u16(data: &[u8], pos: &mut usize) -> Result<u16, ProviderError> {
+        Ok(u16::from_be_bytes(
+            take(data, pos, 2)?.try_into().map_err(|_| truncated())?,
+        ))
+    }
+
+    let mut headers = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let name_len = usize::from(*data.get(pos).ok_or_else(truncated)?);
+        pos += 1;
+        let name = String::from_utf8_lossy(take(data, &mut pos, name_len)?).into_owned();
+        let header_type = *data.get(pos).ok_or_else(truncated)?;
+        pos += 1;
+        let value = match header_type {
+            0 => HeaderValue::Bool(true),
+            1 => HeaderValue::Bool(false),
+            2 => HeaderValue::Byte(*take(data, &mut pos, 1)?.first().ok_or_else(truncated)? as i8),
+            3 => HeaderValue::Short(i16::from_be_bytes(
+                take(data, &mut pos, 2)?
+                    .try_into()
+                    .map_err(|_| truncated())?,
+            )),
+            4 => HeaderValue::Int(i32::from_be_bytes(
+                take(data, &mut pos, 4)?
+                    .try_into()
+                    .map_err(|_| truncated())?,
+            )),
+            5 => HeaderValue::Long(i64::from_be_bytes(
+                take(data, &mut pos, 8)?
+                    .try_into()
+                    .map_err(|_| truncated())?,
+            )),
+            6 => {
+                let len = usize::from(take_u16(data, &mut pos)?);
+                HeaderValue::Bytes(take(data, &mut pos, len)?.to_vec())
+            }
+            7 => {
+                let len = usize::from(take_u16(data, &mut pos)?);
+                HeaderValue::Text(String::from_utf8_lossy(take(data, &mut pos, len)?).into_owned())
+            }
+            8 => HeaderValue::Timestamp(i64::from_be_bytes(
+                take(data, &mut pos, 8)?
+                    .try_into()
+                    .map_err(|_| truncated())?,
+            )),
+            9 => HeaderValue::Uuid(
+                take(data, &mut pos, 16)?
+                    .try_into()
+                    .map_err(|_| truncated())?,
+            ),
+            other => {
+                return Err(eventstream_error(format!(
+                    "unknown eventstream header type {other}"
+                )));
+            }
+        };
+        headers.push((name, value));
+    }
+    Ok(headers)
+}
+
+/// Translates one decoded message the way Go's
+/// `sseTranslatingBody.translate` does: `chunk` events yield
+/// their base64-decoded Anthropic event JSON, exception and
+/// error frames yield a synthesized Anthropic `error` event
+/// JSON, and every other message yields nothing.
+fn translate_eventstream_message(
+    message: &EventStreamMessage,
+) -> Result<Option<Vec<u8>>, ProviderError> {
+    let message_type = message
+        .header(":message-type")
+        .ok_or_else(|| eventstream_error(":message-type event header not present"))?;
+    match message_type.as_str() {
+        "event" => {
+            let event_type = message
+                .header(":event-type")
+                .ok_or_else(|| eventstream_error(":event-type event header not present"))?;
+            if event_type != "chunk" {
+                return Ok(None);
+            }
+            let value: Value = serde_json::from_slice(&message.payload)
+                .map_err(|err| eventstream_error(format!("decode bedrock chunk payload: {err}")))?;
+            let encoded = value
+                .get("bytes")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let decoded =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+                    .map_err(|err| {
+                        eventstream_error(format!("decode bedrock chunk bytes: {err}"))
+                    })?;
+            Ok(Some(decoded))
+        }
+        "exception" => {
+            let exception_type = message
+                .header(":exception-type")
+                .ok_or_else(|| eventstream_error(":exception-type event header not present"))?;
+            let (code_field, message_field) = exception_payload_fields(&message.payload);
+            let mut error_code = "UnknownError".to_string();
+            if !exception_type.is_empty() {
+                error_code = exception_type;
+            } else if !code_field.is_empty() {
+                error_code = code_field;
+            } else if !message_field.0.is_empty() {
+                error_code = message_field.0;
+            }
+            let error_message = if !message_field.1.is_empty() {
+                message_field.1
+            } else {
+                error_code.clone()
+            };
+            Ok(Some(synthesized_stream_error(&error_code, &error_message)))
+        }
+        "error" => {
+            let mut error_code = "UnknownError".to_string();
+            let mut error_message = error_code.clone();
+            if let Some(code) = message.header(":error-code") {
+                error_code = code;
+            }
+            if let Some(text) = message.header(":error-message") {
+                error_message = text;
+            }
+            Ok(Some(synthesized_stream_error(&error_code, &error_message)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Reads the `code`/`__type`/`message` fields of an exception
+/// payload (Go's `errInfo`); an unparseable payload yields
+/// empty fields, mirroring Go's zero-value struct.
+fn exception_payload_fields(payload: &[u8]) -> (String, (String, String)) {
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+        return (String::new(), (String::new(), String::new()));
+    };
+    let code = text(value.get("code"));
+    let type_field = text(value.get("__type"));
+    let message = text(value.get("message"));
+    (code, (type_field, message))
+}
+
+/// The Anthropic `error` event JSON an exception/error frame
+/// translates to (Go's `marshalSSEError`), so the consumer's
+/// Anthropic mapping surfaces it as a stream error part.
+fn synthesized_stream_error(error_type: &str, message: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "error",
+        "error": {"type": error_type, "message": message},
+    }))
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,6 +1433,66 @@ mod tests {
             ),
             "http://h/v1?k=v"
         );
+    }
+
+    #[test]
+    fn crc32_ieee_matches_the_standard_check_value() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0);
+    }
+
+    #[test]
+    fn eventstream_parser_buffers_partial_frames_and_translates_chunks() {
+        // One chunk-event frame, delivered in two pushes split
+        // mid-frame. (The mock-HTTP bedrock tests in
+        // provider_http.rs pin the end-to-end behaviour; this
+        // pins the decoder unit directly.)
+        fn frame(headers: &[u8], payload: &[u8]) -> Vec<u8> {
+            let total = (12 + headers.len() + payload.len() + 4) as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(&total.to_be_bytes());
+            out.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+            let prelude_crc = crc32_ieee(&out);
+            out.extend_from_slice(&prelude_crc.to_be_bytes());
+            out.extend_from_slice(headers);
+            out.extend_from_slice(payload);
+            let message_crc = crc32_ieee(&out);
+            out.extend_from_slice(&message_crc.to_be_bytes());
+            out
+        }
+        fn string_header(name: &str, value: &str) -> Vec<u8> {
+            let mut out = vec![name.len() as u8];
+            out.extend_from_slice(name.as_bytes());
+            out.push(7);
+            out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            out.extend_from_slice(value.as_bytes());
+            out
+        }
+        let mut headers = string_header(":message-type", "event");
+        headers.extend(string_header(":event-type", "chunk"));
+        // "e30=" is base64 for "{}".
+        let body = frame(&headers, br#"{"bytes":"e30="}"#);
+
+        let mut parser = EventStreamParser::default();
+        let (payloads, error) = parser.push_chunk(&body[..7]);
+        assert!(payloads.is_empty() && error.is_none());
+        let (payloads, error) = parser.push_chunk(&body[7..]);
+        assert!(error.is_none());
+        assert_eq!(payloads, vec![b"{}".to_vec()]);
+        let (payloads, error) = parser.finish();
+        assert!(payloads.is_empty() && error.is_none());
+    }
+
+    #[test]
+    fn eventstream_parser_finish_on_a_partial_frame_is_truncated() {
+        let mut parser = EventStreamParser::default();
+        let (_, error) = parser.push_chunk(&[0u8; 5]);
+        assert!(error.is_none(), "partial bytes wait for more");
+        let (payloads, error) = parser.finish();
+        assert!(payloads.is_empty());
+        let err = error.expect("truncated finish errors");
+        assert!(err.message.contains("truncated"), "{}", err.message);
+        assert!(!err.transport_retryable);
     }
 
     #[test]

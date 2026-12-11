@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crush_supervisor::anthropic_provider::AnthropicProvider;
+use crush_supervisor::bedrock_provider::{BedrockCredentials, BedrockProvider, SigV4Credentials};
 use crush_supervisor::broker::Broker;
 use crush_supervisor::db::{CreateSessionParams, Db};
 use crush_supervisor::events;
@@ -1862,4 +1863,399 @@ async fn responses_stream_without_terminal_event_ends_with_error() {
             ProviderPart::Error(ProviderError::new("provider stream ended without finish")),
         ]
     );
+}
+
+// ---- AWS Bedrock InvokeModel (eventstream + SigV4) ----
+
+/// Serializes env-mutating bedrock tests: the AWS credential env
+/// vars are process-global, so the bearer/no-creds resolution
+/// tests must not interleave.
+static BEDROCK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const AWS_ENV_VARS: [&str; 6] = [
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+];
+
+fn clear_aws_env() {
+    for name in AWS_ENV_VARS {
+        unsafe { std::env::remove_var(name) }
+    }
+}
+
+/// Bitwise CRC-32 (IEEE, reflected) for hand-framing eventstream
+/// messages in tests, independent of the implementation's table.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Minimal standard-base64 encoder for chunk payloads.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            u32::from(chunk[0]),
+            u32::from(*chunk.get(1).unwrap_or(&0)),
+            u32::from(*chunk.get(2).unwrap_or(&0)),
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// One string-typed eventstream header (type 7).
+fn es_string_header(name: &str, value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(name.len() as u8);
+    out.extend_from_slice(name.as_bytes());
+    out.push(7);
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+    out
+}
+
+/// Frames one eventstream message: prelude (total length,
+/// headers length, prelude CRC), headers, payload, message CRC.
+fn es_frame(headers: &[u8], payload: &[u8]) -> Vec<u8> {
+    let total_length = (12 + headers.len() + payload.len() + 4) as u32;
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&total_length.to_be_bytes());
+    frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+    let prelude_crc = crc32_ieee(&frame);
+    frame.extend_from_slice(&prelude_crc.to_be_bytes());
+    frame.extend_from_slice(headers);
+    frame.extend_from_slice(payload);
+    let message_crc = crc32_ieee(&frame);
+    frame.extend_from_slice(&message_crc.to_be_bytes());
+    frame
+}
+
+/// A Bedrock `chunk` event carrying one Anthropic event JSON.
+fn bedrock_chunk_frame(anthropic_event_json: &str) -> Vec<u8> {
+    let mut headers = es_string_header(":message-type", "event");
+    headers.extend(es_string_header(":event-type", "chunk"));
+    headers.extend(es_string_header(":content-type", "application/json"));
+    let payload = serde_json::json!({
+        "bytes": base64_encode(anthropic_event_json.as_bytes()),
+    })
+    .to_string();
+    es_frame(&headers, payload.as_bytes())
+}
+
+fn bedrock_exception_frame(exception_type: &str, payload_json: &str) -> Vec<u8> {
+    let mut headers = es_string_header(":message-type", "exception");
+    headers.extend(es_string_header(":exception-type", exception_type));
+    headers.extend(es_string_header(":content-type", "application/json"));
+    es_frame(&headers, payload_json.as_bytes())
+}
+
+fn bedrock_error_frame(code: &str, message: &str) -> Vec<u8> {
+    let mut headers = es_string_header(":message-type", "error");
+    headers.extend(es_string_header(":error-code", code));
+    headers.extend(es_string_header(":error-message", message));
+    es_frame(&headers, b"")
+}
+
+fn bedrock_sigv4_provider(base: String) -> BedrockProvider {
+    BedrockProvider::new(
+        Arc::new(Transport::new()),
+        "us-east-1".to_string(),
+        "claude-x".to_string(),
+        BedrockCredentials::SigV4(SigV4Credentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: None,
+        }),
+    )
+    .with_base_url(base)
+}
+
+async fn collect_bedrock(provider: &BedrockProvider, req: ProviderRequest) -> Vec<ProviderPart> {
+    let stream = provider.stream(&ctx(), req).await.expect("stream opens");
+    let mut stream = Box::pin(stream);
+    let mut parts = Vec::new();
+    while let Some(part) = stream.next().await {
+        parts.push(part);
+    }
+    parts
+}
+
+fn eventstream_response_headers() -> Vec<(String, String)> {
+    vec![(
+        "content-type".to_string(),
+        "application/vnd.amazon.eventstream".to_string(),
+    )]
+}
+
+#[tokio::test]
+async fn bedrock_sigv4_request_and_chunk_events_stream_text_then_finish() {
+    let mut body = bedrock_chunk_frame(
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
+    );
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(r#"{"type":"message_stop"}"#));
+    // Split the writes mid-frame: partial frames must buffer.
+    let split = body.len() / 3;
+    let (base, cap) = spawn_mock(
+        200,
+        eventstream_response_headers(),
+        vec![body[..split].to_vec(), body[split..].to_vec()],
+    )
+    .await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = collect_bedrock(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 7,
+                    output_tokens: 5,
+                    total_tokens: 12,
+                },
+            },
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.request_line,
+        "POST /model/claude-x/invoke-with-response-stream HTTP/1.1"
+    );
+    let authorization = captured_header(&cap, "authorization").expect("authorization header");
+    assert!(
+        authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+        "authorization was: {authorization}"
+    );
+    assert!(
+        authorization.contains("/us-east-1/bedrock/aws4_request"),
+        "authorization was: {authorization}"
+    );
+    assert!(
+        authorization.contains("SignedHeaders=content-type;host;x-amz-date"),
+        "authorization was: {authorization}"
+    );
+    assert!(
+        authorization.contains("Signature="),
+        "authorization was: {authorization}"
+    );
+    assert!(
+        captured_header(&cap, "x-amz-date").is_some(),
+        "x-amz-date must be sent"
+    );
+    assert_eq!(
+        captured_header(&cap, "content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(cap.body["anthropic_version"], "bedrock-2023-05-31");
+    assert!(
+        cap.body.get("model").is_none(),
+        "Go deletes model from the Bedrock body: {}",
+        cap.body
+    );
+    assert!(
+        cap.body.get("stream").is_none(),
+        "Go deletes stream from the Bedrock body: {}",
+        cap.body
+    );
+    assert_eq!(cap.body["max_tokens"], 8192);
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([{"role": "user", "content": "hello"}])
+    );
+}
+
+#[tokio::test]
+async fn bedrock_exception_frame_yields_error_part() {
+    let body = bedrock_exception_frame(
+        "ValidationException",
+        r#"{"message":"bad input","__type":"ValidationException"}"#,
+    );
+    let (base, _cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = collect_bedrock(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert_eq!(err.message, "bad input");
+    assert_eq!(err.status, 0);
+    assert!(!err.transport_retryable, "{err:?}");
+}
+
+#[tokio::test]
+async fn bedrock_error_frame_yields_error_part() {
+    let body = bedrock_error_frame("ThrottlingException", "slow down");
+    let (base, _cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = collect_bedrock(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert_eq!(err.message, "slow down");
+}
+
+#[tokio::test]
+async fn bedrock_garbage_frame_is_a_clean_error() {
+    let (base, _cap) = spawn_mock(
+        200,
+        eventstream_response_headers(),
+        vec![b"this is not an eventstream frame at all........".to_vec()],
+    )
+    .await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect_bedrock(&provider, request("hello")),
+    )
+    .await
+    .expect("garbage stream ends within bound");
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert!(!err.transport_retryable, "{err:?}");
+}
+
+#[tokio::test]
+async fn bedrock_truncated_frame_is_a_clean_error() {
+    let mut body = bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+    );
+    body.truncate(body.len() / 2);
+    let (base, _cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect_bedrock(&provider, request("hello")),
+    )
+    .await
+    .expect("truncated stream ends within bound");
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert!(
+        err.message.contains("truncated"),
+        "message was: {}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn bedrock_crc_mismatch_frame_is_an_error() {
+    let mut body = bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+    );
+    // Flip a payload byte without fixing the message CRC.
+    let last = body.len() - 5;
+    body[last] ^= 0xFF;
+    let (base, _cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base);
+    let parts = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect_bedrock(&provider, request("hello")),
+    )
+    .await
+    .expect("crc stream ends within bound");
+    assert_eq!(parts.len(), 1, "parts were: {parts:?}");
+    let ProviderPart::Error(err) = &parts[0] else {
+        panic!("expected error part, got: {:?}", parts[0]);
+    };
+    assert!(err.message.contains("CRC"), "message was: {}", err.message);
+    assert!(!err.transport_retryable, "{err:?}");
+}
+
+#[tokio::test]
+async fn bedrock_bearer_env_is_preferred_over_sigv4_credentials() {
+    let _guard = BEDROCK_ENV_LOCK.lock().await;
+    clear_aws_env();
+    unsafe {
+        std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-token-123");
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-should-not-sign");
+    }
+    let mut body = bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+    );
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(r#"{"type":"message_stop"}"#));
+    let (base, cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let snap = serde_json::json!({
+        "providers": {"bd": {"type": "bedrock", "base_url": base}}
+    });
+    let sel = serde_json::json!({"model": "claude-x", "provider": "bd"});
+    let provider = resolve_provider(&snap, &sel).expect("bedrock entry resolves");
+    let parts = collect_dyn(&provider, request("hello")).await;
+    assert_eq!(parts[0], ProviderPart::Text("ok".to_string()));
+    let cap = cap.lock().expect("capture mutex");
+    let authorization = captured_header(&cap, "authorization").expect("authorization header");
+    assert_eq!(authorization, "Bearer bearer-token-123");
+    assert!(
+        captured_header(&cap, "x-amz-date").is_none(),
+        "bearer auth must not add SigV4 headers"
+    );
+    assert_eq!(cap.body["anthropic_version"], "bedrock-2023-05-31");
+    clear_aws_env();
+}
+
+#[tokio::test]
+async fn bedrock_without_env_credentials_is_a_resolution_error() {
+    let _guard = BEDROCK_ENV_LOCK.lock().await;
+    clear_aws_env();
+    let snap = serde_json::json!({
+        "providers": {"bd": {"type": "bedrock",
+            "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com"}}
+    });
+    let sel = serde_json::json!({"model": "claude-x", "provider": "bd"});
+    let err = resolve_provider_config(&snap, &sel)
+        .expect_err("bedrock without credentials must not resolve");
+    assert_eq!(err.title, "Provider not configured");
+    assert!(
+        err.message.contains("AWS credentials"),
+        "error must name the missing credentials: {}",
+        err.message
+    );
+    assert!(err.message.contains("bd"), "error was: {}", err.message);
+    assert!(!err.transport_retryable);
+    assert!(resolve_provider(&snap, &sel).is_err());
+    clear_aws_env();
 }

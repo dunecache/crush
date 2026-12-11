@@ -170,7 +170,7 @@ impl Provider for AnthropicProvider {
 /// assistant turn; consecutive results group into one user
 /// turn), followed by the current prompt as a final user turn
 /// when non-empty (see the OpenAI builder for the step shape).
-fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
+pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_results: Vec<Value> = Vec::new();
     for message in transcript {
@@ -273,7 +273,7 @@ struct AccumulatingBlock {
 /// Accumulates one streaming step's usage, tool blocks, and
 /// finish state.
 #[derive(Default)]
-struct EventState {
+pub(crate) struct EventState {
     input_tokens: i64,
     output_tokens: i64,
     blocks: HashMap<i64, AccumulatingBlock>,
@@ -284,7 +284,7 @@ struct EventState {
     finish_emitted: bool,
 }
 
-enum Consume {
+pub(crate) enum Consume {
     Parts(Vec<ProviderPart>),
     Error(ProviderError),
 }
@@ -293,7 +293,7 @@ impl EventState {
     /// Folds one SSE `data:` payload into parts to emit now.
     /// Unknown event types, unknown delta types, and malformed
     /// payloads are skipped silently.
-    fn consume(&mut self, payload: &str) -> Consume {
+    pub(crate) fn consume(&mut self, payload: &str) -> Consume {
         let event: Value = match serde_json::from_str(payload) {
             Ok(event) => event,
             Err(_) => return Consume::Parts(Vec::new()),
@@ -444,7 +444,7 @@ impl EventState {
     /// stopReason == ""` branch, narrowed: a stream with no
     /// `message_stop` at all still simply ends and the
     /// supervisor's EOF rule reports it).
-    fn end_parts(&mut self) -> Vec<ProviderPart> {
+    pub(crate) fn end_parts(&mut self) -> Vec<ProviderPart> {
         if self.finish_emitted || !self.saw_message_stop {
             return Vec::new();
         }

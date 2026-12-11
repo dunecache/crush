@@ -18,6 +18,7 @@ use futures_core::Stream;
 use serde_json::Value;
 
 use crate::anthropic_provider::AnthropicProvider;
+use crate::bedrock_provider::{BedrockCredentials, BedrockProvider, resolve_bedrock_region};
 use crate::config_sync::ConfigSnapshot;
 use crate::google_provider::GoogleProvider;
 use crate::openai_provider::{AuthStyle, OpenAiProvider, parse_azure_url};
@@ -467,6 +468,14 @@ pub struct ResolvedProviderConfig {
     /// `api-key` auth plus the normalized deployment base and
     /// its `api-version` query (see `query`).
     pub azure: bool,
+    /// True for the AWS Bedrock InvokeModel client
+    /// (`type: "bedrock"`): env-only credentials (bearer or
+    /// SigV4), eventstream response (see `bedrock_region`).
+    pub bedrock: bool,
+    /// The resolved Bedrock region (from the base-URL host,
+    /// else `AWS_REGION`/`AWS_DEFAULT_REGION`, else
+    /// `us-east-1`); empty for the other kinds.
+    pub bedrock_region: String,
     /// True when the OpenAI/Azure kind selects the Responses
     /// API client instead of chat completions (see
     /// [`use_responses_api`]).
@@ -501,6 +510,8 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             .field("anthropic", &self.anthropic)
             .field("google", &self.google)
             .field("azure", &self.azure)
+            .field("bedrock", &self.bedrock)
+            .field("bedrock_region", &self.bedrock_region)
             .field("responses", &self.responses)
             .field("query", &self.query)
             .field("base_url", &self.base_url)
@@ -624,6 +635,26 @@ pub fn use_responses_api(selected: &Value, model: &str) -> bool {
     }
 }
 
+/// The not-configured error for a Bedrock entry with no
+/// credentials in the environment, naming the missing AWS
+/// credentials (and the provider when known).
+fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
+    let missing = "missing AWS credentials: set AWS_BEARER_TOKEN_BEDROCK \
+                   or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY";
+    let message = if provider_id.is_empty() {
+        format!("model provider not configured ({missing})")
+    } else {
+        format!("model provider not configured: {provider_id} ({missing})")
+    };
+    ProviderError {
+        title: "Provider not configured".to_string(),
+        message,
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: false,
+    }
+}
+
 /// Resolves provider parameters from the synced config `snapshot`
 /// (`{providers: {<id>: entry}, models: {...}}`) and the selected
 /// model value (`models.large`, `{model, provider, max_tokens?}`).
@@ -684,9 +715,12 @@ pub fn resolve_provider_config(
     // "anthropic" selects the Messages client, "google" selects
     // the AI Studio client (Vertex OAuth is deferred, above and
     // below), "azure" selects the Azure OpenAI variant (api-key
-    // auth + deployment base), and everything else is
-    // OpenAI-compatible. The openai/azure kinds further select
-    // the Responses client per [`use_responses_api`].
+    // auth + deployment base), "bedrock" selects the Bedrock
+    // InvokeModel client (env-only bearer/SigV4 credentials,
+    // region from the base host or AWS_REGION, eventstream
+    // responses), and everything else is OpenAI-compatible. The
+    // openai/azure kinds further select the Responses client
+    // per [`use_responses_api`].
     let kind = entry
         .get("type")
         .and_then(Value::as_str)
@@ -694,6 +728,7 @@ pub fn resolve_provider_config(
     let anthropic = kind == "anthropic";
     let google = kind == "google";
     let azure = kind == "azure";
+    let bedrock = kind == "bedrock";
     let model = selected
         .get("model")
         .and_then(Value::as_str)
@@ -706,6 +741,13 @@ pub fn resolve_provider_config(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
+    // Bedrock region: the base-URL host's region when present,
+    // else AWS_REGION/AWS_DEFAULT_REGION, else us-east-1.
+    let bedrock_region = if bedrock {
+        resolve_bedrock_region(explicit_base)
+    } else {
+        String::new()
+    };
     let mut query: Vec<(String, String)> = Vec::new();
     let base_url = if !explicit_base.is_empty() {
         if azure {
@@ -718,6 +760,8 @@ pub fn resolve_provider_config(
         } else {
             explicit_base.to_string()
         }
+    } else if bedrock {
+        format!("https://bedrock-runtime.{bedrock_region}.amazonaws.com")
     } else if anthropic {
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
     } else if google {
@@ -744,6 +788,13 @@ pub fn resolve_provider_config(
     // a userinfo-bearing azure base still fails here because
     // normalization preserves the authority verbatim.
     validate_provider_url(&base_url)?;
+    if bedrock && BedrockCredentials::from_env().is_none() {
+        // Bedrock credentials come only from the environment
+        // (bearer token or SigV4 keys); without them the kind
+        // cannot be served at all, so fail fast as
+        // not-configured naming the missing credentials.
+        return Err(bedrock_credentials_error(provider_id));
+    }
     let selected_max_tokens = selected
         .get("max_tokens")
         .and_then(Value::as_i64)
@@ -764,6 +815,8 @@ pub fn resolve_provider_config(
         anthropic,
         google,
         azure,
+        bedrock,
+        bedrock_region,
         responses,
         query,
         base_url,
@@ -784,7 +837,25 @@ pub fn resolve_provider(
     selected: &Value,
 ) -> Result<Arc<dyn Provider>, ProviderError> {
     let cfg = resolve_provider_config(snapshot, selected)?;
-    if cfg.anthropic {
+    if cfg.bedrock {
+        // Credentials were verified present during resolution;
+        // they are re-read from the environment here so the
+        // secret material itself never rides the resolved
+        // config (or its Debug output).
+        let credentials =
+            BedrockCredentials::from_env().ok_or_else(|| bedrock_credentials_error(""))?;
+        Ok(Arc::new(
+            BedrockProvider::new(
+                Transport::shared(),
+                cfg.bedrock_region.clone(),
+                cfg.model.clone(),
+                credentials,
+            )
+            .with_base_url(cfg.base_url.clone())
+            .with_max_tokens(cfg.max_tokens)
+            .with_request_timeout(cfg.request_timeout),
+        ))
+    } else if cfg.anthropic {
         Ok(Arc::new(
             AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
                 .with_request_timeout(cfg.request_timeout),
@@ -1013,6 +1084,8 @@ mod tests {
             anthropic: false,
             google: false,
             azure: false,
+            bedrock: false,
+            bedrock_region: String::new(),
             responses: false,
             query: Vec::new(),
             base_url: "http://localhost:9/v1".to_string(),
@@ -1449,5 +1522,76 @@ mod tests {
         let err = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
             .expect_err("azure without base_url must fail");
         assert_eq!(err, ProviderError::provider_not_configured_for("az"));
+    }
+
+    #[test]
+    fn resolve_provider_bedrock_region_precedence_and_default_base() {
+        // One sequential test owns the AWS_* env mutations:
+        // region precedence is base host > AWS_REGION >
+        // AWS_DEFAULT_REGION > us-east-1, and a bearer token in
+        // the environment satisfies the credentials gate.
+        let aws_vars = [
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+        ];
+        for name in aws_vars {
+            unsafe { std::env::remove_var(name) }
+        }
+        unsafe { std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1") }
+
+        // Region from the base-URL host wins over the env.
+        unsafe { std::env::set_var("AWS_REGION", "ap-ne-1") }
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock",
+                   "base_url": "https://bedrock-runtime.eu-west-1.amazonaws.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert!(cfg.bedrock);
+        assert_eq!(cfg.bedrock_region, "eu-west-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+        assert!(resolve_provider(&snap, &selected("bd", "claude-x")).is_ok());
+
+        // No explicit base: AWS_REGION names the default host.
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert_eq!(cfg.bedrock_region, "ap-ne-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.ap-ne-1.amazonaws.com"
+        );
+
+        // AWS_DEFAULT_REGION is the next fallback.
+        unsafe {
+            std::env::remove_var("AWS_REGION");
+            std::env::set_var("AWS_DEFAULT_REGION", "sa-east-1");
+        }
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert_eq!(cfg.bedrock_region, "sa-east-1");
+
+        // Neither env var: us-east-1.
+        unsafe { std::env::remove_var("AWS_DEFAULT_REGION") }
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert_eq!(cfg.bedrock_region, "us-east-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+
+        for name in aws_vars {
+            unsafe { std::env::remove_var(name) }
+        }
     }
 }
