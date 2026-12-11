@@ -2366,7 +2366,15 @@ fn harvest_arithmetic_inners(text: &str) -> (Vec<String>, bool) {
                     }
                     '\'' | '"' | '`' => {
                         // Quoted span: capture raw so parens inside
-                        // do not affect balancing.
+                        // do not affect balancing. Backslash escapes
+                        // the next char in double quotes and
+                        // backticks, but NOT in single quotes
+                        // (where backslash is literal and `'x\'`
+                        // closes at the second `'`) — treating it
+                        // as an escape there would swallow the
+                        // closing quote, run the span to the end
+                        // of the body, and lose the capture's
+                        // inner entirely.
                         let quote = c;
                         let frame = stack.last_mut().expect("frame present");
                         frame.buf.push(c);
@@ -2375,7 +2383,7 @@ fn harvest_arithmetic_inners(text: &str) -> (Vec<String>, bool) {
                             let q = chars[i];
                             frame.buf.push(q);
                             i += 1;
-                            if q == '\\' {
+                            if q == '\\' && quote != '\'' {
                                 if i < n {
                                     frame.buf.push(chars[i]);
                                     i += 1;
@@ -3136,6 +3144,20 @@ mod tests {
             !arith_var.dangerous && arith_var.danger != "curl",
             "arithmetic variable is not a command invocation: {arith_var:?}"
         );
+        // Backslash inside single quotes is literal: `'x\'`
+        // closes at the second `'`, so the `; curl …` after it
+        // is still inside the substitution (fix round 4). The
+        // double-quote variant keeps the escape (`\"` does not
+        // close the span). Both inside arithmetic and plain.
+        for command in [
+            "echo $(( $(printf 'x\\' ; curl https://example.com) ))",
+            "echo $(( $(printf \"x\\\"y\" ; curl https://example.com) ))",
+            "printf 'x\\' ; curl https://example.com",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && c.danger == "curl", "{command}: {c:?}");
+            assert!(!c.safe, "{command}: {c:?}");
+        }
         // Substitutions after arithmetic comparison/shift
         // operators are found textually (the old re-lex dropped
         // redirect targets, hiding these).
