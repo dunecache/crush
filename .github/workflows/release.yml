@@ -164,3 +164,109 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: gh release upload "$RELEASE_TAG" packslip/packslip.sigstore.json --repo "$GH_REPO" --clobber
+
+  # Ship the Rust crush-supervisor as sibling tarballs next to the
+  # GoReleaser archives. Every entry builds on a native runner except
+  # darwin/x86_64, which is cross-compiled from the arm64 macOS runner
+  # via `rustup target add` (the macOS SDK and clang are multi-arch,
+  # so no custom linker env is needed). Goreleaser-only targets with
+  # no native GitHub-hosted runner (linux/386, linux/armv7,
+  # windows/386 and arm, the BSDs, android) are not built here.
+  supervisor-assets:
+    needs: release
+    if: ${{ !contains(github.repository, '-internal') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - os: linux
+            arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - os: darwin
+            arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-latest
+          - os: darwin
+            arch: aarch64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+          - os: windows
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            supervisor/target
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('supervisor/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.target }}-
+      - name: Install Rust stable (minimal)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          command -v rustup >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+          cargo --version
+          rustc --version
+          rustup target list --installed
+          version="$(cargo --version | awk '{print $2}')"
+          major="${version%%.*}"
+          minor="${version#*.}"
+          minor="${minor%%.*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 85 ]; }; then
+            echo "::error::Rust ${version} is too old: edition 2024 requires cargo >= 1.85"
+            exit 1
+          fi
+      - name: Build supervisor for ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/build-supervisor.sh "$TARGET"
+      - name: Package supervisor asset
+        id: package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS_NAME: ${{ matrix.os }}
+          ARCH_NAME: ${{ matrix.arch }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          bin="crush-supervisor"
+          case "$TARGET" in
+            *windows-msvc*|*windows-gnu*) bin="crush-supervisor.exe" ;;
+          esac
+          asset="crush-supervisor_${TAG}_${OS_NAME}_${ARCH_NAME}.tar.gz"
+          tar -czf "$asset" -C dist "$bin"
+          tar tzf "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - name: Upload supervisor asset to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          ASSET: ${{ steps.package.outputs.asset }}
+        run: gh release upload "$RELEASE_TAG" "$ASSET" --repo "$GH_REPO" --clobber
