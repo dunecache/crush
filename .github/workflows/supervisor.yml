@@ -61,3 +61,16 @@ jobs:
       - name: Release build smoke
         shell: bash
         run: cargo build --release --locked --manifest-path supervisor/Cargo.toml
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # Cross-vet the embed stub for Windows: the release job's
+      # goreleaser builds compile with -tags=embedsupervisor on every
+      # platform, and the stub (Available()=false; Windows uses the
+      # Go server by design) must typecheck there. Cross-vet from
+      # linux is enough, and no embed files exist on this runner,
+      # which is the point: windows picks embed_stub.go, never the
+      # linux embed files.
+      - name: Windows embedsupervisor vet
+        shell: bash
+        run: GOOS=windows go vet -tags embedsupervisor ./internal/supervisorbin/

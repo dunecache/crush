@@ -72,6 +72,58 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
+      # Generate the Linux supervisor embeds the embedsupervisor tag
+      # expects (internal/supervisorbin/crush-supervisor_linux_*,
+      # gitignored). Linux only: darwin/windows (and the other
+      # goreleaser targets) compile the embed stub, so darwin keeps
+      # using the sibling asset from the supervisor-assets job and
+      # windows keeps using the Go server.
+      - name: Install Rust stable (minimal) for supervisor embeds
+        shell: bash
+        run: |
+          command -v rustup >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          cargo --version
+          rustc --version
+          rustup target list --installed
+          version="$(cargo --version | awk '{print $2}')"
+          major="${version%%.*}"
+          minor="${version#*.}"
+          minor="${minor%%.*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 85 ]; }; then
+            echo "::error::Rust ${version} is too old: edition 2024 requires cargo >= 1.85"
+            exit 1
+          fi
+      - name: Build amd64 supervisor embed (native)
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/build-supervisor.sh x86_64-unknown-linux-gnu
+          cp dist/crush-supervisor internal/supervisorbin/crush-supervisor_linux_amd64
+          chmod +x internal/supervisorbin/crush-supervisor_linux_amd64
+      # Cross-linker for the arm64 leg only: the env is set on this
+      # step (not in scripts/build-supervisor.sh) so the native amd64
+      # build above and the supervisor-assets matrix keep their
+      # default linkers.
+      - name: Build arm64 supervisor embed (cross)
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          aarch64-linux-gnu-gcc --version
+          bash scripts/build-supervisor.sh aarch64-unknown-linux-gnu
+          cp dist/crush-supervisor internal/supervisorbin/crush-supervisor_linux_arm64
+          chmod +x internal/supervisorbin/crush-supervisor_linux_arm64
+          test -s internal/supervisorbin/crush-supervisor_linux_amd64
+          test -s internal/supervisorbin/crush-supervisor_linux_arm64
+          ls -lh internal/supervisorbin/crush-supervisor_linux_amd64 internal/supervisorbin/crush-supervisor_linux_arm64
       - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
         with:
           version: latest
@@ -79,6 +131,11 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Embed the Linux supervisor generated above. Scoped to
+          # this step only, so snapshot/nightly/build workflows
+          # (which never generate the embed files) keep compiling
+          # the stub.
+          GOFLAGS: -tags=embedsupervisor
           # Blacksmith runners identify as "self-hosted", and npm supports
           # neither trusted publishing (OIDC) nor provenance there, so
           # publish with a token and without the attestation.
