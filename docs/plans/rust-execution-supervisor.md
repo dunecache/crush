@@ -47,7 +47,14 @@ Known limitations / follow-ons (honest status):
   PreToolUse-hooks-before-permissions gate (normal/yolo/sysadmin
   modes, session grants/auto-approve, cancel-while-pending).
   Limitations: `execute`/`search`/LSP helpers/MCP tools are
-  deferred with a clear tool error (never a silent stub); no LSP
+  deferred: a call naming one (or a tool filtered out for the main
+  agent, e.g. `write` under `plan`) returns a clear tool error
+  result and the turn continues so the model can adapt (never a
+  silent stub, never a turn stop); tool calls run in the session's
+  directory (the DB session `directory`, falling back to the
+  workspace base) with per-agent filtering (the `question`
+  non-interactive/subagent stripping is deferred — only main
+  agents run today); no LSP
   diagnostics, filetracker, or history side effects are produced
   (in-memory read-tracking only enforces must-read-before-write/
   edit); skill discovery comes from the creation-time config
