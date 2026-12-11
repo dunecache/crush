@@ -722,6 +722,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 		Notify:               c.notify,
 		RunComplete:          c.runComplete,
 		Hooks:                c.hookRunner,
+		TitleOptions:         c.titleProviderOptions,
 		titles:               &c.titles,
 	})
 

@@ -273,6 +273,9 @@ type sessionAgent struct {
 	notes *csync.Map[string, []string]
 	// titles tracks in-flight title generation so CancelAll can drain it.
 	titles *titleTracker
+	// titleOptions builds no-thinking provider options for a title call.
+	// Nil falls back to bare title calls (tests and subagents).
+	titleOptions func(Model) fantasy.ProviderOptions
 
 	// dispatchMu holds a per-session mutex that serializes the
 	// accepted -> (cancel-on-entry | queued | active) transition in
@@ -335,6 +338,9 @@ type SessionAgentOptions struct {
 	RunComplete pubsub.Publisher[notify.RunComplete]
 	// Hooks runs lifecycle hooks for turns and compaction. Nil runs none.
 	Hooks *hooks.Runner
+	// TitleOptions builds no-thinking provider options for title calls.
+	// Nil keeps bare title calls.
+	TitleOptions func(Model) fantasy.ProviderOptions
 	// titles is shared by a coordinator's agents so one drain covers all.
 	titles *titleTracker
 }
@@ -358,6 +364,7 @@ func NewSessionAgent(
 		notify:               opts.Notify,
 		runComplete:          opts.RunComplete,
 		hooks:                opts.Hooks,
+		titleOptions:         opts.TitleOptions,
 		messageQueue:         csync.NewMap[string, []SessionAgentCall](),
 		notes:                csync.NewMap[string, []string](),
 		activeRequests:       csync.NewMap[string, *activeCancel](),
@@ -2110,6 +2117,35 @@ func hasUserTextMessage(msgs []message.Message) bool {
 	return false
 }
 
+// titleMaxTokens bounds one title call. Non-reasoning models need
+// only a few tokens, but a small floor keeps verbose models from
+// starving. Reasoning models may spend the budget thinking, so they
+// get their configured default, floored so a zero default (common
+// for custom/local models) never sends a zero budget. A user
+// MaxTokens override wins, floored at the non-reasoning minimum.
+func titleMaxTokens(m Model) int64 {
+	const (
+		titleMinTokens      = 256
+		titleReasoningFloor = 1024
+	)
+	if m.ModelCfg.MaxTokens != 0 {
+		return max(m.ModelCfg.MaxTokens, titleMinTokens)
+	}
+	if m.CatwalkCfg.CanReason() {
+		return max(m.CatwalkCfg.DefaultMaxTokens, titleReasoningFloor)
+	}
+	return titleMinTokens
+}
+
+// cleanTitle strips think blocks and flattens a model reply into a
+// one-line title candidate.
+func cleanTitle(text string) string {
+	title := strings.ReplaceAll(text, "\n", " ")
+	title = thinkTagRegex.ReplaceAllString(title, "")
+	title = orphanThinkTagRegex.ReplaceAllString(title, "")
+	return strings.TrimSpace(title)
+}
+
 // GenerateTitle generates a session title based on the initial prompt.
 func (a *sessionAgent) GenerateTitle(ctx context.Context, sessionID string, userPrompt string) {
 	ctx, endTitle := a.titles.begin(ctx)
@@ -2183,15 +2219,23 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	var model Model
 	var success bool
 	for _, attempt := range attempts {
-		tok := int64(40)
-		if attempt.model.CatwalkCfg.CanReason() {
-			tok = attempt.model.CatwalkCfg.DefaultMaxTokens
+		call := streamCall
+		if a.titleOptions != nil {
+			call.ProviderOptions = a.titleOptions(attempt.model)
 		}
-		agent := newAgent(attempt.model.Model, titlePrompt, tok)
-		resp, err = agent.Stream(ctx, streamCall)
+		agent := newAgent(attempt.model.Model, titlePrompt, titleMaxTokens(attempt.model))
+		resp, err = agent.Stream(ctx, call)
 		if err == nil && resp.Response.FinishReason != fantasy.FinishReasonLength {
 			model = attempt.model
 			slog.Debug("Generated title with " + attempt.name + " model")
+			success = true
+			break
+		}
+		if err == nil && cleanTitle(resp.Response.Content.Text()) != "" {
+			// The reply hit the token limit after producing a
+			// usable title. Salvage it instead of discarding.
+			model = attempt.model
+			slog.Debug("Generated title with " + attempt.name + " model despite token limit")
 			success = true
 			break
 		}
@@ -2206,15 +2250,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		return
 	}
 
-	// Clean up title.
-	var title string
-	title = strings.ReplaceAll(resp.Response.Content.Text(), "\n", " ")
-
-	// Remove thinking tags if present.
-	title = thinkTagRegex.ReplaceAllString(title, "")
-	title = orphanThinkTagRegex.ReplaceAllString(title, "")
-
-	title = strings.TrimSpace(title)
+	title := cleanTitle(resp.Response.Content.Text())
 	if title == "" {
 		// LLM returned empty content. Use the prompt itself as a
 		// fallback title, truncated to 50 chars, before resorting to
