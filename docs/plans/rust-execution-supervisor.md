@@ -1,6 +1,8 @@
 # Rust Execution Supervisor — Design
 
-Status: P4 implemented (native shell/read/write/edit/grep/glob/question/skill tools + hooks-before-permissions gate; OpenAI-compat + Anthropic providers, Bedrock deferred); P5 pending/follow-on.
+Status: **P5 implemented (default flipped; Go fallback retained one
+release)**. Subagents/lifecycle/compaction landed; OpenAI-compat +
+Anthropic providers (Bedrock/Google-family still provider follow-ons).
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
@@ -12,7 +14,8 @@ Known limitations / follow-ons (honest status):
   `agent_retry` events) plus OpenAI-compatible and Anthropic streaming
   clients, resolved per run from the synced workspace config snapshot.
   The stub provider remains only behind `CRUSH_SUPERVISOR_STUB` for
-  tests. Bedrock stays deferred (SigV4/eventstream port), as do the
+  tests. Bedrock stays deferred (SigV4/eventstream port — still a
+  provider follow-on after P5), as do the
   Google-family/Azure/Vercel/OpenRouter clients and the OpenAI
   Responses API — additive `Provider` impls within the P2 seam. A
   workspace whose selected provider has no Rust client fails runs fast
@@ -39,8 +42,9 @@ Known limitations / follow-ons (honest status):
   markers and `HERDR_*` stripping, so those pinentry/askpass
   overrides are not applied yet; the shell ***tool* dispatch** over
   this runner landed in P4; first-message titling on the
-  shell path is **title-only** (`"$ <command>"` on an untitled
-  session) — small-model titling is P5.
+  shell path falls back to **title-only** (`"$ <command>"` on an
+  untitled session) when small-model titling (landed in P5) yields
+  no title.
 - Tools landed in P4: native `shell` (over the P3 runner, with Go
   output formatting and background support), `read`/`write`/`edit`/
   `grep`/`glob`, `question`, and `skill`, all behind the
@@ -52,9 +56,9 @@ Known limitations / follow-ons (honest status):
   result and the turn continues so the model can adapt (never a
   silent stub, never a turn stop); tool calls run in the session's
   directory (the DB session `directory`, falling back to the
-  workspace base) with per-agent filtering (the `question`
-  non-interactive/subagent stripping is deferred — only main
-  agents run today); no LSP
+  workspace base) with per-agent filtering (subagent tool sets
+  landed in P5; the `question` non-interactive/subagent stripping
+  is still deferred); no LSP
   diagnostics, filetracker, or history side effects are produced
   (in-memory read-tracking only enforces must-read-before-write/
   edit); skill discovery comes from the creation-time config
@@ -65,12 +69,29 @@ Known limitations / follow-ons (honest status):
   are faithful; the fallback does whole-line matching with Go's
   indentation adaptation within bounded scans). Go's auto-continue
   nudge for premature `end_turn` turns is not ported.
+- Subagents + lifecycle + compaction landed in P5: the native
+  `subagent` tool (read default / write / custom variants, sync and
+  detached dispatch with parent-wake reports, `sessionID` resume,
+  parent-cancel cascade, per-variant tool filtering with
+  `subagent` excluded from children); workspace create/detach grace
+  timers and idle self-shutdown; orphan-subagent settle-on-read;
+  shutdown draining (no new runs accepted once closing); and manual/
+  auto compaction + summarization + small-model session titling in
+  the run loop. The default supervisor is now Rust off Windows
+  (`CRUSH_SUPERVISOR` unset); `CRUSH_SUPERVISOR=go` retains the Go
+  server as fallback for one release. Limitations: the subagent
+  `model` override's `#effort` segment is parsed but not applied
+  (discarded during child model resolution); TCP authentication
+  beyond the bind gate (trust-model bullet below) is still pending;
+  Bedrock/Google-family providers remain follow-ons (P2 bullet).
 - `POST agent/update` is a no-op in Rust: provider/tool/permission
   resolution happens fresh per run from the synced config snapshot,
-  so there is nothing to reload. Go's `UpdateModels` rebuild —
-  including custom-agent reconcile and ChatGPT/Grok catalog refetch —
-  has no Rust counterpart yet (P5 scope).
-- `GET agent/default-small-model` is a bounded port: it returns the
+  so there is nothing to reload (the route landed with the P4 gate
+  fix; unknown workspace 404s, pre-init 500s). Go's `UpdateModels`
+  rebuild — including custom-agent reconcile and ChatGPT/Grok
+  catalog refetch — has no Rust counterpart yet.
+- `GET agent/default-small-model` is a bounded port (the route
+  landed with the P4 gate fix): it returns the
   configured `models.small` when its provider matches the queried
   `provider_id`, else `models.large`. Go instead resolves Catwalk
   catalog defaults and subscription picks, with unknown-provider
@@ -84,19 +105,25 @@ Known limitations / follow-ons (honest status):
   bash as the supervisor uid: direct remote code execution if the
   TCP listener is bound, especially on a non-loopback interface.
   The unix socket (owner-only permissions) is the safe default.
-  Gate: **no non-loopback TCP binding and no default flip to TCP
-  until the P5 authentication decision**; no authentication code
-  yet (P5 gate), and no guardrails for `config/set` exist yet
-  either, deliberately deferred to that decision.
+  Gate (landed in P5): **non-loopback TCP binds are refused at
+  startup** unless `CRUSH_ALLOW_UNAUTHENTICATED_TCP` is set to a
+  truthy spelling (`1`, `t`, `T`, `true`, `TRUE`, `True`); loopback
+  TCP and unix/abstract sockets always bind. Full TCP
+  authentication beyond this env gate is still pending, and no
+  guardrails for `config/set` exist yet either, deliberately
+  deferred to that decision.
 - Provider-key and refresh-oauth endpoints are not implemented in the
   Rust supervisor yet (they fall through to the 501 fallback).
 - Rust config writes are in-memory only: `config/set|remove|model`
   mutate the synced snapshot and are not persisted to a config file.
-- Lifecycle timers are deferred to P5: workspace create/detach grace
-  periods and idle self-shutdown are not implemented in Rust yet.
+- Lifecycle timers landed in P5: workspace create/detach grace
+  periods and idle self-shutdown are implemented in Rust.
 - `crush-supervisor` installation is manual for now: no packaging or
-  installer ships the binary yet (build it and point
-  `CRUSH_SUPERVISOR_BIN` at it).
+  installer ships the binary yet. The default (unset
+  `CRUSH_SUPERVISOR`, off Windows) spawn looks for a
+  `crush-supervisor` sibling next to the `crush` executable, or
+  honors `CRUSH_SUPERVISOR_BIN` when set; without either it fails
+  fast naming the `CRUSH_SUPERVISOR=go` fallback.
 Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
 UI/phase naming; this plan owns execution-supervisor scope and status only.
 
