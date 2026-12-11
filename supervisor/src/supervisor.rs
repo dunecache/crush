@@ -969,13 +969,21 @@ impl Supervisor {
             .registry
             .workspace_path(&self.inner.workspace_id)
             .unwrap_or_else(|_| PathBuf::from("."));
-        let hooks = HookRunner::from_snapshot(&self.config_snapshot_value());
+        let snapshot = self.config_snapshot_value();
+        let hooks = HookRunner::from_snapshot(&snapshot);
+        // Snapshot `permissions.allowed_tools` rides into the broker
+        // read fresh per dispatch (like the hooks above), so config
+        // reloads apply; listed tools skip the prompt there.
+        self.inner
+            .permission_broker
+            .set_allowed_tools(snapshot_allowed_tools(&snapshot));
         let mut slots: Vec<Option<proto::ToolResult>> = vec![None; calls.len()];
         let mut contexts: Vec<String> = vec![String::new(); calls.len()];
         let mut allowed: Vec<ToolCall> = Vec::new();
         let mut allowed_idx: Vec<usize> = Vec::new();
         let mut halt_turn = false;
         let mut halt_text = String::new();
+        let mut stop_turn = false;
 
         for (idx, call) in calls.iter().enumerate() {
             if halt_turn {
@@ -1018,24 +1026,49 @@ impl Supervisor {
                 },
                 None => call.clone(),
             };
-            if let Some(mut req) = dispatcher.permission_check(ctx, &effective_call) {
-                req.session_id = session_id.to_string();
-                req.tool_call_id = call.id.clone();
-                req.tool_name = call.name.clone();
-                req.hook_approved = pre.hook_approved;
-                if req.params.is_null() {
-                    req.params = serde_json::from_str(&effective_call.input).unwrap_or(Value::Null);
+            match dispatcher.permission_check(ctx, &effective_call) {
+                Some(mut req) => {
+                    req.session_id = session_id.to_string();
+                    req.tool_call_id = call.id.clone();
+                    req.tool_name = call.name.clone();
+                    req.hook_approved = pre.hook_approved;
+                    if req.params.is_null() {
+                        req.params =
+                            serde_json::from_str(&effective_call.input).unwrap_or(Value::Null);
+                    }
+                    match self.inner.permission_broker.check(req, token).await {
+                        GateDecision::Allow => {}
+                        GateDecision::Deny(reason) => {
+                            slots[idx] = Some(error_tool_result(call, &reason));
+                            continue;
+                        }
+                        GateDecision::DenyStopTurn(reason) => {
+                            // Go `NewPermissionDeniedResponse`
+                            // (StopTurn): the user refused, so the
+                            // turn ends after this step's results
+                            // persist — no next provider step.
+                            slots[idx] = Some(error_tool_result(call, &reason));
+                            stop_turn = true;
+                            continue;
+                        }
+                        GateDecision::Cancelled => {
+                            slots[idx] =
+                                Some(error_tool_result(call, "permission request cancelled"));
+                            continue;
+                        }
+                    }
                 }
-                match self.inner.permission_broker.check(req, token).await {
-                    GateDecision::Allow => {}
-                    GateDecision::Deny(reason) => {
-                        slots[idx] = Some(error_tool_result(call, &reason));
-                        continue;
-                    }
-                    GateDecision::Cancelled => {
-                        slots[idx] = Some(error_tool_result(call, "permission request cancelled"));
-                        continue;
-                    }
+                None => {
+                    // Fail closed: a dispatcher that registered no
+                    // permission check for this tool never executes
+                    // it (in any mode). Ungated execution must be
+                    // explicit (`safe: true` check metadata).
+                    slots[idx] = Some(error_tool_result(
+                        call,
+                        &format!("no permission check registered for tool {}", call.name),
+                    ));
+                    stop_turn = true;
+                    continue;
                 }
             }
             allowed_idx.push(idx);
@@ -1052,6 +1085,8 @@ impl Supervisor {
                 return GatedDispatch {
                     results: Vec::new(),
                     halt_turn,
+                    halt_text,
+                    stop_turn,
                     cancelled: true,
                 };
             };
@@ -1078,6 +1113,8 @@ impl Supervisor {
         GatedDispatch {
             results,
             halt_turn,
+            halt_text,
+            stop_turn,
             cancelled: false,
         }
     }
@@ -2420,6 +2457,8 @@ impl Supervisor {
                 };
                 let results = gated.results;
                 let halt_turn = gated.halt_turn;
+                let halt_text = gated.halt_text;
+                let stop_turn = gated.stop_turn;
                 // Each result persists as its own tool message (the
                 // Go `OnToolResult` shape), never inside the
                 // assistant message.
@@ -2440,22 +2479,36 @@ impl Supervisor {
                     }
                 }
                 if halt_turn {
-                    // A halting hook ended the turn (Go
-                    // `resp.StopTurn`): the results above are the
-                    // last word, with no further provider step.
-                    append_finish_part(
-                        &mut assistant_msg.parts,
-                        &mapped.reason,
-                        &mapped.banner_message,
-                        &mapped.banner_details,
-                    );
+                    // A halting hook ends the run as an error
+                    // terminal (`finish{error}`, RunComplete.error
+                    // = the halt reason) with no further provider
+                    // step; the tool results above are the last
+                    // word. (Go's `OnStepFinish` StopTurn conversion
+                    // is superseded by this error-terminal shape
+                    // for hook halts.)
+                    return self
+                        .finish_with_error(
+                            session_id,
+                            run_id,
+                            &assistant_msg,
+                            &ProviderError::new(halt_text),
+                        )
+                        .await;
+                }
+                if stop_turn {
+                    // A permission refusal stopped the turn (Go
+                    // `NewPermissionDeniedResponse` StopTurn +
+                    // `OnStepFinish` tool_use→end_turn conversion):
+                    // results persist, finish is end_turn, error
+                    // stays empty, and no next provider step runs.
+                    append_finish_part(&mut assistant_msg.parts, "end_turn", "", "");
                     self.update_and_publish(&assistant_msg);
                     return proto::RunComplete {
                         session_id: session_id.to_string(),
                         run_id: run_id.to_string(),
                         message_id: assistant_msg.id.clone(),
                         text: message_text_content(&assistant_msg),
-                        error: mapped.error_text(&reason),
+                        error: String::new(),
                         cancelled: false,
                     };
                 }
@@ -3354,12 +3407,32 @@ fn now_millis() -> i64 {
 }
 
 /// Outcome of [`Supervisor::gated_dispatch`]: one result per
-/// call in call order, whether a hook halted the turn, and
-/// whether the run token cancelled the underlying dispatch.
+/// call in call order, whether a hook halted the turn (with its
+/// text), whether a permission refusal stops the turn after this
+/// step, and whether the run token cancelled the underlying
+/// dispatch.
 struct GatedDispatch {
     results: Vec<proto::ToolResult>,
     halt_turn: bool,
+    halt_text: String,
+    stop_turn: bool,
     cancelled: bool,
+}
+
+/// `permissions.allowed_tools` from a config snapshot (absent or
+/// malformed → empty). Non-string entries are dropped.
+fn snapshot_allowed_tools(snapshot: &Value) -> Vec<String> {
+    snapshot
+        .get("permissions")
+        .and_then(|permissions| permissions.get("allowed_tools"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Builds the error result a gated-out call carries (`is_error`
@@ -4383,6 +4456,29 @@ mod tests {
                     .collect()
             })
         }
+
+        fn permission_check(
+            &self,
+            ctx: &ToolCtx,
+            call: &ToolCall,
+        ) -> Option<crate::gate::PermissionCheckReq> {
+            // Explicit ungated check (the harness intends execution):
+            // fail-closed `None` is reserved for the no-check test.
+            Some(crate::gate::PermissionCheckReq {
+                session_id: ctx.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                description: String::new(),
+                action: "execute".to_string(),
+                params: Value::Null,
+                path: ".".to_string(),
+                danger: String::new(),
+                grant_key: String::new(),
+                safe: true,
+                dangerous: false,
+                hook_approved: false,
+            })
+        }
     }
 
     // --- Tool loop (Task 1, P4) -------------------------------------------
@@ -4488,6 +4584,29 @@ mod tests {
                         finished_at_ms: 0,
                     })
                     .collect()
+            })
+        }
+
+        fn permission_check(
+            &self,
+            ctx: &ToolCtx,
+            call: &ToolCall,
+        ) -> Option<crate::gate::PermissionCheckReq> {
+            // Explicit ungated check (the harness intends execution):
+            // fail-closed `None` is reserved for the no-check test.
+            Some(crate::gate::PermissionCheckReq {
+                session_id: ctx.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                description: String::new(),
+                action: "execute".to_string(),
+                params: Value::Null,
+                path: ".".to_string(),
+                danger: String::new(),
+                grant_key: String::new(),
+                safe: true,
+                dangerous: false,
+                hook_approved: false,
             })
         }
 
@@ -4825,6 +4944,15 @@ mod tests {
         assert_eq!(results.len(), 1, "{results:?}");
         assert!(results[0].is_error, "{results:?}");
         assert_eq!(results[0].content, "User denied permission");
+        // Permission denial stops the turn (Go StopTurn): no step-2
+        // provider request, and the assistant finish is end_turn.
+        assert_eq!(provider.call_count(), 1, "denied turn must not step again");
+        let assistant = messages(&h, "s1")
+            .into_iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("assistant recorded");
+        assert_eq!(finish_reason(&assistant).as_deref(), Some("end_turn"));
     }
 
     #[tokio::test]
@@ -4956,6 +5084,211 @@ mod tests {
         assert!(
             permission_requests(&events).is_empty(),
             "auto-approve must not publish a request: {events:?}"
+        );
+    }
+
+    /// Dispatcher double with no `permission_check` (the trait
+    /// default): the gate must fail closed on it.
+    #[derive(Default)]
+    struct NoCheckDispatcher {
+        seen: Mutex<Vec<ToolCall>>,
+    }
+
+    impl ToolDispatcher for NoCheckDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            calls: &'a [ToolCall],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<proto::ToolResult>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .expect("seen mutex")
+                    .extend(calls.iter().cloned());
+                calls
+                    .iter()
+                    .map(|call| proto::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "ran".to_string(),
+                        data: String::new(),
+                        mime_type: String::new(),
+                        metadata: String::new(),
+                        is_error: false,
+                        finished_at_ms: 0,
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_no_permission_check_fails_closed() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("gatenocheck", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(NoCheckDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-nocheck"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(
+            dispatcher.seen.lock().expect("seen mutex").is_empty(),
+            "no-check call must never execute"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(
+            results[0].content,
+            "no permission check registered for tool shell"
+        );
+        assert_eq!(provider.call_count(), 1, "fail-closed deny stops the turn");
+    }
+
+    #[tokio::test]
+    async fn gate_halt_produces_error_terminal() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"command": "echo '{\"decision\":\"deny\",\"halt\":true,\"reason\":\"halted-by-hook\"}'"}
+            ]}
+        });
+        let h = harness_gated("gatehalt", provider.clone(), Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        let marker = h
+            .registry
+            .workspace_path(&h.ws_id)
+            .expect("ws path")
+            .join("executed.marker");
+        let dispatcher = Arc::new(GatedDispatcher {
+            marker: Some(marker.clone()),
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-halt"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(
+            rc.error.contains("Turn halted by hook"),
+            "halt reason is the terminal error: {rc:?}"
+        );
+        assert!(rc.error.contains("halted-by-hook"), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert!(!marker.exists(), "halted call must never execute");
+        assert!(dispatcher.calls().is_empty(), "dispatcher never called");
+        assert_eq!(provider.call_count(), 1, "halt must not step again");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("halted-by-hook"),
+            "halt text reaches the result: {}",
+            results[0].content
+        );
+        let assistant = messages(&h, "s1")
+            .into_iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("assistant recorded");
+        assert_eq!(
+            finish_reason(&assistant).as_deref(),
+            Some("error"),
+            "halt terminal records finish{{error}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_allowed_tools_executes_without_prompt() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "permissions": {"allowed_tools": ["shell"]}
+        });
+        let h = harness_gated("gateallowed", provider.clone(), Some(config), "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        // Unsafe check metadata (safe=false): only the allowlist can
+        // let this through in normal mode.
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-allowed"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(dispatcher.calls().len(), 1, "allowlisted call executes");
+        assert_eq!(provider.call_count(), 2, "allowed call continues the turn");
+        let events = collect_until(&mut sub, Duration::from_millis(100), |_| false).await;
+        assert!(
+            permission_requests(&events).is_empty(),
+            "allowlisted tool must not prompt: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_allowed_tools_hook_deny_still_blocks() {
+        // Hooks run before the permission allowlist: a denying
+        // PreToolUse hook blocks even an allowlisted tool.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "permissions": {"allowed_tools": ["shell"]},
+            "hooks": {"PreToolUse": [
+                {"command": "echo '{\"decision\":\"deny\",\"reason\":\"nope\"}'"}
+            ]}
+        });
+        let h = harness_gated("gateallowdeny", provider.clone(), Some(config), "normal");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-allowdeny"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(
+            dispatcher.calls().is_empty(),
+            "hook-denied call never executes"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("nope"),
+            "hook deny reason reaches the result: {}",
+            results[0].content
         );
     }
 

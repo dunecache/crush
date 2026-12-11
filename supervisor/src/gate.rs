@@ -338,7 +338,14 @@ pub struct PermissionCheckReq {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
     Allow,
+    /// Refused without a user prompt (yolo-mode dangerous call):
+    /// the model sees the reason and may try something else (Go's
+    /// shell-tool yolo refusal carries no StopTurn).
     Deny(String),
+    /// The user refused the prompt (Go
+    /// `NewPermissionDeniedResponse`): the turn stops after this
+    /// step, with no further provider call.
+    DenyStopTurn(String),
     Cancelled,
 }
 
@@ -352,6 +359,31 @@ struct PendingRequest {
     request: proto::PermissionRequest,
     grant_key: String,
     sender: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Drop guard for one pending prompt, mirroring Go's
+/// `defer s.pendingRequests.Del(permission.ID)` in `Request`: if the
+/// waiting future is aborted or unwinds (panic) before a resolution
+/// or a token cancel takes the entry, dropping the guard removes it,
+/// so no dead request stays resolvable and the broker stays usable.
+/// Removal is idempotent: the cancel and resolve paths take the
+/// entry first, and the guard's later remove finds nothing.
+struct PendingGuard {
+    inner: Arc<Mutex<BrokerInner>>,
+    id: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        match self.inner.lock() {
+            Ok(mut inner) => {
+                inner.pending.remove(&self.id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().pending.remove(&self.id);
+            }
+        }
+    }
 }
 
 impl PendingRequest {
@@ -372,6 +404,10 @@ struct BrokerInner {
     pending: HashMap<String, PendingRequest>,
     session_grants: HashSet<SessionGrantKey>,
     auto_approved: HashSet<String>,
+    /// Snapshot `permissions.allowed_tools` (`tool` or `tool:action`
+    /// entries, Go `Request`'s allowlist): listed calls skip the
+    /// prompt entirely.
+    allowed_tools: HashSet<String>,
 }
 
 /// Session-scoped permission prompts: mode enforcement, session
@@ -440,6 +476,15 @@ impl PermissionBroker {
         );
     }
 
+    /// Replaces the allowed-tools allowlist (snapshot
+    /// `permissions.allowed_tools`), read fresh per dispatch by the
+    /// supervisor so config reloads apply without recreating the
+    /// broker. Entries are tool names or `tool:action` pairs (Go
+    /// `Request` matches both spellings).
+    pub fn set_allowed_tools(&self, tools: impl IntoIterator<Item = String>) {
+        self.lock().allowed_tools = tools.into_iter().collect();
+    }
+
     /// Marks `session_id` auto-approved in the broker's own set
     /// (see [`PermissionBroker::with_registry`] for the registry
     /// set the endpoint also writes).
@@ -503,6 +548,21 @@ impl PermissionBroker {
             }
             PermissionMode::Normal => {}
         }
+        // Go `Request`: after the mode short-circuit, an
+        // `allowed_tools` hit (`tool:action` or bare `tool`) allows
+        // silently — no prompt, no notification. In yolo mode the
+        // dangerous refusal above already returned, matching Go's
+        // shell tool refusing before it ever calls `Request`.
+        {
+            let inner = self.lock();
+            if inner.allowed_tools.contains(&req.tool_name)
+                || inner
+                    .allowed_tools
+                    .contains(&format!("{}:{}", req.tool_name, req.action))
+            {
+                return GateDecision::Allow;
+            }
+        }
         if req.safe {
             return GateDecision::Allow;
         }
@@ -547,6 +607,14 @@ impl PermissionBroker {
                 sender,
             },
         );
+        // Go's `defer Del`: an abort or panic unwinding this future
+        // drops the guard and frees the pending entry (see
+        // `PendingGuard`). Normal paths take the entry first, so
+        // the guard's remove is then a no-op.
+        let _pending_guard = PendingGuard {
+            inner: self.inner.clone(),
+            id: id.clone(),
+        };
         self.publish_notification(&req.session_id, &req.tool_call_id, false, false, false);
         let value = serde_json::to_value(&request).expect("permission request serializes");
         self.broker.publish(
@@ -578,9 +646,10 @@ impl PermissionBroker {
                 Ok(true) => GateDecision::Allow,
                 // A closed channel means the sender vanished
                 // without a decision; treat it as a denial rather
-                // than an approval.
+                // than an approval. A prompt denial stops the turn
+                // (Go `NewPermissionDeniedResponse` StopTurn).
                 Ok(false) | Err(_) => {
-                    GateDecision::Deny("User denied permission".to_string())
+                    GateDecision::DenyStopTurn("User denied permission".to_string())
                 }
             },
         }
@@ -1953,10 +2022,96 @@ mod tests {
             .expect("check resolves")
             .expect("task ok");
         assert!(
-            matches!(&decision, GateDecision::Deny(r) if r.contains("denied")),
-            "got {decision:?}"
+            matches!(&decision, GateDecision::DenyStopTurn(r) if r.contains("denied")),
+            "prompt denial stops the turn: {decision:?}"
         );
         assert_eq!(pb2.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn aborted_waiter_frees_pending_and_grant_fails() {
+        // Go `defer Del` parity: aborting the waiting future must
+        // free the pending entry so a later grant cannot resolve a
+        // dead request, and the broker stays usable.
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let pb2 = Arc::new(pb);
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(unsafe_req("s1"), &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        let id = payloads_of(&events, events::payload_type::PERMISSION_REQUEST)[0]["id"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(pb2.pending_count(), 1, "prompt pending before abort");
+        task.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("aborted waiter joins without timing out");
+        assert!(joined.is_err(), "aborted waiter joins as cancelled");
+        assert_eq!(pb2.pending_count(), 0, "drop guard frees the prompt");
+        assert!(
+            !pb2.grant(&id),
+            "late grant must not resolve a dead request"
+        );
+        // The broker is reusable afterwards.
+        let mut req = unsafe_req("s1");
+        req.safe = true;
+        assert_eq!(pb2.check(req, &token).await, GateDecision::Allow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allowed_tools_skip_prompt_by_name_and_tool_action() {
+        // Go `Request` allowlist: bare `tool` and `tool:action`
+        // entries both allow without prompting; anything else
+        // still prompts, and yolo-dangerous still refuses.
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        pb.set_allowed_tools(["shell".to_string()]);
+        assert_eq!(
+            pb.check(unsafe_req("s1"), &token).await,
+            GateDecision::Allow,
+            "bare tool name in allowed_tools skips the prompt"
+        );
+        assert_eq!(pb.pending_count(), 0);
+
+        pb.set_allowed_tools(["write:execute".to_string()]);
+        let mut req = unsafe_req("s1");
+        req.tool_name = "write".to_string();
+        assert_eq!(pb.check(req, &token).await, GateDecision::Allow);
+        assert_eq!(pb.pending_count(), 0);
+
+        // A non-matching action still prompts (then cancel).
+        let mut req = unsafe_req("s1");
+        req.tool_name = "write".to_string();
+        req.action = "delete".to_string();
+        let pb2 = Arc::new(pb);
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(req, &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        assert_eq!(
+            payloads_of(&events, events::payload_type::PERMISSION_REQUEST).len(),
+            1,
+            "only the non-matching call prompts: {events:?}"
+        );
+        token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

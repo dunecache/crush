@@ -257,9 +257,11 @@ pub trait ToolDispatcher: Send + Sync {
     /// Task 3 check fn; file tools follow in Task 4).
     ///
     /// `None` (the default) means the dispatcher supplied no check
-    /// metadata — the harness dispatchers predating the tool
-    /// registry. A production registry dispatcher must return
-    /// `Some` for every tool it executes.
+    /// metadata. The gate fails closed on it: the call is refused
+    /// with an error result (`no permission check registered for
+    /// tool <name>`) and never dispatched, in every mode. A
+    /// dispatcher that intends ungated execution must return an
+    /// explicit allow — e.g. `safe: true` metadata.
     fn permission_check(
         &self,
         _ctx: &ToolCtx,
