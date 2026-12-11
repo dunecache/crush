@@ -30,7 +30,7 @@ use crush_supervisor::events::{self, Payload};
 use crush_supervisor::gate::PermissionMode;
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
-use crush_supervisor::supervisor::{Supervisor, validate_call};
+use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
 use crush_supervisor::workspace::{Registry, RegistryError};
 
 /// Message carried by every 501 fallback response.
@@ -455,6 +455,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{id}/agent/sessions/{session_id}/shell",
             post(post_agent_shell_command),
+        )
+        .route(
+            "/v1/workspaces/{id}/agent/sessions/{session_id}/summarize",
+            post(post_agent_summarize),
         )
         .route(
             "/v1/workspaces/{id}/agent/sessions/{session_id}/prompts/queued",
@@ -1700,13 +1704,39 @@ async fn post_agent_background(
     )
 }
 
+/// `POST .../agent/sessions/{sid}/summarize`: compacts the session
+/// (Go `SummarizeSession`): 200 empty on success, the compaction
+/// error text (blocked-by-hook included) as a 500 otherwise, and
+/// 400 when no agent was initialized for the workspace — Go's
+/// `handleError` mapping.
+async fn post_agent_summarize(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let Some(supervisor) = state.peek_supervisor(&id) else {
+        return error_response(StatusCode::BAD_REQUEST, ERR_AGENT_NOT_INITIALIZED);
+    };
+    match supervisor
+        .summarize(&session_id, CompactTrigger::Manual)
+        .await
+    {
+        Ok(()) => Response::new(Body::empty()),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
 /// `POST .../agent/sessions/{sid}/shell`: runs a bang-mode shell
 /// command in the workspace, persists its result as a user message,
 /// and answers `{output, exit_code}` (Go `RunShellCommand`).
 /// `term_width` is accepted and ignored — the supervisor runs real
 /// `bash -lc` without a PTY. First-message titling sets the
-/// `"$ <command>"` title only; Go's small-model title generation is
-/// deferred (P5).
+/// `"$ <command>"` placeholder title and spawns the detached
+/// small-model title generation (Go `GenerateTitle` with
+/// `"$ "+command`), which overwrites the placeholder when the
+/// model answers and keeps it otherwise.
 ///
 /// Client disconnect needs no handler-side guard: dropping this
 /// handler future drops the `exec_foreground` future inside it,
@@ -1757,6 +1787,10 @@ async fn post_agent_shell_command(
             if body.is_first_message {
                 let _ =
                     supervisor.title_session_if_empty(&session_id, &format!("$ {}", body.command));
+                // Go `coord.GenerateTitle(ws.ctx, sid, "$ "+cmd)`:
+                // detached, overwriting the bang placeholder when
+                // the model answers (kept as fallback otherwise).
+                supervisor.spawn_generate_title(&session_id, &format!("$ {}", body.command));
             }
             json_response(
                 StatusCode::OK,

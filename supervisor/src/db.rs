@@ -907,6 +907,61 @@ impl Db {
         }
     }
 
+    /// Messages from the summary onward (`ListMessagesBySessionFromSummary`):
+    /// every message whose `created_at` is at or after the summary's.
+    /// `created_at` has one-second resolution, so a few messages
+    /// preceding the summary can come back too; the caller slices
+    /// from the summary by id, mirroring Go's `ListFromSummary`.
+    pub fn list_messages_by_session_from_summary(
+        &self,
+        session_id: &str,
+        summary_message_id: &str,
+    ) -> Result<Vec<Message>, DbError> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.session_id = ? AND m.created_at >= (SELECT s.created_at FROM messages s WHERE s.id = ?) ORDER BY m.created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![session_id, summary_message_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Message::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically updates only the title and usage counters,
+    /// appending the usage deltas (Go `UpdateSessionTitleAndUsage`),
+    /// but only when the row still carries `expected_title` and
+    /// `expected_updated_at` — the title-generation guard: a manual
+    /// rename landing while the model call was in flight changes
+    /// the title (and bumps `updated_at`), so the generated title
+    /// must not clobber it. Returns whether the row was updated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_session_title_and_usage_if_unchanged(
+        &self,
+        id: &str,
+        title: &str,
+        expected_title: &str,
+        expected_updated_at: i64,
+        prompt_tokens_delta: i64,
+        completion_tokens_delta: i64,
+        cost_delta: f64,
+    ) -> Result<bool, DbError> {
+        let changed = self.conn.execute(
+            "UPDATE sessions SET title = ?, prompt_tokens = prompt_tokens + ?, completion_tokens = completion_tokens + ?, cost = cost + ?, updated_at = strftime('%s', 'now') WHERE id = ? AND title = ? AND updated_at = ?",
+            params![
+                title,
+                prompt_tokens_delta,
+                completion_tokens_delta,
+                cost_delta,
+                id,
+                expected_title,
+                expected_updated_at
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_messages(&self, session_id: &str) -> Result<Vec<Message>, DbError> {
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = ? ORDER BY created_at ASC"

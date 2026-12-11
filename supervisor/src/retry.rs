@@ -193,6 +193,14 @@ pub fn retry_reason(err: &ProviderError) -> Option<String> {
     classify_retry_message(err)
 }
 
+/// Reports whether `err` is a context-overflow failure: the same
+/// classification [`retry_reason`] refuses to retry, exposed for the
+/// supervisor's auto-compaction path (an overflowed step compacts
+/// once and retries from the summary instead of erroring).
+pub fn is_context_overflow(err: &ProviderError) -> bool {
+    context_overflow(err)
+}
+
 /// Reports errors compaction has to handle, never retries.
 fn context_overflow(err: &ProviderError) -> bool {
     if (err.status == 400 || err.status == 413) && err.message.is_empty() {
@@ -563,6 +571,18 @@ mod tests {
         assert_eq!(retry_reason(&err), None);
         let err = http_err(413, "", vec![]);
         assert_eq!(retry_reason(&err), None);
+    }
+
+    #[test]
+    fn is_context_overflow_helper_matches_classification() {
+        assert!(is_context_overflow(&http_err(
+            400,
+            "prompt too long for this model",
+            vec![]
+        )));
+        assert!(is_context_overflow(&http_err(413, "", vec![])));
+        assert!(!is_context_overflow(&http_err(401, "unauthorized", vec![])));
+        assert!(!is_context_overflow(&http_err(429, "rate limited", vec![])));
     }
 
     #[test]

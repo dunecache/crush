@@ -44,7 +44,7 @@ use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
     ToolDef, ToolDispatcher, Usage, resolve_provider, stub_enabled_from_env,
 };
-use crate::retry::{RetryPolicy, RetryStatus, retry_reason};
+use crate::retry::{RetryPolicy, RetryStatus, is_context_overflow, retry_reason};
 use crate::workspace::{Registry, RegistryError, new_uuid};
 
 // --- Cancellation token tree -------------------------------------------------
@@ -634,6 +634,126 @@ pub const MAX_STEPS: usize = 100;
 /// run's replay is protocol-valid, mirroring Go's
 /// `repairInterruptedToolCalls` behind `ListSettledMessages`.
 pub const INTERRUPTED_TOOL_CALL_RESULT: &str = "tool call was interrupted and did not produce a result, you may retry this call if the result is still needed";
+
+/// Why a compaction ran, reported to `PreCompact`/`PostCompact`
+/// hooks as the payload `trigger` (Go `compactTriggerAuto` /
+/// `compactTriggerManual` in `internal/agent/turn_hooks.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactTrigger {
+    Manual,
+    Auto,
+}
+
+impl CompactTrigger {
+    /// The wire trigger string hooks receive.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompactTrigger::Manual => "manual",
+            CompactTrigger::Auto => "auto",
+        }
+    }
+}
+
+/// Why a [`Supervisor::summarize`] call did not compact the session.
+/// `Blocked` mirrors Go's `ErrCompactionBlocked` ("compaction
+/// blocked by hook: <reason>"): a `PreCompact` hook denied or
+/// halted, and the conversation is left exactly as it was. `Busy`
+/// mirrors `ErrSessionBusy` on the manual path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SummarizeError {
+    Blocked(String),
+    Busy,
+    Provider(ProviderError),
+    Message(String),
+}
+
+impl std::fmt::Display for SummarizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SummarizeError::Blocked(reason) if reason.is_empty() => {
+                write!(f, "compaction blocked by hook")
+            }
+            SummarizeError::Blocked(reason) => write!(f, "compaction blocked by hook: {reason}"),
+            SummarizeError::Busy => write!(f, "session is currently processing another request"),
+            SummarizeError::Provider(err) => write!(f, "{err}"),
+            SummarizeError::Message(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for SummarizeError {}
+
+/// Go's `DefaultSessionName`: the title generation falls back to
+/// when neither the model nor the prompt yields one.
+pub const DEFAULT_SESSION_NAME: &str = "Untitled Session";
+
+/// Bounds one title generation so a stalled model call ends (Go
+/// `titleTimeout`, `internal/agent/title_tracker.go`).
+const TITLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The builtin compaction system prompt (Go
+/// `internal/agent/templates/summary.md`, the `promptOrBuiltin`
+/// fallback for the "summary" prompt). Embedded because the
+/// supervisor ships as one binary with no template files.
+const SUMMARY_SYSTEM_PROMPT: &str = r#"You are compacting a conversation so another agent can continue the work with only this summary as context. Assume the earlier messages will be lost.
+
+**Critical**: This summary replaces the conversation above. Preserve everything needed to resume without asking the user to repeat themselves.
+
+Return ONLY the Markdown summary in the format below. Do not answer the task, do not continue working, and do not call any tools. You may omit sections that do not apply, but keep the headings you use.
+
+## Objective
+- One or two sentences describing what the user is trying to accomplish.
+
+## Requirements
+- Constraints, preferences, and scope boundaries stated by the user.
+- Unanswered questions the user asked that still need a response.
+
+## Decisions
+- Decisions already made and why.
+- Approaches that were tried and rejected, with the reason.
+
+## Work State
+### Completed
+- Goals finished, including files changed and verification performed.
+
+### Active
+- Work currently in progress, including partial edits and their locations.
+
+### Blocked
+- Anything blocking progress and why, including exact error messages.
+
+## Next Move
+1. Ordered, concrete next actions. Name exact files, symbols, and commands.
+
+## Relevant Files
+- `path`: why another agent needs to open it. List at most 15 files, most important first. Include exact paths and line numbers when known.
+
+## Important Context
+- Facts the next agent cannot recover from the code or files alone: user instructions, environment details, commands that worked or failed, and exact identifiers, URLs, or error strings.
+
+**Rules**:
+- Use terse single-line bullets, not prose paragraphs or nested lists.
+- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.
+- Carry forward only requests that remain unresolved; drop items newer history has answered.
+- Note the state of changes: uncommitted, committed, pushed, under review, or merged.
+- Include a "Recent Conversation" section with the most recent user requests and key assistant replies when they are provided below, keeping their exact wording.
+- Do not mention the compaction process itself.
+"#;
+
+/// The builtin title-generation system prompt (Go
+/// `internal/agent/templates/title.md`).
+const TITLE_SYSTEM_PROMPT: &str = r#"You will generate a short title based on the first message a user begins a conversation with.
+
+<rules>
+- Keep the title in the same language that the user wrote their message in.
+- Ensure it is not more than 50 characters long.
+- The title should be a summary of the user's message.
+- It should be one line long.
+- Do not use quotes or colons.
+- The entire text you return will be used as the title.
+- Never return anything that is more than one sentence (one line) long.
+</rules>
+"#;
 
 /// Per-workspace run supervisor. Cloneable; all clones share one
 /// state (the coordinator the workspace's clients share).
@@ -2138,8 +2258,9 @@ impl Supervisor {
 
     /// Titles `session_id` with `title` when its title is still
     /// empty (first-command titling for the shell-command
-    /// endpoint; Go's small-model `GenerateTitle` is deferred to
-    /// P5 — this sets the title only). Returns whether it titled.
+    /// endpoint: the `"$ <command>"` placeholder the detached
+    /// small-model [`Supervisor::generate_title`] then overwrites
+    /// when it can). Returns whether it titled.
     pub fn title_session_if_empty(&self, session_id: &str, title: &str) -> Result<bool, String> {
         self.with_db(|db| -> Result<bool, db::DbError> {
             let Some(session) = db.get_session(session_id)? else {
@@ -2162,6 +2283,442 @@ impl Supervisor {
             })?;
             Ok(true)
         })
+    }
+
+    /// Loads the transcript a provider request replays for
+    /// `session` (Go `getSessionMessages`): when the session was
+    /// compacted, only the messages from the summary onward
+    /// (`ListMessagesBySessionFromSummary`, summary inclusive),
+    /// with the summary message's role flipped to `user` in memory
+    /// (the persisted row keeps its `assistant` role). Without a
+    /// summary the full transcript loads.
+    pub(crate) fn messages_from_summary(
+        &self,
+        session: &db::Session,
+    ) -> Result<Vec<proto::Message>, String> {
+        let summary_id = session.summary_message_id.clone().unwrap_or_default();
+        if summary_id.is_empty() {
+            return self.with_db(|db| -> Result<Vec<proto::Message>, db::DbError> {
+                db.list_messages(&session.id)
+                    .map(|rows| rows.into_iter().map(db_message_to_proto).collect())
+            });
+        }
+        let mut msgs: Vec<proto::Message> =
+            self.with_db(|db| -> Result<Vec<proto::Message>, db::DbError> {
+                db.list_messages_by_session_from_summary(&session.id, &summary_id)
+                    .map(|rows| rows.into_iter().map(db_message_to_proto).collect())
+            })?;
+        if let Some(idx) = msgs.iter().position(|m| m.id == summary_id) {
+            msgs.drain(..idx);
+            if let Some(first) = msgs.first_mut() {
+                first.role = "user".to_string();
+            }
+        }
+        Ok(msgs)
+    }
+
+    /// Runs one `PreCompact`/`PostCompact` lifecycle hook event for
+    /// `session_id` with the compaction `trigger`, from a fresh
+    /// snapshot read (the `gated_dispatch` hook pattern): deny and
+    /// halt both surface as a blocking [`HookOutcome`].
+    async fn run_compact_hook(
+        &self,
+        event: &str,
+        session_id: &str,
+        trigger: CompactTrigger,
+        token: &CancellationToken,
+    ) -> HookOutcome {
+        let ws_cwd = self
+            .inner
+            .registry
+            .workspace_path(&self.inner.workspace_id)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let session_dir = self.session_directory(session_id, &ws_cwd);
+        let runner =
+            HookRunner::for_event(&self.config_snapshot_value(), event).with_project_dir(ws_cwd);
+        runner
+            .run_lifecycle_event(event, session_id, trigger.as_str(), &session_dir, token)
+            .await
+    }
+
+    /// Collects one no-tools provider call to text: streams the
+    /// request through `provider` (the trait is streaming-only),
+    /// concatenates text parts, and returns the text with the
+    /// finish usage/reason. Tool calls are ignored (callers offer
+    /// no tools); a stream ending without a finish is an error,
+    /// mirroring the step loop. Setup and streaming race the token
+    /// so cancellation aborts promptly.
+    async fn collect_provider_text(
+        provider: &Arc<dyn Provider>,
+        token: &CancellationToken,
+        workspace_id: &str,
+        session_id: &str,
+        prompt: String,
+        messages: Vec<proto::Message>,
+    ) -> Result<(String, Usage, String), ProviderError> {
+        let ctx = ProviderCtx {
+            token: token.clone(),
+            retry_interrupt: CancellationToken::new(),
+            workspace_id: workspace_id.to_string(),
+            session_id: session_id.to_string(),
+            run_id: String::new(),
+        };
+        let request = ProviderRequest {
+            workspace_id: workspace_id.to_string(),
+            session_id: session_id.to_string(),
+            run_id: String::new(),
+            prompt,
+            messages,
+            attachments: Vec::new(),
+            tools: Vec::new(),
+        };
+        let setup = tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            result = provider.stream(&ctx, request) => Some(result),
+        };
+        let Some(stream_result) = setup else {
+            return Err(ProviderError::new("context canceled"));
+        };
+        let mut stream = stream_result?;
+        let mut text = String::new();
+        let mut finish: Option<(String, Usage)> = None;
+        loop {
+            if token.is_cancelled() {
+                return Err(ProviderError::new("context canceled"));
+            }
+            let next = tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                item = stream.next() => item,
+            };
+            let Some(part) = next else {
+                break;
+            };
+            match part {
+                ProviderPart::Text(chunk) => text.push_str(&chunk),
+                ProviderPart::ToolCall { .. } => {}
+                ProviderPart::Finish { reason, usage } => {
+                    finish = Some((reason, usage));
+                    break;
+                }
+                ProviderPart::Error(err) => return Err(err),
+            }
+        }
+        if token.is_cancelled() {
+            return Err(ProviderError::new("context canceled"));
+        }
+        match finish {
+            Some((reason, usage)) => Ok((text, usage, reason)),
+            None => Err(ProviderError::new("provider stream ended without finish")),
+        }
+    }
+
+    /// Compacts the session on the user's request (Go
+    /// `SessionAgent.Summarize`): refuses while the session has
+    /// pending work with [`SummarizeError::Busy`], otherwise
+    /// delegates to [`Supervisor::summarize_inner`] under a fresh
+    /// workspace-child token.
+    pub async fn summarize(
+        &self,
+        session_id: &str,
+        trigger: CompactTrigger,
+    ) -> Result<(), SummarizeError> {
+        if self.is_busy(session_id) {
+            return Err(SummarizeError::Busy);
+        }
+        let token = self.inner.lock().workspace_token().child();
+        self.summarize_inner(session_id, trigger, &token).await
+    }
+
+    /// The compaction core shared by the manual endpoint and the
+    /// auto-compact step path (which runs inside an already-active
+    /// turn, so no busy check here): reads the summary-onward
+    /// transcript (nothing to do when empty), gates on the
+    /// `PreCompact` hook (deny/halt → [`SummarizeError::Blocked`],
+    /// no writes), asks the resolved small model (configured small
+    /// else large) for a summary with no tools, persists it as the
+    /// summary assistant message, points the session at it with
+    /// Go's usage rollup (`prompt_tokens` reset to 0,
+    /// `completion_tokens` set from the summary call's output
+    /// usage, falling back to an approximate token count of the
+    /// summary text), and finally fires `PostCompact` best-effort.
+    pub(crate) async fn summarize_inner(
+        &self,
+        session_id: &str,
+        trigger: CompactTrigger,
+        token: &CancellationToken,
+    ) -> Result<(), SummarizeError> {
+        let session = self
+            .with_db(|db| db.get_session(session_id).map_err(|e| e.to_string()))
+            .map_err(SummarizeError::Message)?
+            .ok_or_else(|| SummarizeError::Message("session not found".to_string()))?;
+        let msgs = self
+            .messages_from_summary(&session)
+            .map_err(SummarizeError::Message)?;
+        if msgs.is_empty() {
+            // Nothing to summarize (Go returns before the hook).
+            return Ok(());
+        }
+        match self
+            .run_compact_hook("PreCompact", session_id, trigger, token)
+            .await
+        {
+            HookOutcome::Allow => {}
+            HookOutcome::Deny(reason) | HookOutcome::Halt(reason) => {
+                return Err(SummarizeError::Blocked(reason));
+            }
+        }
+
+        let provider = self
+            .provider_for_model(&self.small_model_value())
+            .map_err(SummarizeError::Provider)?;
+        let (model_id, provider_id) = self.small_model();
+        let prompt = format!("{SUMMARY_SYSTEM_PROMPT}\n\n{}", build_summary_prompt(&msgs));
+        let (text, usage, finish_reason) = Self::collect_provider_text(
+            &provider,
+            token,
+            &self.inner.workspace_id,
+            session_id,
+            prompt,
+            msgs,
+        )
+        .await
+        .map_err(|err| {
+            if token.is_cancelled() {
+                SummarizeError::Message("context canceled".to_string())
+            } else {
+                SummarizeError::Provider(err)
+            }
+        })?;
+
+        let mapped = map_finish_reason(&finish_reason);
+        let finish_reason = if mapped.reason == "unknown" {
+            "end_turn".to_string()
+        } else {
+            mapped.reason
+        };
+        let mut parts = vec![proto::ContentPart::Text(proto::TextContent {
+            text: text.clone(),
+            hidden: false,
+        })];
+        append_finish_part(&mut parts, &finish_reason, "", "");
+        let summary_message = self
+            .persist_summary_message(session_id, parts, &model_id, &provider_id)
+            .map_err(SummarizeError::Message)?;
+        self.publish_message(&summary_message, true);
+
+        // Go's rollup: `updateSessionUsage` from the summary call's
+        // total usage is immediately overwritten for the completion
+        // counter (`summaryCompletionTokens` over the final usage,
+        // approximate-count fallback when the provider reported no
+        // output tokens) and the prompt counter resets to 0 — the
+        // compacted context the next request actually sends.
+        let completion_tokens = if usage.output_tokens != 0 {
+            usage.output_tokens
+        } else {
+            approx_token_count(&text)
+        };
+        self.with_db(|db| -> Result<(), db::DbError> {
+            if let Some(current) = db.get_session(session_id)? {
+                db.update_session(&db::UpdateSessionParams {
+                    id: current.id.clone(),
+                    parent_session_id: current.parent_session_id.clone(),
+                    title: current.title.clone(),
+                    message_count: current.message_count,
+                    prompt_tokens: 0,
+                    completion_tokens,
+                    cost: current.cost,
+                    summary_message_id: Some(summary_message.id.clone()),
+                    channel: current.channel.clone(),
+                    directory: current.directory.clone(),
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(SummarizeError::Message)?;
+
+        // PostCompact is best-effort (Go ignores its result).
+        let _ = self
+            .run_compact_hook("PostCompact", session_id, trigger, token)
+            .await;
+        Ok(())
+    }
+
+    /// Spawns detached title generation for `session_id` from
+    /// `prompt` (Go's `go agent.GenerateTitle(...)` on the first
+    /// user message and on first shell commands): the task runs
+    /// under a workspace-token child, so workspace teardown cuts
+    /// it short but a client disconnect never does. No-op without
+    /// a runtime or for an empty prompt.
+    pub fn spawn_generate_title(&self, session_id: &str, prompt: &str) {
+        if prompt.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let supervisor = self.clone();
+        let session_id = session_id.to_string();
+        let prompt = prompt.to_string();
+        handle.spawn(async move {
+            supervisor.generate_title(&session_id, &prompt).await;
+        });
+    }
+
+    /// Generates a session title from the first prompt on the
+    /// small model (Go `generateTitle`): skipped when the session
+    /// already carries a model-set title (non-empty and not the
+    /// bang `"$ "` shell placeholder); otherwise the configured
+    /// small model is asked first and the large model second (a
+    /// distinct model only), each bounded by the title timeout
+    /// raced against the workspace token. The cleaned result —
+    /// or, when the model answers empty, the prompt truncated to
+    /// 50 chars — saves only if the title did not change since
+    /// the read (manual-rename race guard); when every attempt
+    /// fails, an empty title falls back to
+    /// [`DEFAULT_SESSION_NAME`] and a bang placeholder is kept.
+    pub async fn generate_title(&self, session_id: &str, user_prompt: &str) {
+        if user_prompt.is_empty() {
+            return;
+        }
+        let token = self.inner.lock().workspace_token().child();
+        let captured = match self.with_db(|db| db.get_session(session_id)) {
+            Ok(Some(session)) => session,
+            _ => return,
+        };
+        if title_is_set(&captured.title) {
+            return;
+        }
+
+        // Attempt list: small first, large as the Go fallback when
+        // it is a distinct model (the bounded small-else-large
+        // resolution collapses to one attempt when no small model
+        // is configured).
+        let small_value = self.small_model_value();
+        let large_value = self.selected_model_value();
+        let mut attempts = vec![small_value.clone()];
+        if model_tuple_of(&small_value) != model_tuple_of(&large_value) {
+            attempts.push(large_value);
+        }
+
+        let title_prompt = format!(
+            "Generate a concise title for the following content:\n\n{user_prompt}\n <think>\n\n</think>"
+        );
+        let prompt = format!("{TITLE_SYSTEM_PROMPT}\n /no_think\n\n{title_prompt}");
+
+        let mut generated: Option<(String, Usage)> = None;
+        for model_value in &attempts {
+            if token.is_cancelled() {
+                break;
+            }
+            let Ok(provider) = self.provider_for_model(model_value) else {
+                continue;
+            };
+            // Race the whole attempt against the title timeout
+            // (Go's `context.WithTimeout(ctx, titleTimeout)`).
+            let collect = Self::collect_provider_text(
+                &provider,
+                &token,
+                &self.inner.workspace_id,
+                session_id,
+                prompt.clone(),
+                Vec::new(),
+            );
+            let outcome = tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                _ = tokio::time::sleep(TITLE_TIMEOUT) => None,
+                result = collect => Some(result),
+            };
+            match outcome {
+                Some(Ok((text, usage, finish_reason)))
+                    if finish_reason != "length" && finish_reason != "max_tokens" =>
+                {
+                    generated = Some((text, usage));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        let (title, usage) = match generated {
+            Some((text, usage)) => {
+                let cleaned = clean_generated_title(&text);
+                let title = if cleaned.is_empty() {
+                    fallback_title(user_prompt)
+                } else {
+                    cleaned
+                };
+                (title, usage)
+            }
+            None => {
+                // Every attempt failed: Go's deferred fallback
+                // renames to the default name, but a bang
+                // placeholder is the better title then and is kept
+                // (and a title that appeared meanwhile is never
+                // clobbered — the guarded save covers it).
+                if !captured.title.is_empty() {
+                    return;
+                }
+                (DEFAULT_SESSION_NAME.to_string(), Usage::default())
+            }
+        };
+        self.save_generated_title(session_id, &title, &captured, &usage);
+    }
+
+    /// Saves a generated title with its usage deltas only when the
+    /// session row still carries the title `captured` at generation
+    /// start (Go `UpdateTitleAndUsage` plus the rename race guard):
+    /// the conditional update keys on (title, updated_at); when a
+    /// concurrent usage rollup bumped `updated_at` without touching
+    /// the title, the save retries against the fresh row — a
+    /// changed title always aborts.
+    fn save_generated_title(
+        &self,
+        session_id: &str,
+        title: &str,
+        captured: &db::Session,
+        usage: &Usage,
+    ) -> bool {
+        let prompt_delta = if usage.input_tokens != 0 {
+            usage.input_tokens
+        } else {
+            (usage.total_tokens - usage.output_tokens).max(0)
+        };
+        let completion_delta = usage.output_tokens.max(0);
+        let expected_title = captured.title.clone();
+        let mut expected_updated_at = captured.updated_at;
+        for _ in 0..3 {
+            let saved = self.with_db(|db| -> Result<bool, db::DbError> {
+                db.update_session_title_and_usage_if_unchanged(
+                    session_id,
+                    title,
+                    &expected_title,
+                    expected_updated_at,
+                    prompt_delta,
+                    completion_delta,
+                    0.0,
+                )
+            });
+            match saved {
+                Ok(true) => return true,
+                Ok(false) => {
+                    // Title or updated_at moved: re-read and retry
+                    // only while the title is still the captured one.
+                    let fresh = match self.with_db(|db| db.get_session(session_id)) {
+                        Ok(Some(session)) => session,
+                        _ => return false,
+                    };
+                    if fresh.title != expected_title {
+                        return false;
+                    }
+                    expected_updated_at = fresh.updated_at;
+                }
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     /// Takes an accept reservation for `session_id` (mirrors
@@ -3019,22 +3576,21 @@ impl Supervisor {
     ) -> proto::RunComplete {
         // Session must exist; mirror Go's early session-load error
         // (no messages are persisted on this path).
-        match self.with_db(|db| db.get_session(session_id)) {
-            Ok(Some(_)) => {}
+        let session_row = match self.with_db(|db| db.get_session(session_id)) {
+            Ok(Some(session)) => session,
             Ok(None) => {
                 return error_complete(session_id, run_id, "session not found");
             }
             Err(err) => {
                 return error_complete(session_id, run_id, &err);
             }
-        }
+        };
 
-        // History is read before this turn's user message lands.
-        let mut history = match self.with_db(|db| db.list_messages(session_id)) {
-            Ok(rows) => rows
-                .into_iter()
-                .map(db_message_to_proto)
-                .collect::<Vec<_>>(),
+        // History is read before this turn's user message lands,
+        // from the summary onward when the session was compacted
+        // (Go `getSessionMessages`).
+        let mut history = match self.messages_from_summary(&session_row) {
+            Ok(msgs) => msgs,
             Err(err) => return error_complete(session_id, run_id, &err),
         };
 
@@ -3049,6 +3605,22 @@ impl Supervisor {
         let settled = self.settle_orphaned_tool_calls(session_id, &history);
         for (idx, msg) in settled.iter().rev() {
             history.insert(idx + 1, msg.clone());
+        }
+
+        // Generate the session title from this first real user
+        // prompt in the background (Go: no user text message in
+        // the loaded history); the run never waits on it, and a
+        // title that is already model-set is left alone.
+        if !opts.is_subagent && opts.report_part.is_none() && !prompt.is_empty() {
+            let has_user_text = history.iter().any(|msg| {
+                msg.role == "user"
+                    && msg.parts.iter().any(
+                        |part| matches!(part, proto::ContentPart::Text(t) if !t.text.is_empty()),
+                    )
+            });
+            if !has_user_text && !title_is_set(&session_row.title) {
+                self.spawn_generate_title(session_id, prompt);
+            }
         }
 
         let notes = self.take_notes(session_id);
@@ -3198,6 +3770,11 @@ impl Supervisor {
         let mut step_messages: Vec<proto::Message> = Vec::new();
         let mut synthetic_user: Option<proto::Message> = None;
         let mut step_idx: usize = 0;
+        // Auto-compaction already ran for this turn: a second
+        // context overflow errors the run instead of compacting
+        // again (brief: summarize(Auto) once, then rebuild and
+        // continue the step with a fresh attempt budget).
+        let mut compacted = false;
 
         'steps: loop {
             step_idx += 1;
@@ -3474,10 +4051,57 @@ impl Supervisor {
                 };
             }
 
-            if let Some(err) = provider_error {
-                self.settle_unanswered_tool_calls(session_id, &assistant_msg);
+            if let Some(err) = &provider_error {
+                if !compacted && is_context_overflow(err) {
+                    // Auto-compaction: a provider overflow error
+                    // (the retry classifier never retries these)
+                    // compacts the session once and rebuilds the
+                    // step request from the summary-onward
+                    // transcript, continuing the same step with a
+                    // fresh attempt budget. A PreCompact block ends
+                    // the run with the blocked-compaction error
+                    // (Go logs "PreCompact hook blocked compaction"
+                    // and ends the turn uncompacted); any other
+                    // summarize failure surfaces the original
+                    // overflow error.
+                    compacted = true;
+                    self.settle_unanswered_tool_calls(session_id, &assistant_msg);
+                    match self
+                        .summarize_inner(session_id, CompactTrigger::Auto, run_token)
+                        .await
+                    {
+                        Ok(()) => {
+                            let rebuilt = match self.with_db(|db| db.get_session(session_id)) {
+                                Ok(Some(fresh)) => self.messages_from_summary(&fresh),
+                                Ok(None) => Err("session not found".to_string()),
+                                Err(err) => Err(err),
+                            };
+                            if let Ok(msgs) = rebuilt {
+                                history = msgs;
+                                step_messages.clear();
+                                synthetic_user = None;
+                                step_idx = step_idx.saturating_sub(1);
+                                continue 'steps;
+                            }
+                        }
+                        Err(SummarizeError::Blocked(reason)) => {
+                            eprintln!("PreCompact hook blocked compaction session_id={session_id}");
+                            let blocked = ProviderError::new(if reason.is_empty() {
+                                "compaction blocked by hook".to_string()
+                            } else {
+                                format!("compaction blocked by hook: {reason}")
+                            });
+                            return self
+                                .finish_with_error(session_id, run_id, &assistant_msg, &blocked)
+                                .await;
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    self.settle_unanswered_tool_calls(session_id, &assistant_msg);
+                }
                 return self
-                    .finish_with_error(session_id, run_id, &assistant_msg, &err)
+                    .finish_with_error(session_id, run_id, &assistant_msg, err)
                     .await;
             }
 
@@ -4008,6 +4632,12 @@ impl Supervisor {
     /// messages) this carries the whole object resolution needs
     /// (`provider`, `model`, `max_tokens`, ...).
     fn selected_model_value(&self) -> Value {
+        self.model_value_for_kind("large")
+    }
+
+    /// The cloned `models.<kind>` value from the synced config
+    /// snapshot (`Value::Null` when unset), for `large`/`small`.
+    fn model_value_for_kind(&self, kind: &str) -> Value {
         self.inner
             .registry
             .get(&self.inner.workspace_id)
@@ -4016,9 +4646,28 @@ impl Supervisor {
             .and_then(|cfg| {
                 cfg.get("models")
                     .and_then(Value::as_object)
-                    .and_then(|models| models.get("large").cloned())
+                    .and_then(|models| models.get(kind).cloned())
             })
             .unwrap_or(Value::Null)
+    }
+
+    /// The bounded small-model resolution shared by compaction and
+    /// titling (the configured small model when one is selected,
+    /// else the large model) — the P2 default-small-model logic
+    /// (`GET .../agent/default-small-model`) without the
+    /// provider-match scoping that endpoint applies.
+    fn small_model_value(&self) -> Value {
+        let small = self.model_value_for_kind("small");
+        if model_tuple_of(&small) != (String::new(), String::new()) {
+            return small;
+        }
+        self.selected_model_value()
+    }
+
+    /// One model's `(model, provider)` stamp pair from
+    /// [`Supervisor::small_model_value`].
+    fn small_model(&self) -> (String, String) {
+        model_tuple_of(&self.small_model_value())
     }
 
     /// The workspace's synced config snapshot as a raw value
@@ -4044,20 +4693,19 @@ impl Supervisor {
         resolve_provider(&self.config_snapshot_value(), &self.selected_model_value())
     }
 
+    /// The provider for a compaction/titling model value: the
+    /// injected provider when it always wins (fixed flag or stub
+    /// env, as in [`Supervisor::step_provider`]), otherwise a real
+    /// provider resolved from the snapshot for `model_value`.
+    fn provider_for_model(&self, model_value: &Value) -> Result<Arc<dyn Provider>, ProviderError> {
+        if self.provider_fixed || stub_enabled_from_env() {
+            return Ok(self.provider.clone());
+        }
+        resolve_provider(&self.config_snapshot_value(), model_value)
+    }
+
     fn selected_model(&self) -> (String, String) {
-        let model = self.selected_model_value();
-        (
-            model
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            model
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        )
+        model_tuple_of(&self.selected_model_value())
     }
 
     fn add_session_usage(&self, session_id: &str, usage: &Usage) {
@@ -4211,6 +4859,31 @@ impl Supervisor {
         model: &str,
         provider: &str,
     ) -> Result<proto::Message, String> {
+        self.persist_message_flagged(session_id, role, parts, model, provider, false)
+    }
+
+    /// [`Supervisor::persist_message`] with the summary flag: the
+    /// compaction summary message persists `is_summary_message`
+    /// (Go's `CreateMessageParams.IsSummaryMessage`).
+    fn persist_summary_message(
+        &self,
+        session_id: &str,
+        parts: Vec<proto::ContentPart>,
+        model: &str,
+        provider: &str,
+    ) -> Result<proto::Message, String> {
+        self.persist_message_flagged(session_id, "assistant", parts, model, provider, true)
+    }
+
+    fn persist_message_flagged(
+        &self,
+        session_id: &str,
+        role: &str,
+        parts: Vec<proto::ContentPart>,
+        model: &str,
+        provider: &str,
+        is_summary_message: bool,
+    ) -> Result<proto::Message, String> {
         let parts_json = serde_json::to_string(&parts).map_err(|e| e.to_string())?;
         let params = db::CreateMessageParams {
             id: new_uuid(),
@@ -4228,7 +4901,7 @@ impl Supervisor {
             } else {
                 Some(provider.to_string())
             },
-            is_summary_message: 0,
+            is_summary_message: i64::from(is_summary_message),
         };
         let row = self.with_db(|db| db.create_message(&params).map_err(|e| e.to_string()))?;
         Ok(db_message_to_proto(row))
@@ -4585,6 +5258,105 @@ fn append_finish_part(
     }));
 }
 
+/// Whether `title` already counts as set by a model or the user:
+/// non-empty and not the bang-mode shell placeholder (`"$ cmd"`),
+/// which a generated title is allowed to overwrite (brief rule;
+/// Go's shell path hands `GenerateTitle` the `"$ cmd"` prompt
+/// itself).
+fn title_is_set(title: &str) -> bool {
+    !title.is_empty() && !title.starts_with("$ ")
+}
+
+/// Cleans a generated title the way Go's `generateTitle` does:
+/// newlines become spaces, `<think>...</think>` spans and orphan
+/// think tags are stripped, and the result is trimmed.
+fn clean_generated_title(raw: &str) -> String {
+    let mut title = raw.replace('\n', " ");
+    while let Some(open) = title.find("<think>") {
+        let Some(close_offset) = title[open..].find("</think>") else {
+            break;
+        };
+        let end = open + close_offset + "</think>".len();
+        title.replace_range(open..end, "");
+    }
+    title = title.replace("</think>", "").replace("<think>", "");
+    title.trim().to_string()
+}
+
+/// The empty-title fallback (Go): the prompt itself, newlines
+/// flattened and trimmed, truncated to 50 characters with an
+/// ellipsis when longer; `Untitled Session` when the prompt
+/// yields nothing.
+fn fallback_title(user_prompt: &str) -> String {
+    let flattened = user_prompt.replace('\n', " ");
+    let trimmed = flattened.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_SESSION_NAME.to_string();
+    }
+    if trimmed.chars().count() > 50 {
+        let mut out: String = trimmed.chars().take(49).collect();
+        out.push('…');
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Go's `approxTokenCount`: a quarter of the byte length,
+/// rounded up (zero for empty).
+fn approx_token_count(text: &str) -> i64 {
+    if text.is_empty() {
+        return 0;
+    }
+    text.len().div_ceil(4) as i64
+}
+
+/// Mirrors Go's `buildSummaryPrompt`: the fixed instruction plus
+/// the most recent user/assistant messages verbatim (newest 12k
+/// chars of `used` budget, each message capped at 2k chars with
+/// an ellipsis) under a "Recent Conversation" heading, so
+/// compaction keeps recent context even though the older
+/// transcript is replaced by the summary.
+fn build_summary_prompt(msgs: &[proto::Message]) -> String {
+    const MAX_RECENT_CHARS: usize = 12_000;
+    const MAX_MESSAGE_CHARS: usize = 2_000;
+    let mut sb = String::from("Provide a detailed summary of our conversation above.");
+    let mut recent: Vec<(&str, String)> = Vec::new();
+    let mut used = 0usize;
+    for msg in msgs.iter().rev() {
+        if used >= MAX_RECENT_CHARS {
+            break;
+        }
+        if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        let raw = message_text_content(msg);
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let kept = if text.len() > MAX_MESSAGE_CHARS {
+            let mut end = MAX_MESSAGE_CHARS;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &text[..end])
+        } else {
+            text.to_string()
+        };
+        used += kept.len();
+        recent.push((msg.role.as_str(), kept));
+    }
+    if !recent.is_empty() {
+        sb.push_str("\n\n## Recent Conversation\n\n");
+        sb.push_str("Keep the following most recent messages verbatim in the summary's \"Recent Conversation\" section:\n\n");
+        for (role, text) in recent.iter().rev() {
+            sb.push_str(&format!("**{role}**: {text}\n\n"));
+        }
+    }
+    sb
+}
+
 fn message_text_content(msg: &proto::Message) -> String {
     let mut out = String::new();
     for part in &msg.parts {
@@ -4847,6 +5619,23 @@ fn map_finish_reason(reason: &str) -> MappedFinish {
             banner_details: String::new(),
         },
     }
+}
+
+/// The `(model, provider)` stamp pair of one selected-model
+/// value (empty strings when unset).
+fn model_tuple_of(model: &Value) -> (String, String) {
+    (
+        model
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        model
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    )
 }
 
 /// Mirrors Go's `notesPrompt`: notes ride ahead of the prompt.
@@ -10744,5 +11533,604 @@ mod tests {
         );
         h.supervisor.cancel_all();
         let _ = tokio::time::timeout(Duration::from_secs(3), stays).await;
+    }
+
+    // --- Compaction / summarization / titling (P5 Task 3) ---
+
+    fn overflow_error() -> ProviderError {
+        ProviderError::http(400, "", "maximum context length exceeded", vec![])
+    }
+
+    fn session_row(h: &Harness, id: &str) -> db::Session {
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.get_session(id)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .ok_or_else(|| RegistryError::Db("session missing".to_string()))
+            })
+            .expect("session row")
+    }
+
+    fn seed_message(h: &Harness, session_id: &str, role: &str, text: &str) -> proto::Message {
+        h.supervisor
+            .persist_message(
+                session_id,
+                role,
+                user_message_parts(text, false, &[]),
+                "",
+                "",
+            )
+            .expect("seed message")
+    }
+
+    fn summary_messages(h: &Harness, session_id: &str) -> Vec<proto::Message> {
+        messages(h, session_id)
+            .into_iter()
+            .filter(|m| m.is_summary_message)
+            .collect()
+    }
+
+    async fn wait_session_title(h: &Harness, id: &str, want: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let title = session_row(h, id).title;
+            if title == want {
+                return title;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "session title never became {want:?}; last {title:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_manual_summarize_persists_summary_and_next_run_starts_at_summary() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                text("## Objective\n- old thing"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        total_tokens: 15,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("after summary"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactmanual", provider_dyn);
+        seed_session(&h, "s1");
+        let old_user = seed_message(&h, "s1", "user", "old question");
+        seed_message(&h, "s1", "assistant", "old answer");
+
+        h.supervisor
+            .summarize("s1", CompactTrigger::Manual)
+            .await
+            .expect("manual summarize succeeds");
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary persisted: {summaries:?}");
+        assert!(
+            super::message_text_content(&summaries[0]).contains("old thing"),
+            "summary text persisted: {:?}",
+            summaries[0].parts
+        );
+        let row = session_row(&h, "s1");
+        assert_eq!(
+            row.summary_message_id.as_deref(),
+            Some(summaries[0].id.as_str()),
+            "session summary id stamped"
+        );
+        assert_eq!(row.prompt_tokens, 0, "prompt tokens reset like Go");
+        assert_eq!(
+            row.completion_tokens, 5,
+            "completion tokens roll up from summary usage"
+        );
+
+        // The next run's provider request starts at the summary
+        // (summary inclusive, flipped to a user turn like Go), and
+        // pre-summary history is not replayed.
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "next question",
+                "run-after-compact",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("next run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "after summary", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "summarize call + next run call");
+        let req = &requests[1];
+        assert_eq!(
+            req.messages.first().map(|m| m.id.as_str()),
+            Some(summaries[0].id.as_str()),
+            "next run starts at the summary: {:?}",
+            req.messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(req.messages[0].role, "user", "summary replays as user");
+        assert!(
+            !req.messages.iter().any(|m| m.id == old_user.id),
+            "pre-summary messages are not replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_auto_overflow_summarizes_once_and_recovers() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Fail(overflow_error()),
+            StepCall::Parts(vec![
+                text("AUTO SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![text("recovered"), ProviderPart::finish("end_turn")]),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactauto", provider_dyn);
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "original request");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-compact-auto",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("auto-compact run completes")
+        .expect("terminal payload");
+        assert_eq!(
+            rc.text, "recovered",
+            "run recovers after compaction: {rc:?}"
+        );
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(provider.call_count(), 3, "overflow + summarize + retry");
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "exactly one summary: {summaries:?}");
+        assert_eq!(
+            session_row(&h, "s1").summary_message_id.as_deref(),
+            Some(summaries[0].id.as_str())
+        );
+
+        let requests = provider.requests();
+        assert_eq!(
+            requests[2].messages.first().map(|m| m.id.as_str()),
+            Some(summaries[0].id.as_str()),
+            "rebuilt request starts at the summary"
+        );
+        assert!(
+            requests[2].prompt.contains("do the thing"),
+            "original prompt rides the rebuilt request: {:?}",
+            requests[2].prompt
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-compact-auto").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-compact-auto").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_auto_second_overflow_errors_with_one_summary() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Fail(overflow_error()),
+            StepCall::Parts(vec![text("AUTO SUMMARY"), ProviderPart::finish("end_turn")]),
+            StepCall::Fail(overflow_error()),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactsecond", provider_dyn);
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "original request");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-compact-second",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("second-overflow run completes")
+        .expect("terminal payload");
+        assert!(
+            rc.error.contains("maximum context length"),
+            "second overflow surfaces as the run error: {rc:?}"
+        );
+        assert_eq!(provider.call_count(), 3, "no second summarize attempt");
+        assert_eq!(
+            summary_messages(&h, "s1").len(),
+            1,
+            "exactly one summary persisted"
+        );
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-compact-second").is_empty()
+        })
+        .await;
+        assert_eq!(run_completes(&events, "run-compact-second").len(), 1);
+    }
+
+    fn compact_deny_config() -> Value {
+        serde_json::json!({
+            "hooks": {"PreCompact": [
+                {"command": "cat >/dev/null; echo '{\"decision\":\"deny\",\"reason\":\"no compact\"}'"}
+            ]}
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compact_manual_precompact_deny_blocks_without_writes() {
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("SHOULD NOT BE USED"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "compactdeny",
+            provider_dyn,
+            Some(compact_deny_config()),
+            true,
+        );
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "hello there");
+
+        let result = h.supervisor.summarize("s1", CompactTrigger::Manual).await;
+        assert!(
+            matches!(&result, Err(SummarizeError::Blocked(r)) if r.contains("no compact")),
+            "blocked error carries the hook reason: {result:?}"
+        );
+        assert_eq!(provider.call_count(), 0, "provider never called");
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "no summary row written"
+        );
+        assert!(
+            session_row(&h, "s1").summary_message_id.is_none(),
+            "session summary id untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compact_auto_precompact_deny_errors_the_run() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Fail(overflow_error()),
+            StepCall::Parts(vec![
+                text("SHOULD NOT BE USED"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "compactautodeny",
+            provider_dyn,
+            Some(compact_deny_config()),
+            true,
+        );
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "original request");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-compact-blocked",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("blocked auto-compact run completes")
+        .expect("terminal payload");
+        assert!(
+            rc.error.contains("compaction blocked by hook") && rc.error.contains("no compact"),
+            "run finishes with the blocked-compaction error: {rc:?}"
+        );
+        assert_eq!(provider.call_count(), 1, "summarize provider never called");
+        assert!(summary_messages(&h, "s1").is_empty(), "no summary written");
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-compact-blocked").is_empty()
+        })
+        .await;
+        assert_eq!(run_completes(&events, "run-compact-blocked").len(), 1);
+    }
+
+    /// Provider double routing title calls (prompt carries Go's
+    /// title-generation instruction) apart from ordinary steps.
+    struct CompactTitleProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+        title_delay: Duration,
+    }
+
+    impl CompactTitleProvider {
+        fn new(title_delay: Duration) -> Arc<Self> {
+            Arc::new(CompactTitleProvider {
+                requests: Mutex::new(Vec::new()),
+                title_delay,
+            })
+        }
+
+        fn title_calls(&self) -> usize {
+            self.requests
+                .lock()
+                .expect("requests mutex")
+                .iter()
+                .filter(|r| r.prompt.contains("Generate a concise title"))
+                .count()
+        }
+    }
+
+    impl Provider for CompactTitleProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            let is_title = req.prompt.contains("Generate a concise title");
+            self.requests.lock().expect("requests mutex").push(req);
+            let delay = if is_title {
+                self.title_delay
+            } else {
+                Duration::ZERO
+            };
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let body = if is_title {
+                    "A Great Title"
+                } else {
+                    "main reply"
+                };
+                Ok(boxed_parts(vec![
+                    text(body),
+                    ProviderPart::Finish {
+                        reason: "end_turn".to_string(),
+                        usage: Usage {
+                            input_tokens: 3,
+                            output_tokens: 2,
+                            total_tokens: 5,
+                        },
+                    },
+                ]))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_title_first_prompt_sets_model_title() {
+        let provider = CompactTitleProvider::new(Duration::ZERO);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compacttitle", provider_dyn);
+        seed_session_with(&h, CreateSessionParams::new("s1", ""));
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "write a haiku about rain",
+                "run-title",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "main reply", "{rc:?}");
+
+        assert_eq!(
+            wait_session_title(&h, "s1", "A Great Title").await,
+            "A Great Title"
+        );
+        assert!(provider.title_calls() >= 1, "title model was called");
+    }
+
+    #[tokio::test]
+    async fn compact_title_existing_custom_title_preserved() {
+        let provider = CompactTitleProvider::new(Duration::ZERO);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compacttitlekeep", provider_dyn);
+        seed_session_with(&h, CreateSessionParams::new("s1", "My Custom Title"));
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "write a haiku about rain",
+                "run-title-keep",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "main reply", "{rc:?}");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(session_row(&h, "s1").title, "My Custom Title");
+        assert_eq!(provider.title_calls(), 0, "title model never called");
+    }
+
+    #[tokio::test]
+    async fn compact_title_bang_placeholder_overwritten_by_model_title() {
+        let provider = CompactTitleProvider::new(Duration::ZERO);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compacttitlebang", provider_dyn);
+        seed_session_with(&h, CreateSessionParams::new("s1", "$ ls -la"));
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "run it",
+                "run-title-bang",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "main reply", "{rc:?}");
+
+        assert_eq!(
+            wait_session_title(&h, "s1", "A Great Title").await,
+            "A Great Title",
+            "bang placeholder replaced by the model title"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_title_manual_rename_race_wins() {
+        let provider = CompactTitleProvider::new(Duration::from_millis(250));
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compacttitlerace", provider_dyn);
+        seed_session_with(&h, CreateSessionParams::new("s1", ""));
+
+        h.supervisor.spawn_generate_title("s1", "a fresh prompt");
+        // Let the title call capture its guard, then rename manually
+        // while the model call is still in flight.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                let session = db
+                    .get_session("s1")
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .expect("session");
+                db.update_session(&db::UpdateSessionParams {
+                    id: session.id.clone(),
+                    parent_session_id: session.parent_session_id.clone(),
+                    title: "Manual Rename".to_string(),
+                    message_count: session.message_count,
+                    prompt_tokens: session.prompt_tokens,
+                    completion_tokens: session.completion_tokens,
+                    cost: session.cost,
+                    summary_message_id: session.summary_message_id.clone(),
+                    channel: session.channel.clone(),
+                    directory: session.directory.clone(),
+                })
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .expect("manual rename");
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            session_row(&h, "s1").title,
+            "Manual Rename",
+            "in-flight title generation must not clobber a manual rename"
+        );
+    }
+
+    #[test]
+    fn compact_build_summary_prompt_keeps_recent_context() {
+        let mk = |role: &str, text: &str| proto::Message {
+            role: role.to_string(),
+            parts: vec![proto::ContentPart::Text(proto::TextContent {
+                text: text.to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        };
+        let msgs = vec![
+            mk("user", "older request"),
+            mk("assistant", "older reply"),
+            mk("user", "the latest request"),
+        ];
+        let prompt = build_summary_prompt(&msgs);
+        assert!(prompt.contains("the latest request"), "{prompt}");
+        assert!(
+            prompt.find("older request").expect("older present")
+                < prompt.find("the latest request").expect("latest present"),
+            "recent context stays chronological: {prompt}"
+        );
+        assert!(prompt.contains("Provide a detailed summary"), "{prompt}");
+    }
+
+    #[test]
+    fn compact_title_cleaning_and_fallback_truncation() {
+        assert_eq!(
+            clean_generated_title("<think>secret</think>My Title\nNext"),
+            "My Title Next"
+        );
+        assert_eq!(clean_generated_title("  <think>only</think>  "), "");
+        let long = "x".repeat(80);
+        let fallback = fallback_title(&long);
+        assert_eq!(
+            fallback.chars().count(),
+            50,
+            "fallback capped at 50: {fallback}"
+        );
+        assert!(fallback.ends_with('…'), "{fallback}");
+        assert_eq!(fallback_title("  short  "), "short");
+        assert_eq!(fallback_title("   "), "Untitled Session");
     }
 }

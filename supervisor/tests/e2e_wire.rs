@@ -3402,3 +3402,73 @@ fn subagent_tool_background_notice_and_report_over_wire() {
 
     server.shutdown_and_wait();
 }
+
+#[test]
+fn compact_summarize_endpoint_persists_summary() {
+    // The stub replays the same script for every provider call, so
+    // the one summarize call consumes the scripted summary text.
+    let script = r#"[{"text":"E2E SUMMARY"},{"finish":"end_turn","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}]"#;
+    let mut server = Server::spawn_stub(script, 0);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let sessions_path = format!("/v1/workspaces/{ws_id}/sessions");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &sessions_path,
+        Some(r#"{"title":"Compact Session"}"#),
+    )
+    .expect("create session");
+    assert_eq!(status, 200, "create session: {status} {body}");
+    let sid = json(&body)["id"].as_str().expect("session id").to_string();
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &msgs_path,
+        Some(
+            r#"{"role":"user","parts":[{"text":"hello before compact"}],"model":"","provider":""}"#,
+        ),
+    )
+    .expect("create message");
+    assert_eq!(status, 200, "create message: {status} {body}");
+
+    let init_path = format!("/v1/workspaces/{ws_id}/agent/init");
+    let (status, body) = http(&server, "POST", &init_path, Some(r#"{}"#)).expect("agent init");
+    assert_eq!(status, 200, "agent init: {status} {body}");
+
+    let summarize_path = format!("/v1/workspaces/{ws_id}/agent/sessions/{sid}/summarize");
+    let (status, body) = http(&server, "POST", &summarize_path, None).expect("summarize");
+    assert_eq!(status, 200, "summarize answers 200: {status} {body}");
+
+    let sess_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}");
+    let (status, body) = http(&server, "GET", &sess_path, None).expect("get session");
+    assert_eq!(status, 200, "get session: {body}");
+    let summary_id = json(&body)["summary_message_id"]
+        .as_str()
+        .expect("summary_message_id set")
+        .to_string();
+    assert!(!summary_id.is_empty(), "summary id non-empty: {body}");
+
+    let (status, body) = http(&server, "GET", &msgs_path, None).expect("list messages");
+    assert_eq!(status, 200);
+    let msgs = json(&body);
+    let summaries: Vec<&serde_json::Value> = msgs
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter(|m| m["is_summary_message"] == serde_json::json!(true))
+        .collect();
+    assert_eq!(summaries.len(), 1, "one summary message: {body}");
+    assert_eq!(summaries[0]["id"], summary_id);
+    assert!(
+        body.contains("E2E SUMMARY"),
+        "summary text persisted: {body}"
+    );
+
+    server.shutdown_and_wait();
+}

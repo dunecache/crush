@@ -147,6 +147,17 @@ impl HookRunner {
         }
     }
 
+    /// Builds a runner holding `event`'s hooks from a config
+    /// snapshot (the lifecycle-event counterpart of
+    /// [`HookRunner::from_snapshot`], for `PreCompact`/`PostCompact`):
+    /// read fresh per firing so config reloads apply.
+    pub fn for_event(snapshot: &Value, event: &str) -> Self {
+        HookRunner {
+            hooks: Self::hooks_for_event(snapshot, event),
+            project_dir: PathBuf::new(),
+        }
+    }
+
     /// The hooks configured for `event` in `snapshot`'s top-level
     /// `hooks` map. Event keys resolve case- and
     /// underscore-insensitively (Go `NormalizeEvent`: `pre_tool_use`
@@ -307,6 +318,76 @@ impl HookRunner {
                 HookOutcome::Allow
             },
             hook_approved: decision == HookDecision::Allow,
+        }
+    }
+
+    /// Runs this runner's hooks for one lifecycle event
+    /// (`PreCompact` / `PostCompact`, Go `hooks.Run` with a
+    /// tool-less `Event`): every configured hook runs (lifecycle
+    /// events carry no tool call, so no matcher applies; duplicate
+    /// commands are deduplicated like `matchingHooks`), with the
+    /// `trigger` compaction reason in the payload. Aggregation
+    /// mirrors Go: deny wins, halt is sticky, reasons join in
+    /// order — a deny or a halt both block (Go `Blocked()`), which
+    /// the caller surfaces as [`HookOutcome::Deny`] /
+    /// [`HookOutcome::Halt`] with the reason.
+    pub async fn run_lifecycle_event(
+        &self,
+        event: &str,
+        session_id: &str,
+        trigger: &str,
+        cwd: &Path,
+        token: &CancellationToken,
+    ) -> HookOutcome {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let hooks: Vec<&HookConfig> = self
+            .hooks
+            .iter()
+            .filter(|hook| seen.insert(hook.command.as_str()))
+            .collect();
+        if hooks.is_empty() {
+            return HookOutcome::Allow;
+        }
+        let payload = build_lifecycle_payload(event, session_id, trigger, cwd);
+        let project_dir = if self.project_dir.as_os_str().is_empty() {
+            cwd
+        } else {
+            &self.project_dir
+        };
+        let env = build_lifecycle_env(event, session_id, cwd, project_dir);
+
+        let mut decision = HookDecision::None;
+        let mut halt = false;
+        let mut reasons: Vec<String> = Vec::new();
+        for hook in hooks {
+            let result = run_one(hook, cwd, &env, &payload, token).await;
+            match result.decision {
+                HookDecision::Deny => {
+                    decision = HookDecision::Deny;
+                    if !result.reason.is_empty() {
+                        reasons.push(result.reason.clone());
+                    }
+                }
+                HookDecision::Allow => {
+                    if decision != HookDecision::Deny {
+                        decision = HookDecision::Allow;
+                    }
+                }
+                HookDecision::None => {}
+            }
+            if result.halt {
+                halt = true;
+                if !result.reason.is_empty() && result.decision != HookDecision::Deny {
+                    reasons.push(result.reason.clone());
+                }
+            }
+        }
+        if halt {
+            HookOutcome::Halt(reasons.join("\n"))
+        } else if decision == HookDecision::Deny {
+            HookOutcome::Deny(reasons.join("\n"))
+        } else {
+            HookOutcome::Allow
         }
     }
 }
@@ -1235,6 +1316,45 @@ fn build_payload(
         "tool_use_id": tool_call_id,
     });
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// The stdin payload for one tool-less lifecycle event (Go
+/// `BuildPayload` with a nil `Tool`): the event, session, cwd, and
+/// the compaction `trigger`; the remaining omitempty fields stay
+/// absent.
+fn build_lifecycle_payload(event: &str, session_id: &str, trigger: &str, cwd: &Path) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "event": event,
+        "hook_event_name": event,
+        "session_id": session_id,
+        "cwd": cwd.display().to_string(),
+        "trigger": trigger,
+    });
+    serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// Hook environment entries for a tool-less lifecycle event (Go
+/// `BuildEnv` with a nil `Tool`): the event, session, cwd, and
+/// project vars only — no tool name/command/path entries.
+fn build_lifecycle_env(
+    event: &str,
+    session_id: &str,
+    cwd: &Path,
+    project_dir: &Path,
+) -> Vec<(String, String)> {
+    vec![
+        ("CRUSH_EVENT".to_string(), event.to_string()),
+        ("CRUSH_SESSION_ID".to_string(), session_id.to_string()),
+        ("CRUSH_CWD".to_string(), cwd.display().to_string()),
+        (
+            "CRUSH_PROJECT_DIR".to_string(),
+            project_dir.display().to_string(),
+        ),
+        (
+            "CLAUDE_PROJECT_DIR".to_string(),
+            project_dir.display().to_string(),
+        ),
+    ]
 }
 
 /// Scalars the way gjson's `String()` renders them in the hook env
@@ -2267,6 +2387,39 @@ mod tests {
             out.outcome
         );
         assert!(dir.join("shell.txt").exists(), "shell hook ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compact_hook_payload_carries_trigger_and_deny_blocks() {
+        let dir = temp_dir("compactpayload");
+        let snap = snapshot(json!({
+            "PreCompact": [
+                {"command": "cat > payload.json; echo '{\"decision\":\"deny\",\"reason\":\"no compact\"}'"}
+            ]
+        }));
+        let runner = HookRunner::for_event(&snap, "PreCompact");
+        let token = CancellationToken::new();
+        let outcome = runner
+            .run_lifecycle_event("PreCompact", "sess-9", "manual", &dir, &token)
+            .await;
+        assert!(
+            matches!(&outcome, HookOutcome::Deny(r) if r.contains("no compact")),
+            "deny blocks compaction: {outcome:?}"
+        );
+        let payload: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("payload.json")).expect("payload"),
+        )
+        .expect("payload parses");
+        assert_eq!(payload["event"], "PreCompact");
+        assert_eq!(payload["hook_event_name"], "PreCompact");
+        assert_eq!(payload["session_id"], "sess-9");
+        assert_eq!(payload["trigger"], "manual", "trigger rides the payload");
+        assert!(
+            payload.get("tool_name").is_none(),
+            "lifecycle events carry no tool fields: {payload}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
