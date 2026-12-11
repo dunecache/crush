@@ -125,12 +125,14 @@ pub const AZURE_DEFAULT_API_VERSION: &str = "2025-01-01-preview";
 /// `*.cognitiveservices.azure.com`, `*.services.ai.azure.com`,
 /// with or without scheme) canonicalize to
 /// `https://{resource}.openai.azure.com`; a bare resource name
-/// gains that host. When the path carries no `/deployments/`
-/// segment, `/openai/deployments/{deployment}` is inserted for an
-/// empty path (or the Go-canonical `/openai/v1` path) and
-/// `/deployments/{deployment}` is appended to any other path, so
-/// a full deployment URL passes through unchanged (never
-/// double-appended). An existing query string is preserved and
+/// gains that host. When the path carries no named deployment,
+/// `/openai/deployments/{deployment}` is inserted for an empty
+/// path (or the Go-canonical `/openai/v1` path), only
+/// `{deployment}` is appended to a path ending in a bare
+/// `deployments` segment, and `/deployments/{deployment}` is
+/// appended to any other path, so a full deployment URL passes
+/// through unchanged (never double-appended). An existing query
+/// string is preserved and
 /// lifted into the returned parameters; `api-version` defaults to
 /// [`AZURE_DEFAULT_API_VERSION`] when the base carries none.
 pub fn parse_azure_url(base_url: &str, deployment: &str) -> (String, Vec<(String, String)>) {
@@ -220,16 +222,23 @@ fn canonical_azure_host(authority: &str, had_scheme: bool) -> String {
 }
 
 /// The deployment path for an Azure base: passthrough when the
-/// path already carries `/deployments/`, `/openai/deployments/
-/// {deployment}` for an empty path or the Go-canonical
-/// `/openai/v1`, and `/deployments/{deployment}` appended to any
-/// other path. An empty deployment leaves the path untouched.
+/// path already carries `/deployments/` (a named deployment),
+/// only `{deployment}` appended when the path ends in a bare
+/// `deployments` segment (the insertion point — appending a
+/// second `deployments` segment would 404), `/openai/
+/// deployments/{deployment}` for an empty path or the
+/// Go-canonical `/openai/v1`, and `/deployments/{deployment}`
+/// appended to any other path. An empty deployment leaves the
+/// path untouched.
 fn azure_deployment_path(path: &str, deployment: &str) -> String {
     let path = path.trim_end_matches('/');
     if path.contains("/deployments/") || deployment.is_empty() {
         return path.to_string();
     }
     let deployment = encode_path_segment(deployment);
+    if path.ends_with("/deployments") {
+        return format!("{path}/{deployment}");
+    }
     match path {
         "" | "/openai/v1" | "/openai" => format!("/openai/deployments/{deployment}"),
         _ => format!("{path}/deployments/{deployment}"),
@@ -899,6 +908,77 @@ mod tests {
                 ("x".to_string(), "1".to_string()),
                 ("api-version".to_string(), "2025-01-01-preview".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_azure_url_bare_deployments_segment_shape_table() {
+        // Every base shape lands on exactly one deployment
+        // segment: a path ending in a bare `deployments` segment
+        // is the insertion point (only `{deployment}` appended),
+        // never a second `deployments` segment.
+        let cases: [(&str, &str); 8] = [
+            (
+                "myres.openai.azure.com",
+                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
+            ),
+            (
+                "https://myres.openai.azure.com/openai",
+                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
+            ),
+            (
+                "https://myres.openai.azure.com/openai/",
+                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
+            ),
+            (
+                "https://myres.openai.azure.com/openai/deployments",
+                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
+            ),
+            (
+                "https://myres.openai.azure.com/openai/deployments/",
+                "https://myres.openai.azure.com/openai/deployments/gpt-4o",
+            ),
+            (
+                "https://myres.openai.azure.com/deployments",
+                "https://myres.openai.azure.com/deployments/gpt-4o",
+            ),
+            (
+                "https://myres.openai.azure.com/openai/deployments/dep1",
+                "https://myres.openai.azure.com/openai/deployments/dep1",
+            ),
+            (
+                "https://myres.openai.azure.com/v1/deployments",
+                "https://myres.openai.azure.com/v1/deployments/gpt-4o",
+            ),
+        ];
+        for (input, expected) in cases {
+            let (base, query) = parse_azure_url(input, "gpt-4o");
+            assert_eq!(base, expected, "input {input}");
+            assert_eq!(
+                query,
+                vec![("api-version".to_string(), "2025-01-01-preview".to_string())],
+                "input {input}"
+            );
+            assert!(
+                !base.contains("deployments/deployments"),
+                "input {input} must not double-append: {base}"
+            );
+        }
+
+        // Full deployment URL with a query and a trailing slash:
+        // deployment preserved, trailing slash dropped, explicit
+        // api-version kept.
+        let (base, query) = parse_azure_url(
+            "https://myres.openai.azure.com/openai/deployments/dep1/?api-version=2024-10-21",
+            "gpt-4o",
+        );
+        assert_eq!(
+            base,
+            "https://myres.openai.azure.com/openai/deployments/dep1"
+        );
+        assert_eq!(
+            query,
+            vec![("api-version".to_string(), "2024-10-21".to_string())]
         );
     }
 }

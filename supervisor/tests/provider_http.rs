@@ -1517,6 +1517,43 @@ async fn azure_chat_sends_api_key_deployment_path_and_api_version() {
 }
 
 #[tokio::test]
+async fn azure_bare_deployments_base_does_not_double_append() {
+    // A base already ending in the bare `deployments` segment is
+    // the insertion point: only the deployment name is appended,
+    // so the request path carries exactly one `deployments`
+    // segment (never `deployments/deployments/{model}`).
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = serde_json::json!({
+        "providers": {
+            "az": {"type": "azure", "api_key": "az-key", "base_url": format!("{base}/openai/deployments")}
+        }
+    });
+    let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
+    let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+    assert_eq!(
+        cfg.base_url,
+        format!("{base}/openai/deployments/gpt-4o-mini")
+    );
+    let provider = resolve_provider(&snap, &sel).expect("azure provider resolves");
+    let parts = collect_dyn(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.request_line,
+        "POST /openai/deployments/gpt-4o-mini/chat/completions?api-version=2025-01-01-preview HTTP/1.1"
+    );
+    assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
+    assert!(captured_header(&cap, "authorization").is_none());
+}
+
+#[tokio::test]
 async fn azure_responses_model_uses_api_key_header_and_responses_path() {
     // gpt-5 prefix on the azure kind selects the Responses client,
     // keeping the azure api-key auth and deployment base.
