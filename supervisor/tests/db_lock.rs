@@ -2,6 +2,12 @@ use std::path::{Path, PathBuf};
 
 use crush_supervisor::db::{self, CreateMessageParams, CreateSessionParams, DbError};
 
+/// Serializes every test in this file: `db::open` reads
+/// `CRUSH_SKIP_DATADIR_LOCK` from the process env, and the
+/// skip-lock test mutates it — without serialization a parallel
+/// test can observe the skipped lock and flake.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn temp_dir(label: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "crush-supervisor-dbtest-{}-{}",
@@ -15,6 +21,7 @@ fn temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn fresh_open_creates_tables_and_reopen_idempotent() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("fresh");
     let db = db::open(&dir).unwrap();
     assert!(db.table_exists("sessions").unwrap());
@@ -33,6 +40,7 @@ fn fresh_open_creates_tables_and_reopen_idempotent() {
 
 #[test]
 fn second_open_same_dir_locked_with_owner_pid() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("locked");
     let db1 = db::open(&dir).unwrap();
     let err = db::open(&dir).unwrap_err();
@@ -49,6 +57,7 @@ fn second_open_same_dir_locked_with_owner_pid() {
 
 #[test]
 fn pool_refcount_holds_lock_until_last_release() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("poolref");
     let pool = db::DbPool::new();
     let key1 = pool.acquire(&dir).unwrap();
@@ -70,6 +79,7 @@ fn pool_refcount_holds_lock_until_last_release() {
 
 #[test]
 fn skip_lock_env_allows_second_open() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("skip");
     let _db1 = db::open(&dir).unwrap();
     // SAFETY: test-local; no other thread reads this var concurrently in this test.
@@ -82,6 +92,7 @@ fn skip_lock_env_allows_second_open() {
 
 #[test]
 fn pragmas_exact() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("pragmas");
     let db = db::open(&dir).unwrap();
     assert_eq!(
@@ -120,6 +131,7 @@ fn pragmas_exact() {
 
 #[test]
 fn session_and_message_crud_order() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("crud");
     let db = db::open(&dir).unwrap();
 
@@ -162,6 +174,7 @@ fn session_and_message_crud_order() {
 
 #[test]
 fn creates_fixture_dir_for_go_reopen() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
