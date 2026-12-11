@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{HOST, HeaderName, ORIGIN};
+use axum::http::header::{AUTHORIZATION, HOST, HeaderName, ORIGIN};
 use axum::middleware;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -65,6 +65,9 @@ pub const ERR_AGENT_BUSY: &str = "agent is busy with a run";
 /// Mirrors Go's `ErrWorkspaceClosing`.
 pub const ERR_WORKSPACE_CLOSING: &str = "workspace closing";
 
+/// Message carried by a rejected unauthenticated TCP request.
+pub const ERR_UNAUTHORIZED: &str = "unauthorized";
+
 /// Bounds the wait for another process binding the same socket path,
 /// mirroring the Go server's socket lock timeout.
 const SOCKET_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -88,6 +91,9 @@ pub struct AppState {
     /// process only by replacement; teardown cancels its runs via
     /// the registry hook registered at creation.
     supervisors: Arc<Mutex<HashMap<String, Supervisor>>>,
+    /// Bearer token required on TCP listeners when set (unix
+    /// listeners never consult it). Shared across clones/rebinds.
+    tcp_token: Option<Arc<str>>,
 }
 
 struct AppStateInner {
@@ -135,6 +141,7 @@ impl AppState {
             broker: Broker::new(),
             provider: provider::provider_from_env(),
             supervisors: Arc::new(Mutex::new(HashMap::new())),
+            tcp_token: None,
         }
     }
 
@@ -175,6 +182,22 @@ impl AppState {
     pub fn with_broker(mut self, broker: Broker) -> Self {
         self.broker = broker;
         self
+    }
+
+    /// Sets the bearer token required on TCP listeners. Empty or
+    /// whitespace-only tokens mean no authentication (previous
+    /// behavior). Unix listeners never consult the token.
+    pub fn with_tcp_token(mut self, token: Option<String>) -> Self {
+        self.tcp_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Arc::from);
+        self
+    }
+
+    /// Whether a TCP bearer token is configured.
+    pub fn has_tcp_token(&self) -> bool {
+        self.tcp_token.is_some()
     }
 
     /// Creates state with an explicit provider (tests, embeddings).
@@ -280,6 +303,7 @@ impl AppState {
             broker: self.broker.clone(),
             provider: self.provider.clone(),
             supervisors: self.supervisors.clone(),
+            tcp_token: self.tcp_token.clone(),
         }
     }
 
@@ -492,9 +516,36 @@ pub fn router(state: AppState) -> Router {
 /// must be allowed, then Sec-Fetch-Site/Origin must not mark the
 /// request cross-origin. Browsers cannot reach a unix socket, so on
 /// those transports nothing below runs.
+/// Constant-time-ish bearer comparison: length mismatch still
+/// compares against a zeroed buffer of the expected length so the
+/// common prefix length is not leaked by early exit.
+fn bearer_matches(provided: Option<&str>, expected: &str) -> bool {
+    let expected = format!("Bearer {expected}");
+    let provided = provided.unwrap_or("");
+    let mut diff: u8 = if provided.len() == expected.len() {
+        0
+    } else {
+        1
+    };
+    for i in 0..expected.len() {
+        let a = provided.as_bytes().get(i).copied().unwrap_or(0);
+        diff |= a ^ expected.as_bytes()[i];
+    }
+    diff == 0
+}
+
 async fn cross_origin(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if state.network == "unix" || state.network == "npipe" {
         return next.run(req).await;
+    }
+    // Bearer auth (TCP only, when a token is configured) runs before
+    // the cross-origin checks so unauthenticated probes learn
+    // nothing about host policy.
+    if let Some(token) = &state.tcp_token {
+        let auth = header_str(req.headers(), &AUTHORIZATION);
+        if !bearer_matches(auth.as_deref(), token) {
+            return error_response(StatusCode::UNAUTHORIZED, ERR_UNAUTHORIZED);
+        }
     }
     let host = header_str(req.headers(), &HOST);
     let host_ref = host.as_deref().unwrap_or("");
@@ -2220,9 +2271,19 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
     // checks it first): a non-loopback bind without the
     // unauthenticated-TCP opt-in is refused here regardless of
     // the caller.
-    if let Err(err) =
-        crate::cli::check_tcp_bind_gate(&host, crate::cli::allow_unauthenticated_tcp_from_env())
+    // Resolve the TCP bearer token when the caller did not set one
+    // explicitly (embedded/test callers get env/file behavior too).
+    let mut state = state;
+    if state.tcp_token.is_none()
+        && let Some(token) = crate::cli::resolve_supervisor_token(state.registry.data_dir())
     {
+        state = state.with_tcp_token(Some(token));
+    }
+    if let Err(err) = crate::cli::check_tcp_bind_gate(
+        &host,
+        crate::cli::allow_unauthenticated_tcp_from_env(),
+        state.has_tcp_token(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             err.to_string(),

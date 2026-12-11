@@ -11,6 +11,17 @@ const MAX_UNIX_SOCKET_PATH_LEN: usize = 104;
 /// this is set to a Go `strconv.ParseBool` spelling of true.
 pub const ALLOW_UNAUTHENTICATED_TCP_ENV: &str = "CRUSH_ALLOW_UNAUTHENTICATED_TCP";
 
+/// Bearer token required on TCP listeners when set: the literal token
+/// (trimmed; empty means unset).
+pub const SUPERVISOR_TOKEN_ENV: &str = "CRUSH_SUPERVISOR_TOKEN";
+
+/// Optional path to a token file (first line, trimmed) used when
+/// [`SUPERVISOR_TOKEN_ENV`] is unset.
+pub const SUPERVISOR_TOKEN_FILE_ENV: &str = "CRUSH_SUPERVISOR_TOKEN_FILE";
+
+/// Default token file name inside the data directory.
+pub const SUPERVISOR_TOKEN_FILENAME: &str = "supervisor-token";
+
 pub const USAGE: &str = "\
 Usage: crush-supervisor [OPTIONS]
 
@@ -29,9 +40,20 @@ Environment:
   CRUSH_ALLOW_UNAUTHENTICATED_TCP
                      Opt in to unauthenticated TCP binds on
                      non-loopback addresses (truthy: 1, t, T, true,
-                     TRUE, True). Without it, non-loopback TCP
-                     binds are refused at startup; loopback binds
-                     are always allowed.
+                     TRUE, True). Without it (and without a
+                     supervisor token), non-loopback TCP binds are
+                     refused at startup; loopback binds are always
+                     allowed.
+  CRUSH_SUPERVISOR_TOKEN
+                     Bearer token required on TCP listeners
+                     (Authorization: Bearer <token>). When set, a
+                     token is required even on loopback TCP.
+  CRUSH_SUPERVISOR_TOKEN_FILE
+                     Path to a token file (first line, trimmed),
+                     used when CRUSH_SUPERVISOR_TOKEN is unset.
+                     Defaults to <data-dir>/supervisor-token when
+                     that file exists. The Go client reads the same
+                     variables and sends the header automatically.
 ";
 
 /// A parsed server host, mirroring the Go server's host URL handling.
@@ -149,13 +171,50 @@ pub fn allow_unauthenticated_tcp_from_env() -> bool {
     allow_unauthenticated_tcp_value(std::env::var(ALLOW_UNAUTHENTICATED_TCP_ENV).ok().as_deref())
 }
 
+/// Trims a candidate token value; empty-after-trim means unset.
+fn clean_token(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Resolves the TCP bearer token: `CRUSH_SUPERVISOR_TOKEN` env first,
+/// then the file named by `CRUSH_SUPERVISOR_TOKEN_FILE`, then
+/// `<data_dir>/supervisor-token` when `data_dir` is non-empty and the
+/// file exists. File read failures (or empty contents) resolve to no
+/// token — the bind gate then behaves as unauthenticated mode.
+pub fn resolve_supervisor_token(data_dir: &Path) -> Option<String> {
+    if let Ok(value) = std::env::var(SUPERVISOR_TOKEN_ENV)
+        && let Some(token) = clean_token(&value)
+    {
+        return Some(token);
+    }
+    let file_path = match std::env::var(SUPERVISOR_TOKEN_FILE_ENV) {
+        Ok(path) if !path.trim().is_empty() => Some(PathBuf::from(path)),
+        _ if data_dir.as_os_str().is_empty() => None,
+        _ => Some(data_dir.join(SUPERVISOR_TOKEN_FILENAME)),
+    };
+    let path = file_path?;
+    let contents = std::fs::read_to_string(&path).ok()?;
+    clean_token(contents.lines().next().unwrap_or(""))
+}
+
 /// Startup gate for TCP binds: a non-loopback [`Host::Tcp`] bind is
-/// refused unless `allow_unauthenticated_tcp` opts in. Loopback TCP
-/// and every unix/abstract host are always allowed.
-pub fn check_tcp_bind_gate(host: &Host, allow_unauthenticated_tcp: bool) -> Result<(), CliError> {
+/// refused unless `allow_unauthenticated_tcp` opts in or a bearer
+/// token is configured (`has_token`). Loopback TCP and every
+/// unix/abstract host always pass the gate.
+pub fn check_tcp_bind_gate(
+    host: &Host,
+    allow_unauthenticated_tcp: bool,
+    has_token: bool,
+) -> Result<(), CliError> {
     if let Host::Tcp(addr) = host
         && !addr.ip().is_loopback()
         && !allow_unauthenticated_tcp
+        && !has_token
     {
         return Err(CliError::UnauthenticatedTcpBindRefused(addr.to_string()));
     }
@@ -375,7 +434,7 @@ mod tests {
     fn tcp_gate_refuses_non_loopback_without_env() {
         for addr in ["0.0.0.0:8080", "[::]:8080", "192.0.2.10:8080"] {
             let host = parse_host(&format!("tcp://{addr}")).unwrap();
-            let err = check_tcp_bind_gate(&host, false).unwrap_err();
+            let err = check_tcp_bind_gate(&host, false, false).unwrap_err();
             let text = err.to_string();
             assert!(
                 text.contains(ALLOW_UNAUTHENTICATED_TCP_ENV),
@@ -383,7 +442,9 @@ mod tests {
             );
             assert!(text.contains(addr), "refusal must name the addr: {text}");
             // The same bind is allowed once the env opts in.
-            check_tcp_bind_gate(&host, true).unwrap();
+            check_tcp_bind_gate(&host, true, false).unwrap();
+            // Or once a bearer token is configured.
+            check_tcp_bind_gate(&host, false, true).unwrap();
         }
     }
 
@@ -391,12 +452,12 @@ mod tests {
     fn tcp_gate_allows_loopback_and_unix_without_env() {
         for addr in ["127.0.0.1:8080", "127.0.0.2:8080", "[::1]:8080"] {
             let host = parse_host(&format!("tcp://{addr}")).unwrap();
-            check_tcp_bind_gate(&host, false).unwrap();
+            check_tcp_bind_gate(&host, false, false).unwrap();
         }
         for input in ["unix:///tmp/c.sock", "unix://@abstract"] {
             let host = parse_host(input).unwrap();
-            check_tcp_bind_gate(&host, false).unwrap();
-            check_tcp_bind_gate(&host, true).unwrap();
+            check_tcp_bind_gate(&host, false, false).unwrap();
+            check_tcp_bind_gate(&host, true, false).unwrap();
         }
     }
 

@@ -28,9 +28,21 @@ async fn main() -> ExitCode {
         }
     };
 
+    // Server-level --data-dir only; workspace DBs resolve their
+    // directory per workspace at create time, never from the
+    // supervisor's cwd (`.crush` here would put every DB in the
+    // cache server's directory).
+    let data_dir = args.data_dir.clone().unwrap_or_default();
+
     // TCP gate: refuse unauthenticated non-loopback binds at startup
-    // unless CRUSH_ALLOW_UNAUTHENTICATED_TCP opts in.
-    if let Err(e) = cli::check_tcp_bind_gate(&host, cli::allow_unauthenticated_tcp_from_env()) {
+    // unless CRUSH_ALLOW_UNAUTHENTICATED_TCP opts in or a bearer
+    // token is configured (env/file — see cli::resolve_supervisor_token).
+    let tcp_token = cli::resolve_supervisor_token(std::path::Path::new(&data_dir));
+    if let Err(e) = cli::check_tcp_bind_gate(
+        &host,
+        cli::allow_unauthenticated_tcp_from_env(),
+        tcp_token.is_some(),
+    ) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -47,17 +59,13 @@ async fn main() -> ExitCode {
     }
     eprintln!("Starting Crush supervisor... addr={host}");
 
-    // Server-level --data-dir only; workspace DBs resolve their
-    // directory per workspace at create time, never from the
-    // supervisor's cwd (`.crush` here would put every DB in the
-    // cache server's directory).
-    let data_dir = args.data_dir.clone().unwrap_or_default();
     let state = if args.explicit {
         eprintln!("Explicit server: idle shutdown disabled, workspaces stay hosted");
         server::AppState::explicit_for_host_with_data_dir(&host, data_dir)
     } else {
         server::AppState::for_host_with_data_dir(&host, data_dir)
-    };
+    }
+    .with_tcp_token(tcp_token);
     match server::serve(host, state).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

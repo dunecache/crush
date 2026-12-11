@@ -61,10 +61,7 @@ fn pool_refcount_holds_lock_until_last_release() {
     assert_eq!(count, 17, "baseline 0 + 16 migrations");
     // One release: still locked against a fresh direct open.
     pool.release(&key1);
-    assert!(matches!(
-        db::open(&dir),
-        Err(DbError::DataDirLocked { .. })
-    ));
+    assert!(matches!(db::open(&dir), Err(DbError::DataDirLocked { .. })));
     // Last release: lock dropped, direct open succeeds again.
     pool.release(&key2);
     let reopened = db::open(&dir).unwrap();

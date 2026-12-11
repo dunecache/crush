@@ -200,13 +200,7 @@ impl Broker {
     /// Best-effort publish: delivers to every subscriber of the
     /// workspace, dropping (and tripping overflow for) any whose
     /// channel is full. Mirrors Go `Broker.Publish`.
-    pub fn publish(
-        &self,
-        workspace_id: &str,
-        payload_type: &str,
-        inner_type: &str,
-        value: Value,
-    ) {
+    pub fn publish(&self, workspace_id: &str, payload_type: &str, inner_type: &str, value: Value) {
         let payload = events::wrap(payload_type, inner_type, value);
         let mut subs = self.inner.lock().expect("broker mutex poisoned");
         let Some(list) = subs.get_mut(workspace_id) else {
@@ -323,8 +317,18 @@ mod tests {
     async fn full_channel_trips_overflow_instead_of_dropping_silently() {
         let broker = Broker::with_capacity(1);
         let mut sub = broker.subscribe("ws1");
-        broker.publish("ws1", "message", events::event_type::CREATED, serde_json::json!({ "n": 1 }));
-        broker.publish("ws1", "message", events::event_type::CREATED, serde_json::json!({ "n": 2 }));
+        broker.publish(
+            "ws1",
+            "message",
+            events::event_type::CREATED,
+            serde_json::json!({ "n": 1 }),
+        );
+        broker.publish(
+            "ws1",
+            "message",
+            events::event_type::CREATED,
+            serde_json::json!({ "n": 2 }),
+        );
         assert!(
             sub.is_overflowed(),
             "second publish overflows a full channel"
@@ -338,12 +342,22 @@ mod tests {
     async fn publish_must_deliver_timeout_trips_overflow() {
         let broker = Broker::with_capacity(1);
         let mut sub = broker.subscribe("ws1");
-        broker.publish("ws1", "message", events::event_type::CREATED, serde_json::json!({ "n": 1 }));
+        broker.publish(
+            "ws1",
+            "message",
+            events::event_type::CREATED,
+            serde_json::json!({ "n": 1 }),
+        );
         // Channel stays full (never drained): the bounded wait
         // elapses, the event is dropped for this subscriber, and
         // overflow must trip instead of a silent drop.
         broker
-            .publish_must_deliver("ws1", "message", events::event_type::UPDATED, serde_json::json!({ "n": 2 }))
+            .publish_must_deliver(
+                "ws1",
+                "message",
+                events::event_type::UPDATED,
+                serde_json::json!({ "n": 2 }),
+            )
             .await;
         assert!(
             sub.is_overflowed(),
@@ -359,11 +373,21 @@ mod tests {
     async fn publish_must_deliver_waits_for_room() {
         let broker = Broker::with_capacity(1);
         let mut sub = broker.subscribe("ws1");
-        broker.publish("ws1", "message", events::event_type::CREATED, serde_json::json!({ "n": 1 }));
+        broker.publish(
+            "ws1",
+            "message",
+            events::event_type::CREATED,
+            serde_json::json!({ "n": 1 }),
+        );
         let broker2 = broker.clone();
         let handle = tokio::spawn(async move {
             broker2
-                .publish_must_deliver("ws1", "message", events::event_type::UPDATED, serde_json::json!({ "n": 2 }))
+                .publish_must_deliver(
+                    "ws1",
+                    "message",
+                    events::event_type::UPDATED,
+                    serde_json::json!({ "n": 2 }),
+                )
                 .await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -379,13 +403,21 @@ mod tests {
         let broker = Broker::new();
         let mut a = broker.subscribe("ws1");
         let mut b = broker.subscribe("ws2");
-        broker.publish("ws1", "message", events::event_type::CREATED, serde_json::json!({ "n": 1 }));
+        broker.publish(
+            "ws1",
+            "message",
+            events::event_type::CREATED,
+            serde_json::json!({ "n": 1 }),
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), b.recv())
                 .await
                 .is_err(),
             "ws2 must not receive ws1 events"
         );
-        assert_eq!(a.recv().await.expect("ws1 event").payload["payload"]["n"], 1);
+        assert_eq!(
+            a.recv().await.expect("ws1 event").payload["payload"]["n"],
+            1
+        );
     }
 }

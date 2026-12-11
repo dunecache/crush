@@ -1229,10 +1229,49 @@ impl TcpServer {
         server
     }
 
+    fn spawn_with_token(token: &str) -> TcpServer {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let data_dir = std::env::temp_dir().join(format!(
+            "crush-sup-e2e-tcp-{}-{}-data",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let addr: SocketAddr = StdTcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral tcp")
+            .local_addr()
+            .expect("local addr");
+        let child = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
+            .env("CRUSH_SPAWNED_SERVER", "1")
+            .env("CRUSH_SUPERVISOR_TOKEN", token)
+            .arg("--host")
+            .arg(format!("tcp://{addr}"))
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn token supervisor on tcp");
+        let server = TcpServer {
+            child,
+            addr,
+            data_dir,
+        };
+        server.wait_ready_with(&format!(
+            "Host: localhost\r\nAuthorization: Bearer {token}\r\n"
+        ));
+        server
+    }
+
     fn wait_ready(&self) {
+        self.wait_ready_with("Host: localhost\r\n");
+    }
+
+    fn wait_ready_with(&self, headers: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match http_tcp_headers(self.addr, "GET", "/v1/health", None, "Host: localhost\r\n") {
+            match http_tcp_headers(self.addr, "GET", "/v1/health", None, headers) {
                 Ok((200, _)) => return,
                 Ok((status, _)) => panic!("tcp health answered {status} before ready"),
                 Err(_) => {
@@ -1286,6 +1325,77 @@ impl Drop for TcpServer {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.data_dir);
     }
+}
+
+#[test]
+fn tcp_token_required_when_configured() {
+    let mut server = TcpServer::spawn_with_token("test-token-123");
+    // No Authorization header -> 401.
+    let (status, body) = http_tcp_headers(
+        server.addr,
+        "GET",
+        "/v1/health",
+        None,
+        "Host: localhost\r\n",
+    )
+    .expect("tcp health without token");
+    assert_eq!(status, 401, "missing token must be 401: {body}");
+    assert!(body.contains("unauthorized"), "body: {body}");
+    // Wrong token -> 401.
+    let (status, _) = http_tcp_headers(
+        server.addr,
+        "GET",
+        "/v1/health",
+        None,
+        "Host: localhost\r\nAuthorization: Bearer wrong\r\n",
+    )
+    .expect("tcp health wrong token");
+    assert_eq!(status, 401, "wrong token must be 401");
+    // Correct token -> 200.
+    let (status, _) = http_tcp_headers(
+        server.addr,
+        "GET",
+        "/v1/health",
+        None,
+        "Host: localhost\r\nAuthorization: Bearer test-token-123\r\n",
+    )
+    .expect("tcp health with token");
+    assert_eq!(status, 200, "correct token must be 200");
+    // Shutdown control also requires the token.
+    let (status, _) = http_tcp_headers(
+        server.addr,
+        "POST",
+        "/v1/control",
+        Some(r#"{"command":"shutdown"}"#),
+        "Host: localhost\r\nAuthorization: Bearer test-token-123\r\n",
+    )
+    .expect("tcp shutdown with token");
+    assert_eq!(status, 200, "shutdown with token must be accepted");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match server.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "token supervisor did not exit");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("waiting on token supervisor: {e}"),
+        }
+    }
+}
+
+#[test]
+fn tcp_loopback_without_token_still_open() {
+    let server = TcpServer::spawn();
+    let (status, _) = http_tcp_headers(
+        server.addr,
+        "GET",
+        "/v1/health",
+        None,
+        "Host: localhost\r\n",
+    )
+    .expect("tcp health loopback no token");
+    assert_eq!(status, 200);
 }
 
 #[test]

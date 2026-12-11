@@ -129,8 +129,9 @@ Known limitations / follow-ons (honest status):
   (`CRUSH_SUPERVISOR` unset); `CRUSH_SUPERVISOR=go` retains the Go
   server as fallback for one release. Limitations: the subagent
   `model` override's `#effort` segment is parsed but not applied
-  (discarded during child model resolution); TCP authentication
-  beyond the bind gate (trust-model bullet below) is still pending;
+  (discarded during child model resolution); TCP bearer-token
+  authentication is available (trust-model bullet below — token
+  configured via env/file is required on TCP, loopback included);
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
   OpenRouter/Vercel defaults) have since landed — see the P2 bullet
   for the remaining provider limitations (Responses heuristic,
@@ -167,13 +168,16 @@ Known limitations / follow-ons (honest status):
   bash as the supervisor uid: direct remote code execution if the
   TCP listener is bound, especially on a non-loopback interface.
   The unix socket (owner-only permissions) is the safe default.
-  Gate (landed in P5): **non-loopback TCP binds are refused at
-  startup** unless `CRUSH_ALLOW_UNAUTHENTICATED_TCP` is set to a
-  truthy spelling (`1`, `t`, `T`, `true`, `TRUE`, `True`); loopback
-  TCP and unix/abstract sockets always bind. Full TCP
-  authentication beyond this env gate is still pending, and no
-  guardrails for `config/set` exist yet either, deliberately
-  deferred to that decision.
+  Gate (landed in P5, bearer token added): **non-loopback TCP binds
+  are refused at startup** unless `CRUSH_ALLOW_UNAUTHENTICATED_TCP`
+  is set to a truthy spelling (`1`, `t`, `T`, `true`, `TRUE`,
+  `True`) or a bearer token is configured; loopback TCP and
+  unix/abstract sockets always bind. Bearer token
+  (`CRUSH_SUPERVISOR_TOKEN`, else `CRUSH_SUPERVISOR_TOKEN_FILE`,
+  else `<data-dir>/supervisor-token` when present) is required on
+  TCP listeners whenever configured — loopback included; the Go
+  client sends it automatically from the same env/file. No
+  guardrails for `config/set` exist yet, deliberately deferred.
 - Provider-key and refresh-oauth endpoints are not implemented in the
   Rust supervisor yet (they fall through to the 501 fallback).
 - Rust config writes are in-memory only: `config/set|remove|model`
