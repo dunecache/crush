@@ -33,6 +33,33 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: ./scripts/check-build-tags.sh
         shell: bash
+      # Build benchmark: package counts, cold build time, and binary
+      # sizes for this PR against its base. Informational only — runner
+      # timings vary, so the step is continue-on-error and never gates
+      # the job. Results land in the step summary and the artifact.
+      - if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
+        name: Benchmark build vs base
+        continue-on-error: true
+        env:
+          BENCH_BASE_DIR: ${{ github.workspace }}/base
+          BENCH_HEAD_DIR: ${{ github.workspace }}
+          BENCH_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BENCH_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/bench-build.sh
+        shell: bash
+      - if: always() && matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-benchmark-results
+          path: benchmark-results.md
+          if-no-files-found: ignore
+          retention-days: 7
       # `go test` compiles every package, so a separate `go build ./...`
       # would only repeat the same work.
       - run: go test -race -failfast ./...
