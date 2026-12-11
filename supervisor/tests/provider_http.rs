@@ -1170,8 +1170,8 @@ async fn anthropic_tool_loop_wire_tools_and_tool_result() {
 #[tokio::test]
 async fn google_text_chunks_stop_and_usage_finish() {
     // (a) Two text chunks + STOP + usage (arriving in a trailing
-    // chunk, as in the Go stream test) -> text parts then
-    // Finish(end_turn, usage). A thought part is skipped.
+    // chunk, as in the Go stream test) -> reasoning part for the
+    // thought chunk, then text parts and Finish(end_turn, usage).
     let body = concat!(
         "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true}]}}]}\n\n",
         "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n",
@@ -1184,6 +1184,10 @@ async fn google_text_chunks_stop_and_usage_finish() {
     assert_eq!(
         parts,
         vec![
+            ProviderPart::Reasoning {
+                text: "think".to_string(),
+                signature: None,
+            },
             ProviderPart::Text("Hel".to_string()),
             ProviderPart::Text("lo".to_string()),
             ProviderPart::Finish {

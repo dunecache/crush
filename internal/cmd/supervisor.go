@@ -120,11 +120,11 @@ func resolveSupervisorBinary(rawExe string) (string, error) {
 	}
 	if embedErr != nil {
 		return "", fmt.Errorf(
-			"Rust supervisor not found: no %s sibling next to the crush executable (%s), embedded supervisor extraction failed (%v), and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",
+			"rust supervisor not found: no %s sibling next to the crush executable (%s), embedded supervisor extraction failed (%v), and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",
 			supervisorBinaryName, sibling, embedErr, supervisorBinEnv, supervisorBinEnv, supervisorEnv)
 	}
 	return "", fmt.Errorf(
-		"Rust supervisor not found: no %s sibling next to the crush executable (%s) and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",
+		"rust supervisor not found: no %s sibling next to the crush executable (%s) and %s is unset: build or install crush-supervisor there, or set %s, or set %s=go to use the Go server",
 		supervisorBinaryName, sibling, supervisorBinEnv, supervisorBinEnv, supervisorEnv)
 }
 
