@@ -1006,16 +1006,21 @@ impl Supervisor {
     }
 
     /// Dispatches one step's tool calls through the gate, in
-    /// order: PreToolUse hooks first (deny/halt short-circuit to
-    /// an error result without executing), then the permission
-    /// broker for calls whose dispatcher supplied check metadata
+    /// order, interleaved per call like Go: agent tool filtering
+    /// first (a filtered-out or never-registered name is an error
+    /// result the model can adapt to, never executed), then
+    /// PreToolUse hooks (deny/halt short-circuit to an error
+    /// result without executing), then the permission broker for
+    /// calls whose dispatcher supplied check metadata
     /// (denied/cancelled likewise become error results), then the
-    /// underlying dispatcher for the survivors in one batch.
-    /// Hook `updated_input` rewrites reach both the permission
-    /// check and the dispatcher; hook context is appended to the
+    /// underlying dispatcher for that one call — immediately, so
+    /// later calls' gate parameters are computed against the
+    /// filesystem the earlier calls left behind. Hook
+    /// `updated_input` rewrites reach both the permission check
+    /// and the dispatcher; hook context is appended to the
     /// executed results (Go `hookedTool` feedback). A halt stops
     /// the remaining calls (error results, unexecuted) and ends
-    /// the turn. Cancellation during the underlying dispatch
+    /// the turn. Cancellation during an underlying dispatch
     /// reports `cancelled` so the caller takes the cancelled
     /// terminal path, discarding the batch as before.
     async fn gated_dispatch(
@@ -1026,23 +1031,45 @@ impl Supervisor {
         calls: &[ToolCall],
         token: &CancellationToken,
     ) -> GatedDispatch {
-        let cwd = self
+        let ws_cwd = self
             .inner
             .registry
             .workspace_path(&self.inner.workspace_id)
             .unwrap_or_else(|_| PathBuf::from("."));
+        // The session directory (Go `SessionDir`, the per-location
+        // coordinator working dir) is resolved once per dispatch
+        // batch from the DB session row and seeds every tool cwd,
+        // path resolution, outside-root classification, and hook
+        // cwd below; `CRUSH_PROJECT_DIR` stays the workspace base.
+        let session_dir = self.session_directory(session_id, &ws_cwd);
+        let mut gated_ctx = ctx.clone();
+        gated_ctx.session_dir = session_dir.clone();
         let snapshot = self.config_snapshot_value();
-        let hooks = HookRunner::from_snapshot(&snapshot);
+        let hooks =
+            HookRunner::from_snapshot(&snapshot).with_project_dir(ws_cwd.clone());
         // Snapshot `permissions.allowed_tools` rides into the broker
         // read fresh per dispatch (like the hooks above), so config
         // reloads apply; listed tools skip the prompt there.
         self.inner
             .permission_broker
             .set_allowed_tools(snapshot_allowed_tools(&snapshot));
+        // Effective tool set for the main agent (plan read-only
+        // surface, snapshot `allowed_tools`, minus
+        // `disabled_tools`), intersected with what this dispatcher
+        // actually registers. A dispatcher advertising no defs
+        // imposes no filter (legacy doubles keep their shape).
+        let agent_name = self.main_agent();
+        let def_names: HashSet<String> = dispatcher
+            .tool_defs()
+            .iter()
+            .map(|def| def.name.clone())
+            .collect();
+        let effective: Option<HashSet<String>> = if def_names.is_empty() {
+            None
+        } else {
+            Some(effective_tool_set(&snapshot, &agent_name, &def_names))
+        };
         let mut slots: Vec<Option<proto::ToolResult>> = vec![None; calls.len()];
-        let mut contexts: Vec<String> = vec![String::new(); calls.len()];
-        let mut allowed: Vec<ToolCall> = Vec::new();
-        let mut allowed_idx: Vec<usize> = Vec::new();
         let mut halt_turn = false;
         let mut halt_text = String::new();
         let mut stop_turn = false;
@@ -1052,6 +1079,24 @@ impl Supervisor {
                 slots[idx] = Some(error_tool_result(call, &halt_text));
                 continue;
             }
+            // Agent tool filtering: a name the main agent may not
+            // use (filtered out) or that no dispatcher registers
+            // (deferred `execute`/`search`/MCP surfaces) never
+            // reaches hooks, the broker, or execution — an error
+            // result the model can adapt to, without stopping the
+            // turn. Registered tools missing a permission check
+            // still fail closed with stop_turn below.
+            if let Some(effective) = &effective
+                && !effective.contains(&call.name)
+            {
+                let reason = if def_names.contains(&call.name) {
+                    format!("tool {} is not available for agent {}", call.name, agent_name)
+                } else {
+                    format!("unknown tool: {}", call.name)
+                };
+                slots[idx] = Some(error_tool_result(call, &reason));
+                continue;
+            }
             let input_value: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
             let pre = hooks
                 .run_pre_tool_use_detailed(
@@ -1059,7 +1104,7 @@ impl Supervisor {
                     &call.name,
                     &call.id,
                     input_value,
-                    &cwd,
+                    &session_dir,
                     token,
                 )
                 .await;
@@ -1079,7 +1124,6 @@ impl Supervisor {
                 }
                 HookOutcome::Allow => {}
             }
-            contexts[idx] = pre.context.clone();
             let effective_call = match &pre.updated_input {
                 Some(rewritten) => ToolCall {
                     id: call.id.clone(),
@@ -1088,7 +1132,7 @@ impl Supervisor {
                 },
                 None => call.clone(),
             };
-            match dispatcher.permission_check(ctx, &effective_call) {
+            match dispatcher.permission_check(&gated_ctx, &effective_call) {
                 Some(mut req) => {
                     req.session_id = session_id.to_string();
                     req.tool_call_id = call.id.clone();
@@ -1133,15 +1177,14 @@ impl Supervisor {
                     continue;
                 }
             }
-            allowed_idx.push(idx);
-            allowed.push(effective_call);
-        }
-
-        if !allowed.is_empty() {
+            // Execute this call now (Go interleaves
+            // hook -> permission -> execute per call): the next
+            // call's gate parameters must reflect the filesystem
+            // this call left behind.
             let dispatched = tokio::select! {
                 biased;
                 _ = token.cancelled() => None,
-                results = dispatcher.dispatch(ctx, &allowed) => Some(results),
+                results = dispatcher.dispatch(&gated_ctx, std::slice::from_ref(&effective_call)) => Some(results),
             };
             let Some(results) = dispatched else {
                 return GatedDispatch {
@@ -1152,17 +1195,18 @@ impl Supervisor {
                     cancelled: true,
                 };
             };
-            let aligned = align_tool_results(&allowed, results);
-            for (position, mut result) in aligned.into_iter().enumerate() {
-                let idx = allowed_idx[position];
-                if !contexts[idx].is_empty() {
-                    if !result.content.is_empty() {
-                        result.content.push('\n');
-                    }
-                    result.content.push_str(&contexts[idx]);
+            let mut aligned = align_tool_results(
+                std::slice::from_ref(&effective_call),
+                results,
+            );
+            let mut result = aligned.remove(0);
+            if !pre.context.is_empty() {
+                if !result.content.is_empty() {
+                    result.content.push('\n');
                 }
-                slots[idx] = Some(result);
+                result.content.push_str(&pre.context);
             }
+            slots[idx] = Some(result);
         }
 
         let results = slots
@@ -1178,6 +1222,91 @@ impl Supervisor {
             halt_text,
             stop_turn,
             cancelled: false,
+        }
+    }
+
+    /// Resolves the session working directory for `session_id`
+    /// (Go `SessionDir`): the DB session row's `directory`, falling
+    /// back to the workspace base when the row is missing, the
+    /// directory is empty, or the DB read fails. A relative stored
+    /// directory joins the workspace base; an absolute one stands
+    /// alone.
+    fn session_directory(&self, session_id: &str, ws_cwd: &Path) -> PathBuf {
+        if session_id.is_empty() {
+            return ws_cwd.to_path_buf();
+        }
+        let stored = self
+            .with_db(|db| db.get_session(session_id))
+            .ok()
+            .flatten()
+            .and_then(|session| session.directory)
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
+        match stored {
+            Some(dir) => {
+                let path = PathBuf::from(dir);
+                if path.is_absolute() {
+                    path
+                } else {
+                    ws_cwd.join(path)
+                }
+            }
+            None => ws_cwd.to_path_buf(),
+        }
+    }
+
+    /// Whether an event scoped to `event_session` belongs to
+    /// `session_id`, directly or through its root session (Go
+    /// `sessionMatches` in the republish path: resolution failures
+    /// fail closed — the caller simply refrains from republishing).
+    fn session_matches(&self, event_session: &str, session_id: &str) -> bool {
+        if event_session == session_id {
+            return true;
+        }
+        match self
+            .inner
+            .registry
+            .root_session_id(&self.inner.workspace_id, event_session)
+        {
+            Ok(root) => root == session_id,
+            Err(_) => false,
+        }
+    }
+
+    /// Republishes pending permission requests and question
+    /// batches whose session matches `session_id` (Go
+    /// `republishPendingPrompts`): a prompt raised while nobody
+    /// viewed its session would otherwise stay invisible — and
+    /// unanswerable — until the run was cancelled. Per-client SSE
+    /// scoping still decides who actually sees each republication.
+    /// An empty `session_id` (landing screen) republishes nothing.
+    pub fn republish_pending_prompts(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        for request in self.inner.permission_broker.pending() {
+            if self.session_matches(&request.session_id, session_id) {
+                let value =
+                    serde_json::to_value(&request).expect("permission request serializes");
+                self.inner.broker.publish(
+                    &self.inner.workspace_id,
+                    events::payload_type::PERMISSION_REQUEST,
+                    events::event_type::CREATED,
+                    value,
+                );
+            }
+        }
+        for request in self.inner.question_broker.pending() {
+            if self.session_matches(&request.session_id, session_id) {
+                let value =
+                    serde_json::to_value(&request).expect("question request serializes");
+                self.inner.broker.publish(
+                    &self.inner.workspace_id,
+                    events::payload_type::QUESTION_REQUEST,
+                    events::event_type::CREATED,
+                    value,
+                );
+            }
         }
     }
 
@@ -2305,12 +2434,29 @@ impl Supervisor {
 
         // Tool definitions offered on every step: the wired
         // dispatcher's defs (empty when no dispatcher is wired,
-        // which keeps the P1 single-step behavior).
+        // which keeps the P1 single-step behavior), filtered to
+        // the main agent's effective tool set for this run (the
+        // gate re-checks the same set per call, so a hallucinated
+        // filtered-out call never executes either).
         let tool_defs: Vec<ToolDef> = self
             .tool_dispatcher
             .as_ref()
             .map(|dispatcher| dispatcher.tool_defs())
             .unwrap_or_default();
+        let tool_defs: Vec<ToolDef> = {
+            let available: HashSet<String> =
+                tool_defs.iter().map(|def| def.name.clone()).collect();
+            if available.is_empty() {
+                tool_defs
+            } else {
+                let effective =
+                    effective_tool_set(&self.config_snapshot_value(), &self.main_agent(), &available);
+                tool_defs
+                    .into_iter()
+                    .filter(|def| effective.contains(&def.name))
+                    .collect()
+            }
+        };
         let max_steps = self.max_steps.max(1);
 
         // Earlier steps' messages in transcript order (one
@@ -2641,6 +2787,9 @@ impl Supervisor {
                     workspace_id: self.inner.workspace_id.clone(),
                     session_id: session_id.to_string(),
                     run_token: run_token.clone(),
+                    // Resolved per dispatch batch from the DB
+                    // session row inside `gated_dispatch`.
+                    session_dir: PathBuf::new(),
                 };
                 // Every call passes the hook + permission gate in
                 // order before the dispatcher sees the survivors;
@@ -3649,6 +3798,53 @@ struct GatedDispatch {
     halt_text: String,
     stop_turn: bool,
     cancelled: bool,
+}
+
+/// The plan agent's read-only tool surface (Go `resolvePlanTools`,
+/// `config.go`): delegation plus exploration, never mutation. The
+/// coordinator additionally strips `question` for subagents and
+/// non-interactive runs; the supervisor only ever runs main agents
+/// interactively, so that refinement is deferred (noted, not ported).
+const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read"];
+
+/// Computes the effective tool set for `agent_name` (Go
+/// `SetupAgents` + coordinator filtering): the snapshot's
+/// `agents[<name>].allowed_tools` when present, else the plan
+/// read-only surface for `plan`, else every available tool —
+/// always minus `options.disabled_tools`, intersected with the
+/// tools `available` actually registers.
+fn effective_tool_set(
+    snapshot: &Value,
+    agent_name: &str,
+    available: &HashSet<String>,
+) -> HashSet<String> {
+    let string_list = |value: Option<&Value>| -> Option<HashSet<String>> {
+        value.and_then(Value::as_array).map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    let configured = snapshot
+        .get("agents")
+        .and_then(|agents| agents.get(agent_name))
+        .and_then(|agent| agent.get("allowed_tools"));
+    let mut base: HashSet<String> = if let Some(allowed) = string_list(configured) {
+        allowed
+    } else if agent_name == "plan" {
+        PLAN_TOOLS.iter().map(|name| (*name).to_string()).collect()
+    } else {
+        available.clone()
+    };
+    let disabled: HashSet<String> = string_list(
+        snapshot
+            .get("options")
+            .and_then(|options| options.get("disabled_tools")),
+    )
+    .unwrap_or_default();
+    base.retain(|name| available.contains(name) && !disabled.contains(name));
+    base
 }
 
 /// `permissions.allowed_tools` from a config snapshot (absent or
@@ -5522,6 +5718,382 @@ mod tests {
             "hook deny reason reaches the result: {}",
             results[0].content
         );
+    }
+
+    fn seed_session_with(h: &Harness, params: CreateSessionParams) {
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.create_session(&params)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .expect("seed session");
+    }
+
+    fn tool_part(id: &str, name: &str, input: &str) -> ProviderPart {
+        ProviderPart::ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    #[test]
+    fn effective_tool_set_plan_disabled_and_configured_allowed() {
+        let available: HashSet<String> = [
+            "shell", "read", "write", "edit", "grep", "glob", "question", "skill",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        let bare = serde_json::json!({});
+        assert_eq!(effective_tool_set(&bare, "coder", &available), available);
+        // Plan is read-only (Go `resolvePlanTools`); `subagent` is
+        // not registered by the production dispatcher, so it drops.
+        assert_eq!(
+            effective_tool_set(&bare, "plan", &available),
+            HashSet::from([
+                "glob".to_string(),
+                "grep".to_string(),
+                "question".to_string(),
+                "read".to_string()
+            ])
+        );
+        let disabled = serde_json::json!({"options": {"disabled_tools": ["shell", "write"]}});
+        let coder = effective_tool_set(&disabled, "coder", &available);
+        assert!(
+            !coder.contains("shell") && !coder.contains("write") && coder.contains("read"),
+            "{coder:?}"
+        );
+        // Configured `allowed_tools` governs when present, and
+        // `disabled_tools` still wins over it.
+        let allowed = serde_json::json!({
+            "agents": {"coder": {"allowed_tools": ["read", "shell"]}},
+            "options": {"disabled_tools": ["shell"]}
+        });
+        assert_eq!(
+            effective_tool_set(&allowed, "coder", &available),
+            HashSet::from(["read".to_string()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_directory_is_the_tool_cwd_for_production_runs() {
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "write", r#"{"path":"made.txt","content":"hello"}"#),
+                    tool_part(
+                        "c2",
+                        "shell",
+                        r#"{"description":"touch","command":"touch touched.txt"}"#,
+                    ),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated(
+            "sessdirprod",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "sysadmin",
+        );
+        let ws_path = h.registry.workspace_path(&h.ws_id).expect("ws path");
+        let sub = ws_path.join("sub");
+        std::fs::create_dir_all(&sub).expect("session subdir");
+        let mut params = CreateSessionParams::new("s1", "S");
+        params.directory = Some(sub.display().to_string());
+        seed_session_with(&h, params);
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(h.supervisor.clone(), "s1", "run-sessdir"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(
+            std::fs::read_to_string(sub.join("made.txt")).expect("subdir write"),
+            "hello"
+        );
+        assert!(
+            !ws_path.join("made.txt").exists(),
+            "write must land in the session dir, not the workspace root"
+        );
+        assert!(
+            sub.join("touched.txt").exists(),
+            "shell touch must land in the session dir"
+        );
+        assert!(
+            !ws_path.join("touched.txt").exists(),
+            "shell touch must not land in the workspace root"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_mode_write_hallucination_is_refused_and_defs_filtered() {
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "write", r#"{"path":"plan.txt","content":"x"}"#),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated(
+            "planwrite",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "sysadmin",
+        );
+        seed_session(&h, "s1");
+        h.supervisor.set_main_agent("plan").expect("plan agent");
+        let ws_path = h.registry.workspace_path(&h.ws_id).expect("ws path");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(h.supervisor.clone(), "s1", "run-planwrite"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "refusal must not stop the turn");
+        assert!(
+            !ws_path.join("plan.txt").exists(),
+            "hallucinated plan write must never execute"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("not available"),
+            "filtered-out reason reaches the result: {}",
+            results[0].content
+        );
+        // Advertised defs are the plan read-only surface too.
+        let requests = provider.requests();
+        let mut names: Vec<String> = requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "glob".to_string(),
+                "grep".to_string(),
+                "question".to_string(),
+                "read".to_string()
+            ],
+            "plan step-1 defs: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_tool_name_errors_without_stopping_the_turn() {
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "execute", "{}"),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated(
+            "deferredtool",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "sysadmin",
+        );
+        seed_session(&h, "s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(h.supervisor.clone(), "s1", "run-deferred"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "a deferred name must not stop the turn (the model adapts)"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("unknown tool"),
+            "deferred name error reaches the result: {}",
+            results[0].content
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_write_then_edit_gate_params_reflect_post_write_content() {
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "write", r#"{"path":"f.txt","content":"v1"}"#),
+                    tool_part(
+                        "c2",
+                        "edit",
+                        r#"{"path":"f.txt","oldString":"v1","newString":"v2"}"#,
+                    ),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated(
+            "batchseq",
+            provider.clone() as Arc<dyn Provider>,
+            None,
+            "normal",
+        );
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let broker = h.supervisor.permission_broker();
+        let task = spawn_run(h.supervisor.clone(), "s1", "run-batchseq");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let first = permission_requests(&events);
+        assert_eq!(first[0]["tool_name"], "write", "{first:?}");
+        let id1 = first[0]["id"].as_str().expect("write prompt id").to_string();
+        assert!(broker.grant(&id1), "write grant resolves");
+        // The edit prompt is computed only after the write
+        // executed: its params must carry the post-write content.
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let second = permission_requests(&events);
+        assert_eq!(second[0]["tool_name"], "edit", "{second:?}");
+        assert_eq!(
+            second[0]["params"]["old_content"], "v1",
+            "edit gate params reflect post-write content: {}",
+            second[0]
+        );
+        assert_eq!(second[0]["params"]["new_content"], "v2", "{}", second[0]);
+        let id2 = second[0]["id"].as_str().expect("edit prompt id").to_string();
+        assert!(broker.grant(&id2), "edit grant resolves");
+        let rc = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        let ws_path = h.registry.workspace_path(&h.ws_id).expect("ws path");
+        assert_eq!(
+            std::fs::read_to_string(ws_path.join("f.txt")).expect("edited file"),
+            "v2"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_switch_republishes_pending_permission_prompt() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("repub", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let task = spawn_run(supervisor, "s1", "run-repub");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let id = permission_requests(&events)[0]["id"]
+            .as_str()
+            .expect("prompt id")
+            .to_string();
+        assert!(
+            broker.pending().iter().any(|request| request.id == id),
+            "pending() lists the awaiting request"
+        );
+        // Switching to an unrelated session republishes nothing.
+        h.supervisor.republish_pending_prompts("s-other");
+        let quiet = collect_until(&mut sub, Duration::from_millis(200), |_| false).await;
+        assert!(
+            permission_requests(&quiet).is_empty(),
+            "no republish for other sessions: {quiet:?}"
+        );
+        // Switching to the owning session delivers the prompt again.
+        h.supervisor.republish_pending_prompts("s1");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let again = permission_requests(&events);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0]["id"].as_str(), Some(id.as_str()));
+        assert!(broker.grant(&id), "grant resolves the pending prompt");
+        let rc = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+    }
+
+    #[tokio::test]
+    async fn session_switch_to_root_republishes_child_prompt() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("repubroot", provider.clone(), None, "normal");
+        seed_session(&h, "root1");
+        let mut child = CreateSessionParams::new("child1", "S");
+        child.parent_session_id = Some("root1".to_string());
+        seed_session_with(&h, child);
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let task = spawn_run(supervisor, "child1", "run-repubroot");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let first = permission_requests(&events)[0].clone();
+        assert_eq!(first["session_id"], "child1", "{first}");
+        let id = first["id"].as_str().expect("prompt id").to_string();
+        // The client switches to the root session: the child
+        // prompt belongs to it through ancestry and republishes.
+        h.supervisor.republish_pending_prompts("root1");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let again = permission_requests(&events);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0]["id"].as_str(), Some(id.as_str()));
+        assert!(broker.grant(&id), "grant resolves the pending prompt");
+        let rc = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
     }
 
     // --- Shell tool (Task 3, P4): production dispatcher + settle ---

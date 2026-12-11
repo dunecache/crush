@@ -840,7 +840,19 @@ async fn set_current_session_handler(
         .registry
         .set_current_session(&id, &q.client_id, &body.session_id)
     {
-        Ok(()) => Response::new(Body::empty()),
+        Ok(()) => {
+            // Republishing matches Go's switch handling: a prompt
+            // raised while this client viewed another session is
+            // republished now that it views the owning (or root)
+            // session, so it becomes visible and answerable. The
+            // per-client SSE filter still scopes delivery.
+            if !body.session_id.is_empty() {
+                state
+                    .supervisor_for(&id)
+                    .republish_pending_prompts(&body.session_id);
+            }
+            Response::new(Body::empty())
+        }
         Err(e) => registry_err_response(e),
     }
 }

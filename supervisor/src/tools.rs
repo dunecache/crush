@@ -24,8 +24,10 @@
 //! `rg` subprocess (`--json`, Go `getRgSearchCmd` argv) and falls
 //! back to a walk+`regex` search; glob is a hand-rolled walk with a
 //! hand-rolled doublestar-style matcher (choice recorded in the
-//! Task 4 report). Relative paths resolve against the workspace
-//! directory through one shared helper for every tool.
+//! Task 4 report). Relative paths resolve against the session
+//! directory (`ToolCtx::session_dir`, the DB session `directory`
+//! with the workspace base as fallback) through one shared helper
+//! for every tool, and inside/outside classification roots there.
 //!
 //! The `question` and `skill` tools (`question.go`/`skill.go`)
 //! register always-safe permission checks, mirroring Go: neither
@@ -530,11 +532,24 @@ impl ToolRegistry {
             .unwrap_or_else(|_| PathBuf::from("."))
     }
 
-    /// Resolves the `workdir` parameter: absent/empty is the
-    /// workspace directory, a relative path joins it, an absolute
-    /// path stands alone.
-    fn resolve_workdir(&self, workdir: Option<&str>) -> PathBuf {
-        let base = self.workspace_dir();
+    /// The tool working directory for this dispatch: the session's
+    /// directory (`ToolCtx::session_dir`, resolved from the DB
+    /// session row by the supervisor's gate; Go's per-location
+    /// coordinator `WorkingDir`), falling back to the workspace
+    /// directory when the context carries none.
+    fn base_dir(&self, ctx: &ToolCtx) -> PathBuf {
+        if ctx.session_dir.as_os_str().is_empty() {
+            self.workspace_dir()
+        } else {
+            ctx.session_dir.clone()
+        }
+    }
+
+    /// Resolves the `workdir` parameter against the session base:
+    /// absent/empty is the session directory, a relative path
+    /// joins it, an absolute path stands alone.
+    fn resolve_workdir(&self, ctx: &ToolCtx, workdir: Option<&str>) -> PathBuf {
+        let base = self.base_dir(ctx);
         match workdir {
             Some(raw) if !raw.trim().is_empty() => resolve_against(&base, raw),
             _ => base,
@@ -542,18 +557,18 @@ impl ToolRegistry {
     }
 
     /// Shared path resolution for every tool (Go
-    /// `filepathext.SmartJoin`): a relative path joins the workspace
+    /// `filepathext.SmartJoin`): a relative path joins the session
     /// directory, an absolute path stands alone; the result is
     /// lexically cleaned (no symlink evaluation, matching Go's
     /// `filepath.Abs` outside-check semantics).
-    fn resolve_path(&self, raw: &str) -> PathBuf {
-        resolve_against(&self.workspace_dir(), raw)
+    fn resolve_path(&self, ctx: &ToolCtx, raw: &str) -> PathBuf {
+        resolve_against(&self.base_dir(ctx), raw)
     }
 
-    /// Absolute (lexically cleaned) workspace directory, the root
+    /// Absolute (lexically cleaned) session directory, the root
     /// for inside/outside permission classification.
-    fn workspace_root_abs(&self) -> PathBuf {
-        absolutize(&self.workspace_dir())
+    fn workspace_root_abs(&self, ctx: &ToolCtx) -> PathBuf {
+        absolutize(&self.base_dir(ctx))
     }
 
     fn spill_dir(&self) -> PathBuf {
@@ -577,9 +592,9 @@ impl ToolRegistry {
             WRITE_TOOL_NAME => return self.execute_write(ctx, call),
             EDIT_TOOL_NAME => return self.execute_edit(ctx, call),
             GREP_TOOL_NAME => return self.execute_grep(ctx, call).await,
-            GLOB_TOOL_NAME => return self.execute_glob(call).await,
+            GLOB_TOOL_NAME => return self.execute_glob(ctx, call).await,
             QUESTION_TOOL_NAME => return self.execute_question(ctx, call).await,
-            SKILL_TOOL_NAME => return self.execute_skill(call),
+            SKILL_TOOL_NAME => return self.execute_skill(ctx, call),
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -590,7 +605,7 @@ impl ToolRegistry {
         if params.command.is_empty() {
             return error_result(call, "missing command");
         }
-        let cwd = self.resolve_workdir(params.workdir.as_deref());
+        let cwd = self.resolve_workdir(ctx, params.workdir.as_deref());
         let start_ms = now_millis();
         if params.background {
             self.execute_background(call, &params, &cwd, start_ms).await
@@ -762,7 +777,7 @@ impl ToolRegistry {
         if params.path.is_empty() {
             return error_result(call, "file_path is required");
         }
-        let file_path = self.resolve_path(&params.path);
+        let file_path = self.resolve_path(ctx, &params.path);
         if ctx.session_id.is_empty() {
             return error_result(
                 call,
@@ -858,7 +873,7 @@ impl ToolRegistry {
         if ctx.session_id.is_empty() {
             return error_result(call, "session_id is required");
         }
-        let file_path = self.resolve_path(&params.path);
+        let file_path = self.resolve_path(ctx, &params.path);
         let mut old_bytes: Vec<u8> = Vec::new();
         match std::fs::metadata(&file_path) {
             Ok(info) if info.is_dir() => {
@@ -915,7 +930,7 @@ impl ToolRegistry {
         let (diff, additions, removals) = generate_diff(
             &old_content,
             &params.content,
-            &diff_name(&file_path, &self.workspace_dir()),
+            &diff_name(&file_path, &self.base_dir(ctx)),
         );
         if let Err(inner) = write_file_with_parents(&file_path, params.content.as_bytes()) {
             return error_result(call, &format!("Failed to write file: {inner}"));
@@ -940,7 +955,7 @@ impl ToolRegistry {
         if params.path.is_empty() {
             return error_result(call, "file_path is required");
         }
-        let file_path = self.resolve_path(&params.path);
+        let file_path = self.resolve_path(ctx, &params.path);
         match self.edit_apply(ctx, call, &file_path, &params) {
             Ok((inner, meta)) => {
                 let content = format!("<result>\n{inner}\n</result>\n");
@@ -985,7 +1000,7 @@ impl ToolRegistry {
             let (_, additions, removals) = generate_diff(
                 "",
                 &params.new_string,
-                &diff_name(file_path, &self.workspace_dir()),
+                &diff_name(file_path, &self.base_dir(ctx)),
             );
             write_file_with_parents(file_path, params.new_string.as_bytes())
                 .map_err(|inner| err(format!("Failed to write file: {inner}")))?;
@@ -1061,7 +1076,7 @@ impl ToolRegistry {
         let (_, additions, removals) = generate_diff(
             &old_content,
             &result,
-            &diff_name(file_path, &self.workspace_dir()),
+            &diff_name(file_path, &self.base_dir(ctx)),
         );
         let write_content = if is_crlf {
             to_windows_line_endings(&result)
@@ -1092,7 +1107,7 @@ impl ToolRegistry {
         Ok((message, meta))
     }
 
-    async fn execute_grep(&self, _ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+    async fn execute_grep(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
         let params = match parse_grep_params(&call.input) {
             Ok(params) => params,
             Err(err) => return error_result(call, &err),
@@ -1111,8 +1126,8 @@ impl ToolRegistry {
             params.limit as usize
         };
         let search_path = match &params.path {
-            Some(raw) if !raw.is_empty() => self.resolve_path(raw),
-            _ => self.workspace_dir(),
+            Some(raw) if !raw.is_empty() => self.resolve_path(ctx, raw),
+            _ => self.base_dir(ctx),
         };
         let outcome = search_files(
             &search_pattern,
@@ -1166,7 +1181,7 @@ impl ToolRegistry {
         text_result(call, output, metadata_string(meta))
     }
 
-    async fn execute_glob(&self, call: &ToolCall) -> proto::ToolResult {
+    async fn execute_glob(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
         let params = match parse_glob_params(&call.input) {
             Ok(params) => params,
             Err(err) => return error_result(call, &err),
@@ -1180,8 +1195,8 @@ impl ToolRegistry {
             params.limit as usize
         };
         let search_path = match &params.path {
-            Some(raw) if !raw.is_empty() => self.resolve_path(raw),
-            _ => self.workspace_dir(),
+            Some(raw) if !raw.is_empty() => self.resolve_path(ctx, raw),
+            _ => self.base_dir(ctx),
         };
         // Off-async walk with Go's 30s glob deadline (`glob.go:81`)
         // plus a visited cap inside; the outer timeout is a grace
@@ -1353,7 +1368,7 @@ impl ToolRegistry {
     /// instructions are read from the skill file at dispatch time —
     /// Go pre-parses them at discovery, but the supervisor's
     /// snapshot carries only discovery states.
-    fn execute_skill(&self, call: &ToolCall) -> proto::ToolResult {
+    fn execute_skill(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
         let obj = match parse_file_object(SKILL_TOOL_NAME, &call.input) {
             Ok(obj) => obj,
             Err(err) => return error_result(call, &err),
@@ -1396,7 +1411,7 @@ impl ToolRegistry {
                 ),
             );
         }
-        let resolved = self.resolve_path(&state.path);
+        let resolved = self.resolve_path(ctx, &state.path);
         let (file, dir) = if resolved.is_dir() {
             (resolved.join("SKILL.md"), resolved.clone())
         } else {
@@ -1519,8 +1534,9 @@ impl ToolRegistry {
         match call.name.as_str() {
             READ_TOOL_NAME => {
                 let raw = get_str("path");
-                let resolved = self.resolve_path(&raw);
-                let outside = is_outside_root(&self.workspace_root_abs(), &absolutize(&resolved));
+                let resolved = self.resolve_path(ctx, &raw);
+                let outside =
+                    is_outside_root(&self.workspace_root_abs(ctx), &absolutize(&resolved));
                 let params = serde_json::json!({
                     "path": raw,
                     "offset": get_int("offset"),
@@ -1538,14 +1554,14 @@ impl ToolRegistry {
                 ))
             }
             WRITE_TOOL_NAME => {
-                let resolved = self.resolve_path(&get_str("path"));
+                let resolved = self.resolve_path(ctx, &get_str("path"));
                 let (old_content, new_content) = match gate_existing_content(&resolved) {
                     GateExisting::Content(content) => (content, get_str("content")),
                     GateExisting::TooLarge => (String::new(), String::new()),
                     GateExisting::Missing => (String::new(), get_str("content")),
                 };
                 let params = content_params(&resolved, &old_content, &new_content);
-                let prompt_path = path_or_prefix(&resolved, &self.workspace_dir());
+                let prompt_path = path_or_prefix(&resolved, &self.base_dir(ctx));
                 Some(make_req(
                     "write",
                     format!("Create file {}", resolved.display()),
@@ -1555,7 +1571,7 @@ impl ToolRegistry {
                 ))
             }
             EDIT_TOOL_NAME => {
-                let resolved = self.resolve_path(&get_str("path"));
+                let resolved = self.resolve_path(ctx, &get_str("path"));
                 let old_string = get_str("oldString");
                 let new_string = get_str("newString");
                 let (description, old_content, new_content) = if old_string.is_empty() {
@@ -1600,7 +1616,7 @@ impl ToolRegistry {
                     }
                 };
                 let params = content_params(&resolved, &old_content, &new_content);
-                let prompt_path = path_or_prefix(&resolved, &self.workspace_dir());
+                let prompt_path = path_or_prefix(&resolved, &self.base_dir(ctx));
                 Some(make_req(
                     "write",
                     description,
@@ -1612,9 +1628,9 @@ impl ToolRegistry {
             GREP_TOOL_NAME => {
                 let raw_path = get_str("path");
                 let search_path = if raw_path.is_empty() {
-                    self.workspace_dir()
+                    self.base_dir(ctx)
                 } else {
-                    self.resolve_path(&raw_path)
+                    self.resolve_path(ctx, &raw_path)
                 };
                 let params = serde_json::json!({
                     "pattern": get_str("pattern"),
@@ -1635,9 +1651,9 @@ impl ToolRegistry {
             GLOB_TOOL_NAME => {
                 let raw_path = get_str("path");
                 let search_path = if raw_path.is_empty() {
-                    self.workspace_dir()
+                    self.base_dir(ctx)
                 } else {
-                    self.resolve_path(&raw_path)
+                    self.resolve_path(ctx, &raw_path)
                 };
                 let params = serde_json::json!({
                     "pattern": get_str("pattern"),
@@ -3897,7 +3913,7 @@ impl ToolDispatcher for ToolRegistry {
             action: "execute".to_string(),
             params,
             path: self
-                .resolve_workdir(workdir.as_deref())
+                .resolve_workdir(ctx, workdir.as_deref())
                 .display()
                 .to_string(),
             danger: check.reason,
@@ -4187,7 +4203,7 @@ fn shell_tool_def_with_blocked(blocked: &[String]) -> ToolDef {
 fn read_tool_def() -> ToolDef {
     ToolDef {
         name: READ_TOOL_NAME.to_string(),
-        description: "Read a file by path with line numbers; supports offset and line limit (default 200, max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP); returns an error for directories, so use glob to list files.".to_string(),
+        description: "Read a file by path with line numbers; supports offset and line limit (default 200, max 200KB returned file content section); returns an error for directories, so use glob to list files.".to_string(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -4849,6 +4865,9 @@ fn is_safe_read_only(command: &str, extra: &[SafeCommand]) -> bool {
         if stmt.words.iter().any(|w| w.dynamic || w.backslash) {
             return false;
         }
+        if stmt.words.first().is_some_and(word_has_expansion) {
+            return false;
+        }
         let argv: Vec<String> = stmt.words.iter().map(|w| w.text.clone()).collect();
         let resolved = resolve_argv(&argv);
         !resolved.is_empty()
@@ -5145,6 +5164,71 @@ const DEEPLY_NESTED_REASON: &str = "deeply nested substitution";
 /// must fail closed, never overflow the stack in-process.
 const MAX_SUBSTITUTION_DEPTH: usize = 32;
 
+/// Generic reason for a command-position word carrying brace or
+/// glob expansion (`cu{rl,}`, `cu?l`): the shell expands it to a
+/// program name the static scan cannot see, so the check fails
+/// closed as dangerous (yolo refuses it; normal mode prompts).
+const EXPANSION_COMMAND_REASON: &str = "brace or glob expansion in command name";
+
+/// Whether `text` contains a brace expansion (`{a,b}` alternation
+/// or `{m..n}` range, nesting-aware). A bare `{a}` is literal in
+/// bash and does not count.
+fn has_brace_expansion(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut inner = String::new();
+        let mut j = i;
+        while j < chars.len() {
+            match chars[j] {
+                '{' => {
+                    depth += 1;
+                    if depth > 1 {
+                        inner.push('{');
+                    }
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    inner.push('}');
+                }
+                c => inner.push(c),
+            }
+            j += 1;
+        }
+        if depth == 0 && (inner.contains(',') || inner.contains("..")) {
+            return true;
+        }
+        i = j + 1;
+    }
+    false
+}
+
+/// Whether `text` carries a glob metacharacter (`*`, `?`, `[`).
+fn has_glob_meta(text: &str) -> bool {
+    text.contains('*') || text.contains('?') || text.contains('[')
+}
+
+/// Text-level expansion test (brace alternation/range or glob
+/// metacharacters).
+fn text_has_expansion(text: &str) -> bool {
+    has_brace_expansion(text) || has_glob_meta(text)
+}
+
+/// Whether this word, in command position, would undergo brace or
+/// glob expansion at runtime: quoted or backslash-escaped words
+/// stay literal, so they never count.
+fn word_has_expansion(word: &Word) -> bool {
+    !word.quoted && !word.backslash && text_has_expansion(&word.text)
+}
+
 /// Static dangerous-command scan (Go `shell.CheckCommand` with
 /// `blockFuncs`): every simple command is expanded with an empty
 /// environment for matching; dynamic command names fail closed as
@@ -5227,6 +5311,16 @@ fn check_command_at_depth(command: &str, blocked: &[String], depth: usize) -> Co
         let Some(first) = stmt.words.first() else {
             continue;
         };
+        // Brace/glob expansion in command position (`cu{rl,}`):
+        // the lexer sees ordinary text, but the shell expands it
+        // to a program name — fail closed as a generic dangerous
+        // match instead of letting it slip past the blocklist.
+        if word_has_expansion(first) {
+            return CommandCheck {
+                matched: true,
+                reason: EXPANSION_COMMAND_REASON.to_string(),
+            };
+        }
         if first.dynamic {
             vague.get_or_insert_with(|| "expansion in command name".to_string());
             continue;
@@ -5252,6 +5346,20 @@ fn check_command_at_depth(command: &str, blocked: &[String], depth: usize) -> Co
             return CommandCheck {
                 matched: true,
                 reason: name,
+            };
+        }
+        // Wrapper-peeled argv0 (`nice cu{rl,}`): the expansion
+        // rides the text the peel exposes, so re-test it here —
+        // only when peeling changed argv0 (an unpeeled quoted
+        // literal name was already judged, quote-aware, above).
+        let peeled = resolved
+            .first()
+            .zip(argv.first())
+            .is_some_and(|(resolved0, argv0)| resolved0 != argv0);
+        if peeled && resolved.first().is_some_and(|a| text_has_expansion(a)) {
+            return CommandCheck {
+                matched: true,
+                reason: EXPANSION_COMMAND_REASON.to_string(),
             };
         }
     }
@@ -5681,6 +5789,14 @@ impl Lexer {
                     {
                         self.cur.words.remove(0);
                     }
+                }
+                "coproc" => {
+                    // `coproc curl …`: strip the keyword like `time`
+                    // so the wrapped command's argv0 is judged.
+                    if self.cur.words.len() <= 1 {
+                        return;
+                    }
+                    self.cur.words.remove(0);
                 }
                 "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "}" | "fi"
                 | "done" | "esac" => {
@@ -6611,6 +6727,16 @@ mod tests {
             workspace_id: h.ws_id.clone(),
             session_id: "s1".to_string(),
             run_token: CancellationToken::new(),
+            session_dir: PathBuf::new(),
+        }
+    }
+
+    /// A dispatch context rooted in `dir` (a session whose DB
+    /// `directory` points there).
+    fn ctx_in(h: &Harness, dir: &std::path::Path) -> ToolCtx {
+        ToolCtx {
+            session_dir: dir.to_path_buf(),
+            ..ctx(h)
         }
     }
 
@@ -6923,6 +7049,40 @@ mod tests {
         let subst = check(&h, "ls $(whoami)");
         assert!(!subst.safe && !subst.dangerous, "{subst:?}");
         assert_eq!(subst.danger, "substitution in arguments");
+    }
+
+    #[test]
+    fn shell_permission_brace_and_glob_command_names_fail_closed() {
+        let h = harness("braceargv");
+        // Brace/glob expansion in command position: the shell
+        // expands these to a program name the static scan cannot
+        // see, so they fail closed as dangerous with a generic
+        // reason (yolo refuses them; normal mode still prompts
+        // because `safe` stays false).
+        for command in [
+            "cu{rl,} https://example.com",
+            "cu?l https://example.com",
+            "/usr/bin/cu{rl,} https://example.com",
+            "nice cu{rl,} https://example.com",
+        ] {
+            let c = check(&h, command);
+            assert!(c.dangerous && !c.safe, "{command}: {c:?}");
+            assert_eq!(
+                c.danger, "brace or glob expansion in command name",
+                "{command}: {c:?}"
+            );
+        }
+        // `coproc` unwraps like `time`, so the wrapped argv0 is
+        // judged against the blocklist.
+        let coproc = check(&h, "coproc curl https://example.com");
+        assert!(
+            coproc.dangerous && coproc.danger == "curl" && !coproc.safe,
+            "{coproc:?}"
+        );
+        // Quoted braces stay a literal program name: never
+        // expanded, never dangerous-named, still not safe-listed.
+        let quoted = check(&h, "\"cu{rl,}\" https://example.com");
+        assert!(!quoted.dangerous && !quoted.safe, "{quoted:?}");
     }
 
     #[test]
@@ -7760,6 +7920,100 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_dir_is_the_tool_base_for_write_read_shell_and_outside_checks() {
+        let h = harness("sessdir");
+        let sub = h.ws_path.join("sub");
+        std::fs::create_dir_all(&sub).expect("session subdir");
+        let run_ctx = ctx_in(&h, &sub);
+
+        // write lands in the session dir, not the workspace root.
+        let written = h
+            .dispatcher
+            .dispatch(
+                &run_ctx,
+                &[file_call(
+                    "write",
+                    "c1",
+                    serde_json::json!({"path": "made.txt", "content": "hello"}),
+                )],
+            )
+            .await
+            .into_iter()
+            .next()
+            .expect("one result");
+        assert!(!written.is_error, "{written:?}");
+        assert_eq!(
+            std::fs::read_to_string(sub.join("made.txt")).expect("subdir write"),
+            "hello"
+        );
+        assert!(
+            !h.ws_path.join("made.txt").exists(),
+            "write must not land in the workspace root"
+        );
+
+        // read resolves against the same base.
+        let read = h
+            .dispatcher
+            .dispatch(
+                &run_ctx,
+                &[file_call(
+                    "read",
+                    "c2",
+                    serde_json::json!({"path": "made.txt"}),
+                )],
+            )
+            .await
+            .into_iter()
+            .next()
+            .expect("one result");
+        assert!(!read.is_error, "{read:?}");
+        assert!(read.content.contains("hello"), "{}", read.content);
+        assert_eq!(
+            metadata(&read)["path"],
+            sub.join("made.txt").display().to_string()
+        );
+
+        // shell runs with the session dir as its cwd.
+        let touched = h
+            .dispatcher
+            .dispatch(&run_ctx, &[call("c3", shell_input("touch touched.txt"))])
+            .await
+            .into_iter()
+            .next()
+            .expect("one result");
+        assert!(!touched.is_error, "{touched:?}");
+        assert!(sub.join("touched.txt").exists(), "touch lands in subdir");
+        assert!(
+            !h.ws_path.join("touched.txt").exists(),
+            "touch must not land in the workspace root"
+        );
+
+        // Outside-root classification roots at the session dir:
+        // `../` escapes it (still inside the workspace) and must
+        // prompt, while a plain relative read stays safe.
+        let inside = h
+            .dispatcher
+            .permission_check(
+                &run_ctx,
+                &file_call("read", "c4", serde_json::json!({"path": "made.txt"})),
+            )
+            .expect("read check");
+        assert!(inside.safe, "read inside session dir: {inside:?}");
+        let outside = h
+            .dispatcher
+            .permission_check(
+                &run_ctx,
+                &file_call("read", "c5", serde_json::json!({"path": "../made.txt"})),
+            )
+            .expect("read check");
+        assert!(
+            !outside.safe,
+            "read escaping the session dir prompts: {outside:?}"
+        );
+    }
+
     #[test]
     fn file_tools_registry_includes_every_tool() {
         let h = harness("registry");
@@ -8013,6 +8267,7 @@ mod tests {
             workspace_id: h.ws_id.clone(),
             session_id: "s1".to_string(),
             run_token: token.clone(),
+            session_dir: PathBuf::new(),
         };
         let result = dispatch_question_while_pending(
             &h,

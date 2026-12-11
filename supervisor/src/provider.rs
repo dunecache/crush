@@ -218,11 +218,17 @@ pub trait Provider: Send + Sync {
 /// cancellation token (leaf of the workspace -> session -> run
 /// tree), so a dispatcher can abort work promptly on cancel. The
 /// per-call tool_call_id rides on each `ToolCall` instead.
+/// `session_dir` is the session's working directory (Go
+/// `SessionDir`: the session row's `directory`, falling back to
+/// the workspace base), resolved once per dispatch batch by the
+/// supervisor; an empty path means "workspace base" for callers
+/// that build a context outside a dispatch batch.
 #[derive(Debug, Clone)]
 pub struct ToolCtx {
     pub workspace_id: String,
     pub session_id: String,
     pub run_token: CancellationToken,
+    pub session_dir: std::path::PathBuf,
 }
 
 /// Executes tool calls for a step that finished with

@@ -114,11 +114,27 @@ impl Default for PreToolUseOutcome {
 #[derive(Debug, Clone, Default)]
 pub struct HookRunner {
     hooks: Vec<HookConfig>,
+    /// Workspace base directory reported as `CRUSH_PROJECT_DIR` /
+    /// `CLAUDE_PROJECT_DIR` (Go's runner `projectDir`, the base
+    /// working directory — distinct from the per-session hook
+    /// cwd). Empty falls back to the hook cwd.
+    project_dir: PathBuf,
 }
 
 impl HookRunner {
     pub fn new(hooks: Vec<HookConfig>) -> Self {
-        HookRunner { hooks }
+        HookRunner {
+            hooks,
+            project_dir: PathBuf::new(),
+        }
+    }
+
+    /// Sets the workspace base directory reported as
+    /// `CRUSH_PROJECT_DIR` (see the field docs); the hook process
+    /// cwd and payload `cwd` stay the per-session directory.
+    pub fn with_project_dir(mut self, project_dir: impl Into<PathBuf>) -> Self {
+        self.project_dir = project_dir.into();
+        self
     }
 
     /// Builds a runner from a config snapshot value (`hooks` map):
@@ -127,6 +143,7 @@ impl HookRunner {
     pub fn from_snapshot(snapshot: &Value) -> Self {
         HookRunner {
             hooks: Self::hooks_for_event(snapshot, "PreToolUse"),
+            project_dir: PathBuf::new(),
         }
     }
 
@@ -227,7 +244,12 @@ impl HookRunner {
             return PreToolUseOutcome::default();
         }
         let payload = build_payload(session_id, tool_name, tool_call_id, &tool_input, cwd);
-        let env = build_env(session_id, tool_name, &tool_input, cwd);
+        let project_dir = if self.project_dir.as_os_str().is_empty() {
+            cwd
+        } else {
+            &self.project_dir
+        };
+        let env = build_env(session_id, tool_name, &tool_input, cwd, project_dir);
 
         // Aggregate in config order (Go `aggregate`): deny wins
         // over allow, halt is sticky, reasons and context join in
@@ -511,6 +533,17 @@ impl PermissionBroker {
     /// Requests currently awaiting a decision.
     pub fn pending_count(&self) -> usize {
         self.lock().pending.len()
+    }
+
+    /// Requests currently awaiting a decision (mirrors
+    /// [`QuestionBroker::pending`]; the supervisor republishes
+    /// these when a client switches to their session).
+    pub fn pending(&self) -> Vec<proto::PermissionRequest> {
+        self.lock()
+            .pending
+            .values()
+            .map(|pending| pending.request.clone())
+            .collect()
     }
 
     fn publish_notification(
@@ -1218,21 +1251,26 @@ fn go_scalar_string(value: &Value) -> String {
 
 /// Hook environment entries (Go `BuildEnv`): the `CRUSH_*` event,
 /// session, cwd, and project vars, plus the tool name and the
-/// command/file-path tool inputs when present. The shell core
-/// adds the inherited process env and the forced Crush markers.
+/// command/file-path tool inputs when present. `cwd` is the
+/// session working directory; `project_dir` is the workspace
+/// base (Go's runner is constructed with the base as its project
+/// dir and a per-session cwd function). The shell core adds the
+/// inherited process env and the forced Crush markers.
 fn build_env(
     session_id: &str,
     tool_name: &str,
     tool_input: &Value,
     cwd: &Path,
+    project_dir: &Path,
 ) -> Vec<(String, String)> {
     let cwd = cwd.display().to_string();
+    let project_dir = project_dir.display().to_string();
     let mut env: Vec<(String, String)> = vec![
         ("CRUSH_EVENT".to_string(), "PreToolUse".to_string()),
         ("CRUSH_SESSION_ID".to_string(), session_id.to_string()),
-        ("CRUSH_CWD".to_string(), cwd.clone()),
-        ("CRUSH_PROJECT_DIR".to_string(), cwd.clone()),
-        ("CLAUDE_PROJECT_DIR".to_string(), cwd),
+        ("CRUSH_CWD".to_string(), cwd),
+        ("CRUSH_PROJECT_DIR".to_string(), project_dir.clone()),
+        ("CLAUDE_PROJECT_DIR".to_string(), project_dir),
         ("CRUSH_TOOL_NAME".to_string(), tool_name.to_string()),
     ];
     if let Some(command) = tool_input.get("command") {
@@ -2266,6 +2304,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.timeout_duration(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn hook_env_cwd_is_session_dir_project_dir_is_workspace_base() {
+        // Go `BuildEnv(ev, dir, projectDir)`: the hook cwd is the
+        // session working directory while `CRUSH_PROJECT_DIR`
+        // (and its Claude mirror) stay the workspace base.
+        let env = build_env(
+            "s1",
+            "shell",
+            &serde_json::json!({}),
+            Path::new("/ws/sub"),
+            Path::new("/ws"),
+        );
+        let get = |key: &str| {
+            env.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .expect("env key present")
+        };
+        assert_eq!(get("CRUSH_CWD"), "/ws/sub");
+        assert_eq!(get("CRUSH_PROJECT_DIR"), "/ws");
+        assert_eq!(get("CLAUDE_PROJECT_DIR"), "/ws");
+        assert_eq!(get("CRUSH_SESSION_ID"), "s1");
     }
 
     // --- PermissionBroker ---------------------------------------------------
