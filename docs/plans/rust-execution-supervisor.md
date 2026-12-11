@@ -106,8 +106,9 @@ Known limitations / follow-ons (honest status):
   `grep`/`glob`, `question`, and `skill`, all behind the
   PreToolUse-hooks-before-permissions gate (normal/yolo/sysadmin
   modes, session grants/auto-approve, cancel-while-pending).
-  Limitations: `execute`/`search`/LSP helpers/MCP tools are
-  deferred: a call naming one (or a tool filtered out for the main
+  Limitations: `execute` (#113)/`search` (#114)/MCP (#115) tools are
+  deferred (tracked as follow-up issues); LSP was removed
+  from main by design (no port planned): a call naming one (or a tool filtered out for the main
   agent, e.g. `write` under `plan`) returns a clear tool error
   result and the turn continues so the model can adapt (never a
   silent stub, never a turn stop); tool calls run in the session's
