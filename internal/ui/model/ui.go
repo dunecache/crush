@@ -1522,6 +1522,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
+		// The tab strip sits above the transcript; a click there
+		// activates a tab (or starts a new session) instead of
+		// landing in the chat below it.
+		if handled, cmd := m.handleTabStripClick(msg); handled {
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return m, tea.Batch(cmds...)
+		}
+
 		// Route clicks to inline editors that support mouse interaction.
 		if m.activeInline != nil {
 			if selectable, ok := m.activeInline.(dialog.MouseSelectableEditor); ok &&

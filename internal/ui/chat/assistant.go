@@ -195,8 +195,7 @@ type AssistantMessageItem struct {
 	sty               *styles.Styles
 	anim              *anim.Anim
 	thinkingViewMode  thinkingViewMode
-	thinkingBoxHeight int  // Tracks the rendered thinking box height for click detection.
-	thinkingHeaderRow int  // Row (from the top of the item) of the header when expanded body sits above it.
+	thinkingBoxHeight int  // Tracks the rendered thinking height for click detection.
 	hideThinking      bool // Collapse reasoning to a one-line header until toggled.
 
 	// planAgent marks this item as plan-agent output. While the plan
@@ -930,9 +929,9 @@ func (a *AssistantMessageItem) renderThinking(thinking string, width int) string
 
 // renderThinkingCollapsible renders reasoning in the OpenCode style: a
 // one-line header (`▸ Thinking: <summary>` while streaming or
-// `▸ Thought: <summary> · <duration>` once done) and, only while expanded, a
-// left-ruled body. The body is omitted entirely when collapsed so a finished
-// turn stays compact.
+// `▸ Thought: <summary> · <duration>` once done) and, only while expanded, an
+// indented body below it. The body is omitted entirely when collapsed so a
+// finished turn stays compact.
 func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width int) string {
 	open := a.thinkingViewMode != thinkingCollapsed
 	done := !a.message.IsThinking() || len(a.message.ToolCalls()) > 0
@@ -959,8 +958,7 @@ func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width 
 	rendered := a.streamingThinking.Render(thinking, innerWidth, renderer)
 	body := bodyStyle.Width(max(1, width)).Render(strings.TrimSpace(rendered))
 
-	a.thinkingHeaderRow = lipgloss.Height(body)
-	result := body + "\n" + header
+	result := header + "\n" + body
 	a.thinkingBoxHeight = lipgloss.Height(result)
 	return result
 }
@@ -1199,16 +1197,13 @@ func (a *AssistantMessageItem) HandleMouseClick(btn ansi.MouseButton, x, y int) 
 	if btn != ansi.MouseLeft {
 		return false
 	}
-	// Only the thinking box is clickable; other regions of the assistant
-	// message should not trigger expansion. When expanded, the body sits
-	// above the header, so the click lands on the header row at the bottom.
+	// Only the thinking block is clickable; other regions of the
+	// assistant message should not trigger expansion. The header leads
+	// the block in both states, so any click inside it toggles.
 	if a.thinkingBoxHeight <= 0 {
 		return false
 	}
-	if a.thinkingViewMode == thinkingCollapsed {
-		return y < a.thinkingBoxHeight
-	}
-	return y == a.thinkingHeaderRow
+	return y < a.thinkingBoxHeight
 }
 
 // HandleKeyEvent implements KeyEventHandler.

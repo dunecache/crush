@@ -1174,10 +1174,11 @@ func quickStyle(o quickStyleOpts) Styles {
 		BorderForeground(o.separator).BorderStyle(lipgloss.NormalBorder())
 	s.Messages.UserFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.primary).BorderStyle(messageFocussedBorder)
-	s.Messages.AssistantBlurred = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
-		BorderForeground(o.separator).BorderStyle(lipgloss.NormalBorder())
-	s.Messages.AssistantFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
-		BorderForeground(o.successMostSubtle).BorderStyle(messageFocussedBorder)
+	// Assistant replies carry no left rule: the pill is reserved for
+	// user messages and tool calls, so a reply reads flush with the
+	// transcript edge like the thought header above it.
+	s.Messages.AssistantBlurred = s.Messages.NoContent.PaddingLeft(1)
+	s.Messages.AssistantFocused = s.Messages.NoContent.PaddingLeft(1)
 	s.Messages.Thinking = lipgloss.NewStyle().MaxHeight(10)
 	s.Messages.ErrorTag = lipgloss.NewStyle().Padding(0, 1).
 		Background(o.destructive).Foreground(o.onPrimary)
@@ -1246,14 +1247,14 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Messages.ThinkingFooterDuration = subtle
 	s.Messages.ThinkingHeader = subtle
 	s.Messages.ThinkingHeaderRunning = lipgloss.NewStyle().Foreground(o.fgBase)
-	thinkingRule := lipgloss.NewStyle().
+	// Expanded reasoning carries no left rule either: the header sits
+	// above an indented, borderless body so the block reads as plain
+	// transcript text rather than a quoted panel.
+	thinkingOpen := lipgloss.NewStyle().
 		Background(o.bgLeastVisible).
-		BorderLeft(true).
-		BorderStyle(lipgloss.ThickBorder()).
-		BorderForeground(o.bgMostVisible).
 		PaddingLeft(2)
-	s.Messages.ThinkingHeaderOpen = thinkingRule.Foreground(o.warning)
-	s.Messages.ThinkingBodyOpen = thinkingRule.Foreground(o.fgSubtle)
+	s.Messages.ThinkingHeaderOpen = thinkingOpen.Foreground(o.warning)
+	s.Messages.ThinkingBodyOpen = thinkingOpen.Foreground(o.fgSubtle)
 
 	// Text selection.
 	s.TextSelection = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.primary)

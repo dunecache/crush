@@ -141,6 +141,46 @@ func TestRenderSessionTabs(t *testing.T) {
 	require.Empty(t, m.renderSessionTabs(43))
 }
 
+func TestTabStripClickActivatesTabAndNewSession(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI()
+	m.state = uiChat
+	m.sessionTabs = []string{"p", "a", "b"}
+	m.activeSessionTab = 1
+	m.width, m.height = 80, 24
+	m.updateLayoutAndSize()
+
+	hits := m.tabHits(m.layout.tabs.Dx())
+	require.Len(t, hits, 4, "three tabs plus the new-session affordance")
+	activateHit := hits[0]
+	actionHit := hits[len(hits)-1]
+	require.Equal(t, 0, activateHit.idx)
+
+	// Clicking the first (inactive) tab activates it.
+	handled, cmd := m.handleTabStripClick(tea.MouseClickMsg(tea.Mouse{
+		X: m.layout.tabs.Min.X + activateHit.start, Y: m.layout.tabs.Min.Y, Button: tea.MouseLeft,
+	}))
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+	require.Equal(t, 0, m.activeSessionTab)
+
+	// Clicking the active tab is consumed without navigating.
+	handled, cmd = m.handleTabStripClick(tea.MouseClickMsg(tea.Mouse{
+		X: m.layout.tabs.Min.X + hits[1].start, Y: m.layout.tabs.Min.Y, Button: tea.MouseLeft,
+	}))
+	require.True(t, handled)
+	require.Nil(t, cmd)
+
+	// Clicking "+" starts a new session.
+	m.activeSessionTab = 1
+	handled, cmd = m.handleTabStripClick(tea.MouseClickMsg(tea.Mouse{
+		X: m.layout.tabs.Min.X + actionHit.start, Y: m.layout.tabs.Min.Y, Button: tea.MouseLeft,
+	}))
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+	require.Equal(t, uiLanding, m.state)
+}
+
 func TestHandleTabKeyCycles(t *testing.T) {
 	t.Parallel()
 	m := newNavTestUI()

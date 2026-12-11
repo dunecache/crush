@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"strings"
 	"testing"
 
 	"charm.land/lipgloss/v2"
@@ -57,7 +58,10 @@ func TestThinkingCollapsedByDefaultHidesBody(t *testing.T) {
 	expanded := ansi.Strip(item.RawRender(80))
 	require.Contains(t, expanded, "▾ Thinking")
 	require.Contains(t, expanded, "secret reasoning text")
-	require.Contains(t, expanded, "┃", "expanded reasoning must show the left rule")
+	require.NotContains(t, expanded, "┃", "expanded reasoning must carry no left rule")
+	require.Less(t,
+		strings.Index(expanded, "▾ Thinking"), strings.Index(expanded, "secret reasoning text"),
+		"the thought header must sit above its expanded body")
 }
 
 func TestThinkingDoneHeaderShowsSummaryAndDuration(t *testing.T) {
