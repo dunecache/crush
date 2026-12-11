@@ -119,6 +119,9 @@ func (b *ShellToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 
 	header := shellHeader(sty, opts, cappedWidth, params.Description, cmd, options)
 	if opts.Compact {
+		if live, ok := toolLiveOutputContent(sty, opts, cappedWidth); ok {
+			return joinToolParts(header, live)
+		}
 		return header
 	}
 

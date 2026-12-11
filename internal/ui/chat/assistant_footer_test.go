@@ -37,29 +37,29 @@ func renderFooter(t *testing.T, msg *message.Message, width int) string {
 	return stripStyle(item.renderContent(width))
 }
 
-func TestAssistantFooterShowsAgentModelDurationAndRate(t *testing.T) {
+func TestAssistantFooterShowsTokensAndDuration(t *testing.T) {
 	t.Parallel()
 
 	out := renderFooter(t, footerMessage(message.FinishReasonEndTurn), 80)
-	require.Contains(t, out, "coder")
-	require.Contains(t, out, "Model Name")
+	require.Contains(t, out, "▸")
+	require.Contains(t, out, "tokens")
 	require.Contains(t, out, "in 3s")
-	require.Contains(t, out, "50 tok/s")
+	require.NotContains(t, out, "coder")
+	require.NotContains(t, out, "Model Name")
+	require.NotContains(t, out, "tok/s")
 	require.NotContains(t, out, "interrupted")
 }
 
-func TestAssistantFooterWidthGating(t *testing.T) {
+func TestAssistantFooterStaysOneLineAtNarrowWidths(t *testing.T) {
 	t.Parallel()
 
 	msg := footerMessage(message.FinishReasonEndTurn)
-
-	medium := renderFooter(t, msg, 30)
-	require.Contains(t, medium, "Model Name", "model survives at 28+ columns")
-	require.NotContains(t, medium, "in 3s", "duration is dropped below 36 columns")
-
-	narrow := renderFooter(t, msg, 20)
-	require.NotContains(t, narrow, "Model Name", "model is dropped below 28 columns")
-	require.Contains(t, narrow, "coder", "agent stays")
+	for _, width := range []int{20, 30, 80} {
+		out := renderFooter(t, msg, width)
+		require.Contains(t, out, "tokens")
+		require.NotContains(t, out, "Model Name")
+		require.NotContains(t, out, "\n")
+	}
 }
 
 func TestAssistantFooterMarksInterrupted(t *testing.T) {

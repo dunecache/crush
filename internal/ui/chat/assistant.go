@@ -195,7 +195,7 @@ type AssistantMessageItem struct {
 	sty               *styles.Styles
 	anim              *anim.Anim
 	thinkingViewMode  thinkingViewMode
-	thinkingBoxHeight int  // Tracks the rendered thinking box height for click detection.
+	thinkingBoxHeight int  // Tracks the rendered thinking height for click detection.
 	hideThinking      bool // Collapse reasoning to a one-line header until toggled.
 
 	// planAgent marks this item as plan-agent output. While the plan
@@ -928,10 +928,10 @@ func (a *AssistantMessageItem) renderThinking(thinking string, width int) string
 }
 
 // renderThinkingCollapsible renders reasoning in the OpenCode style: a
-// one-line header (`+ Thinking: <summary>` while streaming or
-// `+ Thought: <summary> · <duration>` once done) and, only while expanded, a
-// left-ruled body. The body is omitted entirely when collapsed so a finished
-// turn stays compact.
+// one-line header (`▸ Thinking: <summary>` while streaming or
+// `▸ Thought: <summary> · <duration>` once done) and, only while expanded, an
+// indented body below it. The body is omitted entirely when collapsed so a
+// finished turn stays compact.
 func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width int) string {
 	open := a.thinkingViewMode != thinkingCollapsed
 	done := !a.message.IsThinking() || len(a.message.ToolCalls()) > 0
@@ -963,12 +963,12 @@ func (a *AssistantMessageItem) renderThinkingCollapsible(thinking string, width 
 	return result
 }
 
-// thinkingHeaderText builds the collapsed/expanded reasoning label. The leading
-// marker mirrors OpenCode's `+`/`-` affordance.
+// thinkingHeaderText builds the collapsed/expanded reasoning label. The
+// leading marker mirrors OpenCode's `▸`/`▾` affordance.
 func (a *AssistantMessageItem) thinkingHeaderText(thinking string, open, done bool) string {
-	marker := "+"
+	marker := "▸"
 	if open {
-		marker = "-"
+		marker = "▾"
 	}
 
 	var label string
@@ -1197,9 +1197,13 @@ func (a *AssistantMessageItem) HandleMouseClick(btn ansi.MouseButton, x, y int) 
 	if btn != ansi.MouseLeft {
 		return false
 	}
-	// Only the thinking box is clickable; other regions of the assistant
-	// message should not trigger expansion.
-	return a.thinkingBoxHeight > 0 && y < a.thinkingBoxHeight
+	// Only the thinking block is clickable; other regions of the
+	// assistant message should not trigger expansion. The header leads
+	// the block in both states, so any click inside it toggles.
+	if a.thinkingBoxHeight <= 0 {
+		return false
+	}
+	return y < a.thinkingBoxHeight
 }
 
 // HandleKeyEvent implements KeyEventHandler.

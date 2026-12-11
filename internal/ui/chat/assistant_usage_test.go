@@ -44,10 +44,9 @@ func TestAssistantUsageSummaryCollapsed(t *testing.T) {
 	t.Parallel()
 
 	_, out := newUsageInfo(t, usageMessage(message.FinishReasonEndTurn), 80)
-	require.Contains(t, out, "Tokens: 1 step")
-	require.Contains(t, out, "latest: 100 new")
-	require.Contains(t, out, "50 cached")
-	require.Contains(t, out, "175 total")
+	require.Contains(t, out, "175 tokens")
+	require.Contains(t, out, "in 3s")
+	require.NotContains(t, out, "Tokens:")
 	require.NotContains(t, out, "Step ", "table stays collapsed")
 }
 
@@ -80,9 +79,8 @@ func TestAssistantUsageTableAggregatesSteps(t *testing.T) {
 	}
 	cur := *usageMessage(message.FinishReasonEndTurn).FinishPart()
 	item, collapsed := newUsageInfo(t, usageMessage(message.FinishReasonEndTurn), 80, prev, cur)
-	require.Contains(t, collapsed, "Tokens: 2 steps")
-	require.Contains(t, collapsed, "latest: 100 new")
-	require.Contains(t, collapsed, "3.3K total")
+	require.Contains(t, collapsed, "3.3K tokens")
+	require.Contains(t, collapsed, "cache bust?")
 
 	item.ToggleExpanded()
 	out := stripStyle(item.renderContent(80))
@@ -120,7 +118,7 @@ func TestAssistantUsageFallsBackToOwnFinish(t *testing.T) {
 	t.Parallel()
 
 	item, out := newUsageInfo(t, usageMessage(message.FinishReasonEndTurn), 80)
-	require.Contains(t, out, "Tokens: 1 step")
+	require.Contains(t, out, "175 tokens")
 	require.True(t, item.ToggleExpanded())
 	require.Contains(t, stripStyle(item.renderContent(80)), "175")
 }

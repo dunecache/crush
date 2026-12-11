@@ -1,8 +1,7 @@
-┃                                                                             
-┃   !  Explain this codebase                                                  
-┃  :::                                                                        
-┃  :::                                                                        
-┃                                                                             
-┃  Shell                                                                      
-╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-/tmp/crush-test:main
+│                                                                             
+│   !  Explain this codebase                                                  
+│  :::                                                                        
+│  :::                                                                        
+│  Shell                                                                      
+                                                                              
+                                                          /tmp/crush-test:main

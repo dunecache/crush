@@ -119,12 +119,12 @@ func TestShellToolMessageItem_OutputDefaultsCollapsed(t *testing.T) {
 	require.False(t, bash.expandedContent, "bash items must default to collapsed")
 
 	renderCollapsed := ansi.Strip(bash.RawRender(120))
-	require.Contains(t, renderCollapsed, "line10")
-	require.NotContains(t, renderCollapsed, "line20")
-	require.Contains(t, renderCollapsed, "… (10 lines hidden)")
+	require.Contains(t, renderCollapsed, "seq 20")
+	require.NotContains(t, renderCollapsed, "line10")
 
 	require.True(t, bash.ToggleExpanded(), "first toggle should report expanded")
-	require.Contains(t, ansi.Strip(bash.RawRender(120)), "line20")
+	expanded := ansi.Strip(bash.RawRender(120))
+	require.Contains(t, expanded, "line20")
 }
 
 // TestToolOutputPlainContent_SingleHiddenLineShown verifies that

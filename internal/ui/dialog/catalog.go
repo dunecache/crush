@@ -204,15 +204,6 @@ func systemCommands(params SystemCommandParams) []Command {
 		Action:   ActionToggleHelp{},
 		Slash:    &Slash{Name: "help"},
 	})
-	if params.WindowWidth >= sidebarCompactModeBreakpoint && params.HasSession {
-		appendSystem(view, Command{
-			ID:       "toggle_sidebar",
-			Title:    "Sidebar",
-			Shortcut: "ctrl+b",
-			Action:   ActionToggleCompactMode{},
-			Slash:    &Slash{Name: "sidebar"},
-		})
-	}
 	appendSystem(view,
 		Command{
 			ID:     "switch_theme",

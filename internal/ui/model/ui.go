@@ -482,9 +482,6 @@ type UI struct {
 	skillItems    []skillStatusItem
 	skillItemsCfg *config.Config
 
-	// sidebarLogo keeps a cached version of the sidebar sidebarLogo.
-	sidebarLogo string
-
 	// Sidebar scroll state for virtual scrolling.
 	sidebarOffset           int  // current scroll offset in lines
 	sidebarScrollable       bool // true when sidebar content exceeds available height
@@ -495,7 +492,6 @@ type UI struct {
 	sidebarTotalLines       int    // total lines in sidebarContent
 	sidebarContentHeight    int    // available height for sidebar content
 	sidebarContentWidth     int    // available width for sidebar content
-	sidebarDrawLogo         string // logo to render (may differ from sidebarLogo for short heights)
 
 	// Notification state
 	notifyBackend       notification.Backend
@@ -778,7 +774,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	ui.setState(desiredState, desiredFocus)
 	if ui.isHome() {
 		// The home screen asks one question, so keep its input quiet too.
-		ui.textarea.Placeholder = homePlaceholder
+		ui.textarea.Placeholder = ui.composerPlaceholder()
 	}
 
 	opts := com.Config().Options
@@ -820,6 +816,11 @@ func (m *UI) Init() tea.Cmd {
 		}
 		if cmd := m.firstScreenProbeCmd(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		if m.state == uiLanding {
+			// Seed the landing tab strip from this folder's recent
+			// sessions, if any.
+			cmds = append(cmds, m.loadSessionList())
 		}
 	}
 	// load the user commands async
@@ -1480,6 +1481,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
+		// The tab strip sits above the transcript; a click there
+		// activates a tab (or starts a new session) instead of
+		// landing in the chat below it.
+		if handled, cmd := m.handleTabStripClick(msg); handled {
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return m, tea.Batch(cmds...)
+		}
+
 		// Route clicks to inline editors that support mouse interaction.
 		if m.activeInline != nil {
 			if selectable, ok := m.activeInline.(dialog.MouseSelectableEditor); ok &&
@@ -1965,6 +1976,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.state == uiChat {
 		if cmd := m.ensureAnimating(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		if m.isAgentBusy() || m.subAgentsRunning > 0 {
+			m.homeFrame++
 		}
 	}
 	if m.isHome() {
@@ -3791,7 +3805,7 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 		}
 		return m.newSession()
 	case "details":
-		if !m.isCompact {
+		if m.state != uiChat || !m.hasSession() {
 			return nil
 		}
 		m.detailsOpen = !m.detailsOpen
@@ -3802,11 +3816,6 @@ func (m *UI) runLeaderAction(action string) tea.Cmd {
 			return nil
 		}
 		return m.togglePillsExpanded()
-	case "toggle_sidebar":
-		if !m.canToggleSidebar() {
-			return nil
-		}
-		return m.toggleCompactMode()
 	case "focus_sidebar":
 		if m.state == uiChat && !m.isCompact && m.hasSession() && m.sidebarScrollable {
 			m.focus = uiFocusSidebar
@@ -4020,15 +4029,10 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				cmds = append(cmds, cmd)
 			}
 			return true
-		case key.Matches(msg, m.keyMap.Chat.Details) && m.isCompact:
+		case key.Matches(msg, m.keyMap.Chat.Details) && m.state == uiChat && m.hasSession():
 			m.detailsOpen = !m.detailsOpen
 			m.updateLayoutAndSize()
 			return true
-		case key.Matches(msg, m.keyMap.Chat.ToggleSidebar):
-			if m.canToggleSidebar() {
-				cmds = append(cmds, m.toggleCompactMode())
-				return true
-			}
 		case key.Matches(msg, m.keyMap.Chat.EndFollow):
 			if m.state == uiChat && m.hasSession() {
 				m.chat.ScrollToBottomAndSelectLast()
@@ -4533,12 +4537,16 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				// Any text modification becomes the current draft.
 				m.updateHistoryDraft(curValue)
 
-				// Typing "/" on an empty session prompt opens command
-				// completion. The slash itself goes through the normal edit
-				// path (height, history, cursor) so nothing is bypassed.
+				// Typing "/" after start-of-text or whitespace in the session
+				// composer opens command completion at the trigger. The slash
+				// itself goes through the normal edit path (height, history,
+				// cursor) so nothing is bypassed. Dispatch stays offset-0
+				// (submit path); mid-prompt selection inserts text only.
 				if msg.String() == "/" && m.state == uiChat && m.homeDock == nil &&
-					!m.bangMode && m.textarea.Value() == "/" {
-					m.openSlashCompletions()
+					!m.bangMode {
+					if idx, ok := slashTriggerIndex(m.textarea.Value(), textareaCursorOffset(m.textarea)); ok {
+						m.openSlashCompletionsAt(idx)
+					}
 				}
 
 				// After updating textarea, check if we need to filter completions.
@@ -4547,16 +4555,18 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					newValue := m.textarea.Value()
 					newIdx := len(newValue)
 
-					// Command mode filters on the leading slash: any
-					// whitespace after it ends the command, whether the
+					// Command mode filters on the slash at the trigger index:
+					// any whitespace after it ends the command, whether the
 					// user accepted an argument or is writing prose.
 					if m.completions.Mode() == completions.ModeCommand {
-						head := ""
-						if strings.HasPrefix(newValue, "/") {
-							head = newValue[1:]
+						start := m.completionsStartIndex
+						if len(newValue) == 0 || start < 0 || start >= len(newValue) ||
+							newValue[start] != '/' {
+							m.closeCompletions()
+							return tea.Batch(cmds...)
 						}
-						if len(newValue) == 0 || !strings.HasPrefix(newValue, "/") ||
-							strings.IndexFunc(head, unicode.IsSpace) >= 0 {
+						head := newValue[start+1:]
+						if strings.IndexFunc(head, unicode.IsSpace) >= 0 {
 							m.closeCompletions()
 							return tea.Batch(cmds...)
 						}
@@ -4738,7 +4748,7 @@ func (m *UI) canScrollPartialDraw(scr uv.Screen) bool {
 	if m.dialog.HasDialogs() || m.composerAutocompleteVisible() {
 		return false
 	}
-	if m.isCompact && m.detailsOpen {
+	if m.detailsOpen {
 		return false
 	}
 	sb, ok := scr.(uv.ScreenBuffer)
@@ -4778,6 +4788,9 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	switch m.state {
 	case uiOnboarding, uiLanding:
+		if layout.tabs.Dy() > 0 {
+			uv.NewStyledString(m.renderLandingSessionTabs(layout.tabs.Dx())).Draw(scr, layout.tabs)
+		}
 		main := uv.NewStyledString(m.firstScreenView(layout.main.Dx(), layout.main.Dy()))
 		main.Draw(scr, layout.main)
 
@@ -4868,9 +4881,13 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 				m.inlineCursor = nil
 			}
 
-			// Draw details overlay in compact mode when open
-			if m.isCompact && m.detailsOpen {
-				m.drawSessionDetails(scr, layout.sessionDetails)
+			// Draw the catalog overlay whenever it is open, in both layouts.
+			if m.detailsOpen {
+				detailsArea := layout.main
+				if m.isCompact {
+					detailsArea = layout.sessionDetails
+				}
+				m.drawSessionDetails(scr, detailsArea)
 			}
 		}
 	}
@@ -4885,9 +4902,17 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			uv.NewStyledString(m.homeFooter(layout.status.Dx())).Draw(scr, layout.status)
 		}
 		m.status.SetMode(m.mode, m.permModeCached())
-		// In compact mode the sidebar is hidden, so the model, mode, context,
-		// cost, and cwd:branch move into an always-on status strip.
-		m.status.SetInfoStrip(m.compactStatusStrip())
+		// The compact layout hides the rail, so it keeps the full strip.
+		// In the full layout the rail holds the model, so the status bar
+		// carries only context usage and cost.
+		switch {
+		case m.isCompact:
+			m.status.SetInfoStrip(m.compactStatusStrip())
+		case m.state == uiChat && m.hasSession():
+			m.status.SetInfoStrip(m.chatStatusStrip())
+		default:
+			m.status.SetInfoStrip("")
+		}
 		m.status.Draw(scr, layout.status)
 	}
 
@@ -4946,7 +4971,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			// Don't show cursor if editor is not visible
 			return nil
 		}
-		if m.detailsOpen && m.isCompact {
+		if m.detailsOpen {
 			// Don't show cursor if details overlay is open
 			return nil
 		}
@@ -5092,7 +5117,6 @@ func (m *UI) ShortHelp() []key.Binding {
 		}
 	}
 
-	tab := k.Tab
 	commands := k.Commands
 	if m.focus == uiFocusEditor && m.textarea.Value() == "" {
 		commands.SetHelp("/ or ctrl+p", "commands")
@@ -5101,52 +5125,12 @@ func (m *UI) ShortHelp() []key.Binding {
 	switch m.state {
 	case uiInitialize:
 	case uiChat:
-		// The composer footer owns the esc interrupt hint, so the status
-		// bar does not repeat it here.
-
-		switch m.focus {
-		case uiFocusEditor:
-			tab.SetHelp("tab", "focus chat")
-		default:
-			tab.SetHelp("tab", "focus editor")
-		}
-
-		// No models key here: the chip next to the prompt owns ctrl+l,
-		// and a key appears once, next to the thing it acts on.
-		binds = append(
-			binds,
-			tab,
-			k.ShiftTab,
-			commands,
-		)
-		binds = append(binds, m.leaderChordBindings()...)
-
-		if m.canToggleSidebar() {
-			binds = append(binds, k.Chat.ToggleSidebar)
-		}
-
-		switch m.focus {
-		case uiFocusEditor:
-			binds = append(
-				binds,
-				k.Editor.Newline,
-			)
-		case uiFocusSidebar:
-			binds = append(
-				binds,
-				k.Chat.UpDown,
-				k.Chat.FocusChat,
-			)
-		case uiFocusMain:
-			binds = append(
-				binds,
-				k.Chat.UpDown,
-				k.Chat.UpDownOneItem,
-				k.Chat.PageUp,
-				k.Chat.PageDown,
-				k.Chat.Copy,
-			)
-		}
+		// The status bar shows only the keys that explain the screen:
+		// mode, commands, the catalog overlay, and full help. Everything
+		// else stays in FullHelp behind ctrl+g.
+		details := k.Chat.Details
+		details.SetHelp("ctrl+d", "details")
+		return []key.Binding{k.ShiftTab, commands, details, k.Help}
 	default:
 		// TODO: other states
 		// if m.session == nil {
@@ -5234,9 +5218,9 @@ func (m *UI) FullHelp() [][]key.Binding {
 		if hasSession {
 			mainBinds = append(mainBinds, k.Chat.NewSession, k.Chat.EndFollow)
 		}
-		if m.canToggleSidebar() {
-			mainBinds = append(mainBinds, k.Chat.ToggleSidebar)
-		}
+		details := k.Chat.Details
+		details.SetHelp("ctrl+d", "toggle details")
+		mainBinds = append(mainBinds, details, k.Chat.Background)
 
 		if leaderBinds := m.leaderChordBindings(); len(leaderBinds) > 0 {
 			mainBinds = append(mainBinds, leaderBinds...)
@@ -5448,17 +5432,14 @@ func (m *UI) toggleCompactMode() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// canToggleSidebar reports whether the sidebar can be shown right now, i.e.
-// a chat session is active and the terminal is large enough for the full
-// layout.
-func (m *UI) canToggleSidebar() bool {
-	return m.state == uiChat && m.hasSession() &&
-		m.width >= compactModeWidthBreakpoint &&
-		m.height >= compactModeHeightBreakpoint
-}
-
 // updateLayoutAndSize updates the layout and sizes of UI components.
 func (m *UI) updateLayoutAndSize() {
+	// The viewed session always owns a tab, including sessions created
+	// directly on the home screen and those restored before load messages.
+	if m.state == uiChat && m.hasSession() {
+		m.syncActiveTab()
+	}
+
 	// Determine if we should be in compact mode
 	if m.state == uiChat {
 		if m.forceCompactMode {
@@ -5600,14 +5581,6 @@ func (m *UI) updateSize() {
 		resizable.SetWidth(m.layout.editor.Dx())
 	}
 	m.renderPills()
-
-	// Handle different app states
-	switch m.state {
-	case uiChat:
-		if !m.isCompact {
-			m.cacheSidebarLogo(m.layout.sidebar.Dx())
-		}
-	}
 }
 
 // generateLayout calculates the layout rectangles for all UI components based
@@ -5680,12 +5653,16 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		uiLayout.main = appRect
 
 	case uiOnboarding, uiLanding:
-		// Both home states share one component. The static column sits
-		// above the prompt surface, which rests near the optical centre
-		// instead of being pinned to the bottom of the terminal.
+		// Both home states share one component. A seeded tab strip takes
+		// the very top row, full width. The static column sits above the
+		// prompt surface, which rests just below the optical centre.
+		if len(m.sessionTabs) > 0 && area.Dx() >= 44 && area.Dy() > 3 {
+			uiLayout.tabs = image.Rect(area.Min.X, area.Min.Y, area.Max.X, area.Min.Y+1)
+			appRect.Min.Y = max(appRect.Min.Y, uiLayout.tabs.Max.Y)
+		}
 		homeEditorHeight := max(m.textarea.Height()+firstScreenEditorMargin, editorHeight+1)
 		available := appRect.Dy()
-		top := max(0, available*2/5-homeEditorHeight/2)
+		top := max(0, available*3/5-homeEditorHeight/2)
 		top = min(top, max(0, available-homeEditorHeight))
 		editorTop := appRect.Min.Y + top
 		editorBottom := min(appRect.Max.Y, editorTop+homeEditorHeight)
@@ -5778,7 +5755,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 
 	// Carve the tab strip from the very top of the transcript, above the
 	// breadcrumb, whenever tabs exist and the pane can carry them.
-	if m.state == uiChat && len(m.sessionTabs) > 0 && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
+	if m.state == uiChat && m.hasSession() && uiLayout.main.Dx() >= 44 && uiLayout.main.Dy() > 2 {
 		var tabsRect, mainRect image.Rectangle
 		layout.Vertical(
 			layout.Len(1),
@@ -6521,7 +6498,7 @@ func (m *UI) clipPlaceholder(text string) string {
 func (m *UI) composerPlaceholder() string {
 	switch {
 	case m.homePrompt:
-		return homePlaceholder
+		return m.clipPlaceholder(fmt.Sprintf("Ask anything… %q", m.askExample))
 	case m.bangMode:
 		return m.clipPlaceholder(fmt.Sprintf("Run a command %q", m.shellExample))
 	default:
@@ -6550,7 +6527,6 @@ func (m *UI) renderEditorView(width int) string {
 		meta := m.composerMetadataRow(contentWidth)
 		metaBox := m.com.Styles.Editor.ComposerBody.
 			Width(contentWidth).
-			PaddingTop(1).
 			Render(meta)
 		rows = append(rows, metaBox)
 	}
@@ -6562,11 +6538,6 @@ func (m *UI) renderEditorView(width int) string {
 		return frame
 	}
 	return frame + "\n" + m.composerFooterRow(width)
-}
-
-// cacheSidebarLogo renders and caches the sidebar logo at the specified width.
-func (m *UI) cacheSidebarLogo(width int) {
-	m.sidebarLogo = renderLogo(m.com.Styles, true, m.com.IsHyper(), width)
 }
 
 // applyThemeForProvider swaps the active theme to the one associated with
@@ -6624,9 +6595,6 @@ func (m *UI) previewTheme(s styles.Styles) {
 func (m *UI) refreshStyles() {
 	t := m.com.Styles
 	m.invalidateSkillItems()
-	if m.layout.sidebar.Dx() > 0 {
-		m.cacheSidebarLogo(m.layout.sidebar.Dx())
-	}
 	m.applyTextareaStyles()
 	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Match)
 	m.attachments.SetStyles(t.Attachments)

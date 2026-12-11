@@ -71,9 +71,10 @@ func TestExtractMessageItemsCanonicalizesAliasTool(t *testing.T) {
 
 	out := ansi.Strip(tool.RawRender(120))
 	require.Contains(t, out, "Read")
-	require.Contains(t, out, "package main")
 	require.NotContains(t, out, "View")
 	require.NotContains(t, out, "<file>")
+	tool.(Expandable).ToggleExpanded()
+	require.Contains(t, ansi.Strip(tool.RawRender(120)), "package main")
 
 	copyText := tool.(*baseToolMessageItem).formatToolForCopy()
 	require.Contains(t, copyText, "## Read Tool Call")

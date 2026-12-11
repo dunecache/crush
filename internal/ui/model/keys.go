@@ -52,7 +52,6 @@ type KeyMap struct {
 		Tab               key.Binding
 		Details           key.Binding
 		TogglePills       key.Binding
-		ToggleSidebar     key.Binding
 		PillLeft          key.Binding
 		PillRight         key.Binding
 		Down              key.Binding
@@ -249,8 +248,8 @@ func DefaultKeyMap() KeyMap {
 		key.WithHelp("esc", "cancel"),
 	)
 	km.Chat.Background = key.NewBinding(
-		key.WithKeys("ctrl+shift+b"),
-		key.WithHelp("ctrl+shift+b", "background shell"),
+		key.WithKeys("ctrl+b", "ctrl+shift+b"),
+		key.WithHelp("ctrl+b", "background shell"),
 	)
 	km.Chat.Tab = key.NewBinding(
 		key.WithKeys("tab"),
@@ -263,10 +262,6 @@ func DefaultKeyMap() KeyMap {
 	km.Chat.TogglePills = key.NewBinding(
 		key.WithKeys("ctrl+t", "ctrl+space"),
 		key.WithHelp("ctrl+t", "toggle tasks"),
-	)
-	km.Chat.ToggleSidebar = key.NewBinding(
-		key.WithKeys("ctrl+b"),
-		key.WithHelp("ctrl+b", "toggle sidebar"),
 	)
 	km.Chat.PillLeft = key.NewBinding(
 		key.WithKeys("left"),
@@ -457,8 +452,6 @@ func actionBinding(km *KeyMap, action string) *key.Binding {
 		return &km.Chat.Details
 	case "toggle_pills":
 		return &km.Chat.TogglePills
-	case "toggle_sidebar":
-		return &km.Chat.ToggleSidebar
 	case "copy":
 		return &km.Chat.Copy
 	case "expand":

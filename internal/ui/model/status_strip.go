@@ -72,6 +72,30 @@ func (m *UI) compactStatusStrip() string {
 	return lipgloss.NewStyle().MaxWidth(compactStatusStripWidth).Render(strip)
 }
 
+// chatStatusStrip is the context summary shown on the status bar in the
+// full chat layout, where the rail already carries the model and mode.
+func (m *UI) chatStatusStrip() string {
+	if m.state != uiChat || !m.hasSession() || m.session == nil {
+		return ""
+	}
+
+	used := m.session.CompletionTokens + m.session.PromptTokens
+	var window int64
+	if model := m.selectedLargeModel(); model != nil {
+		window = model.CatwalkCfg.ContextWindow
+	}
+
+	summary := formatCompactTokens(used)
+	if window > 0 {
+		summary += fmt.Sprintf(" (%d%%)", int(float64(used)/float64(window)*100))
+	}
+	summary += fmt.Sprintf(" $%.2f", m.session.Cost)
+
+	return lipgloss.NewStyle().
+		MaxWidth(compactStatusStripWidth).
+		Render(m.com.Styles.Sidebar.WorkingDir.Render(summary))
+}
+
 // formatCompactTokens shortens a token count to K/M units for the strip.
 func formatCompactTokens(tokens int64) string {
 	switch {

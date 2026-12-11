@@ -1,15 +1,15 @@
                                         
-  ▎   1 Ask anything…                   
+     ▄▀▀▀▀ █▀▀▀▄ █   █ ▄▀▀▀▀ █   █      
+     █     █▀▀▀▄ █   █ ▀▀▀▀█ █▀▀▀█      
+  ▎   1 Ask anything… "fix broken       
+  ▎     tests"                          
   ▎                                     
   ▎                                     
   ▎                                     
   ▎                                     
-  ▎                                     
-    ○  no model yet                     
-    ? help                              
+  ▎ ○  no model yet                     
+                                ? help  
                                         
                                         
-                                        
-                                        
-  /                                     
+                                 devel  
                                         

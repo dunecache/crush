@@ -673,3 +673,67 @@ func TestSlashMCPPromptWarnsWhileBusy(t *testing.T) {
 	require.Contains(t, infoWarns(msgs), "Agent is busy, please wait before running a command...")
 	require.False(t, u.dialog.ContainsDialog(dialog.ArgumentsID))
 }
+
+// TestSlashTriggerAfterWhitespaceOpensPopup verifies "/" after whitespace
+// mid-prompt opens inline command completion at the trigger index.
+func TestSlashTriggerAfterWhitespaceOpensPopup(t *testing.T) {
+	t.Parallel()
+
+	u, _ := newSlashTestUI(t, "sess-1")
+	u.textarea.SetValue("please run ")
+	u.textarea.MoveToEnd()
+	u.handleKeyPressMsg(slashKey())
+	require.True(t, u.completionsOpen, "the popup opens after whitespace mid-prompt")
+	require.Equal(t, completions.ModeCommand, u.completions.Mode())
+	require.Equal(t, len("please run "), u.completionsStartIndex)
+}
+
+// TestSlashTriggerRejectsPathAndURL verifies a slash glued to a word (a path
+// or URL fragment) is typed literally and never opens the popup.
+func TestSlashTriggerRejectsPathAndURL(t *testing.T) {
+	t.Parallel()
+
+	for _, text := range []string{"a/b", "http://x", "dir/sub"} {
+		u, _ := newSlashTestUI(t, "sess-1")
+		u.textarea.SetValue(text)
+		u.textarea.MoveToEnd()
+		u.handleKeyPressMsg(slashKey())
+		require.False(t, u.completionsOpen, "%q must stay literal", text)
+	}
+}
+
+// TestSlashMidPromptSelectionInsertsOnly verifies selecting a row mid-prompt
+// inserts "/name " and preserves the surrounding prose instead of running
+// the command.
+func TestSlashMidPromptSelectionInsertsOnly(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newSlashTestUI(t, "sess-1")
+	u.textarea.SetValue("please ")
+	u.textarea.MoveToEnd()
+	u.handleKeyPressMsg(slashKey())
+	for _, r := range "hel" {
+		u.handleKeyPressMsg(runeKey(r))
+	}
+	cmd := u.handleKeyPressMsg(enterKey())
+	require.Equal(t, "please /help ", u.textarea.Value(), "text is inserted, prose preserved")
+	require.Empty(t, slashActions(cmd), "mid-prompt selection never runs a command")
+	require.Empty(t, ws.runPrompts)
+}
+
+// TestSlashFilterMidPrompt verifies filtering follows the trigger word while
+// typing past a mid-prompt slash.
+func TestSlashFilterMidPrompt(t *testing.T) {
+	t.Parallel()
+
+	u, _ := newSlashTestUI(t, "sess-1")
+	u.textarea.SetValue("do it ")
+	u.textarea.MoveToEnd()
+	u.handleKeyPressMsg(slashKey())
+	for _, r := range "the" {
+		u.handleKeyPressMsg(runeKey(r))
+	}
+	require.Equal(t, "the", u.completionsQuery, "the query is the text after the mid-prompt slash")
+	require.True(t, u.completionsOpen)
+	require.Contains(t, u.completions.Render(), "/themes")
+}

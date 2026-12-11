@@ -1,23 +1,23 @@
 
+                         ▄▀▀▀▀ █▀▀▀▄ █   █ ▄▀▀▀▀ █   █
+                         █     █▀▀▀▄ █   █ ▀▀▀▀█ █▀▀▀█
+                          ▀▀▀▀ ▀   ▀  ▀▀▀  ▀▀▀▀  ▀   ▀
 
-                                   c r u s h
+                                  crush devel
 
-                                                                              
-  ▎   1 Ask anything…                                                         
+                            …/tmp/crush-test · main
+  ▎                                                                           
+  ▎   1 Ask anything… "fix broken tests"                                      
   ▎                                                                           
   ▎                                                                           
   ▎                                                                           
   ▎                                                                           
   ▎                                                                           
-                                                                              
-    ●  Coder · Claude Sonnet 4
-    tab agents  ·  ctrl+p commands
+  ▎ Build · Claude Sonnet 4                                                   
+  ▎                                                                           
+                                            shift+tab mode  ·  ctrl+p commands
 
 
 
 
-
-
-
-
-  /tmp/crush-test                                                        devel
+                                                                         devel
