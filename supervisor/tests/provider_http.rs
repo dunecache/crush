@@ -14,6 +14,7 @@ use crush_supervisor::anthropic_provider::AnthropicProvider;
 use crush_supervisor::broker::Broker;
 use crush_supervisor::db::{CreateSessionParams, Db};
 use crush_supervisor::events;
+use crush_supervisor::google_provider::GoogleProvider;
 use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
@@ -26,6 +27,7 @@ use crush_supervisor::workspace::{Registry, RegistryError};
 
 #[derive(Default)]
 struct Captured {
+    request_line: String,
     headers: Vec<(String, String)>,
     body: serde_json::Value,
 }
@@ -109,9 +111,10 @@ async fn spawn_mock_impl(
             }
         };
         let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+        let request_line = head.lines().next().unwrap_or_default().to_string();
         let mut content_length = 0usize;
         let mut req_headers: Vec<(String, String)> = Vec::new();
-        for line in head.lines() {
+        for line in head.lines().skip(1) {
             if let Some((name, value)) = line.split_once(':') {
                 let name = name.trim().to_ascii_lowercase();
                 let value = value.trim().to_string();
@@ -132,6 +135,7 @@ async fn spawn_mock_impl(
         let body: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
         {
             let mut cap = cap.lock().expect("capture mutex");
+            cap.request_line = request_line;
             cap.headers = req_headers;
             cap.body = body;
         }
@@ -188,6 +192,16 @@ async fn collect_anthropic(
     provider: &AnthropicProvider,
     req: ProviderRequest,
 ) -> Vec<ProviderPart> {
+    let stream = provider.stream(&ctx(), req).await.expect("stream opens");
+    let mut stream = Box::pin(stream);
+    let mut parts = Vec::new();
+    while let Some(part) = stream.next().await {
+        parts.push(part);
+    }
+    parts
+}
+
+async fn collect_google(provider: &GoogleProvider, req: ProviderRequest) -> Vec<ProviderPart> {
     let stream = provider.stream(&ctx(), req).await.expect("stream opens");
     let mut stream = Box::pin(stream);
     let mut parts = Vec::new();
@@ -1105,5 +1119,259 @@ async fn anthropic_tool_loop_wire_tools_and_tool_result() {
         ]),
         "step-2 Anthropic messages: consecutive tool results group into one user turn: {}",
         cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_text_chunks_stop_and_usage_finish() {
+    // (a) Two text chunks + STOP + usage (arriving in a trailing
+    // chunk, as in the Go stream test) -> text parts then
+    // Finish(end_turn, usage). A thought part is skipped.
+    let body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                },
+            },
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.request_line,
+        "POST /v1beta/models/gemini-x:streamGenerateContent?alt=sse HTTP/1.1"
+    );
+    let api_key = cap
+        .headers
+        .iter()
+        .find(|(name, _)| name == "x-goog-api-key")
+        .map(|(_, value)| value.clone());
+    assert_eq!(api_key.as_deref(), Some("test-key"));
+    assert_eq!(
+        cap.body["contents"],
+        serde_json::json!([{"role": "user", "parts": [{"text": "hello"}]}])
+    );
+    assert!(
+        cap.body.get("generationConfig").is_none(),
+        "no maxOutputTokens carried -> no generationConfig: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_function_calls_accumulate_before_tool_use_finish() {
+    // (b) One functionCall part per chunk, each complete: both
+    // accumulate and emit (in order) before the finish. STOP with
+    // any functionCall present maps to tool_use, per Go.
+    let body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call-1\",\"name\":\"do\",\"args\":{\"x\":1}}}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call-2\",\"name\":\"shell\",\"args\":{\"command\":\"ls\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("run it")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::ToolCall {
+                id: "call-1".to_string(),
+                name: "do".to_string(),
+                input: "{\"x\":1}".to_string(),
+            },
+            ProviderPart::ToolCall {
+                id: "call-2".to_string(),
+                name: "shell".to_string(),
+                input: "{\"command\":\"ls\"}".to_string(),
+            },
+            ProviderPart::finish("tool_use"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_http_429_error_envelope_surfaces_status_and_message() {
+    // (c) Google's error envelope over HTTP 429, via the shared
+    // transport parser.
+    let body = r#"{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#;
+    let (base, _cap) = spawn_mock(429, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let err: ProviderError = match provider.stream(&ctx(), request("hello")).await {
+        Ok(_) => panic!("429 must fail the stream open"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, 429);
+    assert_eq!(err.message, "quota exceeded");
+    assert_eq!(err.title, "Too Many Requests");
+    assert!(!err.transport_retryable, "http() never marks retryable");
+}
+
+#[tokio::test]
+async fn google_stream_close_without_finish_reason_ends_without_finish() {
+    // (d) EOF with no finishReason anywhere: the stream simply
+    // ends (text parts only, no Finish, no synthesized error) and
+    // the supervisor's EOF rule reports the truncated step.
+    let body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]}}]}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_safety_finish_reason_passes_through_verbatim() {
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"SAFETY\"}]}\n\n";
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("partial".to_string()),
+            ProviderPart::finish("SAFETY"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_mid_stream_error_payload_ends_with_error_part() {
+    let body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n",
+        "data: {\"error\":{\"code\":500,\"message\":\"boom\",\"status\":\"INTERNAL\"}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Error(ProviderError::new("boom")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_request_carries_contents_tools_and_max_output_tokens() {
+    // Step-2 shape: assistant functionCall + tool result ride as
+    // model/user contents; tool definitions convert to Google
+    // functionDeclarations; carried max tokens land in
+    // generationConfig.maxOutputTokens.
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "sekrit".to_string(), "gemini-x".to_string())
+        .with_max_tokens(1234);
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "run ls".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![tool_call_part("call_1")],
+            ..Default::default()
+        },
+        Message {
+            role: "tool".to_string(),
+            parts: vec![tool_result_part("call_1", "ran", false)],
+            ..Default::default()
+        },
+    ];
+    req.tools = vec![shell_tool_def()];
+    let parts = collect_google(&provider, req).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["contents"],
+        serde_json::json!([
+            {"role": "user", "parts": [{"text": "run ls"}]},
+            {"role": "model", "parts": [{"functionCall": {
+                "id": "call_1",
+                "name": "shell",
+                "args": {"command": "ls"},
+            }}]},
+            {"role": "user", "parts": [{"functionResponse": {
+                "id": "call_1",
+                "name": "shell",
+                "response": {"result": "ran"},
+            }}]},
+        ]),
+        "step-2 Google contents: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["generationConfig"],
+        serde_json::json!({"maxOutputTokens": 1234})
+    );
+    assert_eq!(
+        cap.body["tools"],
+        serde_json::json!([{
+            "functionDeclarations": [{
+                "name": "shell",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"command": {"type": "STRING"}},
+                    "required": ["command"],
+                },
+            }],
+        }]),
+        "Google tools wire shape: {}",
+        cap.body
+    );
+    let api_key = cap
+        .headers
+        .iter()
+        .find(|(name, _)| name == "x-goog-api-key")
+        .map(|(_, value)| value.clone());
+    assert_eq!(api_key.as_deref(), Some("sekrit"));
+}
+
+#[tokio::test]
+async fn google_empty_api_key_omits_api_key_header() {
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, String::new(), "gemini-x".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2);
+    let cap = cap.lock().expect("capture mutex");
+    assert!(
+        cap.headers.iter().all(|(name, _)| name != "x-goog-api-key"),
+        "empty api key must omit x-goog-api-key, got: {:?}",
+        cap.headers
     );
 }

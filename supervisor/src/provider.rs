@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::anthropic_provider::AnthropicProvider;
 use crate::config_sync::ConfigSnapshot;
+use crate::google_provider::GoogleProvider;
 use crate::openai_provider::OpenAiProvider;
 use crate::proto;
 use crate::supervisor::CancellationToken;
@@ -456,13 +457,22 @@ pub fn provider_from_env() -> Arc<dyn Provider> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProviderConfig {
     /// True for the Anthropic Messages client, false for the
-    /// OpenAI-compatible chat-completions client.
+    /// OpenAI-compatible chat-completions client (unless
+    /// `google` is set).
     pub anthropic: bool,
+    /// True for the Google AI Studio client (`type: "google"`).
+    pub google: bool,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     /// Anthropic only; the OpenAI-compatible client ignores this.
     pub max_tokens: i64,
+    /// The selected model's own positive `max_tokens`, when it
+    /// carries one. `max_tokens` above falls back to 8192 for
+    /// Anthropic's mandatory field; Google's
+    /// `generationConfig.maxOutputTokens` is only sent when this
+    /// is `Some`.
+    pub selected_max_tokens: Option<i64>,
     /// Per-request idle timeout from the snapshot's
     /// `options.request_timeout`: `Some` bounds each request,
     /// `None` disables the watchdog (configured zero). Unset in
@@ -477,6 +487,7 @@ impl std::fmt::Debug for ResolvedProviderConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedProviderConfig")
             .field("anthropic", &self.anthropic)
+            .field("google", &self.google)
             .field("base_url", &self.base_url)
             .field(
                 "api_key",
@@ -490,6 +501,7 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             )
             .field("model", &self.model)
             .field("max_tokens", &self.max_tokens)
+            .field("selected_max_tokens", &self.selected_max_tokens)
             .field("request_timeout", &self.request_timeout)
             .finish()
     }
@@ -500,6 +512,10 @@ pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Default OpenAI API base for the `openai` provider type (the
 /// client appends `/chat/completions`).
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default Google AI Studio API base for the `google` provider
+/// type (the client appends
+/// `/v1beta/models/{model}:streamGenerateContent`).
+pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 /// Anthropic `max_tokens` when the selected model carries none (or a
 /// non-positive one).
 pub const DEFAULT_ANTHROPIC_MAX_TOKENS: i64 = 8192;
@@ -577,7 +593,10 @@ pub fn expand_env(template: &str) -> String {
 /// (pinned choice: the server's 401 surfaces through the normal
 /// provider error path; resolution never refreshes tokens). The
 /// snapshot's `options.request_timeout` resolves onto the config
-/// (120s default, zero disables).
+/// (120s default, zero disables). A `google` entry additionally
+/// fails closed as not-configured on a Vertex-shaped base
+/// (contains `projects/`): Vertex OAuth2 is deferred, only the
+/// AI Studio API-key path resolves.
 pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
@@ -611,13 +630,15 @@ pub fn resolve_provider_config(
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     // ProviderConfig.Type defaults to openai when empty/missing;
-    // only "anthropic" selects the Messages client, everything else
-    // is OpenAI-compatible.
+    // "anthropic" selects the Messages client, "google" selects
+    // the AI Studio client (Vertex OAuth is deferred, above and
+    // below), and everything else is OpenAI-compatible.
     let kind = entry
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let anthropic = kind == "anthropic";
+    let google = kind == "google";
     let explicit_base = entry
         .get("base_url")
         .and_then(Value::as_str)
@@ -627,11 +648,19 @@ pub fn resolve_provider_config(
         explicit_base.to_string()
     } else if anthropic {
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
+    } else if google {
+        GOOGLE_DEFAULT_BASE_URL.to_string()
     } else if kind.is_empty() || kind == "openai" {
         OPENAI_DEFAULT_BASE_URL.to_string()
     } else {
         return Err(ProviderError::provider_not_configured_for(provider_id));
     };
+    if google && base_url.contains("projects/") {
+        // Vertex-shaped base (`.../projects/{project}/locations/...`):
+        // the AI Studio client cannot serve it and Vertex OAuth2
+        // auth is deferred, so fail fast as not-configured.
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    }
     // The resolved base URL must be a plain http(s) URL with no
     // userinfo or control characters: anything else is a clean
     // non-retryable error here, before any request could be sent
@@ -642,11 +671,11 @@ pub fn resolve_provider_config(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let max_tokens = selected
+    let selected_max_tokens = selected
         .get("max_tokens")
         .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+        .filter(|value| *value > 0);
+    let max_tokens = selected_max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
     // The request timeout rides along from the snapshot's
     // `options.request_timeout` (Go `GetRequestTimeout` semantics
     // via the config getter): unset is the 120s default, zero
@@ -660,10 +689,12 @@ pub fn resolve_provider_config(
     };
     Ok(ResolvedProviderConfig {
         anthropic,
+        google,
         base_url,
         api_key: expand_env(raw_api_key),
         model,
         max_tokens,
+        selected_max_tokens,
         request_timeout,
     })
 }
@@ -680,6 +711,12 @@ pub fn resolve_provider(
     if cfg.anthropic {
         Ok(Arc::new(
             AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
+                .with_request_timeout(cfg.request_timeout),
+        ))
+    } else if cfg.google {
+        Ok(Arc::new(
+            GoogleProvider::new(cfg.base_url, cfg.api_key, cfg.model)
+                .with_max_tokens(cfg.selected_max_tokens.unwrap_or(0))
                 .with_request_timeout(cfg.request_timeout),
         ))
     } else {
@@ -884,10 +921,12 @@ mod tests {
     fn resolved_config_debug_redacts_the_api_key() {
         let cfg = ResolvedProviderConfig {
             anthropic: false,
+            google: false,
             base_url: "http://localhost:9/v1".to_string(),
             api_key: "super-secret-key".to_string(),
             model: "m".to_string(),
             max_tokens: 8192,
+            selected_max_tokens: None,
             request_timeout: Some(Duration::from_secs(120)),
         };
         let rendered = format!("{cfg:?}");
@@ -945,6 +984,79 @@ mod tests {
         assert!(!cfg.anthropic);
         assert_eq!(cfg.api_key, "lit-key");
         assert_eq!(cfg.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn resolve_provider_google_defaults_base_and_carries_selected_max_tokens() {
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        let cfg = resolve_provider_config(&snap, &sel).expect("google entry resolves");
+        assert!(cfg.google, "type google must pick the Google client");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+        assert_eq!(cfg.model, "gemini-x");
+        assert_eq!(
+            cfg.selected_max_tokens, None,
+            "no max_tokens on the selected model -> no generationConfig"
+        );
+        assert!(resolve_provider(&snap, &sel).is_ok());
+
+        sel["max_tokens"] = serde_json::json!(4096);
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert_eq!(cfg.selected_max_tokens, Some(4096));
+        assert_eq!(cfg.max_tokens, 4096);
+
+        // An explicit base wins over the AI Studio default.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key",
+                       "base_url": "http://localhost:9"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("explicit google base resolves");
+        assert!(cfg.google);
+        assert_eq!(cfg.base_url, "http://localhost:9");
+    }
+
+    #[test]
+    fn resolve_provider_google_vertex_shaped_base_is_not_configured() {
+        // Vertex is deferred: a projects/-shaped base can never be
+        // served by the AI Studio client.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key",
+                "base_url": "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect_err("vertex-shaped google base must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+        assert!(resolve_provider(&snap, &selected("gemini", "gemini-x")).is_err());
+    }
+
+    #[test]
+    fn resolve_provider_google_oauth_only_is_not_configured_but_key_resolves() {
+        // Vertex deferral: oauth present with no api_key is
+        // not-configured, even for the google kind.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "oauth": {"access_token": "tok"}}
+        }));
+        let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect_err("google oauth-only entry is deferred");
+        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+
+        // OAuth present alongside an api_key resolves through the
+        // key against the AI Studio default base.
+        unsafe { std::env::set_var("CRUSH_SUP_TEST_GOOGLE_KEY", "google-key") }
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "oauth": {"access_token": "tok"},
+                       "api_key": "$CRUSH_SUP_TEST_GOOGLE_KEY"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("google oauth + api_key template resolves via the key");
+        assert!(cfg.google);
+        assert_eq!(cfg.api_key, "google-key");
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_GOOGLE_KEY") }
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod config_sync;
 pub mod db;
 pub mod events;
 pub mod gate;
+pub mod google_provider;
 pub mod openai_provider;
 pub mod proto;
 pub mod provider;
