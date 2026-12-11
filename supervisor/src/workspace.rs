@@ -2018,50 +2018,190 @@ mod tests {
         lifecycle_cleanup(&registry, &dir);
     }
 
-    /// I1: the pending-decrement settle re-arms idle shutdown
-    /// unconditionally (Go's deferred `scheduleShutdownIfIdleLocked`),
-    /// covering the race where a slow create dedupes onto a workspace
-    /// that is retired/deleted while the create is still pending —
-    /// the teardown's own idle scheduling was declined (`pending > 0`)
-    /// and only the settle can re-arm. Attempt-looped because the
-    /// interleaving is a genuine thread race; every other interleaving
-    /// also ends idle-armed via its own path, so a correct build
-    /// fires on (nearly) every attempt.
-    #[tokio::test]
+    /// I1 (deterministic): the pending-decrement settle re-arms idle
+    /// shutdown unconditionally (Go's deferred
+    /// `scheduleShutdownIfIdleLocked`, backend.go:500-515), covering
+    /// a slow create that dedupes onto a workspace which then goes
+    /// away while the create is still pending: the teardown's own
+    /// scheduling was declined (`pending > 0`) and only the settle
+    /// can re-arm. An err-only settle leaks the empty server and
+    /// this test times out.
+    ///
+    /// Staging (condition gates, no retry loop): a spawned create
+    /// runs on a fresh directory (its DB open + migrations keep
+    /// `pending == 1` observable); while it is pending, a workspace
+    /// X holding client A's detach-grace claim is inserted directly
+    /// (white-box: X needs no live DB handle for the registry paths
+    /// under test). The create's re-check then dedups onto X and
+    /// registers client B. The test spin-polls the registry lock
+    /// until B's registration is observable and KEEPS the lock —
+    /// the create's settle needs the same lock, so the settle is
+    /// now gated. Under the held lock the test performs exactly
+    /// what X's timer expiries would serialize to (`expire_hold`'s
+    /// forget + removal + `schedule_idle_locked`, which must
+    /// decline while pending), then releases the lock: the real
+    /// settle runs next, with no further workspace removals to arm
+    /// idle through any other path.
+    #[tokio::test(flavor = "multi_thread")]
     async fn lifecycle_idle_rearm_after_deduped_create_settle() {
         const CLIENT_B: &str = "550e8400-e29b-41d4-a716-446655440002";
-        for _attempt in 0..15 {
-            let (registry, dir, fires) = lifecycle_registry(false);
-            registry.set_create_grace(std::time::Duration::from_secs(30));
-            registry.set_idle_shutdown_delay(std::time::Duration::from_millis(60));
-            let reg_b = registry.clone();
-            let dir_b = dir.clone();
-            let b = std::thread::spawn(move || {
-                reg_b.create(proto::Workspace {
-                    path: dir_b.display().to_string(),
-                    client_id: CLIENT_B.to_string(),
-                    ..Default::default()
-                })
-            });
-            let a = lifecycle_create(&registry, &dir);
-            let _ = registry.retire_client(CLIENT_B);
-            let _ = registry.delete(&a.id, LIFECYCLE_CLIENT);
-            let _ = b.join();
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
-            let mut fired = false;
-            while tokio::time::Instant::now() < deadline {
-                if fires.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
-                    fired = true;
+        let (registry, dir, fires) = lifecycle_registry(false);
+        registry.set_create_grace(std::time::Duration::from_secs(30));
+        registry.set_idle_shutdown_delay(std::time::Duration::from_millis(60));
+        let key = resolve_key(&dir.to_string_lossy());
+        let x_id = new_uuid();
+
+        // Slow create for the same path on a fresh directory: its
+        // DB open + migrations keep `pending == 1` observable.
+        let reg_b = registry.clone();
+        let dir_b = dir.clone();
+        let create_b = tokio::spawn(async move {
+            reg_b.create(proto::Workspace {
+                path: dir_b.display().to_string(),
+                client_id: CLIENT_B.to_string(),
+                ..Default::default()
+            })
+        });
+
+        // Gate 1: wait until the create is admitted and pending.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let inner = registry.lock();
+                if inner.pending == 1 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "slow create never became pending"
+                );
             }
-            lifecycle_cleanup(&registry, &dir);
-            if fired {
-                return;
-            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        panic!("idle shutdown never fired after deduped-create settle race");
+
+        // Insert X (client A's detach-grace claim) — the workspace
+        // the pending create will dedup onto at its re-check.
+        {
+            let mut inner = registry.lock();
+            assert!(
+                inner.path_index.is_empty(),
+                "staging missed the pending window: create already registered"
+            );
+            let mut proto_ws = proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: LIFECYCLE_CLIENT.to_string(),
+                ..Default::default()
+            };
+            proto_ws.id = x_id.clone();
+            let mut clients = HashMap::new();
+            clients.insert(
+                LIFECYCLE_CLIENT.to_string(),
+                ClientState {
+                    streams: 0,
+                    current_session_id: "s1".to_string(),
+                    session_reported: true,
+                    released: false,
+                    hold: true,
+                    hold_gen: 7,
+                },
+            );
+            let ws = Workspace {
+                proto: proto_ws,
+                resolved_path: key.clone(),
+                config: ConfigSnapshot::new(None),
+                clients,
+                host_context: proto::HostContext::default(),
+                host_theme: String::new(),
+                db_dir: None,
+                db_pool: None,
+                run_cancels: Vec::new(),
+                claim_ended_hooks: Vec::new(),
+                auto_approved_sessions: HashSet::new(),
+            };
+            inner.path_index.insert(key.clone(), x_id.clone());
+            inner.workspaces.insert(x_id.clone(), ws);
+        }
+
+        // Gate 2: spin-poll until B's dedup registration on X is
+        // observable, keeping the lock from that moment — the
+        // create's settle cannot proceed until we release it.
+        let has_fn = registry.has_shutdown_fn();
+        assert!(has_fn, "lifecycle registry registers a callback");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Scoped block: the registry guard ends before any await.
+        {
+            let mut inner = loop {
+                let guard = registry.lock();
+                let registered = guard
+                    .workspaces
+                    .get(&x_id)
+                    .is_some_and(|ws| ws.clients.contains_key(CLIENT_B));
+                if registered {
+                    break guard;
+                }
+                drop(guard);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pending create never deduped onto the staged workspace"
+                );
+                std::thread::yield_now();
+            };
+
+            // Staged expiries under the held lock: both claims end, X is
+            // removed, and idle scheduling must decline (pending > 0) —
+            // exactly `expire_hold`'s serialized effect.
+            assert_eq!(
+                inner.pending, 1,
+                "staging window missed: create settled before expiries staged"
+            );
+            {
+                let ws = inner.workspaces.get_mut(&x_id).expect("staged workspace");
+                ws.forget_client(LIFECYCLE_CLIENT);
+                ws.forget_client(CLIENT_B);
+                assert!(ws.clients.is_empty());
+            }
+            let removed = inner.workspaces.remove(&x_id).expect("staged workspace");
+            assert_eq!(
+                inner.path_index.get(&key).map(|v| v.as_str()),
+                Some(x_id.as_str())
+            );
+            inner.path_index.remove(&key);
+            drop(removed);
+            let declined = Registry::schedule_idle_locked(&mut inner, has_fn);
+            assert!(
+                matches!(declined, IdleAction::None),
+                "expiry-time scheduling must decline while a create is pending"
+            );
+            assert_eq!(
+                fires.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "idle callback must not have fired before the settle"
+            );
+        }
+
+        // The real settle runs now: Ok (deduped), pending -> 0, and
+        // the unconditional schedule must arm idle shutdown. No
+        // further removals occur after this point.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), create_b)
+            .await
+            .expect("deduped create settles")
+            .expect("create task joins");
+        let deduped = outcome.expect("create dedups Ok");
+        assert_eq!(deduped.id, x_id, "create returned the deduped workspace");
+
+        lifecycle_wait_until("idle shutdown after deduped settle", || {
+            fires.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            fires.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "idle callback fires exactly once, armed by the settle"
+        );
+        assert!(registry.is_empty(), "no workspace remains");
+        assert!(registry.closing(), "idle expiry latches closing");
+        lifecycle_cleanup(&registry, &dir);
     }
 
     /// I5 (registry decision): a claim ending while another client
