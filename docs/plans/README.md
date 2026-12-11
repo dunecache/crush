@@ -8,7 +8,7 @@ DESIGN.md §5; if a plan here disagrees with DESIGN.md, DESIGN.md wins.
 This directory (`docs/plans/`) is the home for tracked work. If a plan or todo
 is not listed here, it is not tracked.
 
-Last updated: 2026-12-07.
+Last updated: 2026-12-11.
 
 ## Rules
 
@@ -40,7 +40,8 @@ Last updated: 2026-12-07.
 | [`provider-registration-migration.md`](provider-registration-migration.md) | **Proposal** — not implemented | Move provider registration/auth to packages + credential store |
 | [`hooks-backlog.md`](hooks-backlog.md) | **Backlog** — unimplemented ideas | Future hooks features (not part of the current contract) |
 | [`config-backlog.md`](config-backlog.md) | **Backlog** — unimplemented ideas | Future config features (not part of the current contract) |
-| [`lsp-mcp-perf.md`](lsp-mcp-perf.md) | **Implemented** (`perf/lsp-mcp-lifecycle`); race parity remains | LSP candidate index/catalog reuse, MCP idempotent init, per-workspace scoping |
+| [`lsp-mcp-perf.md`](lsp-mcp-perf.md) | **Implemented** (`perf/lsp-mcp-lifecycle`); race parity remains | LSP candidate index/catalog reuse, MCP idempotent init, per-workspace scoping. LSP half superseded by `delete-lsp` below |
+| [`delete-lsp.md`](delete-lsp.md) | **Implemented** on `delete-lsp` branch (pending merge) | Remove built-in LSP client, spawned servers per instance, config/UI/proto surface; diagnostics via build/tests |
 
 Reference material (not plans): [`docs/design/DESIGN.md`](../design/DESIGN.md)
 (design authority; status tracked here and in its §§4, 8),
@@ -75,4 +76,5 @@ detail.
   discovered, and `--worktree` creates a worktree plus session from the CLI.
   Per-location MCP servers remain out of scope.
 - **`lsp-mcp-perf`:** race/CI parity (needs a supported runner); the rest is
-  done. `bench.yml` can be dispatched once merged to `main`.
+  done. `bench.yml` can be dispatched once merged to `main`. (Its LSP
+  candidate-index work is moot after `delete-lsp`; MCP parts remain.)
