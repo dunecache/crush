@@ -1,8 +1,7 @@
-┃                                     
-┃   > Explain this codebase           
-┃ :::                                 
-┃ :::                                 
-┃                                     
-┃ Claude Sonnet 4  200K context       
-╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-/tmp/crush-test:main
+│                                     
+│   > Explain this codebase           
+│ :::                                 
+│ :::                                 
+│ Build · Claude Sonnet 4             
+                                      
+                  /tmp/crush-test:main

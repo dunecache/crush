@@ -126,17 +126,59 @@ func TestSessionDeletedCurrentTabNavigatesToNeighbor(t *testing.T) {
 func TestRenderSessionTabs(t *testing.T) {
 	t.Parallel()
 	m := newNavTestUI()
-	require.Empty(t, m.renderSessionTabs(80))
+	plain := ansi.Strip(m.renderSessionTabs(80))
+	require.Contains(t, plain, "│")
+	require.Contains(t, plain, "+")
 
 	m.sessionTabs = []string{"p", "a", "b"}
 	m.activeSessionTab = 1
-	plain := ansi.Strip(m.renderSessionTabs(80))
+	plain = ansi.Strip(m.renderSessionTabs(80))
 	require.Contains(t, plain, "Parent")
 	require.Contains(t, plain, "│")
 	require.NotContains(t, plain, "\n")
 	require.LessOrEqual(t, ansi.StringWidth(plain), 80)
 
 	require.Empty(t, m.renderSessionTabs(43))
+}
+
+func TestTabStripClickActivatesTabAndNewSession(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI()
+	m.state = uiChat
+	m.sessionTabs = []string{"p", "a", "b"}
+	m.activeSessionTab = 1
+	m.width, m.height = 80, 24
+	m.updateLayoutAndSize()
+
+	hits := m.tabHits(m.layout.tabs.Dx())
+	require.Len(t, hits, 4, "three tabs plus the new-session affordance")
+	activateHit := hits[0]
+	actionHit := hits[len(hits)-1]
+	require.Equal(t, 0, activateHit.idx)
+
+	// Clicking the first (inactive) tab activates it.
+	handled, cmd := m.handleTabStripClick(tea.MouseClickMsg(tea.Mouse{
+		X: m.layout.tabs.Min.X + activateHit.start, Y: m.layout.tabs.Min.Y, Button: tea.MouseLeft,
+	}))
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+	require.Equal(t, 0, m.activeSessionTab)
+
+	// Clicking the active tab is consumed without navigating.
+	handled, cmd = m.handleTabStripClick(tea.MouseClickMsg(tea.Mouse{
+		X: m.layout.tabs.Min.X + hits[1].start, Y: m.layout.tabs.Min.Y, Button: tea.MouseLeft,
+	}))
+	require.True(t, handled)
+	require.Nil(t, cmd)
+
+	// Clicking "+" starts a new session.
+	m.activeSessionTab = 1
+	handled, cmd = m.handleTabStripClick(tea.MouseClickMsg(tea.Mouse{
+		X: m.layout.tabs.Min.X + actionHit.start, Y: m.layout.tabs.Min.Y, Button: tea.MouseLeft,
+	}))
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+	require.Equal(t, uiLanding, m.state)
 }
 
 func TestHandleTabKeyCycles(t *testing.T) {
@@ -157,4 +199,50 @@ func TestHandleTabKeyCycles(t *testing.T) {
 	require.True(t, handled)
 	require.NotNil(t, cmd)
 	require.Equal(t, []string{"a", "c"}, m.sessionTabs)
+}
+
+func TestSeedLandingTabsOnlyMatchesWorkingDir(t *testing.T) {
+	t.Parallel()
+	ui := newHomeEditorUI()
+	ui.state = uiLanding
+	ui.session = nil
+	ui.com.Workspace = &testWorkspace{dir: "/repo/app"}
+
+	ui.applySessionList([]session.Session{
+		{ID: "old", Title: "Old", Directory: "/repo/app", UpdatedAt: 1},
+		{ID: "new", Title: "New", Directory: "/repo/app", UpdatedAt: 3},
+		{ID: "other", Title: "Other", Directory: "/repo/other", UpdatedAt: 9},
+		{ID: "nodir", Title: "No dir", UpdatedAt: 10},
+		{ID: "child", Title: "Child", ParentSessionID: "new", Directory: "/repo/app", UpdatedAt: 11},
+	})
+
+	require.Equal(t, []string{"new", "old"}, ui.sessionTabs)
+	require.Equal(t, 0, ui.activeSessionTab)
+}
+
+func TestSeedLandingTabsEmptyFromNewFolder(t *testing.T) {
+	t.Parallel()
+	ui := newHomeEditorUI()
+	ui.state = uiLanding
+	ui.session = nil
+	ui.com.Workspace = &testWorkspace{dir: "/repo/fresh"}
+
+	ui.applySessionList([]session.Session{
+		{ID: "a", Title: "A", Directory: "/repo/other", UpdatedAt: 2},
+		{ID: "b", Title: "B", Directory: "/repo/app", UpdatedAt: 3},
+	})
+
+	require.Empty(t, ui.sessionTabs)
+}
+
+func TestLandingTabsShowNewSessionActionRightAligned(t *testing.T) {
+	t.Parallel()
+	m := newNavTestUI()
+	m.sessionTabs = []string{"p", "a", "b"}
+	m.activeSessionTab = 0
+
+	plain := ansi.Strip(m.renderLandingSessionTabs(80))
+	require.Contains(t, plain, "+ New session")
+	require.True(t, strings.HasSuffix(plain, "+ New session"), "the action is pinned to the right edge")
+	require.LessOrEqual(t, ansi.StringWidth(plain), 80)
 }

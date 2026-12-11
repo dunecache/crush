@@ -158,13 +158,6 @@ func TestLeaderHelpReflectsOverride(t *testing.T) {
 	u.com.Workspace = keybindTestWorkspace()
 	u.attachments = attachments.New(nil, attachments.Keymap{})
 
-	shortKeys := map[string]string{}
-	for _, b := range u.ShortHelp() {
-		shortKeys[b.Help().Desc] = b.Help().Key
-	}
-	require.Equal(t, "ctrl+space", shortKeys["leader"])
-	require.Equal(t, "m", shortKeys["models"])
-
 	fullKeys := map[string]string{}
 	for _, row := range u.FullHelp() {
 		for _, b := range row {
@@ -189,6 +182,7 @@ func TestDirectOverrideHelpReflectsOverride(t *testing.T) {
 
 	u := newTestUI()
 	u.keyMap = DefaultKeyMap()
+	u.state = uiInitialize
 	require.NoError(t, ApplyKeybindings(&u.keyMap, "", map[string]string{
 		"quit": "ctrl+q",
 	}))

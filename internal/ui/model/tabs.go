@@ -2,11 +2,13 @@ package model
 
 import (
 	"fmt"
+	"image"
 	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -275,19 +277,171 @@ func (m *UI) sessionTabTitles() map[string]string {
 	return titles
 }
 
-// renderSessionTabs draws the tab strip on one line. It renders
+// tabHit is one rendered tab segment's horizontal span, relative to
+// the strip's left edge. idx is the session-tab index it activates, or
+// -1 for the trailing new-session affordance.
+type tabHit struct {
+	idx        int
+	start, end int
+}
+
+// visibleTabIDs mirrors the id resolution in renderSessionTabsWithAction:
+// the viewed session stands in when no tab has been seeded yet.
+func (m *UI) visibleTabIDs() []string {
+	if len(m.sessionTabs) > 0 {
+		return m.sessionTabs
+	}
+	if m.hasSession() {
+		return []string{m.session.ID}
+	}
+	return nil
+}
+
+// tabStripAction reports whether the trailing action affordance renders
+// for the current state, mirroring the draw paths.
+func (m *UI) tabStripAction() string {
+	switch m.state {
+	case uiChat:
+		return "+"
+	case uiLanding, uiOnboarding:
+		return "+ New session"
+	default:
+		return ""
+	}
+}
+
+// tabHits recomputes the rendered segments' spans for a strip of the
+// given width, mirroring renderSessionTabsWithAction's segmentation so
+// hit testing agrees with what was drawn. Segments are clipped to the
+// strip width; the action affordance starts one cell past the last
+// segment's trailing rule.
+func (m *UI) tabHits(width int) []tabHit {
+	ids := m.visibleTabIDs()
+	if width < 44 || len(ids) == 0 {
+		return nil
+	}
+	action := m.tabStripAction()
+	stripWidth := width
+	if action != "" {
+		stripWidth -= ansi.StringWidth(action) + 1
+	}
+	if stripWidth < 20 {
+		return nil
+	}
+	chosen, overflow := tabSelections(ids, m.activeTabIndex(), stripWidth)
+	n := len(chosen)
+	if overflow > 0 {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	available := stripWidth - (n + 1)
+	if available < n {
+		return nil
+	}
+	base := available / n
+	extra := available % n
+	hits := make([]tabHit, 0, n+1)
+	x := 1 // leading rule
+	for i := range n {
+		segWidth := base
+		if i < extra {
+			segWidth++
+		}
+		if segWidth-2 < 1 {
+			return nil
+		}
+		idx := -1
+		if i < len(chosen) {
+			idx = chosen[i]
+		}
+		hits = append(hits, tabHit{idx: idx, start: x, end: x + segWidth - 1})
+		x += segWidth
+	}
+	if action != "" {
+		hits = append(hits, tabHit{idx: -1, start: x + 1, end: x + ansi.StringWidth(action)})
+	}
+	for i := range hits {
+		hits[i].start = min(hits[i].start, width-1)
+		hits[i].end = min(hits[i].end, width-1)
+	}
+	return hits
+}
+
+// handleTabStripClick activates the tab (or the new-session affordance)
+// under a click inside the tab strip rect. It reports whether the
+// click was consumed, plus the command to run.
+func (m *UI) handleTabStripClick(msg tea.MouseClickMsg) (bool, tea.Cmd) {
+	if msg.Button != tea.MouseLeft {
+		return false, nil
+	}
+	if m.layout.tabs.Dy() == 0 || !image.Pt(msg.X, msg.Y).In(m.layout.tabs) {
+		return false, nil
+	}
+	relX := msg.X - m.layout.tabs.Min.X
+	for _, hit := range m.tabHits(m.layout.tabs.Dx()) {
+		if relX < hit.start || relX > hit.end {
+			continue
+		}
+		if hit.idx < 0 {
+			if m.isAgentBusy() {
+				return true, util.ReportWarn("Agent is busy, please wait before starting a new session...")
+			}
+			return true, m.newSession()
+		}
+		if hit.idx == m.activeTabIndex() && m.hasSession() {
+			return true, nil
+		}
+		return true, m.activateSessionTab(hit.idx)
+	}
+	// Inside the strip but on no segment (the leading rule or a gap):
+	// still consume the click so it never falls through to the chat.
+	return true, nil
+}
+
+// renderSessionTabs draws the chat tab strip on one line. It renders
 // nothing below 44 columns or with no tabs, mirroring the other narrow
 // degradations.
 func (m *UI) renderSessionTabs(width int) string {
-	if width < 44 || len(m.sessionTabs) == 0 {
+	return m.renderSessionTabsWithAction(width, "+")
+}
+
+// renderLandingSessionTabs draws the home tab strip with the new-session
+// affordance pinned to the right edge.
+func (m *UI) renderLandingSessionTabs(width int) string {
+	return m.renderSessionTabsWithAction(width, "+ New session")
+}
+
+// renderSessionTabsWithAction draws the tab strip on one line and, when
+// action is non-empty, reserves the right edge for it.
+func (m *UI) renderSessionTabsWithAction(width int, action string) string {
+	ids := m.sessionTabs
+	active := m.activeTabIndex()
+	if len(ids) == 0 && m.hasSession() {
+		ids = []string{m.session.ID}
+		active = 0
+	}
+	if width < 44 || len(ids) == 0 {
 		return ""
 	}
 	t := m.com.Styles
 	if t == nil {
 		return ""
 	}
-	active := m.activeTabIndex()
-	chosen, overflow := tabSelections(m.sessionTabs, active, width)
+	actionText := ""
+	if action != "" {
+		actionText = t.Tool.AgentName.Bold(true).Render(action)
+	}
+	stripWidth := width
+	if actionText != "" {
+		stripWidth -= ansi.StringWidth(actionText) + 1
+	}
+	if stripWidth < 20 {
+		return ""
+	}
+
+	chosen, overflow := tabSelections(ids, active, stripWidth)
 	titles := m.sessionTabTitles()
 
 	type segment struct {
@@ -296,9 +450,9 @@ func (m *UI) renderSessionTabs(width int) string {
 	}
 	segments := make([]segment, 0, len(chosen)+1)
 	for _, idx := range chosen {
-		label := titles[m.sessionTabs[idx]]
+		label := titles[ids[idx]]
 		if label == "" {
-			label = m.sessionTabs[idx]
+			label = ids[idx]
 		}
 		segments = append(segments, segment{text: label, active: idx == active})
 	}
@@ -306,7 +460,7 @@ func (m *UI) renderSessionTabs(width int) string {
 		segments = append(segments, segment{text: fmt.Sprintf("+%d", overflow)})
 	}
 
-	available := width - (len(segments) + 1)
+	available := stripWidth - (len(segments) + 1)
 	if available < len(segments) {
 		return ""
 	}
@@ -332,6 +486,10 @@ func (m *UI) renderSessionTabs(width int) string {
 		}
 		b.WriteString(style.Render(" " + text + " "))
 		b.WriteString("│")
+	}
+	if actionText != "" {
+		b.WriteString(" ")
+		b.WriteString(actionText)
 	}
 	return b.String()
 }
@@ -359,7 +517,7 @@ func (m *UI) handleTabKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		return true, m.closeSessionTab(m.sessionTabs[m.clampActiveTab()])
 	case !editorBusy && key.Matches(msg, m.keyMap.Chat.TabReopen):
 		return true, m.reopenClosedTab()
-	case msg.Mod&(tea.ModCtrl) != 0 && msg.Code >= '1' && msg.Code <= '9':
+	case msg.Mod&tea.ModCtrl != 0 && msg.Code >= '1' && msg.Code <= '9':
 		idx := int(msg.Code - '1')
 		if idx < len(m.sessionTabs) {
 			return true, m.activateSessionTab(idx)

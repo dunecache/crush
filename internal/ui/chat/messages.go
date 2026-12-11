@@ -455,11 +455,10 @@ func (a *AssistantInfoItem) renderContent(width int) string {
 	// hint the turn is over.
 	isFinalTurn := assistantInfoFinalTurn(finishData)
 
-	icon := a.sty.Messages.AssistantInfoIcon.Render(styles.ModelIcon)
 	mainModelName := a.modelDisplayName()
 	modelFormatted := a.sty.Messages.AssistantInfoModel.Render(mainModelName)
 	// A Prism-routed turn shows the model that actually served the
-	// request, with the arrow and any savings suffix subdued.
+	// request, with the arrow subdued.
 	if a.message.PrismModelName != "" {
 		routedModel := a.sty.Messages.AssistantInfoModel.Render(a.message.PrismModelName)
 		arrow := a.sty.Messages.AssistantInfoProvider.Render("→")
@@ -468,31 +467,30 @@ func (a *AssistantInfoItem) renderContent(width int) string {
 	savings := prismSavingsSuffix(a.sty, a.message)
 	if !isFinalTurn {
 		if savings != "" {
-			return fmt.Sprintf("%s %s %s", icon, modelFormatted, savings)
+			return fmt.Sprintf("%s %s", modelFormatted, savings)
 		}
-		return fmt.Sprintf("%s %s", icon, modelFormatted)
+		return modelFormatted
 	}
 
+	// One dim line. The token total and duration are the two numbers a
+	// user actually checks; the per-step table expands beneath it on
+	// click or space. Interrupted, Prism savings, and a likely cache
+	// bust stay on the line because they are not recoverable elsewhere.
 	sep := a.sty.Messages.AssistantInfoProvider.Render(" · ")
-	var parts []string
-	if agent := strings.TrimSpace(finishData.Agent); agent != "" {
-		agentStyle := a.sty.Tool.AgentName
-		if a.message.IsErrorLike() || finishData.Reason == message.FinishReasonCanceled {
-			agentStyle = a.sty.Messages.AssistantInfoProvider
-		}
-		parts = append(parts, agentStyle.Render(agent))
+	marker := "▸"
+	if a.expanded {
+		marker = "▾"
 	}
-	// Below this width the model name costs more than it explains.
-	if width >= assistantInfoModelWidth {
-		parts = append(parts, fmt.Sprintf("%s %s", icon, modelFormatted))
+	var parts []string
+	if a.message.PrismModelName != "" {
+		parts = append(parts, a.sty.Messages.AssistantInfoProvider.Render("via "+a.message.PrismModelName))
+	}
+	if steps := a.turnUsageSteps(); len(steps) > 0 {
+		parts = append(parts, marker+" "+formatTokenCount(usageTotal(steps))+" tokens")
 	}
 	duration := turnDuration(finishData, a.lastUserMessageTime)
-	// Medium widths keep the model but drop the duration to fit.
-	if width >= assistantInfoDurationWidth {
-		parts = append(parts, a.sty.Messages.AssistantInfoDuration.Render(fmt.Sprintf("in %s", duration)))
-	}
-	if rate, ok := assistantInfoTokenRate(finishData, duration); ok {
-		parts = append(parts, a.sty.Messages.AssistantInfoDuration.Render(rate))
+	if duration > 0 {
+		parts = append(parts, fmt.Sprintf("in %s", duration))
 	}
 	if assistantInfoInterrupted(finishData) {
 		parts = append(parts, a.sty.Messages.AssistantCanceled.Render("interrupted"))
@@ -500,12 +498,19 @@ func (a *AssistantInfoItem) renderContent(width int) string {
 	if savings != "" {
 		parts = append(parts, savings)
 	}
-	if len(parts) == 0 {
-		return ""
+	if cacheReuseDrop(a.turnUsageSteps()) {
+		parts = append(parts, a.sty.Messages.AssistantCanceled.Render("cache bust?"))
 	}
-	footer := common.Section(a.sty, strings.Join(parts, sep), width)
-	if usage := a.renderUsage(width); usage != "" {
-		return footer + "\n" + usage
+	if len(parts) == 0 {
+		parts = []string{marker}
+	} else if !strings.HasPrefix(parts[0], marker) {
+		parts = append([]string{marker}, parts...)
+	}
+	footer := a.sty.Messages.AssistantInfoProvider.Render(strings.Join(parts, sep))
+	if a.expanded {
+		if steps := a.turnUsageSteps(); len(steps) > 0 {
+			return footer + "\n" + renderUsageTable(a.sty, steps, width)
+		}
 	}
 	return footer
 }

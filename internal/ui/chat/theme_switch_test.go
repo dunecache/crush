@@ -48,8 +48,10 @@ func TestClearItemCache_ReachesNestedTools(t *testing.T) {
 			parentResult := &message.ToolResult{ToolCallID: "parent", Content: "done"}
 			childCall := message.ToolCall{ID: "child", Name: "glob", Input: `{"pattern":"*.go"}`, Finished: true}
 			child := NewToolMessageItem(&sty, "msg", childCall, &message.ToolResult{ToolCallID: "child", Content: "main.go"}, false, "")
+			child.(Compactable).SetCompact(false)
 
 			p := NewAgenticFetchToolMessageItem(&sty, parentCall, parentResult, false)
+			p.SetCompact(false)
 			p.SetNestedTools([]ToolMessageItem{child})
 			parent := MessageItem(p)
 

@@ -142,7 +142,7 @@ func TestComposerMetaLayoutTruncatesModelAtNarrowWidths(t *testing.T) {
 	require.Contains(t, got.model, "…")
 }
 
-func TestComposerMetadataRowShowsModelAndLimit(t *testing.T) {
+func TestComposerMetadataRowShowsModel(t *testing.T) {
 	t.Parallel()
 
 	u := newTestUI()
@@ -158,10 +158,11 @@ func TestComposerMetadataRowShowsModelAndLimit(t *testing.T) {
 	}
 
 	row := ansi.Strip(u.composerMetadataRow(120))
-	require.Contains(t, row, "Coder")
+	require.Contains(t, row, "Build")
 	require.Contains(t, row, "Claude Sonnet")
-	require.Contains(t, row, "anthropic")
-	require.Contains(t, row, "200K context")
+	require.NotContains(t, row, "Coder")
+	require.NotContains(t, row, "anthropic")
+	require.NotContains(t, row, "200K context")
 	require.NotContains(t, row, "auto")
 }
 
@@ -190,7 +191,7 @@ func TestComposerSurfaceFillsMetadataBackground(t *testing.T) {
 
 	metaRow := -1
 	for y, line := range lines {
-		if strings.Contains(ansi.Strip(line), "Coder") {
+		if strings.Contains(ansi.Strip(line), "Build") {
 			metaRow = y
 			break
 		}
@@ -246,6 +247,7 @@ func TestComposerFooterRowBusyAndCanceling(t *testing.T) {
 
 	u := newTestUI()
 	u.agentBusyCache.set(true)
+	u.reduceMotion = true
 
 	busy := ansi.Strip(u.composerFooterRow(120))
 	require.Contains(t, busy, "[⋯]")
@@ -255,9 +257,26 @@ func TestComposerFooterRowBusyAndCanceling(t *testing.T) {
 
 	u.isCanceling = true
 	canceling := ansi.Strip(u.composerFooterRow(120))
-	require.Contains(t, canceling, "[⋯]")
+	require.Contains(t, canceling, "■")
 	require.Contains(t, canceling, "esc")
 	require.Contains(t, canceling, "again to interrupt")
+}
+
+func TestComposerFooterScannerAnimates(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.agentBusyCache.set(true)
+
+	first := ansi.Strip(u.composerFooterRow(120))
+	require.NotContains(t, first, "[⋯]")
+
+	u.homeFrame++
+	second := ansi.Strip(u.composerFooterRow(120))
+	require.NotEqual(t, first, second)
+
+	u.reduceMotion = true
+	require.Contains(t, ansi.Strip(u.composerFooterRow(120)), "[⋯]")
 }
 
 func TestComposerFooterRowTruncatesToWidth(t *testing.T) {
@@ -296,8 +315,8 @@ func TestComposerRenderIncludesAttachmentChipsInsideFrame(t *testing.T) {
 
 	out := ansi.Strip(u.renderEditorView(u.layout.editor.Dx()))
 	require.Contains(t, out, "test.txt")
-	require.Contains(t, out, "┃")
-	require.Contains(t, out, "▀")
+	require.Contains(t, out, "│")
+	require.NotContains(t, out, "▀")
 }
 
 func TestComposerAutocompleteVisibleGating(t *testing.T) {
@@ -371,12 +390,12 @@ func TestComposerFooterRowSubagentsOnly(t *testing.T) {
 	u := newTestUI()
 	u.com.Workspace = &testWorkspace{}
 	u.subAgentsRunning = 1
+	u.reduceMotion = true
 
 	row := ansi.Strip(u.composerFooterRow(120))
 	require.Contains(t, row, "[⋯]")
 	require.Contains(t, row, "1 subagent working")
 	require.NotContains(t, row, "interrupt")
-	require.NotContains(t, row, "crush-test", "a running subagent keeps the footer out of the idle state")
 }
 
 func TestComposerFooterRowBusyWithSubagentsShowsBoth(t *testing.T) {
@@ -433,5 +452,5 @@ func TestComposerPlaceholderResolvesTargets(t *testing.T) {
 
 	u.bangMode = false
 	u.homePrompt = true
-	require.Equal(t, homePlaceholder, u.composerPlaceholder())
+	require.Equal(t, `Ask anything… "explain the parser"`, u.composerPlaceholder())
 }

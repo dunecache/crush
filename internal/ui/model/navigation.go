@@ -3,6 +3,8 @@ package model
 import (
 	"context"
 	"log/slog"
+	"path/filepath"
+	"sort"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/session"
@@ -38,8 +40,47 @@ func (m *UI) applySessionList(sessions []session.Session) {
 	m.sessionsLoaded = len(sessions) > 0
 	if m.sessionsLoaded {
 		m.allSessions = sessions
+		m.seedLandingTabs(sessions)
 	}
 	m.forestCached = false
+}
+
+// seedLandingTabs fills an empty landing tab strip with the most recent
+// sessions from this working directory. A launch from a different folder
+// matches nothing, so it shows no tabs.
+func (m *UI) seedLandingTabs(sessions []session.Session) {
+	if m.state != uiLanding || len(m.sessionTabs) > 0 || m.com == nil || m.com.Workspace == nil {
+		return
+	}
+	cwd := filepath.Clean(m.com.Workspace.WorkingDir())
+	if cwd == "" || cwd == "." {
+		return
+	}
+	matched := make([]session.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if s.ID == "" || s.ParentSessionID != "" || s.Directory == "" {
+			continue
+		}
+		if filepath.Clean(s.Directory) != cwd {
+			continue
+		}
+		matched = append(matched, s)
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].UpdatedAt == matched[j].UpdatedAt {
+			return matched[i].CreatedAt > matched[j].CreatedAt
+		}
+		return matched[i].UpdatedAt > matched[j].UpdatedAt
+	})
+	for _, s := range matched {
+		if len(m.sessionTabs) >= sessionTabsCap {
+			break
+		}
+		m.sessionTabs = append(m.sessionTabs, s.ID)
+	}
+	if len(m.sessionTabs) > 0 {
+		m.activeSessionTab = 0
+	}
 }
 
 // sessionForest projects the loaded sessions into the session family. The

@@ -24,7 +24,8 @@ func newHomeEditorUI() *UI {
 	ui.textarea = textarea.New()
 	ui.textarea.SetWidth(firstScreenInputWidth(80))
 	ui.textarea.SetPromptFunc(firstScreenAxisIndent, ui.homePromptFunc)
-	ui.textarea.Placeholder = homePlaceholder
+	ui.askExample = "fix broken tests"
+	ui.textarea.Placeholder = ui.composerPlaceholder()
 	return ui
 }
 
@@ -46,21 +47,20 @@ func TestHomeContextElidesFromTheLeft(t *testing.T) {
 	require.Equal(t, "tui-capture", leaf)
 }
 
-func TestHomeFooterShowsWorkingDirAndVersion(t *testing.T) {
+func TestHomeFooterShowsOnlyVersionFlushRight(t *testing.T) {
 	t.Parallel()
 
 	ui := newHomeEditorUI()
 	ui.com.Workspace = &testWorkspace{cfg: &config.Config{Options: &config.Options{}}}
 
-	wide := ansi.Strip(ui.homeFooter(120))
-	require.Contains(t, wide, "/tmp/crush-test")
-	require.Contains(t, wide, version.Version)
-	require.NotContains(t, wide, "commands")
-	require.NotContains(t, wide, "quit")
-
-	narrow := ansi.Strip(ui.homeFooter(40))
-	require.Contains(t, narrow, "/tmp/crush-test")
-	require.NotContains(t, narrow, version.Version)
+	for _, width := range []int{40, 120} {
+		footer := ansi.Strip(ui.homeFooter(width))
+		require.NotContains(t, footer, "/tmp/crush-test", "the working directory moved off the footer")
+		require.NotContains(t, footer, "commands")
+		require.NotContains(t, footer, "quit")
+		require.Contains(t, footer, version.Version)
+		require.True(t, strings.HasSuffix(footer, version.Version+"  "), "version is flush right at width %d", width)
+	}
 }
 
 func TestHomeNarrowLayoutDropsPadding(t *testing.T) {
@@ -83,26 +83,31 @@ func TestHomeHasNoResumeLine(t *testing.T) {
 	}
 }
 
-func TestHomeWordmarkIsSpacedAndCentered(t *testing.T) {
+func TestHomeWordmarkIsBlockFontAndCentered(t *testing.T) {
 	t.Parallel()
 
 	ui := newHomeEditorUI()
 	view := ansi.Strip(ui.firstScreenView(80, 19))
-	require.Contains(t, view, "c r u s h")
+	require.Contains(t, view, "█", "the wordmark uses block letterforms")
+	require.Contains(t, view, "crush "+version.Version, "the dim line under the wordmark names the version")
+	require.NotContains(t, view, "c r u s h", "the spaced wordmark is gone")
 
-	var line string
+	leading := -1
+	content := 0
 	for _, l := range strings.Split(view, "\n") {
-		if strings.Contains(l, "c r u s h") {
-			line = l
-			break
+		if !strings.Contains(l, "█") {
+			continue
 		}
+		lead := len(l) - len(strings.TrimLeft(l, " "))
+		if leading == -1 {
+			leading = lead
+		}
+		require.Equal(t, leading, lead, "all wordmark rows share a left edge")
+		content = max(content, ansi.StringWidth(strings.TrimSpace(l)))
 	}
-	require.NotEmpty(t, line)
-
-	offset, column := firstScreenMetrics(80)
-	want := offset + max(0, (column-len("c r u s h"))/2)
-	leading := len(line) - len(strings.TrimLeft(line, " "))
-	require.Equal(t, want, leading, "wordmark is centered in the home column")
+	require.GreaterOrEqual(t, leading, 0)
+	require.LessOrEqual(t, leading+content, 80, "the wordmark fits the terminal")
+	require.InDelta(t, float64(leading), float64(80-content)/2, 1, "the wordmark is centred")
 }
 
 func TestHomeRiskMarker(t *testing.T) {
@@ -162,7 +167,7 @@ func TestHomeChipConnectFillRendersHalfRing(t *testing.T) {
 
 	ui.homeConnectFrames = 0
 	view = ansi.Strip(ui.firstScreenEditorView(80))
-	require.Contains(t, view, ensoFull+"  Coder · Claude Sonnet")
+	require.Contains(t, view, "Build · Claude Sonnet")
 	require.Contains(t, view, "commands")
 }
 
@@ -315,8 +320,8 @@ func TestHomeHintsFollowStateTable(t *testing.T) {
 	require.NotContains(t, noModel, "begin")
 
 	ready := ansi.Strip(homeReadyModel().firstScreenEditorView(80))
-	require.Contains(t, ready, "tab")
-	require.Contains(t, ready, "agents")
+	require.Contains(t, ready, "shift+tab")
+	require.Contains(t, ready, "mode")
 	require.Contains(t, ready, "ctrl+p")
 	require.Contains(t, ready, "commands")
 
@@ -332,15 +337,19 @@ func TestHomeHintsFollowStateTable(t *testing.T) {
 	require.NotContains(t, narrow, "commands")
 }
 
-func TestHomeReadyStatusNamesAgentAndModel(t *testing.T) {
+func TestHomeReadyStatusNamesModeAndModel(t *testing.T) {
 	t.Parallel()
 
 	ready := ansi.Strip(homeReadyModel().firstScreenEditorView(80))
-	require.Contains(t, ready, "Coder · Claude Sonnet")
+	require.Contains(t, ready, "Build · Claude Sonnet")
 
 	narrow := ansi.Strip(homeReadyModel().firstScreenEditorView(50))
 	require.Contains(t, narrow, "Claude Sonnet")
-	require.NotContains(t, narrow, "Coder ·")
+	require.NotContains(t, narrow, "Build ·")
+
+	planned := homeReadyModel()
+	planned.mode = uiInputModePlan
+	require.Contains(t, ansi.Strip(planned.firstScreenEditorView(80)), "Plan · Claude Sonnet")
 }
 
 func TestHomeDropsContextLineBelow44Columns(t *testing.T) {
@@ -364,11 +373,11 @@ func TestHomeNarrowBoundaryAt59And60(t *testing.T) {
 	ui.com.Workspace = &testWorkspace{cfg: &config.Config{Options: &config.Options{}}}
 
 	narrowFooter := ansi.Strip(ui.homeFooter(59))
-	require.Contains(t, narrowFooter, "/tmp/crush-test")
-	require.NotContains(t, narrowFooter, version.Version)
+	require.NotContains(t, narrowFooter, "/tmp/crush-test")
+	require.Contains(t, narrowFooter, version.Version)
 
 	wideFooter := ansi.Strip(ui.homeFooter(60))
-	require.Contains(t, wideFooter, "/tmp/crush-test")
+	require.NotContains(t, wideFooter, "/tmp/crush-test")
 	require.Contains(t, wideFooter, version.Version)
 
 	narrowEditor := strings.Count(ansi.Strip(ui.firstScreenEditorView(59)), "\n")
@@ -393,22 +402,14 @@ func TestHomeBusyHintWinsAtNarrowWidth(t *testing.T) {
 	require.NotContains(t, view, "? help", "busy precedence beats the narrow hint")
 }
 
-func TestHomeFooterTruncatesLongWorkingDir(t *testing.T) {
+func TestHomeFooterFitsVersionAtEveryWidth(t *testing.T) {
 	t.Parallel()
 
-	longDir := "/opt/" + strings.Repeat("very/deep/nested/", 8) + "project"
 	ui := newHomeEditorUI()
-	ui.com.Workspace = &testWorkspace{cfg: &config.Config{Options: &config.Options{}}, dir: longDir}
-
-	narrow := ansi.Strip(ui.homeFooter(40))
-	require.LessOrEqual(t, ansi.StringWidth(narrow), 40)
-	require.Contains(t, narrow, "…")
-	require.NotContains(t, narrow, version.Version)
-
-	for _, width := range []int{60, 120} {
-		wide := ansi.Strip(ui.homeFooter(width))
-		require.LessOrEqual(t, ansi.StringWidth(wide), width)
-		require.Contains(t, wide, version.Version)
-		require.True(t, strings.HasSuffix(wide, version.Version+"  "), "the version is flush right at width %d", width)
+	for _, width := range []int{20, 40, 60, 120} {
+		footer := ansi.Strip(ui.homeFooter(width))
+		require.LessOrEqual(t, ansi.StringWidth(footer), width)
+		require.Contains(t, footer, version.Version)
+		require.True(t, strings.HasSuffix(footer, version.Version+"  "), "the version is flush right at width %d", width)
 	}
 }

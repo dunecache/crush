@@ -21,7 +21,7 @@ func TestShellToolRendersLiveOutputUntilResult(t *testing.T) {
 	item := NewShellToolMessageItem(&sty, tc, nil, false, "")
 	live := item.(LiveOutputItem)
 
-	require.Contains(t, ansi.Strip(item.Render(100)), "Waiting for tool response")
+	require.Contains(t, ansi.Strip(item.Render(100)), "python count.py")
 
 	require.True(t, live.SetLiveOutput("1\n2"))
 	rendered := ansi.Strip(item.Render(100))
@@ -31,6 +31,7 @@ func TestShellToolRendersLiveOutputUntilResult(t *testing.T) {
 	require.False(t, live.SetLiveOutput("1\n2"), "unchanged output is a no-op")
 
 	item.SetResult(&message.ToolResult{ToolCallID: "call1", Content: "final-output"})
+	item.(Expandable).ToggleExpanded()
 	rendered = ansi.Strip(item.Render(100))
 	require.Contains(t, rendered, "final-output")
 	require.False(t, live.SetLiveOutput("late chunk"), "late chunks are ignored after the result")

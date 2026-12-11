@@ -10,9 +10,7 @@ import (
 	mcp "github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/ui/common"
-	"github.com/charmbracelet/crush/internal/ui/logo"
 	uv "github.com/charmbracelet/ultraviolet"
-	"github.com/charmbracelet/ultraviolet/layout"
 )
 
 // modelInfo renders the current model information including reasoning
@@ -68,67 +66,20 @@ func (m *UI) updateSidebarScrollState() {
 		return
 	}
 
-	const logoHeightBreakpoint = 30
-
 	t := m.com.Styles
-	width := m.layout.sidebar.Dx()
-	height := m.layout.sidebar.Dy()
-
-	contentWidth := max(width-2, 1)
+	contentWidth := max(m.layout.sidebar.Dx()-2, 1)
+	contentHeight := m.layout.sidebar.Dy()
 
 	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(m.session.Title)
-	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
-	sidebarLogo := m.sidebarLogo
-	if height < logoHeightBreakpoint {
-		sidebarLogo = lipgloss.JoinVertical(lipgloss.Left, logo.SmallRender(m.com.Styles, logo.Opts{
-			WordmarkColor: m.com.Styles.Logo.SmallWordmark,
-			Hyper:         m.com.IsHyper(),
-		}), "")
-	}
 
-	var logoRect, contentRect image.Rectangle
-	layout.Vertical(
-		layout.Len(lipgloss.Height(sidebarLogo)),
-		layout.Fill(1),
-	).Split(m.layout.sidebar).Assign(&logoRect, &contentRect)
-
-	contentHeight := contentRect.Dy()
-
-	// Render all items without truncation; virtual scrolling handles overflow.
-	lspSection := m.lspInfo(contentWidth, len(m.lspStates), true)
-	mcpSection := m.mcpInfo(contentWidth, mcpCount(m.com.Config().MCP.Sorted(), m.mcpStates), true)
-	skillsSection := m.skillsInfo(contentWidth, len(m.skillStatusItems()), true)
-	channels := m.channelStatusItems()
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), contentWidth, fileChangeCount(m.sessionFiles), true)
-
-	// Build the scrollable content. The subagent section renders empty
-	// until something is dispatched, so it takes no space in a session
-	// that never uses them.
+	// The chat rail is deliberately quiet: title and model context only.
+	// The path lives under the composer; keeping it here too only repeats
+	// the same long string and wraps mid-word in a 32-col rail. The catalog
+	// (files/LSP/MCP/skills/subagents) lives in the Details overlay (ctrl+d).
 	sections := []string{
 		title,
 		"",
-		cwd,
-		"",
 		m.modelInfo(contentWidth),
-		"",
-	}
-	subAgents := m.subAgentStatuses()
-	if subAgentSection := m.subAgentsInfo(subAgents, contentWidth, len(subAgents), true); subAgentSection != "" {
-		sections = append(sections, subAgentSection, "")
-	}
-	sections = append(sections,
-		filesSection,
-		"",
-		lspSection,
-		"",
-		mcpSection,
-		"",
-		skillsSection,
-	)
-	// Channels are experimental and opt-in: only give them a section once
-	// at least one server is opted in.
-	if len(channels) > 0 {
-		sections = append(sections, "", m.channelsInfo(channels, contentWidth, len(channels), true))
 	}
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
 
@@ -137,7 +88,6 @@ func (m *UI) updateSidebarScrollState() {
 	m.sidebarTotalLines = totalLines
 	m.sidebarContentWidth = contentWidth
 	m.sidebarContentHeight = contentHeight
-	m.sidebarDrawLogo = sidebarLogo
 	m.sidebarScrollable = totalLines > contentHeight
 	m.sidebarMaxOffsetVal = max(0, totalLines-contentHeight)
 
@@ -154,57 +104,36 @@ func (m *UI) updateSidebarScrollState() {
 	}
 }
 
-// drawSidebar renders the chat sidebar with a fixed logo and a
-// virtual-scrolling content area with an auto-hiding scrollbar. While the
-// sidebar is focused, the scrollbar stays visible.
+// drawSidebar renders the quiet chat rail: a virtual-scrolling content area
+// with an auto-hiding scrollbar. There is no fixed logo block.
 func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	if m.session == nil {
 		return
 	}
 
-	sidebarLogo := m.sidebarDrawLogo
 	contentWidth := m.sidebarContentWidth
 	contentHeight := m.sidebarContentHeight
 	totalLines := m.sidebarTotalLines
 
-	var logoRect, contentRect image.Rectangle
-	layout.Vertical(
-		layout.Len(lipgloss.Height(sidebarLogo)),
-		layout.Fill(1),
-	).Split(area).Assign(&logoRect, &contentRect)
-
-	// Slice visible lines.
 	end := min(m.sidebarOffset+contentHeight, totalLines)
 	lines := strings.Split(m.sidebarContent, "\n")
 	visibleLines := lines[m.sidebarOffset:end]
 	visibleStr := strings.Join(visibleLines, "\n")
 
-	// Determine scrollbar visibility: always visible when focused, otherwise
-	// auto-hide.
 	scrollbarVisible := totalLines > contentHeight && (m.sidebarScrollbarVisible || m.focus == uiFocusSidebar)
 
-	// Draw the fixed logo.
-	uv.NewStyledString(
-		lipgloss.NewStyle().
-			MaxWidth(contentWidth).
-			MaxHeight(lipgloss.Height(sidebarLogo)).
-			Render(sidebarLogo),
-	).Draw(scr, logoRect)
-
-	// Draw the visible content in the scrollable area.
 	uv.NewStyledString(
 		lipgloss.NewStyle().
 			MaxWidth(contentWidth).
 			MaxHeight(contentHeight).
 			Render(visibleStr),
-	).Draw(scr, contentRect)
+	).Draw(scr, area)
 
-	// Draw scrollbar in the reserved column.
 	if scrollbarVisible {
 		scrollbar := common.Scrollbar(m.com.Styles, contentHeight, totalLines, contentHeight, m.sidebarOffset)
 		if scrollbar != "" {
 			scrollbarArea := image.Rectangle{
-				Min: image.Point{X: area.Max.X - 1, Y: contentRect.Min.Y},
+				Min: image.Point{X: area.Max.X - 1, Y: area.Min.Y},
 				Max: image.Point{X: area.Max.X, Y: area.Max.Y},
 			}
 			uv.NewStyledString(scrollbar).Draw(scr, scrollbarArea)

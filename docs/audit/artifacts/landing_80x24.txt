@@ -1,24 +1,24 @@
                                                                                 
+                         ▄▀▀▀▀ █▀▀▀▄ █   █ ▄▀▀▀▀ █   █                          
+                         █     █▀▀▀▄ █   █ ▀▀▀▀█ █▀▀▀█                          
+                          ▀▀▀▀ ▀   ▀  ▀▀▀  ▀▀▀▀  ▀   ▀                          
                                                                                 
-                                   c r u s h                                    
+                                  crush devel                                   
                                                                                 
-                                                                                
-  ▎   1 Ask anything…                                                           
+                                       /                                        
+  ▎                                                                             
+  ▎   1 Ask anything… "fix broken tests"                                        
   ▎                                                                             
   ▎                                                                             
   ▎                                                                             
   ▎                                                                             
   ▎                                                                             
-                                                                                
-    ○  no model yet                                                             
-    ctrl+l set up                                                               
-                                                                                
-                                                                                
+  ▎ ○  no model yet                                                             
+  ▎                                                                             
+                                                                 ctrl+l set up  
                                                                                 
                                                                                 
                                                                                 
                                                                                 
-                                                                                
-                                                                                
-  /                                                                      devel  
+                                                                         devel  
                                                                                 

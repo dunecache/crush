@@ -50,6 +50,34 @@ func slashTriggerAtOffsetZero(value string) bool {
 	return len(value) == 1 || !unicode.IsSpace(rune(value[1]))
 }
 
+// slashTriggerIndex returns the byte index of the nearest "/" before the
+// cursor that follows start-of-text or whitespace, with no whitespace or
+// second "/" between it and the cursor. It gates mid-prompt completion
+// only; dispatch stays offset-0 via [ParseSlashHead].
+func slashTriggerIndex(text string, cursor int) (int, bool) {
+	if cursor > len(text) {
+		cursor = len(text)
+	}
+	if cursor < 0 {
+		return 0, false
+	}
+	before := text[:cursor]
+	for i := len(before) - 1; i >= 0; i-- {
+		if before[i] != '/' {
+			continue
+		}
+		if i > 0 && !isWhitespace(before[i-1]) {
+			continue
+		}
+		query := before[i+1:]
+		if strings.IndexFunc(query, unicode.IsSpace) >= 0 || strings.Contains(query, "/") {
+			return 0, false
+		}
+		return i, true
+	}
+	return 0, false
+}
+
 // systemCommandParams mirrors the palette's live state so both surfaces build
 // the same enabled command list.
 func (m *UI) systemCommandParams() dialog.SystemCommandParams {
@@ -123,12 +151,12 @@ func (m *UI) runSlashCommand(cmd dialog.Command) tea.Cmd {
 	}
 }
 
-// openSlashCompletions opens the inline command popup for the slash the user
-// just typed at prompt offset 0.
-func (m *UI) openSlashCompletions() {
+// openSlashCompletionsAt opens the inline command popup for the slash at
+// the given byte index in the prompt.
+func (m *UI) openSlashCompletionsAt(index int) {
 	m.completionsOpen = true
 	m.completionsQuery = ""
-	m.completionsStartIndex = 0
+	m.completionsStartIndex = index
 
 	items := m.commandCompletionValues()
 	if len(items) == 0 {
@@ -156,6 +184,13 @@ func slashHasTrailingText(value, name string) bool {
 // applyCommandSelection runs a command picked from the inline command popup,
 // clearing the editor exactly as a submission does.
 func (m *UI) applyCommandSelection(msg completions.CommandSelectionMsg) tea.Cmd {
+	if m.completionsStartIndex > 0 {
+		// Mid-prompt completion inserts text only; it never runs the
+		// command, so the surrounding prose survives untouched.
+		m.insertSlashCompletion(msg.Name)
+		m.closeCompletions()
+		return nil
+	}
 	m.closeCompletions()
 	if msg.AcceptsArguments {
 		// Phase 2 replaces the typed query with "/name " so the argument
@@ -181,6 +216,14 @@ func (m *UI) applyCommandSelection(msg completions.CommandSelectionMsg) tea.Cmd 
 		cmds = append(cmds, m.runSlashCommand(cmd))
 	}
 	return tea.Batch(cmds...)
+}
+
+// insertSlashCompletion replaces the "/query" at the trigger with
+// "/name " in the prompt, preserving text before the trigger and after the
+// cursor word. Reuses insertCompletionText, which also appends the
+// trailing space mid-prompt selection promises.
+func (m *UI) insertSlashCompletion(name string) bool {
+	return m.insertCompletionText("/" + name)
 }
 
 // commandArguments returns the arguments a catalog command declares, from its
