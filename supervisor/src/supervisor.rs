@@ -274,6 +274,13 @@ struct SupervisorState {
     /// once per session per process, only while the session has no
     /// active turn.
     reconciled: HashSet<String>,
+    /// Sessions with a manual compaction in flight (Go's
+    /// `activeRequests` entry for summarize, keyed with the
+    /// `-summarize` suffix there): a second manual summarize is
+    /// refused busy, new runs queue instead of starting, and
+    /// `cancel` reaches the compaction token. Held by
+    /// `SummarizeGuard` for the whole manual call.
+    summarizing: HashMap<String, CancellationToken>,
 }
 
 impl SupervisorState {
@@ -300,6 +307,7 @@ impl SupervisorState {
 
     fn is_busy_session(&self, session_id: &str) -> bool {
         self.active.contains_key(session_id)
+            || self.summarizing.contains_key(session_id)
             || self.accepted_runs.get(session_id).copied().unwrap_or(0) > 0
     }
 }
@@ -387,6 +395,39 @@ impl SupervisorInner {
         }
     }
 
+    /// Atomically registers a manual-compaction reservation for
+    /// `session_id` under `token`: false (and nothing registered)
+    /// when the session is already busy — active, accepting, or
+    /// summarizing — so a second concurrent manual summarize is a
+    /// clean busy error with no provider call (Go's
+    /// `HasPendingWork` gate in `Summarize`).
+    fn try_register_summarizing(&self, session_id: &str, token: &CancellationToken) -> bool {
+        let mut state = self.lock();
+        if state.is_busy_session(session_id) {
+            return false;
+        }
+        state
+            .summarizing
+            .insert(session_id.to_string(), token.clone());
+        true
+    }
+
+    /// Releases `session_id`'s compaction reservation when it is
+    /// still `token`'s, and re-syncs the busy probe.
+    fn unregister_summarizing(&self, session_id: &str, token: &CancellationToken) {
+        {
+            let mut state = self.lock();
+            if state
+                .summarizing
+                .get(session_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.inner, &token.inner))
+            {
+                state.summarizing.remove(session_id);
+            }
+        }
+        self.sync_busy_flag(session_id);
+    }
+
     /// Releases one accept reservation (see `AcceptedRun::close`).
     fn end_accepted(&self, session_id: &str) {
         {
@@ -442,6 +483,23 @@ impl AcceptedRun {
 impl Drop for AcceptedRun {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Ownership handle for one manual-compaction reservation (see
+/// `SupervisorState::summarizing`): dropping it — on every return
+/// path and on panic unwind alike — releases the reservation, so a
+/// panicking summary provider can never wedge the session busy.
+struct SummarizeGuard {
+    inner: Arc<SupervisorInner>,
+    session_id: String,
+    token: CancellationToken,
+}
+
+impl Drop for SummarizeGuard {
+    fn drop(&mut self) {
+        self.inner
+            .unregister_summarizing(&self.session_id, &self.token);
     }
 }
 
@@ -2286,28 +2344,40 @@ impl Supervisor {
     }
 
     /// Loads the transcript a provider request replays for
-    /// `session` (Go `getSessionMessages`): when the session was
-    /// compacted, only the messages from the summary onward
-    /// (`ListMessagesBySessionFromSummary`, summary inclusive),
-    /// with the summary message's role flipped to `user` in memory
-    /// (the persisted row keeps its `assistant` role). Without a
-    /// summary the full transcript loads.
+    /// `session` (Go `getSessionMessages` over
+    /// `ListFromSummary`): when the session was compacted, only
+    /// the messages from the summary onward (`ListMessagesBySessionFromSummary`,
+    /// summary inclusive), with the summary message's role flipped
+    /// to `user` in memory (the persisted row keeps its
+    /// `assistant` role). Without a summary the full transcript
+    /// loads — and so does it when the summary query returns no
+    /// rows because the summary message is gone
+    /// (`message.go:550` fallback: send the whole session rather
+    /// than nothing).
     pub(crate) fn messages_from_summary(
         &self,
         session: &db::Session,
     ) -> Result<Vec<proto::Message>, String> {
         let summary_id = session.summary_message_id.clone().unwrap_or_default();
-        if summary_id.is_empty() {
-            return self.with_db(|db| -> Result<Vec<proto::Message>, db::DbError> {
+        let load_all = |this: &Supervisor| {
+            this.with_db(|db| -> Result<Vec<proto::Message>, db::DbError> {
                 db.list_messages(&session.id)
                     .map(|rows| rows.into_iter().map(db_message_to_proto).collect())
-            });
+            })
+        };
+        if summary_id.is_empty() {
+            return load_all(self);
         }
         let mut msgs: Vec<proto::Message> =
             self.with_db(|db| -> Result<Vec<proto::Message>, db::DbError> {
                 db.list_messages_by_session_from_summary(&session.id, &summary_id)
                     .map(|rows| rows.into_iter().map(db_message_to_proto).collect())
             })?;
+        if msgs.is_empty() {
+            // Summary id set but its row (or every row at/after it)
+            // is gone: fall back to the full transcript.
+            return load_all(self);
+        }
         if let Some(idx) = msgs.iter().position(|m| m.id == summary_id) {
             msgs.drain(..idx);
             if let Some(first) = msgs.first_mut() {
@@ -2416,19 +2486,140 @@ impl Supervisor {
 
     /// Compacts the session on the user's request (Go
     /// `SessionAgent.Summarize`): refuses while the session has
-    /// pending work with [`SummarizeError::Busy`], otherwise
-    /// delegates to [`Supervisor::summarize_inner`] under a fresh
-    /// workspace-child token.
+    /// pending work with [`SummarizeError::Busy`]. The call holds
+    /// an active-style compaction reservation for its whole
+    /// duration (Go registers the summarize generation in
+    /// `activeRequests`): a second concurrent manual summarize is
+    /// refused busy with no provider call, runs started meanwhile
+    /// queue instead of going active, and the busy probes report
+    /// busy. The reservation is a drop guard, released on every
+    /// exit including panic. On success, queued follow-ups are
+    /// promoted and run as their own turn before returning (Go
+    /// processes queued messages at the end of `summarize`).
     pub async fn summarize(
         &self,
         session_id: &str,
         trigger: CompactTrigger,
     ) -> Result<(), SummarizeError> {
-        if self.is_busy(session_id) {
+        let token = self.inner.lock().workspace_token().child();
+        if !self.inner.try_register_summarizing(session_id, &token) {
             return Err(SummarizeError::Busy);
         }
-        let token = self.inner.lock().workspace_token().child();
-        self.summarize_inner(session_id, trigger, &token).await
+        let guard = SummarizeGuard {
+            inner: self.inner.clone(),
+            session_id: session_id.to_string(),
+            token: token.clone(),
+        };
+        self.inner.sync_busy_flag(session_id);
+        let result = self.summarize_inner(session_id, trigger, &token).await;
+        drop(guard);
+        if result.is_ok() {
+            self.promote_first_queued(session_id).await;
+        }
+        result
+    }
+
+    /// Promotes the first queued call for `session_id` to an active
+    /// turn after a successful manual compaction (Go's
+    /// queued-message processing at the end of `summarize`): the
+    /// decision is made under the state lock — cancel-covered
+    /// calls drop with settle claims, the first remaining call is
+    /// registered active under a fresh reservation/turn — then its
+    /// own turn executes (publishing its own terminal) before this
+    /// returns. No-op when a turn went active in the gap (its
+    /// handoff owns the queue) or nothing is queued.
+    async fn promote_first_queued(&self, session_id: &str) {
+        let promoted = {
+            let mut state = self.inner.lock();
+            if state.active.contains_key(session_id) {
+                return;
+            }
+            let queue = state.queues.remove(session_id).unwrap_or_default();
+            if queue.is_empty() {
+                return;
+            }
+            let mark = state.cancel_marks.get(session_id).copied().unwrap_or(0);
+            let mut dropped: Vec<QueuedCall> = Vec::new();
+            let mut keep: VecDeque<QueuedCall> = VecDeque::new();
+            for call in queue {
+                if mark > 0 && (call.seq == 0 || call.seq <= mark) {
+                    dropped.push(call);
+                } else {
+                    keep.push_back(call);
+                }
+            }
+            let first = keep.pop_front();
+            if !keep.is_empty() {
+                state.queues.insert(session_id.to_string(), keep);
+            }
+            let dropped: Vec<(QueuedCall, u64)> = dropped
+                .into_iter()
+                .filter_map(|call| {
+                    let uid = self.inner.next_turn_uid();
+                    claim_settle_locked(&mut state, &call, uid).then_some((call, uid))
+                })
+                .collect();
+            let Some(call) = first else {
+                drop(state);
+                self.settle_dropped_spawn(dropped);
+                self.inner.sync_busy_flag(session_id);
+                return;
+            };
+            state.accept_seq_gen += 1;
+            let seq = state.accept_seq_gen;
+            *state
+                .accepted_runs
+                .entry(session_id.to_string())
+                .or_insert(0) += 1;
+            let accepted = AcceptedRun {
+                inner: self.inner.clone(),
+                session_id: session_id.to_string(),
+                seq,
+                done: AtomicBool::new(false),
+            };
+            let workspace_token = state.workspace_token();
+            let session_token = workspace_token.child();
+            let run_token = session_token.child();
+            let turn_uid = self.inner.next_turn_uid();
+            state.active.insert(
+                session_id.to_string(),
+                ActiveRun {
+                    session_token,
+                    run_token: run_token.clone(),
+                    started_at: Instant::now(),
+                    run_id: call.run_id.clone(),
+                    turn_uid,
+                },
+            );
+            register_terminal_owner_locked(&mut state, session_id, &call.run_id, turn_uid, true);
+            (
+                NextTurn {
+                    accepted,
+                    call,
+                    run_token,
+                    turn_uid,
+                },
+                dropped,
+                workspace_token,
+            )
+        };
+        let (next, dropped, workspace_token) = promoted;
+        self.settle_dropped_spawn(dropped);
+        self.inner.sync_busy_flag(session_id);
+        let _ = self
+            .execute_turn(
+                &workspace_token,
+                next.accepted,
+                session_id,
+                &next.call.prompt,
+                &next.call.run_id,
+                next.call.hidden_user_message,
+                next.call.attachments,
+                next.run_token,
+                next.turn_uid,
+                None,
+            )
+            .await;
     }
 
     /// The compaction core shared by the manual endpoint and the
@@ -2474,7 +2665,12 @@ impl Supervisor {
             .provider_for_model(&self.small_model_value())
             .map_err(SummarizeError::Provider)?;
         let (model_id, provider_id) = self.small_model();
-        let prompt = format!("{SUMMARY_SYSTEM_PROMPT}\n\n{}", build_summary_prompt(&msgs));
+        // System text demoted to leading prompt text (see
+        // `system_with_prefix`): configured prefix, then the
+        // custom-or-builtin summary template (`promptOrBuiltin`).
+        let system =
+            self.system_with_prefix(self.prompt_template("summary", SUMMARY_SYSTEM_PROMPT));
+        let prompt = format!("{system}\n\n{}", build_summary_prompt(&msgs));
         let (text, usage, finish_reason) = Self::collect_provider_text(
             &provider,
             token,
@@ -2605,7 +2801,10 @@ impl Supervisor {
         let title_prompt = format!(
             "Generate a concise title for the following content:\n\n{user_prompt}\n <think>\n\n</think>"
         );
-        let prompt = format!("{TITLE_SYSTEM_PROMPT}\n /no_think\n\n{title_prompt}");
+        // Prefix splice + custom-or-builtin title template,
+        // demoted to leading prompt text (see `system_with_prefix`).
+        let system = self.system_with_prefix(self.prompt_template("title", TITLE_SYSTEM_PROMPT));
+        let prompt = format!("{system}\n /no_think\n\n{title_prompt}");
 
         let mut generated: Option<(String, Usage)> = None;
         for model_value in &attempts {
@@ -2796,7 +2995,7 @@ impl Supervisor {
     /// mirroring `Coordinator.IsBusy`.
     pub fn is_any_busy(&self) -> bool {
         let state = self.inner.lock();
-        !state.active.is_empty() || !state.accepted_runs.is_empty()
+        !state.active.is_empty() || !state.summarizing.is_empty() || !state.accepted_runs.is_empty()
     }
 
     /// Number of prompts queued for `session_id`.
@@ -3077,7 +3276,9 @@ impl Supervisor {
                     true,
                 );
                 Decision::CancelOnEntry
-            } else if state.active.contains_key(&session_id) {
+            } else if state.active.contains_key(&session_id)
+                || state.summarizing.contains_key(&session_id)
+            {
                 // Enqueue inside this same locked section (Go holds
                 // its dispatch mutex across check+enqueue): a
                 // cancel landing after the decision must find the
@@ -4084,6 +4285,28 @@ impl Supervisor {
                                 continue 'steps;
                             }
                         }
+                        Err(_) if run_token.is_cancelled() => {
+                            // Cancelled while compacting: the token
+                            // fired mid-summarize, so the turn ends
+                            // cancelled (not with the overflow error
+                            // that triggered compaction). The failed
+                            // step's tool calls were settled above.
+                            append_finish_part(
+                                &mut assistant_msg.parts,
+                                "canceled",
+                                "User canceled request",
+                                "",
+                            );
+                            self.update_and_publish(&assistant_msg);
+                            return proto::RunComplete {
+                                session_id: session_id.to_string(),
+                                run_id: run_id.to_string(),
+                                message_id: assistant_msg.id.clone(),
+                                text: message_text_content(&assistant_msg),
+                                error: String::new(),
+                                cancelled: true,
+                            };
+                        }
                         Err(SummarizeError::Blocked(reason)) => {
                             eprintln!("PreCompact hook blocked compaction session_id={session_id}");
                             let blocked = ProviderError::new(if reason.is_empty() {
@@ -4708,6 +4931,85 @@ impl Supervisor {
         model_tuple_of(&self.selected_model_value())
     }
 
+    /// The selected large provider's configured system-prompt
+    /// prefix from the snapshot
+    /// (`providers[<large provider>].system_prompt_prefix`; Go
+    /// seeds every agent's `systemPromptPrefix` from the large
+    /// provider's config in the coordinator).
+    fn system_prompt_prefix(&self) -> String {
+        let (_, provider_id) = self.selected_model();
+        if provider_id.is_empty() {
+            return String::new();
+        }
+        self.config_snapshot_value()
+            .get("providers")
+            .and_then(Value::as_object)
+            .and_then(|providers| providers.get(&provider_id))
+            .and_then(|entry| entry.get("system_prompt_prefix"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The prompt template named `name` (`summary`/`title`): the
+    /// custom file the workspace configured replaces the builtin
+    /// (Go `promptOrBuiltin` over the prompt texts loaded from
+    /// `options.prompts` / `--prompt` files). Paths come from the
+    /// workspace's `prompts` map first (proto `Workspace.Prompts`,
+    /// keyed by prompt name), then the snapshot's
+    /// `options.prompts`; relative paths resolve against the
+    /// workspace path. Reads are bounded to 64KiB and any failure
+    /// (missing/unreadable file) falls back to `builtin`.
+    fn prompt_template(&self, name: &str, builtin: &str) -> String {
+        let mut path: Option<String> = self
+            .inner
+            .registry
+            .get(&self.inner.workspace_id)
+            .ok()
+            .and_then(|ws| ws.prompts.get(name).cloned())
+            .filter(|p| !p.is_empty());
+        if path.is_none() {
+            path = self
+                .config_snapshot_value()
+                .get("options")
+                .and_then(|options| options.get("prompts"))
+                .and_then(|prompts| prompts.get(name))
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string);
+        }
+        let Some(path) = path else {
+            return builtin.to_string();
+        };
+        let path = PathBuf::from(&path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match self.inner.registry.workspace_path(&self.inner.workspace_id) {
+                Ok(base) => base.join(path),
+                Err(_) => path,
+            }
+        };
+        read_bounded_prompt(&path).unwrap_or_else(|| builtin.to_string())
+    }
+
+    /// Splices the configured system-prompt prefix ahead of a
+    /// system-prompt `template` (Go's `PrepareStep` prepends the
+    /// prefix as a leading system message). Demotion note: the
+    /// streaming `Provider` trait has no system channel — a
+    /// collected call carries one `prompt` — and both real clients
+    /// drop `system`-role transcript turns, so Go's separate
+    /// system messages (prefix, then template) ride as leading
+    /// text of the prompt instead.
+    fn system_with_prefix(&self, template: String) -> String {
+        let prefix = self.system_prompt_prefix();
+        if prefix.is_empty() {
+            template
+        } else {
+            format!("{prefix}\n\n{template}")
+        }
+    }
+
     fn add_session_usage(&self, session_id: &str, usage: &Usage) {
         let _ = self.with_db(|db| -> Result<(), db::DbError> {
             if let Some(session) = db.get_session(session_id)? {
@@ -4961,6 +5263,9 @@ fn cancel_session_locked(state: &mut SupervisorState, session_id: &str) {
     if let Some(active) = state.active.get(session_id) {
         active.session_token.cancel();
         active.run_token.cancel();
+    }
+    if let Some(token) = state.summarizing.get(session_id) {
+        token.cancel();
     }
     let accepted = state.accepted_runs.get(session_id).copied().unwrap_or(0);
     if accepted > 0 {
@@ -5636,6 +5941,22 @@ fn model_tuple_of(model: &Value) -> (String, String) {
             .unwrap_or_default()
             .to_string(),
     )
+}
+
+/// Reads a custom prompt file bounded to 64KiB (the fix's cap so
+/// a stray huge file cannot balloon a compaction/titling call);
+/// `None` on any open/read failure so callers fall back to the
+/// builtin template.
+fn read_bounded_prompt(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    const MAX_CUSTOM_PROMPT_BYTES: u64 = 64 * 1024;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_CUSTOM_PROMPT_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Mirrors Go's `notesPrompt`: notes ride ahead of the prompt.
@@ -12132,5 +12453,484 @@ mod tests {
         assert!(fallback.ends_with('…'), "{fallback}");
         assert_eq!(fallback_title("  short  "), "short");
         assert_eq!(fallback_title("   "), "Untitled Session");
+    }
+
+    // --- Fix round 1: summarize registration, missing-summary
+    // fallback, prompt fidelity, cancel-during-auto-compact ---
+
+    /// Provider double whose summary calls block on a release gate
+    /// (keyed by Go's summary instruction in the prompt), so tests
+    /// can act while a compaction is provably in flight. Ordinary
+    /// steps answer immediately; with `fail_first_main` the first
+    /// ordinary call fails setup with a context overflow.
+    struct GatedSummaryProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+        summary_calls: AtomicU64,
+        main_calls: AtomicU64,
+        fail_first_main: bool,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl GatedSummaryProvider {
+        fn new(fail_first_main: bool) -> Arc<Self> {
+            Arc::new(GatedSummaryProvider {
+                requests: Mutex::new(Vec::new()),
+                summary_calls: AtomicU64::new(0),
+                main_calls: AtomicU64::new(0),
+                fail_first_main,
+                release: Arc::new(tokio::sync::Notify::new()),
+            })
+        }
+
+        fn release_summary(&self) {
+            self.release.notify_one();
+        }
+
+        fn summary_call_count(&self) -> u64 {
+            self.summary_calls.load(AtomicOrdering::SeqCst)
+        }
+
+        fn main_requests(&self) -> Vec<ProviderRequest> {
+            self.requests
+                .lock()
+                .expect("requests mutex")
+                .iter()
+                .filter(|r| !r.prompt.contains("Provide a detailed summary"))
+                .cloned()
+                .collect()
+        }
+
+        async fn wait_summary_entered(&self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.summary_call_count() < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "summary provider call never entered"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    impl Provider for GatedSummaryProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            let is_summary = req.prompt.contains("Provide a detailed summary");
+            self.requests.lock().expect("requests mutex").push(req);
+            let overflow_first = !is_summary
+                && self.fail_first_main
+                && self.main_calls.fetch_add(1, AtomicOrdering::SeqCst) == 0;
+            Box::pin(async move {
+                if overflow_first {
+                    return Err(overflow_error());
+                }
+                if is_summary {
+                    self.summary_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    self.release.notified().await;
+                    return Ok(boxed_parts(vec![
+                        text("GATED SUMMARY"),
+                        ProviderPart::Finish {
+                            reason: "end_turn".to_string(),
+                            usage: Usage {
+                                input_tokens: 2,
+                                output_tokens: 3,
+                                total_tokens: 5,
+                            },
+                        },
+                    ]));
+                }
+                Ok(boxed_parts(vec![
+                    text("main reply"),
+                    ProviderPart::finish("end_turn"),
+                ]))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_summarize_concurrent_manual_second_is_busy() {
+        let provider = GatedSummaryProvider::new(false);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactconc", provider_dyn);
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "hello there");
+
+        let sup = h.supervisor.clone();
+        let first = tokio::spawn(async move { sup.summarize("s1", CompactTrigger::Manual).await });
+        provider.wait_summary_entered().await;
+        assert!(h.supervisor.is_busy("s1"), "busy probe sees summarizing");
+        assert!(h.supervisor.is_any_busy(), "any-busy sees summarizing");
+
+        let second = h.supervisor.summarize("s1", CompactTrigger::Manual).await;
+        assert!(
+            matches!(second, Err(SummarizeError::Busy)),
+            "second concurrent manual summarize errors busy: {second:?}"
+        );
+        assert_eq!(
+            provider.summary_call_count(),
+            1,
+            "only the first summarize called the provider"
+        );
+
+        provider.release_summary();
+        let first_result = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("first summarize completes")
+            .expect("first summarize task joins");
+        assert!(first_result.is_ok(), "{first_result:?}");
+        assert_eq!(provider.summary_call_count(), 1);
+        assert_eq!(summary_messages(&h, "s1").len(), 1, "one summary row");
+        assert!(!h.supervisor.is_busy("s1"), "reservation released");
+    }
+
+    #[tokio::test]
+    async fn compact_run_mid_summarize_queues_then_executes_from_summary() {
+        let provider = GatedSummaryProvider::new(false);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactqueue", provider_dyn);
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "old question");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let sup = h.supervisor.clone();
+        let summarizing =
+            tokio::spawn(async move { sup.summarize("s1", CompactTrigger::Manual).await });
+        provider.wait_summary_entered().await;
+
+        // A run started mid-summarize queues (returns None) instead
+        // of going active.
+        let accepted = h.supervisor.begin_accepted("s1");
+        let queued_rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "next task",
+                "run-mid",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("queued dispatch returns promptly");
+        assert!(queued_rc.is_none(), "run queued behind the summarize");
+        assert_eq!(h.supervisor.queued_prompts("s1"), 1);
+        assert!(
+            provider.main_requests().is_empty(),
+            "queued run has not called the provider yet"
+        );
+
+        provider.release_summary();
+        let summarize_result = tokio::time::timeout(Duration::from_secs(5), summarizing)
+            .await
+            .expect("summarize completes")
+            .expect("summarize task joins");
+        assert!(summarize_result.is_ok(), "{summarize_result:?}");
+
+        // The queued run executed after compaction (promoted by
+        // summarize), publishing exactly one terminal.
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-mid").is_empty()
+        })
+        .await;
+        let completes = run_completes(&events, "run-mid");
+        assert_eq!(completes.len(), 1, "one terminal: {events:?}");
+        assert_eq!(completes[0]["text"], "main reply");
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1);
+        let mains = provider.main_requests();
+        assert_eq!(mains.len(), 1, "queued run made one main call");
+        assert_eq!(
+            mains[0].messages.first().map(|m| m.id.as_str()),
+            Some(summaries[0].id.as_str()),
+            "queued run executed from the summary-onward transcript"
+        );
+        // No vanishing rows: the queued prompt and its reply persisted.
+        let msgs = messages(&h, "s1");
+        assert!(
+            msgs.iter()
+                .any(|m| { m.role == "user" && super::message_text_content(m) == "next task" }),
+            "queued prompt persisted: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| {
+                m.role == "assistant" && super::message_text_content(m) == "main reply"
+            }),
+            "queued reply persisted: {msgs:?}"
+        );
+        assert!(!h.supervisor.is_busy("s1"), "idle after promotion");
+        assert_eq!(h.supervisor.queued_prompts("s1"), 0);
+    }
+
+    #[tokio::test]
+    async fn compact_missing_summary_id_falls_back_to_full_transcript() {
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("RECOVERED SUMMARY"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactmissing", provider_dyn);
+        seed_session(&h, "s1");
+        let user = seed_message(&h, "s1", "user", "keep me");
+        let assistant = seed_message(&h, "s1", "assistant", "keep this too");
+
+        // Point summary_message_id at a nonexistent message.
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                let session = db
+                    .get_session("s1")
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .expect("session");
+                db.update_session(&db::UpdateSessionParams {
+                    id: session.id.clone(),
+                    parent_session_id: session.parent_session_id.clone(),
+                    title: session.title.clone(),
+                    message_count: session.message_count,
+                    prompt_tokens: session.prompt_tokens,
+                    completion_tokens: session.completion_tokens,
+                    cost: session.cost,
+                    summary_message_id: Some("missing-summary-id".to_string()),
+                    channel: session.channel.clone(),
+                    directory: session.directory.clone(),
+                })
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .expect("point at missing summary");
+
+        let row = session_row(&h, "s1");
+        let transcript = h
+            .supervisor
+            .messages_from_summary(&row)
+            .expect("transcript loads");
+        let ids: Vec<&str> = transcript.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec![user.id.as_str(), assistant.id.as_str()]);
+        assert_eq!(
+            transcript[1].role, "assistant",
+            "fallback keeps persisted roles (no summary flip)"
+        );
+
+        // Manual summarize works again off the full transcript.
+        h.supervisor
+            .summarize("s1", CompactTrigger::Manual)
+            .await
+            .expect("manual summarize recovers");
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            session_row(&h, "s1").summary_message_id.as_deref(),
+            Some(summaries[0].id.as_str()),
+            "summary id repaired to the new summary"
+        );
+    }
+
+    /// Harness variant carrying a workspace `prompts` map (proto
+    /// `Workspace.Prompts`) for the custom-prompt tests.
+    fn harness_with_prompts(
+        tag: &str,
+        provider: Arc<dyn Provider>,
+        config: Option<Value>,
+        prompts: std::collections::BTreeMap<String, String>,
+    ) -> Harness {
+        let data_dir = temp_data_dir(tag);
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: CLIENT_ID.to_string(),
+                config,
+                prompts,
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let broker = Broker::new();
+        let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
+            .with_fixed_provider();
+        Harness {
+            supervisor,
+            registry,
+            broker,
+            ws_id: ws.id,
+        }
+    }
+
+    #[test]
+    fn compact_prompt_template_missing_file_falls_back_to_builtin() {
+        let provider: Arc<dyn Provider> = stub(vec![ProviderPart::finish("end_turn")]);
+        let mut prompts = std::collections::BTreeMap::new();
+        prompts.insert(
+            "summary".to_string(),
+            "/nonexistent/compact-prompt-missing.md".to_string(),
+        );
+        let h = harness_with_prompts("compactpromptmissing", provider, None, prompts);
+        assert_eq!(
+            h.supervisor
+                .prompt_template("summary", SUMMARY_SYSTEM_PROMPT),
+            SUMMARY_SYSTEM_PROMPT,
+            "unreadable custom prompt falls back to the builtin"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_custom_summary_prompt_and_prefix_reach_provider() {
+        let custom_path = std::env::temp_dir().join(format!(
+            "crush-sup-custom-summary-{}-{}.md",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
+        ));
+        std::fs::write(&custom_path, "CUSTOM SUMMARY TEMPLATE MARKER\n")
+            .expect("write custom prompt");
+
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("CUSTOM-DERIVED SUMMARY"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"system_prompt_prefix": "PREFIX-MARKER"}}
+        });
+        let mut prompts = std::collections::BTreeMap::new();
+        prompts.insert("summary".to_string(), custom_path.display().to_string());
+        let h = harness_with_prompts("compactcustomprompt", provider_dyn, Some(config), prompts);
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "hello there");
+
+        h.supervisor
+            .summarize("s1", CompactTrigger::Manual)
+            .await
+            .expect("manual summarize succeeds");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one summary provider call");
+        let prompt = &requests[0].prompt;
+        assert!(
+            prompt.starts_with("PREFIX-MARKER"),
+            "system prefix leads the provider prompt: {prompt:.120}"
+        );
+        assert!(
+            prompt.contains("CUSTOM SUMMARY TEMPLATE MARKER"),
+            "custom summary template used: {prompt:.200}"
+        );
+        assert!(
+            !prompt.contains("You are compacting a conversation"),
+            "builtin replaced by the custom template: {prompt:.200}"
+        );
+        let _ = std::fs::remove_file(&custom_path);
+    }
+
+    #[tokio::test]
+    async fn compact_title_prompt_carries_prefix() {
+        let provider = CompactTitleProvider::new(Duration::ZERO);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"system_prompt_prefix": "TITLE-PREFIX-MARKER"}}
+        });
+        let h = harness_with_prompts(
+            "compacttitleprefix",
+            provider_dyn,
+            Some(config),
+            std::collections::BTreeMap::new(),
+        );
+        seed_session_with(&h, CreateSessionParams::new("s1", ""));
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let _rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "write a haiku about rain",
+                "run-title-prefix",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+        assert_eq!(
+            wait_session_title(&h, "s1", "A Great Title").await,
+            "A Great Title"
+        );
+
+        let title_prompts: Vec<String> = provider
+            .requests
+            .lock()
+            .expect("requests mutex")
+            .iter()
+            .filter(|r| r.prompt.contains("Generate a concise title"))
+            .map(|r| r.prompt.clone())
+            .collect();
+        assert_eq!(title_prompts.len(), 1, "one title call: {title_prompts:?}");
+        assert!(
+            title_prompts[0].starts_with("TITLE-PREFIX-MARKER"),
+            "prefix leads the title provider prompt: {:.120}",
+            title_prompts[0]
+        );
+        assert!(
+            title_prompts[0].contains("You will generate a short title"),
+            "builtin title template follows the prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_auto_cancel_during_summarize_yields_cancelled_terminal() {
+        let provider = GatedSummaryProvider::new(true);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compactautocancel", provider_dyn);
+        seed_session(&h, "s1");
+        seed_message(&h, "s1", "user", "original request");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let sup = h.supervisor.clone();
+        let accepted = h.supervisor.begin_accepted("s1");
+        let token = h.supervisor.workspace_token();
+        let run = tokio::spawn(async move {
+            sup.run_accepted(
+                &token,
+                accepted,
+                "s1",
+                "do the thing",
+                "run-cancel-compact",
+                false,
+                Vec::new(),
+            )
+            .await
+        });
+        provider.wait_summary_entered().await;
+
+        h.supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("cancelled run finishes promptly")
+            .expect("run task joins")
+            .expect("terminal payload");
+        assert!(rc.cancelled, "cancelled terminal: {rc:?}");
+        assert!(rc.error.is_empty(), "no overflow error surfaces: {rc:?}");
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "aborted compaction persisted no summary"
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-cancel-compact").is_empty()
+        })
+        .await;
+        let completes = run_completes(&events, "run-cancel-compact");
+        assert_eq!(completes.len(), 1, "exactly one terminal: {events:?}");
+        assert_eq!(completes[0]["cancelled"], Value::Bool(true));
+        provider.release_summary();
     }
 }
