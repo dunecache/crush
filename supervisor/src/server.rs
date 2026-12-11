@@ -407,6 +407,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/workspaces/{id}/agent/init", post(post_agent_init))
         .route("/v1/workspaces/{id}/agent/main", post(post_agent_main))
+        .route("/v1/workspaces/{id}/agent/update", post(post_agent_update))
+        .route(
+            "/v1/workspaces/{id}/agent/default-small-model",
+            get(get_agent_default_small_model),
+        )
         .route(
             "/v1/workspaces/{id}/agent/sessions/{session_id}",
             get(get_agent_session),
@@ -723,6 +728,13 @@ struct AgentInitRequest {
 struct AgentSetMainRequest {
     #[serde(default, rename = "agent_id")]
     agent_id: String,
+}
+
+/// Query for `GET .../agent/default-small-model`.
+#[derive(Debug, Deserialize, Default)]
+struct DefaultSmallModelQuery {
+    #[serde(default, rename = "provider_id")]
+    provider_id: String,
 }
 
 /// `proto.SessionNote` body.
@@ -1367,6 +1379,59 @@ async fn post_agent_main(
         Ok(()) => Response::new(Body::empty()),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
+}
+
+/// `POST /v1/workspaces/{id}/agent/update`: reloads the agent model
+/// configuration (Go `UpdateAgent` -> coordinator `UpdateModels`).
+/// The Rust supervisor resolves providers per run from the synced
+/// config snapshot, and the config/model endpoints already mutated
+/// that snapshot, so there is nothing to reload: success is 200
+/// once an agent was initialized, mirroring Go's
+/// missing-coordinator error before init.
+async fn post_agent_update(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    if state.peek_supervisor(&id).is_none() {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent configuration is missing",
+        );
+    }
+    Response::new(Body::empty())
+}
+
+/// `GET /v1/workspaces/{id}/agent/default-small-model?provider_id=...`:
+/// the configured small model for the provider, else the large
+/// model. Go additionally resolves catalogued providers' default
+/// small model via the Catwalk catalog; the supervisor has no
+/// catalog snapshot, so the configured-models fallback (Go's own
+/// unknown-provider path) is the port.
+async fn get_agent_default_small_model(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DefaultSmallModelQuery>,
+) -> Response {
+    let ws = match state.registry.get(&id) {
+        Ok(ws) => ws,
+        Err(_) => return registry_err_response(RegistryError::NotFound),
+    };
+    let selected = |kind: &str| -> Option<proto::SelectedModel> {
+        ws.config
+            .as_ref()?
+            .get("models")?
+            .as_object()?
+            .get(kind)
+            .and_then(|v| serde_json::from_value::<proto::SelectedModel>(v.clone()).ok())
+    };
+    let model = match selected("small") {
+        Some(small) if small.provider == q.provider_id => small,
+        _ => selected("large").unwrap_or_default(),
+    };
+    json_response(StatusCode::OK, &model)
 }
 
 /// `GET /v1/workspaces/{id}/agent`: model/busy/main-agent info. A

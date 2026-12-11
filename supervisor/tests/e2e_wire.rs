@@ -2489,6 +2489,76 @@ fn agent_endpoints_validation_info_init_main_background() {
     server.shutdown_and_wait();
 }
 
+#[test]
+fn agent_update_and_default_small_model_endpoints() {
+    let mut server = Server::spawn_stub(r#"["ok",{"finish":"end_turn"}]"#, 0);
+    let path = server.data_dir.display().to_string();
+    let body = format!(
+        r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"config":{{"models":{{"large":{{"provider":"mock","model":"gpt-large"}},"small":{{"provider":"mock","model":"gpt-small"}}}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    );
+    let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
+    assert_eq!(status, 200, "create workspace: {resp}");
+    let ws_id = json(&resp)["id"].as_str().expect("ws id").to_string();
+
+    let update_path = format!("/v1/workspaces/{ws_id}/agent/update");
+    // Before init, Go's UpdateAgent errors on the missing
+    // coordinator ("agent configuration is missing", 500).
+    let (status, resp) = http(&server, "POST", &update_path, None).expect("update pre-init");
+    assert_eq!(status, 500, "update before init must be 500: {resp}");
+    assert!(
+        resp.contains("agent configuration is missing"),
+        "missing-coordinator error text: {resp}"
+    );
+    // Unknown workspace is 404 for both endpoints.
+    let (status, _) =
+        http(&server, "POST", "/v1/workspaces/nope/agent/update", None).expect("update unknown");
+    assert_eq!(status, 404, "update unknown workspace must be 404");
+    let small_path = format!("/v1/workspaces/{ws_id}/agent/default-small-model");
+    let (status, _) = http(
+        &server,
+        "GET",
+        "/v1/workspaces/nope/agent/default-small-model?provider_id=mock",
+        None,
+    )
+    .expect("small model unknown");
+    assert_eq!(status, 404, "small model unknown workspace must be 404");
+
+    // Init makes the agent ready; update then succeeds. This is the
+    // pair the Go client's `crush run` model override calls.
+    let init_path = format!("/v1/workspaces/{ws_id}/agent/init");
+    let (status, resp) = http(&server, "POST", &init_path, None).expect("agent init");
+    assert_eq!(status, 200, "init accepted: {resp}");
+    let (status, resp) = http(&server, "POST", &update_path, None).expect("agent update");
+    assert_eq!(status, 200, "update after init must be 200: {resp}");
+
+    // The configured small model for its provider; the large model
+    // as fallback for any other provider.
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("{small_path}?provider_id=mock"),
+        None,
+    )
+    .expect("default small model");
+    assert_eq!(status, 200, "default small model: {body}");
+    let model = json(&body);
+    assert_eq!(model["provider"], "mock", "small provider: {body}");
+    assert_eq!(model["model"], "gpt-small", "small model: {body}");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("{small_path}?provider_id=other"),
+        None,
+    )
+    .expect("default small fallback");
+    assert_eq!(status, 200, "default small fallback: {body}");
+    let model = json(&body);
+    assert_eq!(model["provider"], "mock", "fallback provider: {body}");
+    assert_eq!(model["model"], "gpt-large", "fallback model: {body}");
+
+    server.shutdown_and_wait();
+}
+
 // --- Task 3: shell-command endpoint -----------------------------------------
 
 /// Creates a session with an empty title in `ws_id` and returns its id.
