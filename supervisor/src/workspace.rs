@@ -175,6 +175,12 @@ pub struct Workspace {
     /// Cancel hooks for runs hosted by this workspace. Runs arrive in
     /// Task 8; delete fires every hook before closing the DB handle.
     pub run_cancels: Vec<Box<dyn FnOnce() + Send>>,
+    /// Claim-ended hooks fired (after the registry lock is dropped)
+    /// when a departed client's viewed session became unwatched
+    /// while the workspace survives (Go `cancelUnwatchedRun`). A vec
+    /// like `run_cancels`: a racing loser registers on its orphaned
+    /// supervisor, whose cancel is a harmless no-op.
+    claim_ended_hooks: Vec<ClaimEndedHook>,
     /// Sessions whose permission requests are granted without
     /// prompting (`POST .../sessions/{sid}/auto-approve`). The
     /// permission service that consults this set lands with the P4
@@ -309,6 +315,10 @@ enum IdleAction {
 
 /// The graceful-shutdown callback the idle timer invokes.
 type ShutdownCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Claim-ended hook: called with the session id a departed client
+/// was viewing once no remaining client views it.
+type ClaimEndedHook = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Thread-safe workspace registry shared by the HTTP server.
 #[derive(Clone)]
@@ -552,6 +562,7 @@ impl Registry {
     /// on. Stale fires (re-armed, attached, released) no-op.
     fn expire_hold(&self, workspace_id: &str, client_id: &str, generation: u64) {
         let mut removed: Option<Workspace> = None;
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
         let mut action = IdleAction::None;
         {
             let mut inner = self.lock();
@@ -574,6 +585,11 @@ impl Registry {
                 .workspaces
                 .get_mut(workspace_id)
                 .expect("checked above");
+            let viewing = ws
+                .clients
+                .get(client_id)
+                .map(|entry| entry.current_session_id.clone())
+                .unwrap_or_default();
             ws.forget_client(client_id);
             let last_claim = auto_close && ws.clients.is_empty();
             if last_claim && let Some(ws) = inner.workspaces.remove(workspace_id) {
@@ -584,8 +600,16 @@ impl Registry {
             }
             if removed.is_some() {
                 action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+            } else if auto_close {
+                // Go `claimEnded`: auto-close on and the workspace
+                // survives — cancel the run the departed client was
+                // viewing if nobody else views it now.
+                if let Some(ws) = inner.workspaces.get(workspace_id) {
+                    claim_ended = Self::unwatched_claim_hooks(ws, &viewing);
+                }
             }
         }
+        Self::fire_claim_ended_hooks(claim_ended);
         if let Some(mut ws) = removed {
             ws.shutdown();
         }
@@ -700,13 +724,13 @@ impl Registry {
         let action = {
             let mut inner = self.lock();
             inner.pending = inner.pending.saturating_sub(1);
-            // A failed create that leaves the registry idle re-arms
-            // the idle shutdown the admission cancelled.
-            if outcome.is_err() {
-                Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn())
-            } else {
-                IdleAction::None
-            }
+            // Go's deferred settle: schedule unconditionally — it
+            // no-ops unless the registry is now genuinely idle. This
+            // covers a create that failed, and one that deduped onto
+            // a workspace retired/deleted while this create was
+            // pending (that teardown's own scheduling was declined
+            // with `pending > 0`, so only the settle can re-arm).
+            Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn())
         };
         self.spawn_hold_arms(arms);
         self.apply_idle_action(action);
@@ -751,6 +775,7 @@ impl Registry {
             db_dir: Some(db_key),
             db_pool: Some(self.db_pool.clone()),
             run_cancels: Vec::new(),
+            claim_ended_hooks: Vec::new(),
             auto_approved_sessions: HashSet::new(),
         };
 
@@ -823,7 +848,9 @@ impl Registry {
     pub fn delete(&self, id: &str, client_id: &str) -> Result<(), RegistryError> {
         validate_client_id(client_id)?;
         let mut removed: Option<Workspace> = None;
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
         let mut action = IdleAction::None;
+        let mut survives = false;
         {
             let mut inner = self.lock();
             let auto_close = inner.auto_close;
@@ -849,23 +876,35 @@ impl Registry {
                 Some(_) => {
                     // Hold-only (or detach-grace) claim: forget it
                     // now — explicit release skips every grace.
+                    let viewing = ws
+                        .clients
+                        .get(client_id)
+                        .map(|entry| entry.current_session_id.clone())
+                        .unwrap_or_default();
                     ws.forget_client(client_id);
                     if !ws.clients.is_empty() {
-                        return Ok(());
+                        // Go `releaseHoldLocked` cancels the unwatched
+                        // run unconditionally on this path (no
+                        // auto-close gate, unlike `claimEnded`).
+                        claim_ended = Self::unwatched_claim_hooks(ws, &viewing);
+                        survives = true;
                     }
                 }
             }
-            let key = ws.resolved_path.clone();
-            if let Some(ws) = inner.workspaces.remove(id) {
-                if inner.path_index.get(&key).map(|v| v.as_str()) == Some(id) {
-                    inner.path_index.remove(&key);
+            if !survives {
+                let key = ws.resolved_path.clone();
+                if let Some(ws) = inner.workspaces.remove(id) {
+                    if inner.path_index.get(&key).map(|v| v.as_str()) == Some(id) {
+                        inner.path_index.remove(&key);
+                    }
+                    removed = Some(ws);
                 }
-                removed = Some(ws);
-            }
-            if removed.is_some() {
-                action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+                if removed.is_some() {
+                    action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+                }
             }
         }
+        Self::fire_claim_ended_hooks(claim_ended);
         if let Some(mut ws) = removed {
             ws.shutdown();
         }
@@ -902,6 +941,7 @@ impl Registry {
     pub fn detach_client(&self, workspace_id: &str, client_id: &str) {
         let mut removed: Option<Workspace> = None;
         let mut arm: Option<HoldTimerArm> = None;
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
         let mut action = IdleAction::None;
         {
             let mut inner = self.lock();
@@ -912,6 +952,7 @@ impl Registry {
                 return;
             };
             let mut forget = false;
+            let mut viewing = String::new();
             if let Some(entry) = ws.clients.get_mut(client_id) {
                 if entry.streams > 0 {
                     entry.streams -= 1;
@@ -928,6 +969,7 @@ impl Registry {
                         });
                     } else {
                         forget = true;
+                        viewing = entry.current_session_id.clone();
                     }
                 }
             }
@@ -945,8 +987,15 @@ impl Registry {
             }
             if removed.is_some() {
                 action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+            } else if forget && auto_close {
+                // Go `claimEnded` (forget path only; an armed detach
+                // grace keeps the claim — and its viewer — alive).
+                if let Some(ws) = inner.workspaces.get(workspace_id) {
+                    claim_ended = Self::unwatched_claim_hooks(ws, &viewing);
+                }
             }
         }
+        Self::fire_claim_ended_hooks(claim_ended);
         if let Some(arm) = arm {
             self.spawn_hold_timer(arm);
         }
@@ -1244,6 +1293,51 @@ impl Registry {
         Ok(())
     }
 
+    /// Registers a claim-ended hook fired when a departed client's
+    /// viewed session becomes unwatched while this workspace
+    /// survives (Go `cancelUnwatchedRun`): the server wires the
+    /// workspace supervisor's session cancel here so a run nobody
+    /// views does not wait headless on permission/question prompts
+    /// only viewers can answer. Hooks are invoked after the registry
+    /// lock is dropped.
+    pub fn register_claim_ended_hook(
+        &self,
+        workspace_id: &str,
+        hook: ClaimEndedHook,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.claim_ended_hooks.push(hook);
+        Ok(())
+    }
+
+    /// Decides the claim-ended hooks for a just-forgotten claim whose
+    /// client was viewing `viewing`: fires only when no remaining
+    /// client views that session (a client inside its detach grace
+    /// still counts as a viewer, Go parity). Caller holds the lock;
+    /// the returned hooks are invoked after it is dropped.
+    fn unwatched_claim_hooks(ws: &Workspace, viewing: &str) -> Vec<(ClaimEndedHook, String)> {
+        if viewing.is_empty() || ws.clients.values().any(|c| c.current_session_id == viewing) {
+            return Vec::new();
+        }
+        ws.claim_ended_hooks
+            .iter()
+            .map(|hook| (hook.clone(), viewing.to_string()))
+            .collect()
+    }
+
+    /// Fires collected claim-ended hooks (never under the registry
+    /// lock: a hook cancels a supervisor session, which mirrors busy
+    /// state back through the registry's leaf probe lock).
+    fn fire_claim_ended_hooks(hooks: Vec<(ClaimEndedHook, String)>) {
+        for (hook, session_id) in hooks {
+            hook(session_id);
+        }
+    }
+
     /// Computes `is_busy`/`attached_clients` for a session read, as
     /// in Go: busy comes from the supervisor's probe set (active or
     /// accepted run) and attached counts live-stream viewers.
@@ -1263,6 +1357,7 @@ impl Registry {
     pub fn retire_client(&self, client_id: &str) -> Result<(), RegistryError> {
         validate_client_id(client_id)?;
         let mut removed: Vec<Workspace> = Vec::new();
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
         let mut action = IdleAction::None;
         {
             let mut inner = self.lock();
@@ -1272,10 +1367,22 @@ impl Registry {
             for id in ids {
                 let mut drop_ws = false;
                 if let Some(ws) = inner.workspaces.get_mut(&id) {
+                    let viewing = ws
+                        .clients
+                        .get(client_id)
+                        .map(|entry| entry.current_session_id.clone())
+                        .unwrap_or_default();
                     // Forgetting the entry also invalidates any armed
                     // hold timer for it (expiry finds no claim).
                     ws.forget_client(client_id);
                     drop_ws = auto_close && ws.clients.is_empty();
+                    // Go `RetireClient`: with auto-close on, a
+                    // surviving workspace cancels the retired
+                    // client's unwatched run; with it off, headless
+                    // work carries on untouched.
+                    if auto_close && !drop_ws {
+                        claim_ended.extend(Self::unwatched_claim_hooks(ws, &viewing));
+                    }
                 }
                 if drop_ws && let Some(ws) = inner.workspaces.remove(&id) {
                     let key = ws.resolved_path.clone();
@@ -1289,6 +1396,7 @@ impl Registry {
                 action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
             }
         }
+        Self::fire_claim_ended_hooks(claim_ended);
         for mut ws in removed {
             ws.shutdown();
         }
@@ -1906,6 +2014,92 @@ mod tests {
         assert!(
             registry.get(&ws.id).is_ok(),
             "explicit server keeps workspaces hosted past the create grace"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    /// I1: the pending-decrement settle re-arms idle shutdown
+    /// unconditionally (Go's deferred `scheduleShutdownIfIdleLocked`),
+    /// covering the race where a slow create dedupes onto a workspace
+    /// that is retired/deleted while the create is still pending —
+    /// the teardown's own idle scheduling was declined (`pending > 0`)
+    /// and only the settle can re-arm. Attempt-looped because the
+    /// interleaving is a genuine thread race; every other interleaving
+    /// also ends idle-armed via its own path, so a correct build
+    /// fires on (nearly) every attempt.
+    #[tokio::test]
+    async fn lifecycle_idle_rearm_after_deduped_create_settle() {
+        const CLIENT_B: &str = "550e8400-e29b-41d4-a716-446655440002";
+        for _attempt in 0..15 {
+            let (registry, dir, fires) = lifecycle_registry(false);
+            registry.set_create_grace(std::time::Duration::from_secs(30));
+            registry.set_idle_shutdown_delay(std::time::Duration::from_millis(60));
+            let reg_b = registry.clone();
+            let dir_b = dir.clone();
+            let b = std::thread::spawn(move || {
+                reg_b.create(proto::Workspace {
+                    path: dir_b.display().to_string(),
+                    client_id: CLIENT_B.to_string(),
+                    ..Default::default()
+                })
+            });
+            let a = lifecycle_create(&registry, &dir);
+            let _ = registry.retire_client(CLIENT_B);
+            let _ = registry.delete(&a.id, LIFECYCLE_CLIENT);
+            let _ = b.join();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+            let mut fired = false;
+            while tokio::time::Instant::now() < deadline {
+                if fires.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                    fired = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            lifecycle_cleanup(&registry, &dir);
+            if fired {
+                return;
+            }
+        }
+        panic!("idle shutdown never fired after deduped-create settle race");
+    }
+
+    /// I5 (registry decision): a claim ending while another client
+    /// still views the same session must NOT fire the claim-ended
+    /// hook (Go `cancelUnwatchedRun` viewer check).
+    #[tokio::test]
+    async fn lifecycle_claim_ended_hook_skips_still_viewed_session() {
+        const CLIENT_B: &str = "550e8400-e29b-41d4-a716-446655440002";
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        registry.set_create_grace(std::time::Duration::from_secs(30));
+        registry.set_detach_grace(std::time::Duration::from_millis(50));
+        let ws = lifecycle_create(&registry, &dir);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_hook = seen.clone();
+        registry
+            .register_claim_ended_hook(
+                &ws.id,
+                Arc::new(move |session_id: String| {
+                    seen_hook.lock().expect("seen mutex").push(session_id);
+                }),
+            )
+            .expect("register claim-ended hook");
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach a");
+        registry
+            .set_current_session(&ws.id, LIFECYCLE_CLIENT, "s1")
+            .expect("a views s1");
+        registry.attach_client(&ws.id, CLIENT_B).expect("attach b");
+        registry
+            .set_current_session(&ws.id, CLIENT_B, "s1")
+            .expect("b views s1");
+        registry.detach_client(&ws.id, LIFECYCLE_CLIENT);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            seen.lock().expect("seen mutex").is_empty(),
+            "hook must not fire while another client still views s1: {:?}",
+            seen.lock().expect("seen mutex")
         );
         lifecycle_cleanup(&registry, &dir);
     }

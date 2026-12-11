@@ -217,6 +217,14 @@ impl AppState {
         let _ = self
             .registry
             .register_run_cancel(workspace_id, Box::new(move || hook_supervisor.cancel_all()));
+        // Claim-ended hook (Go `cancelUnwatchedRun`): when a client's
+        // claim ends and its viewed session becomes unwatched while
+        // the workspace survives, cancel that session's run.
+        let claim_supervisor = inserted.clone();
+        let _ = self.registry.register_claim_ended_hook(
+            workspace_id,
+            Arc::new(move |session_id: String| claim_supervisor.cancel(&session_id)),
+        );
         inserted
     }
 
