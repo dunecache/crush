@@ -1192,8 +1192,8 @@ func restartIfStale(cmd *cobra.Command, hostURL *url.URL) (restarted bool, err e
 	// it: an idle rust server is treated as stale below (the
 	// shutdown_if_idle stand-down path), and a busy one falls
 	// through to the same reuse-with-warn outcome. Lifecycle timers
-	// (create/detach grace, idle self-shutdown) remain deferred to
-	// P5; they are not implied by this handshake gate.
+	// (create/detach grace, idle self-shutdown) landed in the Rust
+	// supervisor with P5; they are not implied by this handshake gate.
 	isRustV1 := vi.Supervisor != nil && vi.Supervisor.Protocol == proto.SupervisorProtocolV1
 	if isRustV1 {
 		mode, modeErr := supervisorMode()
