@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -75,6 +75,17 @@ const DEFAULT_SEARCH_LIMIT: i64 = 100;
 const MAX_GREP_CONTENT_WIDTH: usize = 500;
 /// Go fallback grep walk match cap (`len(matches) >= 200` stop).
 const FALLBACK_GREP_MATCH_CAP: usize = 200;
+/// Go `config.ToolGrep.GetTimeout` default (`grep.go:162`): 5s.
+const GREP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Go `config.ToolGlob.GetTimeout` default (`glob.go:81`): 30s.
+const GLOB_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on buffered `rg` stdout in the grep tool (Go buffers via
+/// `cmd.Output()`; the supervisor bounds memory instead).
+const MAX_RG_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Shared cap on entries visited by one glob/grep-fallback walk.
+const MAX_WALK_VISITED: usize = 100_000;
+/// Max existing-file bytes read by a permission check (1MiB).
+const GATE_MAX_CONTENT_BYTES: u64 = 1024 * 1024;
 
 // --- Shell parameters ---------------------------------------------------------
 
@@ -425,7 +436,7 @@ impl ToolRegistry {
             WRITE_TOOL_NAME => return self.execute_write(ctx, call),
             EDIT_TOOL_NAME => return self.execute_edit(ctx, call),
             GREP_TOOL_NAME => return self.execute_grep(ctx, call).await,
-            GLOB_TOOL_NAME => return self.execute_glob(call),
+            GLOB_TOOL_NAME => return self.execute_glob(call).await,
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -635,7 +646,7 @@ impl ToolRegistry {
         };
         let offset = params.offset.max(0);
 
-        if let Some(ext_mime) = image_mime_for_path(&file_path) {
+        if image_mime_for_path(&file_path).is_some() {
             if info.len() > MAX_VIEW_SIZE as u64 {
                 return error_result(
                     call,
@@ -646,23 +657,14 @@ impl ToolRegistry {
                     ),
                 );
             }
-            let data = match std::fs::read(&file_path) {
-                Ok(data) => data,
-                Err(err) => {
-                    return error_result(call, &format!("Failed to read image file: {err}"));
-                }
-            };
-            let mime_type = sniff_image_mime(&data).unwrap_or_else(|| ext_mime.to_string());
-            return proto::ToolResult {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: String::new(),
-                data: base64_encode(&data),
-                mime_type,
-                metadata: String::new(),
-                is_error: false,
-                finished_at_ms: now_millis(),
-            };
+            // Go `read.go:206-208`: refuse when the model supports no
+            // image data (`UnsupportedMediaResponse`: "This model
+            // (%s) does not support image data."). `ToolCtx` carries
+            // neither a supports-images flag nor a model name, so Go's
+            // context defaults (false / "") apply unconditionally —
+            // an error result instead of an empty success the
+            // liteprovider builders would silently drop.
+            return error_result(call, "This model () does not support image data.");
         }
 
         let (lines, has_more) = match read_text_lines(&file_path, offset, limit) {
@@ -1021,7 +1023,7 @@ impl ToolRegistry {
         text_result(call, output, metadata_string(meta))
     }
 
-    fn execute_glob(&self, call: &ToolCall) -> proto::ToolResult {
+    async fn execute_glob(&self, call: &ToolCall) -> proto::ToolResult {
         let params = match parse_glob_params(&call.input) {
             Ok(params) => params,
             Err(err) => return error_result(call, &err),
@@ -1038,10 +1040,33 @@ impl ToolRegistry {
             Some(raw) if !raw.is_empty() => self.resolve_path(raw),
             _ => self.workspace_dir(),
         };
+        // Off-async walk with Go's 30s glob deadline (`glob.go:81`)
+        // plus a visited cap inside; the outer timeout is a grace
+        // belt so a stuck blocking walk cannot pin the executor.
+        let pattern = params.pattern.clone();
+        let hidden = params.hidden;
+        let task = tokio::task::spawn_blocking(move || {
+            glob_files_bounded(
+                &pattern,
+                &search_path,
+                limit,
+                hidden,
+                GLOB_TIMEOUT,
+                MAX_WALK_VISITED,
+            )
+        });
         let (files, truncated) =
-            match glob_files(&params.pattern, &search_path, limit, params.hidden) {
-                Ok(outcome) => outcome,
-                Err(err) => return error_result(call, &format!("error finding files: {err}")),
+            match tokio::time::timeout(GLOB_TIMEOUT + Duration::from_secs(1), task).await {
+                Ok(Ok(Ok(outcome))) => outcome,
+                Ok(Ok(Err(err))) => {
+                    return error_result(call, &format!("error finding files: {err}"));
+                }
+                Ok(Err(err)) => {
+                    return error_result(call, &format!("error finding files: {err}"));
+                }
+                Err(_) => {
+                    return error_result(call, "error finding files: context deadline exceeded");
+                }
             };
         let mut output = if files.is_empty() {
             "No files found".to_string()
@@ -1080,6 +1105,45 @@ impl ToolRegistry {
             }
         }
     }
+}
+
+/// Existing-file content for a permission check (bounded to
+/// `GATE_MAX_CONTENT_BYTES`): larger files yield `TooLarge` so the
+/// check's params carry neither old nor new content, while the
+/// prompt path/description stay correct. Non-regular files (dirs,
+/// FIFOs, …) are `Missing` — never opened here.
+enum GateExisting {
+    Missing,
+    TooLarge,
+    Content(String),
+}
+
+fn gate_existing_content(resolved: &Path) -> GateExisting {
+    use std::io::Read as _;
+    if !resolved.is_file() {
+        return GateExisting::Missing;
+    }
+    let Ok(meta) = std::fs::metadata(resolved) else {
+        return GateExisting::Missing;
+    };
+    if meta.len() > GATE_MAX_CONTENT_BYTES {
+        return GateExisting::TooLarge;
+    }
+    let Ok(file) = std::fs::File::open(resolved) else {
+        return GateExisting::Missing;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(GATE_MAX_CONTENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return GateExisting::Missing;
+    }
+    if bytes.len() as u64 > GATE_MAX_CONTENT_BYTES {
+        return GateExisting::TooLarge;
+    }
+    GateExisting::Content(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl ToolRegistry {
@@ -1130,12 +1194,6 @@ impl ToolRegistry {
                 hook_approved: false,
             }
         };
-        let existing_content = |resolved: &Path| -> String {
-            match std::fs::read(resolved) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(_) => String::new(),
-            }
-        };
         match call.name.as_str() {
             READ_TOOL_NAME => {
                 let raw = get_str("path");
@@ -1159,12 +1217,12 @@ impl ToolRegistry {
             }
             WRITE_TOOL_NAME => {
                 let resolved = self.resolve_path(&get_str("path"));
-                let old_content = if resolved.is_file() {
-                    existing_content(&resolved)
-                } else {
-                    String::new()
+                let (old_content, new_content) = match gate_existing_content(&resolved) {
+                    GateExisting::Content(content) => (content, get_str("content")),
+                    GateExisting::TooLarge => (String::new(), String::new()),
+                    GateExisting::Missing => (String::new(), get_str("content")),
                 };
-                let params = content_params(&resolved, &old_content, &get_str("content"));
+                let params = content_params(&resolved, &old_content, &new_content);
                 let prompt_path = path_or_prefix(&resolved, &self.workspace_dir());
                 Some(make_req(
                     "write",
@@ -1184,39 +1242,40 @@ impl ToolRegistry {
                         String::new(),
                         new_string.clone(),
                     )
-                } else if resolved.is_file() {
-                    let raw =
-                        String::from_utf8_lossy(&std::fs::read(&resolved).unwrap_or_default())
-                            .into_owned();
-                    let (unix, is_crlf) = to_unix_line_endings(&raw);
-                    let prospective = match find_and_replace(
-                        &unix,
-                        &old_string,
-                        &new_string,
-                        get_bool("replaceAll", false),
-                    ) {
-                        Ok((result, _)) => {
-                            if is_crlf {
-                                to_windows_line_endings(&result)
-                            } else {
-                                result
-                            }
-                        }
-                        Err(_) => new_string.clone(),
-                    };
-                    let description = if new_string.is_empty() {
-                        format!("Delete content from file {}", resolved.display())
-                    } else {
-                        format!("Replace content in file {}", resolved.display())
-                    };
-                    (description, unix, prospective)
                 } else {
                     let description = if new_string.is_empty() {
                         format!("Delete content from file {}", resolved.display())
                     } else {
                         format!("Replace content in file {}", resolved.display())
                     };
-                    (description, String::new(), new_string.clone())
+                    match gate_existing_content(&resolved) {
+                        GateExisting::Content(raw) => {
+                            let (unix, is_crlf) = to_unix_line_endings(&raw);
+                            // Cheap exact-substring gate only: no full
+                            // find-and-replace (normalized fallback +
+                            // diagnostics stay in the executor, which
+                            // rechecks authoritatively before writing).
+                            let replace_all = get_bool("replaceAll", false);
+                            let count = unix.match_indices(&old_string).count();
+                            let prospective = if count > 0 && (replace_all || count == 1) {
+                                let replaced = if replace_all {
+                                    unix.replace(&old_string, &new_string)
+                                } else {
+                                    unix.replacen(&old_string, &new_string, 1)
+                                };
+                                if is_crlf {
+                                    to_windows_line_endings(&replaced)
+                                } else {
+                                    replaced
+                                }
+                            } else {
+                                new_string.clone()
+                            };
+                            (description, unix, prospective)
+                        }
+                        GateExisting::TooLarge => (description, String::new(), String::new()),
+                        GateExisting::Missing => (description, String::new(), new_string.clone()),
+                    }
                 };
                 let params = content_params(&resolved, &old_content, &new_content);
                 let prompt_path = path_or_prefix(&resolved, &self.workspace_dir());
@@ -1452,52 +1511,6 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
         Some("webp") => Some("image/webp"),
         _ => None,
     }
-}
-
-/// Go `sniffImageMimeType`: magic-byte sniffing for the four
-/// supported image formats; `None` keeps the extension type.
-fn sniff_image_mime(data: &[u8]) -> Option<String> {
-    if data.len() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
-        return Some("image/jpeg".to_string());
-    }
-    if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
-        return Some("image/png".to_string());
-    }
-    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
-        return Some("image/gif".to_string());
-    }
-    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        return Some("image/webp".to_string());
-    }
-    None
-}
-
-/// Standard-alphabet base64 (Go `[]byte` JSON spelling used for
-/// binary proto data).
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 /// Go `writeFileWithParents`: create missing parents (0755),
@@ -1818,6 +1831,17 @@ struct NormMatch {
     end_line: usize,
 }
 
+/// Smallest char boundary in `s` at or after `idx` (clamped to
+/// `s.len()`): advancing a search cursor by one byte can land
+/// inside a multibyte char, and slicing there panics.
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 /// Go `findNormalizedMatches`: whole-line ranges whose
 /// whitespace-collapsed text equals the collapsed search text.
 fn find_normalized_matches(content: &str, old: &str) -> Vec<NormMatch> {
@@ -1841,7 +1865,7 @@ fn find_normalized_matches(content: &str, old: &str) -> Vec<NormMatch> {
         let at_line_start = abs_idx == 0 || bytes[abs_idx - 1] == b'\n';
         let at_line_end = end == norm_content.len() || bytes[end] == b'\n';
         if !at_line_start || !at_line_end {
-            search_from = abs_idx + 1;
+            search_from = next_char_boundary(&norm_content, abs_idx + 1);
             continue;
         }
         let start_line = line_at_offset(&norm_content_lines, abs_idx);
@@ -1853,7 +1877,7 @@ fn find_normalized_matches(content: &str, old: &str) -> Vec<NormMatch> {
             start_line,
             end_line,
         });
-        search_from = end + 1;
+        search_from = next_char_boundary(&norm_content, end + 1);
     }
     matches
 }
@@ -2158,21 +2182,73 @@ async fn search_files(
     limit: usize,
     case_sensitive: bool,
 ) -> Result<(Vec<GrepMatch>, bool), String> {
-    let mut matches = match search_with_rg(pattern, root, include, case_sensitive).await {
-        Ok(matches) => matches,
+    search_files_bounded(
+        pattern,
+        root,
+        include,
+        limit,
+        case_sensitive,
+        GREP_TIMEOUT,
+        MAX_WALK_VISITED,
+        MAX_RG_OUTPUT_BYTES,
+    )
+    .await
+}
+
+/// `search_files` with explicit bounds (timeout seam for tests):
+/// one shared deadline (Go `grep.go:162`, default 5s) covers the
+/// `rg` subprocess and the regex-fallback walk, so a slow tree
+/// cannot outlive it on either path. A fallback walk stopped by
+/// budget returns its partial matches flagged truncated.
+#[allow(clippy::too_many_arguments)]
+async fn search_files_bounded(
+    pattern: &str,
+    root: &Path,
+    include: &str,
+    limit: usize,
+    case_sensitive: bool,
+    timeout: Duration,
+    max_visited: usize,
+    max_rg_output: usize,
+) -> Result<(Vec<GrepMatch>, bool), String> {
+    let deadline = Instant::now() + timeout;
+    let (mut matches, fallback_exceeded) = match search_with_rg_bounded(
+        pattern,
+        root,
+        include,
+        case_sensitive,
+        deadline,
+        max_rg_output,
+    )
+    .await
+    {
+        Ok(matches) => (matches, false),
         Err(_) => {
             let pattern = pattern.to_string();
             let root = root.to_path_buf();
             let include = include.to_string();
-            tokio::task::spawn_blocking(move || {
-                search_files_with_regex(&pattern, &root, &include, case_sensitive)
-            })
-            .await
-            .map_err(|e| e.to_string())??
+            let task = tokio::task::spawn_blocking(move || {
+                search_files_with_regex_bounded(
+                    &pattern,
+                    &root,
+                    &include,
+                    case_sensitive,
+                    WalkBudget::until(deadline, max_visited),
+                )
+            });
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining + Duration::from_secs(1), task).await {
+                Ok(Ok(Ok(outcome))) => outcome,
+                Ok(Ok(Err(err))) => return Err(err),
+                Ok(Err(err)) => return Err(err.to_string()),
+                // Grace elapsed with the blocking walk detached:
+                // report no matches, truncated, rather than hang.
+                Err(_) => (Vec::new(), true),
+            }
         }
     };
     matches.sort_by_key(|m| std::cmp::Reverse(m.modtime));
-    let truncated = matches.len() > limit;
+    let truncated = matches.len() > limit || fallback_exceeded;
     matches.truncate(limit);
     Ok((matches, truncated))
 }
@@ -2181,12 +2257,37 @@ async fn search_files(
 /// with `-i`, `--glob include`, search path, and `--ignore-file`
 /// for root `.gitignore`/`.crushignore` when present. Exit 1 is an
 /// empty result; every other failure falls back.
+#[allow(dead_code)]
 async fn search_with_rg(
     pattern: &str,
     path: &Path,
     include: &str,
     case_sensitive: bool,
 ) -> Result<Vec<GrepMatch>, String> {
+    search_with_rg_bounded(
+        pattern,
+        path,
+        include,
+        case_sensitive,
+        Instant::now() + GREP_TIMEOUT,
+        MAX_RG_OUTPUT_BYTES,
+    )
+    .await
+}
+
+/// `search_with_rg` under an absolute deadline and a cap on
+/// buffered stdout (Go's `cmd.Output()` is bounded only by its ctx
+/// timeout; here memory is capped too). Timeout or cap overflow
+/// kills the child and errors so the caller falls back.
+async fn search_with_rg_bounded(
+    pattern: &str,
+    path: &Path,
+    include: &str,
+    case_sensitive: bool,
+    deadline: Instant,
+    max_output: usize,
+) -> Result<Vec<GrepMatch>, String> {
+    use tokio::io::AsyncReadExt as _;
     let mut args: Vec<String> = vec![
         "--json".to_string(),
         "-H".to_string(),
@@ -2209,18 +2310,69 @@ async fn search_with_rg(
             args.push(ignore_path.display().to_string());
         }
     }
-    let output = tokio::process::Command::new("rg")
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("ripgrep timed out: context deadline exceeded".to_string());
+    }
+    let mut child = tokio::process::Command::new("rg")
         .args(&args)
-        .output()
-        .await
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .map_err(|_| "ripgrep not found in $PATH".to_string())?;
-    if output.status.code() == Some(1) {
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return Err("ripgrep output unavailable".to_string());
+    };
+    let mut output: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let read_outcome = tokio::time::timeout(remaining, async {
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break Ok::<(), String>(()),
+                Ok(n) => {
+                    if output.len() + n > max_output {
+                        break Err(format!("ripgrep output exceeded {max_output} byte cap"));
+                    }
+                    output.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) => break Err(format!("failed reading ripgrep output: {err}")),
+            }
+        }
+    })
+    .await;
+    let status = match read_outcome {
+        Ok(Ok(())) => {
+            // stdout hit EOF; reap with a short grace (rg exits on
+            // pipe close) so a wedged child cannot hang the caller.
+            match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(err)) => return Err(format!("ripgrep exited {err}")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err("ripgrep timed out: context deadline exceeded".to_string());
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("ripgrep timed out: context deadline exceeded".to_string());
+        }
+    };
+    if status.code() == Some(1) {
         return Ok(Vec::new());
     }
-    if !output.status.success() {
-        return Err(format!("ripgrep exited {}", output.status));
+    if !status.success() {
+        return Err(format!("ripgrep exited {status}"));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&output);
     let mut matches = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -2271,12 +2423,35 @@ async fn search_with_rg(
 /// Go `searchFilesWithRegex`: walk + compiled regex, `.git` and
 /// fast-ignore dirs pruned, dotfiles skipped, binary detection,
 /// include filter, stop at 200 matches.
+#[allow(dead_code)]
 fn search_files_with_regex(
     pattern: &str,
     root: &Path,
     include: &str,
     case_sensitive: bool,
 ) -> Result<Vec<GrepMatch>, String> {
+    Ok(search_files_with_regex_bounded(
+        pattern,
+        root,
+        include,
+        case_sensitive,
+        WalkBudget::new(GREP_TIMEOUT, MAX_WALK_VISITED),
+    )?
+    .0)
+}
+
+/// `search_files_with_regex` under an explicit walk budget.
+/// Returns the matches plus whether the budget (deadline or
+/// visited cap, in the walk or mid-file) stopped the search.
+/// Non-regular files are skipped before any open, so a FIFO in
+/// the tree cannot hang the sniff or the read.
+fn search_files_with_regex_bounded(
+    pattern: &str,
+    root: &Path,
+    include: &str,
+    case_sensitive: bool,
+    mut budget: WalkBudget,
+) -> Result<(Vec<GrepMatch>, bool), String> {
     let full_pattern = if case_sensitive {
         pattern.to_string()
     } else {
@@ -2293,14 +2468,25 @@ fn search_files_with_regex(
         )
     };
     if std::fs::metadata(root).is_err() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
+    let deadline = budget.deadline;
+    let mut file_deadline_hit = false;
     let mut matches: Vec<GrepMatch> = Vec::new();
     walk_entries(
         root,
         WalkMode::GrepFallback,
+        &mut budget,
         &mut |full, _rel, is_dir, modified| {
             if is_dir {
+                return true;
+            }
+            // Skip non-regular files before any open: opening a
+            // FIFO for read blocks until a writer appears.
+            if !std::fs::metadata(full)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
                 return true;
             }
             if let Some(re) = &include_regex
@@ -2318,6 +2504,10 @@ fn search_files_with_regex(
             let mut buf: Vec<u8> = Vec::new();
             let mut line_num: i64 = 0;
             loop {
+                if line_num > 0 && line_num % 64 == 0 && Instant::now() >= deadline {
+                    file_deadline_hit = true;
+                    return false;
+                }
                 buf.clear();
                 let Ok(n) = reader.read_until(b'\n', &mut buf) else {
                     break;
@@ -2350,7 +2540,8 @@ fn search_files_with_regex(
             true
         },
     );
-    Ok(matches)
+    let exceeded = budget.exceeded.is_some() || file_deadline_hit;
+    Ok((matches, exceeded))
 }
 
 /// Go `isTextFile`: content sniffing over the first 512 bytes.
@@ -2358,6 +2549,12 @@ fn search_files_with_regex(
 /// bytes outside the text set end the search for that file.
 fn is_text_file(path: &Path) -> bool {
     use std::io::Read;
+    // Regular files only, checked before open: opening a FIFO
+    // would block here. Symlinks to regular files still count.
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        _ => return false,
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
@@ -2540,8 +2737,8 @@ fn tokenize_segment(pattern: &str) -> Option<Vec<SegTok>> {
                     toks.push(SegTok::Char(chars[i + 1]));
                     i += 2;
                 } else {
-                    toks.push(SegTok::Char('\\'));
-                    i += 1;
+                    // Trailing escape: Go `path.Match` ErrBadPattern.
+                    return None;
                 }
             }
             '[' => {
@@ -2897,14 +3094,66 @@ enum WalkMode {
     Glob { include_hidden: bool },
 }
 
+/// Why a walk stopped early on budget grounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkExceeded {
+    Deadline,
+    VisitedCap,
+}
+
+/// Deadline + visited-entry budget for one tree walk (glob and the
+/// grep regex fallback). `admit` runs per entry; once exceeded the
+/// walk stops instead of enumerating an unbounded tree.
+#[derive(Debug, Clone)]
+struct WalkBudget {
+    deadline: Instant,
+    max_visited: usize,
+    visited: usize,
+    exceeded: Option<WalkExceeded>,
+}
+
+impl WalkBudget {
+    fn new(timeout: Duration, max_visited: usize) -> Self {
+        Self::until(Instant::now() + timeout, max_visited)
+    }
+
+    fn until(deadline: Instant, max_visited: usize) -> Self {
+        WalkBudget {
+            deadline,
+            max_visited,
+            visited: 0,
+            exceeded: None,
+        }
+    }
+
+    /// Counts one visited entry; false once the budget is blown
+    /// (visited cap first, then the deadline instant).
+    fn admit(&mut self) -> bool {
+        if self.exceeded.is_some() {
+            return false;
+        }
+        self.visited += 1;
+        if self.visited > self.max_visited {
+            self.exceeded = Some(WalkExceeded::VisitedCap);
+            return false;
+        }
+        if Instant::now() >= self.deadline {
+            self.exceeded = Some(WalkExceeded::Deadline);
+            return false;
+        }
+        true
+    }
+}
+
 /// Visits entries under `root` (files and directories; symlinked
 /// directories are visited as leaves, never descended). The
 /// visitor returns false to stop the walk. `rel` components are
 /// relative to `root` (a file root reports its file name).
 /// Pruning: fast-ignore dirs always; dot entries per mode;
 /// `.gitignore`/`.crushignore` hierarchy (patterns from every
-/// ancestor directory down from the root).
-fn walk_entries<F>(root: &Path, mode: WalkMode, visit: &mut F)
+/// ancestor directory down from the root). Every entry is admitted
+/// through `budget` first, so a huge tree stops at its cap/deadline.
+fn walk_entries<F>(root: &Path, mode: WalkMode, budget: &mut WalkBudget, visit: &mut F)
 where
     F: FnMut(&Path, &[String], bool, SystemTime) -> bool,
 {
@@ -2912,6 +3161,9 @@ where
         return;
     };
     if !root_meta.is_dir() {
+        if !budget.admit() {
+            return;
+        }
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2921,7 +3173,7 @@ where
         return;
     }
     let mut patterns: Vec<IgnorePattern> = Vec::new();
-    walk_dir(root, &[], &mut patterns, mode, visit);
+    walk_dir(root, &[], &mut patterns, mode, budget, visit);
 }
 
 fn walk_dir<F>(
@@ -2929,6 +3181,7 @@ fn walk_dir<F>(
     rel: &[String],
     patterns: &mut Vec<IgnorePattern>,
     mode: WalkMode,
+    budget: &mut WalkBudget,
     visit: &mut F,
 ) -> bool
 where
@@ -2948,6 +3201,10 @@ where
     let mut cont = true;
     for (name, full) in &entries {
         if !cont {
+            break;
+        }
+        if !budget.admit() {
+            cont = false;
             break;
         }
         let mut child_rel: Vec<String> = rel.to_vec();
@@ -2989,7 +3246,7 @@ where
             break;
         }
         if is_dir {
-            cont = walk_dir(full, &child_rel, patterns, mode, visit);
+            cont = walk_dir(full, &child_rel, patterns, mode, budget, visit);
         }
     }
     patterns.truncate(checkpoint);
@@ -3001,11 +3258,39 @@ where
 /// Go `globFiles` doublestar semantics over a scoped walk:
 /// collect path matches (hidden rules per `include_hidden`),
 /// newest-first, capped at the limit with truncation reported.
+#[allow(dead_code)]
 fn glob_files(
     pattern: &str,
     root: &Path,
     limit: usize,
     include_hidden: bool,
+) -> Result<(Vec<String>, bool), String> {
+    glob_files_bounded(
+        pattern,
+        root,
+        limit,
+        include_hidden,
+        GLOB_TIMEOUT,
+        MAX_WALK_VISITED,
+    )
+}
+
+/// `glob_files` with an explicit walk budget (timeout seam for
+/// tests). Absolute-looking patterns are scoped under `root` —
+/// Go `filepath.Join(searchPath, prefix)` semantics with the
+/// leading slashes stripped, never a walk from `/`. A malformed
+/// pattern (bad character class, trailing backslash) fails loud
+/// with Go's `ErrBadPattern` text instead of silently matching
+/// nothing (documented divergence from Go, which surfaces it from
+/// some backends only). Deadline expiry errors like Go's ctx walk;
+/// the visited cap returns partial results marked truncated.
+fn glob_files_bounded(
+    pattern: &str,
+    root: &Path,
+    limit: usize,
+    include_hidden: bool,
+    timeout: Duration,
+    max_visited: usize,
 ) -> Result<(Vec<String>, bool), String> {
     if let Err(e) = std::fs::symlink_metadata(root) {
         // Go doublestar fallback: "fastwalk error: lstat <path>: …".
@@ -3019,31 +3304,29 @@ fn glob_files(
             root.display()
         ));
     }
-    let (walk_root, rest) = if pattern.starts_with('/') {
-        let trimmed = pattern.trim_start_matches('/');
-        let (prefix, rest) = split_glob_prefix(trimmed);
-        let base = if prefix.is_empty() {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from("/").join(prefix)
-        };
-        (base, rest)
+    let trimmed = pattern.trim_start_matches('/');
+    let (prefix, rest) = split_glob_prefix(trimmed);
+    let walk_root = if prefix.is_empty() {
+        root.to_path_buf()
     } else {
-        let (prefix, rest) = split_glob_prefix(pattern);
-        let base = if prefix.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(prefix)
-        };
-        (base, rest)
+        normalize_lexical(&root.join(&prefix))
     };
     let patterns = expand_braces(&rest);
+    for expanded in &patterns {
+        for segment in expanded.split('/') {
+            if tokenize_segment(segment).is_none() {
+                return Err("syntax error in pattern".to_string());
+            }
+        }
+    }
     let pool = (limit.saturating_mul(20)).max(1000);
     let mut found: Vec<(String, SystemTime)> = Vec::new();
     let mut stopped_early = false;
+    let mut budget = WalkBudget::new(timeout, max_visited);
     walk_entries(
         &walk_root,
         WalkMode::Glob { include_hidden },
+        &mut budget,
         &mut |full, rel, _is_dir, modified| {
             let rel_str = rel.join("/");
             if patterns.iter().any(|p| glob_path_match(p, &rel_str)) {
@@ -3056,8 +3339,12 @@ fn glob_files(
             true
         },
     );
+    if budget.exceeded == Some(WalkExceeded::Deadline) {
+        return Err("context deadline exceeded".to_string());
+    }
+    let budget_capped = budget.exceeded == Some(WalkExceeded::VisitedCap);
     found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let truncated = found.len() > limit || stopped_early;
+    let truncated = found.len() > limit || stopped_early || budget_capped;
     found.truncate(limit);
     Ok((found.into_iter().map(|(p, _)| p).collect(), truncated))
 }
@@ -6424,21 +6711,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_tools_read_image_returns_binary() {
+    async fn file_tools_read_image_refused_without_image_support() {
         let h = harness("readimage");
         // PNG signature plus filler: enough for the extension/size path.
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
         bytes.extend_from_slice(b"filler");
         std::fs::write(h.ws_path.join("pic.png"), &bytes).expect("write png fixture");
         let result = dispatch_tool(&h, "read", serde_json::json!({"path": "pic.png"})).await;
-        assert!(!result.is_error, "{result:?}");
-        assert_eq!(result.mime_type, "image/png", "{result:?}");
+        // Go `read.go:206-208` + `UnsupportedMediaResponse`: the
+        // supervisor carries no supports-images flag or model name,
+        // so Go's ctx defaults produce this exact refusal as an
+        // error result (never an empty success).
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, "This model () does not support image data.");
         assert!(
-            result.data.starts_with("iVBORw0KGg"),
-            "base64 of PNG magic: {}",
-            &result.data[..result.data.len().min(24)]
+            result.data.is_empty(),
+            "no binary data on refusal: {result:?}"
         );
-        assert!(result.content.is_empty(), "image result carries no text");
+        assert!(result.mime_type.is_empty(), "{result:?}");
     }
 
     #[tokio::test]
@@ -7250,5 +7540,273 @@ mod tests {
         let none = dispatch_tool(&h, "glob", serde_json::json!({"pattern": "zzz/**/*.qq"})).await;
         assert!(!none.is_error, "{none:?}");
         assert_eq!(none.content, "No files found");
+    }
+
+    #[tokio::test]
+    async fn file_tools_edit_multibyte_normalized_no_panic() {
+        let h = harness("mbnorm");
+        // Line 1 holds a non-whole-line normalized candidate whose
+        // match starts at the multibyte `é` (advancing by one byte
+        // used to slice inside it and panic); line 2 is the real
+        // whole-line whitespace-normalized match.
+        let path = write_ws(&h, "m.txt", "xébc  def y\nébc  def\n");
+        let check = tool_check(
+            &h,
+            "edit",
+            serde_json::json!({"path": "m.txt", "oldString": "ébc def", "newString": "ébc NEW"}),
+        );
+        assert!(
+            check.description.starts_with("Replace content in file "),
+            "{check:?}"
+        );
+        assert_eq!(
+            check.params["old_content"], "xébc  def y\nébc  def\n",
+            "{}",
+            check.params
+        );
+        assert_eq!(check.params["new_content"], "ébc NEW", "{}", check.params);
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "m.txt"})).await;
+        let edited = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "m.txt", "oldString": "ébc def", "newString": "ébc NEW"}),
+        )
+        .await;
+        assert!(!edited.is_error, "{edited:?}");
+        assert!(
+            edited.content.contains("did not match exactly"),
+            "whitespace note: {}",
+            edited.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("edited"),
+            "xébc  def y\nébc NEW\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_edit_cjk_emoji_not_found_no_panic() {
+        let h = harness("cjkemoji");
+        // Double space in the file vs single in oldString: no exact
+        // match, but the normalized candidate starts at the
+        // multibyte `好` mid-line (the old +1 advance panicked).
+        let content = "你好世界  🙂🙂\n第二行 text\n";
+        let path = write_ws(&h, "c.txt", content);
+        // Gate check on multibyte content must not panic either.
+        let check = tool_check(
+            &h,
+            "edit",
+            serde_json::json!({"path": "c.txt", "oldString": "好世界 🙂", "newString": "x"}),
+        );
+        assert!(
+            check.description.starts_with("Replace content in file "),
+            "{check:?}"
+        );
+        let _ = dispatch_tool(&h, "read", serde_json::json!({"path": "c.txt"})).await;
+        let edited = dispatch_tool(
+            &h,
+            "edit",
+            serde_json::json!({"path": "c.txt", "oldString": "好世界 🙂", "newString": "x"}),
+        )
+        .await;
+        assert!(edited.is_error, "{edited:?}");
+        assert!(
+            edited.content.contains("old_string not found in file."),
+            "{}",
+            edited.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("unchanged"),
+            content,
+            "failed edit leaves file untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tools_glob_absolute_pattern_scoped_and_invalid_fails_loud() {
+        let h = harness("globabs");
+        let fake = write_ws(&h, "etc/fake.rs", "");
+        write_ws(&h, "src/main.rs", "");
+        let abs = dispatch_tool(&h, "glob", serde_json::json!({"pattern": "/etc/*.rs"})).await;
+        assert!(!abs.is_error, "{abs:?}");
+        assert!(
+            abs.content.contains(&fake.display().to_string()),
+            "absolute-looking pattern scoped under root: {}",
+            abs.content
+        );
+        for line in abs.content.lines() {
+            assert!(
+                line.starts_with(&h.ws_path.display().to_string()),
+                "result escapes search root: {line}"
+            );
+        }
+        for bad in ["[abc", "[z-a]", "foo\\"] {
+            let result = dispatch_tool(&h, "glob", serde_json::json!({"pattern": bad})).await;
+            assert!(result.is_error, "pattern {bad:?}: {result:?}");
+            assert_eq!(
+                result.content, "error finding files: syntax error in pattern",
+                "pattern {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_tools_gate_large_file_params_empty() {
+        let h = harness("gatelarge");
+        let path = h.ws_path.join("big.txt");
+        std::fs::write(&path, "a".repeat(1024 * 1024 + 1)).expect("write big fixture");
+        let w = tool_check(
+            &h,
+            "write",
+            serde_json::json!({"path": "big.txt", "content": "x"}),
+        );
+        assert!(!w.safe, "write prompts: {w:?}");
+        assert_eq!(w.description, format!("Create file {}", path.display()));
+        assert_eq!(w.path, h.ws_path.display().to_string());
+        assert!(w.params.get("old_content").is_none(), "{}", w.params);
+        assert!(w.params.get("new_content").is_none(), "{}", w.params);
+        let e = tool_check(
+            &h,
+            "edit",
+            serde_json::json!({"path": "big.txt", "oldString": "a", "newString": "b"}),
+        );
+        assert!(!e.safe, "edit prompts: {e:?}");
+        assert!(
+            e.description.starts_with("Replace content in file "),
+            "{}",
+            e.description
+        );
+        assert_eq!(e.path, h.ws_path.display().to_string());
+        assert!(e.params.get("old_content").is_none(), "{}", e.params);
+        assert!(e.params.get("new_content").is_none(), "{}", e.params);
+    }
+
+    #[test]
+    fn file_tools_glob_bounded_walk_seams() {
+        let h = harness("globbound");
+        for i in 0..20 {
+            write_ws(&h, &format!("f{i:02}.txt"), "");
+        }
+        let start = Instant::now();
+        let (files, truncated) = glob_files_bounded(
+            "**/*.txt",
+            &h.ws_path,
+            100,
+            false,
+            Duration::from_secs(30),
+            3,
+        )
+        .expect("visited-capped walk returns partial results");
+        assert!(truncated, "visited cap reports truncation");
+        assert!(files.len() <= 3, "cap bounds results: {files:?}");
+        assert!(start.elapsed() < Duration::from_secs(2), "walk bounded");
+        let start = Instant::now();
+        let err = glob_files_bounded(
+            "**/*.txt",
+            &h.ws_path,
+            100,
+            false,
+            Duration::from_nanos(1),
+            MAX_WALK_VISITED,
+        )
+        .expect_err("expired deadline must error");
+        assert!(err.contains("context deadline exceeded"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2), "walk bounded");
+    }
+
+    #[test]
+    fn file_tools_grep_fallback_deadline_seam() {
+        let h = harness("grepdeadline");
+        write_ws(&h, "needle.txt", "needle here\n");
+        let start = Instant::now();
+        let (matches, exceeded) = search_files_with_regex_bounded(
+            "needle",
+            &h.ws_path,
+            "",
+            true,
+            WalkBudget::new(Duration::from_nanos(1), 1000),
+        )
+        .expect("expired fallback returns partial");
+        assert!(matches.is_empty(), "{matches:?}");
+        assert!(exceeded, "deadline stop flagged");
+        assert!(start.elapsed() < Duration::from_secs(2), "walk bounded");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_tools_grep_fifo_fallback_and_rg_bounds() {
+        let h = harness("grepfifo");
+        write_ws(&h, "real.txt", "needle here\n");
+        let fifo = h.ws_path.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        // Fallback walk: FIFO skipped before open, search completes.
+        let root = h.ws_path.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            search_files_with_regex_bounded(
+                "needle",
+                &root,
+                "",
+                true,
+                WalkBudget::new(Duration::from_secs(5), MAX_WALK_VISITED),
+            )
+        });
+        let (matches, exceeded) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("fallback walk bounded")
+            .expect("blocking task")
+            .expect("fallback search");
+        assert!(!exceeded, "normal fallback completes: {matches:?}");
+        assert!(
+            matches.iter().any(|m| m.path.ends_with("real.txt")),
+            "needle found in regular file: {matches:?}"
+        );
+        // Tool dispatch over the same tree is bounded too (rg path
+        // or fallback, each under the shared 5s deadline).
+        let dispatched = tokio::time::timeout(
+            Duration::from_secs(15),
+            dispatch_tool(&h, "grep", serde_json::json!({"pattern": "needle"})),
+        )
+        .await
+        .expect("grep dispatch bounded");
+        assert!(!dispatched.is_error, "{dispatched:?}");
+        assert!(
+            dispatched.content.contains("real.txt"),
+            "{}",
+            dispatched.content
+        );
+        // rg with an already-expired deadline errors immediately.
+        let err = search_with_rg_bounded(
+            "needle",
+            &h.ws_path,
+            "",
+            true,
+            Instant::now(),
+            MAX_RG_OUTPUT_BYTES,
+        )
+        .await
+        .expect_err("expired rg deadline must error");
+        assert!(err.contains("timed out"), "{err}");
+        // rg output cap: 8 bytes cannot hold one JSON match line.
+        // Skipped-by-assertion only when rg is absent entirely.
+        match search_with_rg_bounded(
+            "needle",
+            &h.ws_path,
+            "",
+            true,
+            Instant::now() + Duration::from_secs(5),
+            8,
+        )
+        .await
+        {
+            Ok(matches) => panic!("output cap must error, got {matches:?}"),
+            Err(err) => assert!(
+                err.contains("cap") || err.contains("not found"),
+                "cap error expected: {err}"
+            ),
+        }
     }
 }
