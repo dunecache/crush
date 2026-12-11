@@ -12,7 +12,8 @@ replayed (Google `thoughtSignature` verbatim on the next part,
 Anthropic thinking blocks with signature); the Bedrock
 profile/SSO/IMDS chain remains a follow-up (see limitations).
 CI (`supervisor` cargo/clippy + migration-drift workflow) and release
-packaging (sibling `crush-supervisor` assets) have landed — packaging
+packaging (sibling `crush-supervisor` assets + Linux embedded
+supervisor) have landed — packaging
 gate closed pending first-tag verification: the packaging workflow is
 unexercised until the first `v*.*.*` tag push (darwin cross, ubuntu arm
 runner, and `gh release upload` unverified live); there is no Windows
@@ -188,25 +189,38 @@ Known limitations / follow-ons (honest status):
 - Lifecycle timers landed in P5: workspace create/detach grace
   periods and idle self-shutdown are implemented in Rust.
 - `crush-supervisor` packaging gate
-  **closed pending first-tag verification**: the release workflow
-  defines a sibling `crush-supervisor` tarball build/upload
+  **closed pending first-tag verification**: Linux goreleaser builds
+  (amd64/arm64) are now single-binary — the release job builds the
+  supervisor before goreleaser (amd64 natively, arm64 cross via
+  `gcc-aarch64-linux-gnu`), stages the gitignored generated files
+  `internal/supervisorbin/crush-supervisor_linux_{amd64,arm64}`, and
+  runs goreleaser with `GOFLAGS=-tags=embedsupervisor` scoped to that
+  step only, so the Linux binary embeds the supervisor and resolves
+  it at spawn as env (`CRUSH_SUPERVISOR_BIN`) → embed (extracted to
+  the user cache) → sibling. Darwin goreleaser builds compile the
+  embed stub (`Available()=false`) and keep the sibling-asset path
+  unchanged: the release workflow still defines a sibling
+  `crush-supervisor` tarball build/upload
   (`scripts/build-supervisor.sh`, `supervisor-assets` job in
   `.github/workflows/release.yml`) for linux/x86_64, linux/aarch64,
   darwin/x86_64 (cross from the arm64 runner), and darwin/aarch64
-  (4 legs). There is no Windows supervisor asset: the crate is
-  unix-only, and Windows uses the Go server by design (the
-  `supervisorMode` windows stub); other goreleaser targets (386,
-  armv7, BSDs, android, …) are omitted until native/cross setup
-  exists. The packaging workflow is unexercised until the first
-  `v*.*.*` tag push (darwin cross, ubuntu arm runner, and
-  `gh release upload` are unverified live). Locally
-  the binary still installs manually: the default (unset
-  `CRUSH_SUPERVISOR`, off Windows) spawn looks for a
-  `crush-supervisor` sibling next to the `crush` executable, or
-  honors `CRUSH_SUPERVISOR_BIN` when set; without either it fails
-  fast naming the `CRUSH_SUPERVISOR=go` fallback. CI cargo job is
-  live (`.github/workflows/supervisor.yml`: `cargo test`, clippy
-  `-D warnings`, migration-drift `diff`, release-build smoke).
+  (4 legs). Windows has no supervisor asset and the supervisor is
+  temporarily disabled there: the crate is unix-only, and Windows
+  uses the Go server by design (the `supervisorMode` windows stub);
+  other goreleaser targets (386, armv7, BSDs, android, …) are
+  omitted until native/cross setup exists. The packaging workflow
+  is unexercised until the first `v*.*.*` tag push (darwin cross,
+  ubuntu arm runner, `gh release upload`, the arm64 cross-link, and
+  GOFLAGS propagation through goreleaser are unverified live).
+  Local/default builds (no `embedsupervisor` tag) still install the
+  binary manually: the default (unset `CRUSH_SUPERVISOR`, off
+  Windows) spawn looks for a `crush-supervisor` sibling next to the
+  `crush` executable, or honors `CRUSH_SUPERVISOR_BIN` when set;
+  without either it fails fast naming the `CRUSH_SUPERVISOR=go`
+  fallback. CI cargo job is live
+  (`.github/workflows/supervisor.yml`: `cargo test`, clippy
+  `-D warnings`, migration-drift `diff`, release-build smoke,
+  windows `embedsupervisor` cross-vet).
 Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
 UI/phase naming; this plan owns execution-supervisor scope and status only.
 
