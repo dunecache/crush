@@ -43,7 +43,7 @@ use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
 use std::process::Stdio;
 #[cfg(unix)]
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::process::Command;
 
@@ -162,13 +162,36 @@ impl Shell {
     /// Runs `command` under `bash -lc` in `cwd` with `env` entries applied
     /// over the inherited environment, streaming stdout/stderr into the
     /// capped buffers until the leader process exits or `token` cancels
-    /// (SIGINT to the process group, 5s grace, then SIGKILL).
+    /// (SIGINT to the process group, 5s grace, then SIGKILL). The
+    /// child's stdin is null.
     pub async fn exec_stream(
         &self,
         token: &CancellationToken,
         command: &str,
         cwd: &Path,
         env: &[(String, String)],
+        stdout: Arc<CappedBuffer>,
+        stderr: Arc<CappedBuffer>,
+    ) -> ShellOutcome {
+        self.exec_stream_with_stdin(token, command, cwd, env, None, stdout, stderr)
+            .await
+    }
+
+    /// Like [`Shell::exec_stream`], but feeds `stdin` bytes to the
+    /// child's stdin (which is piped instead of null) for callers
+    /// with a payload to deliver, such as PreToolUse hook commands.
+    /// `None` keeps the null stdin. The bytes are written from a
+    /// task that is aborted once the leader exits, so a command
+    /// that never reads its stdin cannot wedge completion on a
+    /// full pipe.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_stream_with_stdin(
+        &self,
+        token: &CancellationToken,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
         stdout: Arc<CappedBuffer>,
         stderr: Arc<CappedBuffer>,
     ) -> ShellOutcome {
@@ -184,7 +207,11 @@ impl Shell {
         cmd.arg("-lc")
             .arg(command)
             .current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // If the exec future is dropped, SIGKILL the leader instead
@@ -229,6 +256,23 @@ impl Shell {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return ShellOutcome { exit_code: -1 };
+        };
+
+        // Stdin writer: feeds the payload, then closes the pipe.
+        // Aborted after the leader exits (below) so a command that
+        // exits without reading cannot leave it blocked forever.
+        let stdin_abort = match (stdin, child.stdin.take()) {
+            (Some(bytes), Some(mut inp)) => {
+                let bytes = bytes.to_vec();
+                Some(
+                    tokio::spawn(async move {
+                        let _ = inp.write_all(&bytes).await;
+                        let _ = inp.shutdown().await;
+                    })
+                    .abort_handle(),
+                )
+            }
+            _ => None,
         };
 
         // Completion watches shared with the reader and escalation
@@ -293,6 +337,9 @@ impl Shell {
             out_abort.abort();
             err_abort.abort();
         }
+        if let Some(abort) = stdin_abort {
+            abort.abort();
+        }
 
         // Release the escalation task (no-op if it already fired; if a
         // cancel is mid-grace it finishes the SIGKILL first, as Go's
@@ -311,10 +358,25 @@ impl Shell {
     /// Non-Unix stub: reports the shell as unavailable without panicking.
     pub async fn exec_stream(
         &self,
+        token: &CancellationToken,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+        stdout: Arc<CappedBuffer>,
+        stderr: Arc<CappedBuffer>,
+    ) -> ShellOutcome {
+        self.exec_stream_with_stdin(token, command, cwd, env, None, stdout, stderr)
+            .await
+    }
+
+    /// Non-Unix stub for the stdin variant; see [`Shell::exec_stream`].
+    pub async fn exec_stream_with_stdin(
+        &self,
         _token: &CancellationToken,
         command: &str,
         _cwd: &Path,
         env: &[(String, String)],
+        _stdin: Option<&[u8]>,
         _stdout: Arc<CappedBuffer>,
         stderr: Arc<CappedBuffer>,
     ) -> ShellOutcome {
@@ -914,6 +976,44 @@ mod tests {
             "stdout: {}",
             out.string()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stdin bytes reach the child when supplied (hook payloads),
+    /// and the plain `exec_stream` keeps null stdin (immediate EOF).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_with_stdin_feeds_payload() {
+        let dir = temp_dir("stdin");
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let outcome = Shell::new()
+            .exec_stream_with_stdin(
+                &token,
+                "read -r line; printf 'got:%s' \"$line\"",
+                &dir,
+                &[],
+                Some(b"payload-line\n"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert_eq!(out.string(), "got:payload-line");
+
+        let (out, err) = buffers();
+        let outcome = Shell::new()
+            .exec_stream(
+                &token,
+                "read -r line || printf eof",
+                &dir,
+                &[],
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert_eq!(out.string(), "eof", "null stdin reads as EOF");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

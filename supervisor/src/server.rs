@@ -27,6 +27,7 @@ use crush_supervisor::background::BackgroundShellManager;
 use crush_supervisor::broker::{Broker, Subscription};
 use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
+use crush_supervisor::gate::PermissionMode;
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::supervisor::{Supervisor, validate_call};
@@ -378,6 +379,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{id}/sessions/{session_id}/auto-approve",
             post(post_session_auto_approve),
+        )
+        .route(
+            "/v1/workspaces/{id}/permissions/mode",
+            post(post_permissions_mode),
+        )
+        .route(
+            "/v1/workspaces/{id}/permissions/grant",
+            post(post_permissions_grant),
         )
         .route(
             "/v1/workspaces/{id}/sessions/{session_id}/history",
@@ -1415,9 +1424,69 @@ async fn post_session_auto_approve(
     AxumPath((id, session_id)): AxumPath<(String, String)>,
 ) -> Response {
     match state.registry.auto_approve_session(&id, &session_id) {
-        Ok(()) => Response::new(Body::empty()),
+        Ok(()) => {
+            // The broker consults the registry set, but record the
+            // approval there too so a broker built before the
+            // endpoint call (or consulted without the registry)
+            // agrees.
+            state
+                .supervisor_for(&id)
+                .permission_broker()
+                .auto_approve_session(&session_id);
+            Response::new(Body::empty())
+        }
         Err(e) => registry_err_response(e),
     }
+}
+
+/// `POST /v1/workspaces/{id}/permissions/mode`: sets the workspace
+/// permission mode, mirroring Go's
+/// `handlePostWorkspacePermissionsMode`. Unknown mode spellings
+/// map to normal (Go `ProtoModeToPermission` default).
+async fn post_permissions_mode(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::PermissionSetModeRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let mode = PermissionMode::parse(&body.mode);
+    state.supervisor_for(&id).set_permission_mode(mode);
+    Response::new(Body::empty())
+}
+
+/// `POST /v1/workspaces/{id}/permissions/grant`: grants, denies,
+/// or persistently grants a pending permission request, mirroring
+/// Go's `handlePostWorkspacePermissionsGrant`. Resolving an
+/// unknown or already-resolved id answers `{"resolved": false}`,
+/// not an error; an unrecognized action is a 400.
+async fn post_permissions_grant(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::PermissionGrant = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let broker = state.supervisor_for(&id).permission_broker();
+    let resolved = match body.action.as_str() {
+        proto::PERMISSION_ALLOW => broker.grant(&body.permission.id),
+        proto::PERMISSION_ALLOW_FOR_SESSION => broker.grant_persistent(&body.permission.id),
+        proto::PERMISSION_DENY => broker.deny(&body.permission.id),
+        _ => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid permission action");
+        }
+    };
+    json_response(StatusCode::OK, &proto::PermissionGrantResponse { resolved })
 }
 
 /// `POST .../agent/sessions/{sid}/cancel`: cancels the session's

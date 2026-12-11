@@ -728,6 +728,19 @@ impl Registry {
         Ok(())
     }
 
+    /// Sets the workspace's reported permission mode (the wire
+    /// `permission_mode` field), keeping `GET workspace` in step
+    /// with the enforced mode the permission broker holds.
+    pub fn set_permission_mode(&self, workspace_id: &str, mode: &str) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.proto.permission_mode = mode.to_string();
+        Ok(())
+    }
+
     /// Reports whether `session_id` was auto-approved for
     /// `workspace_id`. Unknown workspaces report false.
     pub fn is_session_auto_approved(&self, workspace_id: &str, session_id: &str) -> bool {

@@ -2255,6 +2255,147 @@ fn session_auto_approve_200_and_unknown_workspace_404() {
 }
 
 #[test]
+fn permissions_mode_endpoint_sets_reports_and_validates() {
+    // Mirrors Go's handlePostWorkspacePermissionsMode contract:
+    // 200 empty on a live workspace, the mode then reported by
+    // GET workspace, unknown spellings fall back to normal, and
+    // an unknown workspace is a 404.
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let mode_path = format!("/v1/workspaces/{ws_id}/permissions/mode");
+    let (status, body) =
+        http(&server, "POST", &mode_path, Some(r#"{"mode":"yolo"}"#)).expect("set mode yolo");
+    assert_eq!(status, 200, "set mode must answer 200: {body}");
+    assert!(body.is_empty(), "mode answers an empty 200: {body:?}");
+
+    let (status, got) =
+        http(&server, "GET", &format!("/v1/workspaces/{ws_id}"), None).expect("get workspace");
+    assert_eq!(status, 200, "get workspace: {got}");
+    assert_eq!(
+        json(&got)["permission_mode"],
+        "yolo",
+        "enforced mode is reported: {got}"
+    );
+
+    let (status, _) =
+        http(&server, "POST", &mode_path, Some(r#"{"mode":"bogus"}"#)).expect("set mode bogus");
+    assert_eq!(status, 200, "unknown mode spelling still answers 200");
+    let (status, got) = http(&server, "GET", &format!("/v1/workspaces/{ws_id}"), None)
+        .expect("get workspace again");
+    assert_eq!(status, 200, "get workspace again: {got}");
+    assert_eq!(
+        json(&got)["permission_mode"],
+        "normal",
+        "unknown spelling maps to normal: {got}"
+    );
+
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/permissions/mode",
+        Some(r#"{"mode":"yolo"}"#),
+    )
+    .expect("mode on missing workspace");
+    assert_eq!(status, 404, "unknown workspace must answer 404");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn permissions_grant_endpoint_resolves_and_validates() {
+    // Mirrors Go's handlePostWorkspacePermissionsGrant contract:
+    // an unknown pending id resolves false (not an error), an
+    // invalid action is a 400, and an unknown workspace is a 404.
+    // (The live prompt -> grant -> execute flow runs against the
+    // in-process harness in supervisor.rs; the binary wires no
+    // tool dispatcher until the shell tool lands.)
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let grant_path = format!("/v1/workspaces/{ws_id}/permissions/grant");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &grant_path,
+        Some(r#"{"permission":{"id":"nope"},"action":"allow"}"#),
+    )
+    .expect("grant unknown id");
+    assert_eq!(status, 200, "unknown id answers 200: {body}");
+    assert_eq!(
+        json(&body)["resolved"],
+        false,
+        "unknown id resolves false: {body}"
+    );
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        &grant_path,
+        Some(r#"{"permission":{"id":"nope"},"action":"bogus"}"#),
+    )
+    .expect("grant invalid action");
+    assert_eq!(status, 400, "invalid action must answer 400: {body}");
+    assert!(
+        body.contains("invalid permission action"),
+        "400 names the problem: {body}"
+    );
+
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/permissions/grant",
+        Some(r#"{"permission":{"id":"nope"},"action":"allow"}"#),
+    )
+    .expect("grant on missing workspace");
+    assert_eq!(status, 404, "unknown workspace must answer 404");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn permission_mode_changed_event_over_sse() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/permissions/mode"),
+        Some(r#"{"mode":"sysadmin"}"#),
+    )
+    .expect("set mode sysadmin");
+    assert_eq!(status, 200, "set mode: {body}");
+
+    let frame = read_until(&mut sse, "permission_mode_changed", Duration::from_secs(5));
+    assert!(
+        frame.contains("data: {\"type\":\"permission_mode_changed\""),
+        "mode event framed: {frame:?}"
+    );
+    assert!(
+        frame.contains("\"mode\":\"sysadmin\""),
+        "mode event carries the new mode: {frame:?}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
 fn agent_endpoints_validation_info_init_main_background() {
     let mut server = Server::spawn_stub(r#"["ok",{"finish":"end_turn"}]"#, 0);
     let path = server.data_dir.display().to_string();

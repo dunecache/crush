@@ -297,6 +297,109 @@ pub struct ToolProgress {
     pub output: String,
 }
 
+/// Permission enforcement levels on the wire. Mirrors Go's
+/// `WorkspacePermissionMode` values.
+pub const PERMISSION_MODE_NORMAL: &str = "normal";
+pub const PERMISSION_MODE_YOLO: &str = "yolo";
+pub const PERMISSION_MODE_SYSADMIN: &str = "sysadmin";
+
+/// Actions a client can take on a permission request. Mirrors Go's
+/// `PermissionAction` values.
+pub const PERMISSION_ALLOW: &str = "allow";
+pub const PERMISSION_ALLOW_FOR_SESSION: &str = "allow_session";
+pub const PERMISSION_DENY: &str = "deny";
+
+/// A pending permission request shown to clients. Mirrors Go
+/// `proto.PermissionRequest`; `params` stays a generic JSON value
+/// here (Go unmarshals it into per-tool params structs).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub danger: String,
+}
+
+/// How a permission prompt was resolved. Mirrors Go
+/// `proto.PermissionNotification`; every field is always emitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionNotification {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub granted: bool,
+    pub denied: bool,
+    pub cancelled: bool,
+}
+
+/// Parameters for creating a permission request. Mirrors Go
+/// `proto.CreatePermissionRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CreatePermissionRequest {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub danger: String,
+}
+
+/// A client's answer to a permission request. Mirrors Go
+/// `proto.PermissionGrant`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PermissionGrant {
+    #[serde(default)]
+    pub permission: PermissionRequest,
+    #[serde(default)]
+    pub action: String,
+}
+
+/// Whether a grant call resolved its pending request. Mirrors Go
+/// `proto.PermissionGrantResponse` (false is not an error: another
+/// caller resolved it first).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionGrantResponse {
+    pub resolved: bool,
+}
+
+/// Sets the workspace permission mode. Mirrors Go
+/// `proto.PermissionSetModeRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionSetModeRequest {
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Published whenever the permission mode changes. Mirrors Go
+/// `proto.PermissionModeEvent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionModeEvent {
+    pub mode: String,
+}
+
 /// Authoritative end-of-run signal, emitted exactly once per top-level
 /// turn. Mirrors Go `proto.RunComplete`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

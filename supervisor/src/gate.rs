@@ -1,0 +1,2097 @@
+//! PreToolUse hooks and the permission broker gating tool dispatch.
+//!
+//! Ports Go's hook runner (`internal/hooks/runner.go`, `input.go`,
+//! `hooks.go` aggregation) and permission service
+//! (`internal/permission/permission.go`) semantics that the brief
+//! pins for the supervisor's dispatch path:
+//!
+//! - Hooks run sequentially in config order (Go runs them in
+//!   parallel and aggregates in config order; sequential execution
+//!   keeps side effects ordered and is observably equivalent for
+//!   the decisions). Aggregation mirrors Go: deny wins over allow,
+//!   halt is sticky, reasons/context concatenate in order,
+//!   `updated_input` patches shallow-merge in order.
+//! - Exit-code semantics mirror Go's `runOne` exactly: exit 0 uses
+//!   the parsed stdout JSON; exit 2 denies with the stderr reason;
+//!   exit 49 denies and halts; any other non-zero exit still counts
+//!   when stdout carried a valid JSON object, and is otherwise no
+//!   opinion. A timeout or parent cancellation is also no opinion
+//!   (Go `DecisionNone` after abandoning the goroutine) — the call
+//!   proceeds to the permission gate, which remains the fail-closed
+//!   layer for anything unapproved. This pins the brief's "hook
+//!   exec failure/timeout" question to Go's runner semantics.
+//! - Stdout parsing accepts the Crush envelope
+//!   (`{decision, reason, halt, context, updated_input}`) and the
+//!   Claude Code forms (`decision: "block"`, `continue: false` +
+//!   `stopReason`, `hookSpecificOutput.permissionDecision`).
+//! - The permission broker mirrors Go's `Request`/`resolve`:
+//!   mode short-circuits, hook-approval and session grants publish
+//!   a granted notification, a prompt publishes a request and
+//!   waits on a oneshot raced against the run token (cancel
+//!   publishes a cancelled notification and frees the prompt), and
+//!   the first resolver wins — later grants find nothing pending.
+//!   One deviation, per the brief: yolo mode refuses dangerous
+//!   calls here (Go refuses them in the shell tool before calling
+//!   `Request`; the brief folds that refusal into the broker).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::broker::Broker;
+use crate::capped_buffer::{CappedBuffer, MAX_KEPT_OUTPUT};
+use crate::config_sync::as_go_int;
+use crate::events;
+use crate::proto;
+use crate::shell::Shell;
+use crate::supervisor::CancellationToken;
+use crate::workspace::{Registry, new_uuid};
+
+/// One configured hook (`internal/hooks.HookConfig`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookConfig {
+    pub name: String,
+    pub matcher: String,
+    pub command: String,
+    pub timeout_secs: i64,
+}
+
+impl HookConfig {
+    /// Per-hook timeout: the configured seconds, defaulting to 30s
+    /// when unset or non-positive (Go `TimeoutDuration`).
+    pub fn timeout_duration(&self) -> Duration {
+        if self.timeout_secs <= 0 {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(self.timeout_secs as u64)
+        }
+    }
+}
+
+/// Outcome of the PreToolUse hooks for one tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookOutcome {
+    /// No hook blocked the call (no opinion, or an explicit allow).
+    Allow,
+    /// A hook denied the call; the string is the reason.
+    Deny(String),
+    /// A hook halted the turn; the string is the reason.
+    Halt(String),
+}
+
+/// Detailed PreToolUse result: the outcome plus the side channels Go
+/// carries (explicit-allow pre-approval, input rewrite, context).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreToolUseOutcome {
+    pub outcome: HookOutcome,
+    pub hook_approved: bool,
+    pub updated_input: Option<Value>,
+    pub context: String,
+}
+
+impl Default for PreToolUseOutcome {
+    fn default() -> Self {
+        PreToolUseOutcome {
+            outcome: HookOutcome::Allow,
+            hook_approved: false,
+            updated_input: None,
+            context: String::new(),
+        }
+    }
+}
+
+/// Runs the snapshot's `PreToolUse` hooks for tool calls.
+#[derive(Debug, Clone, Default)]
+pub struct HookRunner {
+    hooks: Vec<HookConfig>,
+}
+
+impl HookRunner {
+    pub fn new(hooks: Vec<HookConfig>) -> Self {
+        HookRunner { hooks }
+    }
+
+    /// Builds a runner from a config snapshot value (`hooks` map):
+    /// the snapshot's `PreToolUse` hooks, read fresh per dispatch so
+    /// config reloads apply without recreating the supervisor.
+    pub fn from_snapshot(snapshot: &Value) -> Self {
+        HookRunner {
+            hooks: Self::hooks_for_event(snapshot, "PreToolUse"),
+        }
+    }
+
+    /// The hooks configured for `event` in `snapshot`'s top-level
+    /// `hooks` map. Event keys resolve case- and
+    /// underscore-insensitively (Go `NormalizeEvent`: `pre_tool_use`
+    /// and `PRETOOLUSE` both name `PreToolUse`); entries without a
+    /// string `command` are skipped.
+    pub fn hooks_for_event(snapshot: &Value, event: &str) -> Vec<HookConfig> {
+        let Some(map) = snapshot.get("hooks").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let folded = fold_event(event);
+        let Some((_, list)) = map
+            .iter()
+            .find(|(key, _)| fold_event(key) == folded)
+            .and_then(|(key, value)| Some((key, value.as_array()?)))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for item in list {
+            let Some(command) = item.get("command").and_then(Value::as_str) else {
+                continue;
+            };
+            if command.is_empty() {
+                continue;
+            }
+            out.push(HookConfig {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                matcher: item
+                    .get("matcher")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                command: command.to_string(),
+                timeout_secs: item.get("timeout").and_then(as_go_int).unwrap_or_default(),
+            });
+        }
+        out
+    }
+
+    /// Matching hooks for `tool_name`: matcher-filtered and
+    /// deduplicated by command, first occurrence wins (Go
+    /// `matchingHooks`). A matcher that fails to compile skips its
+    /// hook rather than matching everything.
+    fn matching_hooks(&self, tool_name: &str) -> Vec<&HookConfig> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut matched = Vec::new();
+        for hook in &self.hooks {
+            if seen.contains(hook.command.as_str()) {
+                continue;
+            }
+            if !hook.matcher.is_empty() && !matcher_matches(&hook.matcher, tool_name) {
+                continue;
+            }
+            seen.insert(hook.command.as_str());
+            matched.push(hook);
+        }
+        matched
+    }
+
+    /// Runs the `PreToolUse` hooks for one call and returns the
+    /// aggregated outcome (see the module docs for the Go exit-code
+    /// and aggregation semantics this mirrors).
+    pub async fn run_pre_tool_use(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        tool_call_id: &str,
+        tool_input: Value,
+        cwd: &Path,
+        token: &CancellationToken,
+    ) -> HookOutcome {
+        self.run_pre_tool_use_detailed(session_id, tool_name, tool_call_id, tool_input, cwd, token)
+            .await
+            .outcome
+    }
+
+    /// Detailed variant of [`HookRunner::run_pre_tool_use`]: also
+    /// reports the explicit-allow pre-approval, the merged
+    /// `updated_input` rewrite, and concatenated hook context.
+    pub async fn run_pre_tool_use_detailed(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        tool_call_id: &str,
+        tool_input: Value,
+        cwd: &Path,
+        token: &CancellationToken,
+    ) -> PreToolUseOutcome {
+        let hooks = self.matching_hooks(tool_name);
+        if hooks.is_empty() {
+            return PreToolUseOutcome::default();
+        }
+        let payload = build_payload(session_id, tool_name, tool_call_id, &tool_input, cwd);
+        let env = build_env(session_id, tool_name, &tool_input, cwd);
+
+        // Aggregate in config order (Go `aggregate`): deny wins
+        // over allow, halt is sticky, reasons and context join in
+        // order, updated_input patches shallow-merge in order.
+        let mut decision = HookDecision::None;
+        let mut halt = false;
+        let mut reasons: Vec<String> = Vec::new();
+        let mut contexts: Vec<String> = Vec::new();
+        let mut merged_running = if tool_input.is_null() {
+            serde_json::json!({})
+        } else {
+            tool_input.clone()
+        };
+        let mut any_patch = false;
+        for hook in hooks {
+            let result = run_one(hook, cwd, &env, &payload, token).await;
+            match result.decision {
+                HookDecision::Deny => {
+                    decision = HookDecision::Deny;
+                    if !result.reason.is_empty() {
+                        reasons.push(result.reason.clone());
+                    }
+                }
+                HookDecision::Allow => {
+                    if decision != HookDecision::Deny {
+                        decision = HookDecision::Allow;
+                    }
+                }
+                HookDecision::None => {}
+            }
+            if result.halt {
+                halt = true;
+                if !result.reason.is_empty() && result.decision != HookDecision::Deny {
+                    reasons.push(result.reason.clone());
+                }
+            }
+            if !result.context.is_empty() {
+                contexts.push(result.context.clone());
+            }
+            if let Some(patch) = &result.updated_input
+                && let Some(merged) = shallow_merge_patch(&merged_running, patch)
+            {
+                merged_running = merged;
+                any_patch = true;
+            }
+        }
+        PreToolUseOutcome {
+            context: contexts.join("\n"),
+            updated_input: any_patch.then_some(merged_running),
+            outcome: if halt {
+                HookOutcome::Halt(reasons.join("\n"))
+            } else if decision == HookDecision::Deny {
+                HookOutcome::Deny(reasons.join("\n"))
+            } else {
+                HookOutcome::Allow
+            },
+            hook_approved: decision == HookDecision::Allow,
+        }
+    }
+}
+
+/// Permission enforcement level for a workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PermissionMode {
+    #[default]
+    Normal,
+    Yolo,
+    Sysadmin,
+}
+
+impl PermissionMode {
+    /// Parses a wire mode string; unknown values are Normal (Go
+    /// `ProtoModeToPermission` default arm).
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "yolo" => PermissionMode::Yolo,
+            "sysadmin" => PermissionMode::Sysadmin,
+            _ => PermissionMode::Normal,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PermissionMode::Normal => "normal",
+            PermissionMode::Yolo => "yolo",
+            PermissionMode::Sysadmin => "sysadmin",
+        }
+    }
+}
+
+/// One permission check handed to the broker by the dispatch wrapper.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PermissionCheckReq {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub description: String,
+    pub action: String,
+    pub params: Value,
+    pub path: String,
+    pub danger: String,
+    /// Narrows a session grant to one specific operation (Go
+    /// `CreatePermissionRequest.GrantKey`); empty when `path`
+    /// already identifies the target.
+    pub grant_key: String,
+    /// The tool classified the call safe (no prompt needed).
+    pub safe: bool,
+    /// The tool classified the call dangerous (yolo refuses it).
+    pub dangerous: bool,
+    /// A PreToolUse hook explicitly allowed this call.
+    pub hook_approved: bool,
+}
+
+/// Decision returned by [`PermissionBroker::check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDecision {
+    Allow,
+    Deny(String),
+    Cancelled,
+}
+
+/// Session-grant lookup key (Go `permission.PermissionKey`):
+/// the session, tool, and action plus the normalized path and the
+/// grant-narrowing key (the command for shell calls, where the
+/// path is only the working directory).
+type SessionGrantKey = (String, String, String, String, String);
+
+struct PendingRequest {
+    request: proto::PermissionRequest,
+    grant_key: String,
+    sender: tokio::sync::oneshot::Sender<bool>,
+}
+
+impl PendingRequest {
+    fn session_grant_key(&self) -> SessionGrantKey {
+        (
+            self.request.session_id.clone(),
+            self.request.tool_name.clone(),
+            self.request.action.clone(),
+            self.request.path.clone(),
+            self.grant_key.clone(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct BrokerInner {
+    mode: PermissionMode,
+    pending: HashMap<String, PendingRequest>,
+    session_grants: HashSet<SessionGrantKey>,
+    auto_approved: HashSet<String>,
+}
+
+/// Session-scoped permission prompts: mode enforcement, session
+/// grants, and the pending-request map behind the grant endpoint.
+/// One broker serves one workspace supervisor; every prompt is an
+/// entry in the pending map until resolved or cancelled.
+pub struct PermissionBroker {
+    inner: Arc<Mutex<BrokerInner>>,
+    workspace_id: String,
+    broker: Broker,
+    cwd: PathBuf,
+    registry: Option<Registry>,
+}
+
+impl PermissionBroker {
+    pub fn new(
+        workspace_id: impl Into<String>,
+        broker: Broker,
+        cwd: PathBuf,
+        mode: PermissionMode,
+    ) -> Self {
+        PermissionBroker {
+            inner: Arc::new(Mutex::new(BrokerInner {
+                mode,
+                ..BrokerInner::default()
+            })),
+            workspace_id: workspace_id.into(),
+            broker,
+            cwd,
+            registry: None,
+        }
+    }
+
+    /// Also consults the registry's auto-approved session set (the
+    /// `POST .../sessions/{sid}/auto-approve` endpoint records
+    /// there), so that endpoint and [`PermissionBroker::auto_approve_session`]
+    /// converge on the same answer.
+    pub fn with_registry(mut self, registry: Registry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BrokerInner> {
+        self.inner.lock().expect("permission broker mutex")
+    }
+
+    /// The current permission mode.
+    pub fn mode(&self) -> PermissionMode {
+        self.lock().mode
+    }
+
+    /// Sets the mode and publishes `permission_mode_changed`
+    /// (inner type `updated`, payload `{mode}`), mirroring Go's
+    /// `SetPermissionMode` mode-broker publish.
+    pub fn set_mode(&self, mode: PermissionMode) {
+        self.lock().mode = mode;
+        let value = serde_json::to_value(proto::PermissionModeEvent {
+            mode: mode.as_str().to_string(),
+        })
+        .expect("mode event serializes");
+        self.broker.publish(
+            &self.workspace_id,
+            events::payload_type::PERMISSION_MODE_CHANGED,
+            events::event_type::UPDATED,
+            value,
+        );
+    }
+
+    /// Marks `session_id` auto-approved in the broker's own set
+    /// (see [`PermissionBroker::with_registry`] for the registry
+    /// set the endpoint also writes).
+    pub fn auto_approve_session(&self, session_id: &str) {
+        self.lock().auto_approved.insert(session_id.to_string());
+    }
+
+    fn is_auto_approved(&self, session_id: &str) -> bool {
+        if self.lock().auto_approved.contains(session_id) {
+            return true;
+        }
+        self.registry.as_ref().is_some_and(|registry| {
+            registry.is_session_auto_approved(&self.workspace_id, session_id)
+        })
+    }
+
+    /// Requests currently awaiting a decision.
+    pub fn pending_count(&self) -> usize {
+        self.lock().pending.len()
+    }
+
+    fn publish_notification(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        granted: bool,
+        denied: bool,
+        cancelled: bool,
+    ) {
+        let value = serde_json::to_value(proto::PermissionNotification {
+            session_id: session_id.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            granted,
+            denied,
+            cancelled,
+        })
+        .expect("permission notification serializes");
+        self.broker.publish(
+            &self.workspace_id,
+            events::payload_type::PERMISSION_NOTIFICATION,
+            events::event_type::CREATED,
+            value,
+        );
+    }
+
+    /// Checks one tool call against the mode, session state, and —
+    /// when none of those decide — the user, publishing a
+    /// `permission_request` and awaiting the grant endpoint. The
+    /// wait races `token`: cancellation publishes a cancelled
+    /// notification, frees the prompt, and returns
+    /// [`GateDecision::Cancelled`].
+    pub async fn check(&self, req: PermissionCheckReq, token: &CancellationToken) -> GateDecision {
+        match self.mode() {
+            PermissionMode::Sysadmin => return GateDecision::Allow,
+            PermissionMode::Yolo => {
+                return if req.dangerous {
+                    GateDecision::Deny(yolo_blocked_message(&req))
+                } else {
+                    GateDecision::Allow
+                };
+            }
+            PermissionMode::Normal => {}
+        }
+        if req.safe {
+            return GateDecision::Allow;
+        }
+        if req.hook_approved {
+            self.publish_notification(&req.session_id, &req.tool_call_id, true, false, false);
+            return GateDecision::Allow;
+        }
+        let path = normalize_dir(&req.path, &self.cwd);
+        let key: SessionGrantKey = (
+            req.session_id.clone(),
+            req.tool_name.clone(),
+            req.action.clone(),
+            path.clone(),
+            req.grant_key.clone(),
+        );
+        if self.is_auto_approved(&req.session_id) || self.lock().session_grants.contains(&key) {
+            // Go publishes the prompt-shown notification before
+            // these short-circuits, then the granted one.
+            self.publish_notification(&req.session_id, &req.tool_call_id, false, false, false);
+            self.publish_notification(&req.session_id, &req.tool_call_id, true, false, false);
+            return GateDecision::Allow;
+        }
+
+        let request = proto::PermissionRequest {
+            id: new_uuid(),
+            session_id: req.session_id.clone(),
+            tool_call_id: req.tool_call_id.clone(),
+            tool_name: req.tool_name.clone(),
+            description: req.description.clone(),
+            action: req.action.clone(),
+            params: req.params.clone(),
+            path,
+            danger: req.danger.clone(),
+        };
+        let id = request.id.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
+        self.lock().pending.insert(
+            id.clone(),
+            PendingRequest {
+                request: request.clone(),
+                grant_key: req.grant_key.clone(),
+                sender,
+            },
+        );
+        self.publish_notification(&req.session_id, &req.tool_call_id, false, false, false);
+        let value = serde_json::to_value(&request).expect("permission request serializes");
+        self.broker.publish(
+            &self.workspace_id,
+            events::payload_type::PERMISSION_REQUEST,
+            events::event_type::CREATED,
+            value,
+        );
+
+        let mut receiver = receiver;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                // Taking the pending entry decides the cancel vs
+                // resolve race (Go's `pendingRequests.Take`):
+                // only the winner publishes a notification.
+                if self.lock().pending.remove(&id).is_some() {
+                    self.publish_notification(
+                        &req.session_id,
+                        &req.tool_call_id,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                GateDecision::Cancelled
+            }
+            answer = &mut receiver => match answer {
+                Ok(true) => GateDecision::Allow,
+                // A closed channel means the sender vanished
+                // without a decision; treat it as a denial rather
+                // than an approval.
+                Ok(false) | Err(_) => {
+                    GateDecision::Deny("User denied permission".to_string())
+                }
+            },
+        }
+    }
+
+    /// Resolves a pending request by id (the first caller wins;
+    /// unknown or already-resolved ids return false). Only the id
+    /// is taken from the caller: the notification and any session
+    /// grant are recorded against the request the server issued.
+    pub fn resolve(&self, id: &str, granted: bool, denied: bool) -> bool {
+        self.resolve_inner(id, granted, denied, false)
+    }
+
+    /// Grants a request and records the session grant for its key.
+    pub fn grant(&self, id: &str) -> bool {
+        self.resolve_inner(id, true, false, false)
+    }
+
+    /// Grants a request for the rest of the session (`allow_session`).
+    pub fn grant_persistent(&self, id: &str) -> bool {
+        self.resolve_inner(id, true, false, true)
+    }
+
+    /// Denies a pending request.
+    pub fn deny(&self, id: &str) -> bool {
+        self.resolve_inner(id, false, true, false)
+    }
+
+    fn resolve_inner(&self, id: &str, granted: bool, denied: bool, persistent: bool) -> bool {
+        let pending = {
+            let mut inner = self.lock();
+            inner.pending.remove(id)
+        };
+        let Some(pending) = pending else {
+            return false;
+        };
+        if persistent {
+            self.lock()
+                .session_grants
+                .insert(pending.session_grant_key());
+        }
+        self.publish_notification(
+            &pending.request.session_id,
+            &pending.request.tool_call_id,
+            granted,
+            denied,
+            false,
+        );
+        let _ = pending.sender.send(granted);
+        true
+    }
+}
+
+/// The yolo refusal text, mirroring Go's shell-tool
+/// `yoloBlockedMessage` (the brief folds the refusal into the
+/// broker): it names the way out so the model does not retry
+/// variations of the same dangerous command.
+fn yolo_blocked_message(req: &PermissionCheckReq) -> String {
+    let subject = if !req.danger.is_empty() {
+        req.danger.as_str()
+    } else if !req.description.is_empty() {
+        req.description.as_str()
+    } else if !req.action.is_empty() {
+        req.action.as_str()
+    } else {
+        req.tool_name.as_str()
+    };
+    format!(
+        "blocked: {subject} is a dangerous command, and yolo mode blocks dangerous commands without asking. Tell the user: they can switch to normal mode to be asked about it, use sysadmin mode to allow it, or mark it safe with `permissions safe`."
+    )
+}
+
+/// Normalizes a request path the way Go's permission service does:
+/// a file path collapses to its directory, a directory stays, a
+/// missing path stays verbatim, and `"."` resolves to the session
+/// working directory.
+fn normalize_dir(path: &str, cwd: &Path) -> String {
+    if path == "." {
+        return cwd.display().to_string();
+    }
+    match std::fs::metadata(path) {
+        Ok(info) if info.is_dir() => path.to_string(),
+        Ok(_) => Path::new(path)
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_else(|| cwd.display().to_string()),
+        Err(_) => path.to_string(),
+    }
+}
+
+/// Folds an event name for case/underscore-insensitive comparison
+/// (Go `foldEvent`).
+fn fold_event(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The stdin payload for one PreToolUse event (Go `BuildPayload`):
+/// the event, session, cwd, and the tool call as parsed JSON
+/// (invalid or null input becomes `{}`).
+fn build_payload(
+    session_id: &str,
+    tool_name: &str,
+    tool_call_id: &str,
+    tool_input: &Value,
+    cwd: &Path,
+) -> Vec<u8> {
+    let tool_input = if tool_input.is_null() {
+        serde_json::json!({})
+    } else {
+        tool_input.clone()
+    };
+    let payload = serde_json::json!({
+        "event": "PreToolUse",
+        "hook_event_name": "PreToolUse",
+        "session_id": session_id,
+        "cwd": cwd.display().to_string(),
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_use_id": tool_call_id,
+    });
+    serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// Scalars the way gjson's `String()` renders them in the hook env
+/// vars: strings verbatim, numbers/bools in JSON spelling, null
+/// and composites empty.
+fn go_scalar_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => String::new(),
+    }
+}
+
+/// Hook environment entries (Go `BuildEnv`): the `CRUSH_*` event,
+/// session, cwd, and project vars, plus the tool name and the
+/// command/file-path tool inputs when present. The shell core
+/// adds the inherited process env and the forced Crush markers.
+fn build_env(
+    session_id: &str,
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+) -> Vec<(String, String)> {
+    let cwd = cwd.display().to_string();
+    let mut env: Vec<(String, String)> = vec![
+        ("CRUSH_EVENT".to_string(), "PreToolUse".to_string()),
+        ("CRUSH_SESSION_ID".to_string(), session_id.to_string()),
+        ("CRUSH_CWD".to_string(), cwd.clone()),
+        ("CRUSH_PROJECT_DIR".to_string(), cwd.clone()),
+        ("CLAUDE_PROJECT_DIR".to_string(), cwd),
+        ("CRUSH_TOOL_NAME".to_string(), tool_name.to_string()),
+    ];
+    if let Some(command) = tool_input.get("command") {
+        env.push((
+            "CRUSH_TOOL_INPUT_COMMAND".to_string(),
+            go_scalar_string(command),
+        ));
+    }
+    let file_path = tool_input
+        .get("path")
+        .or_else(|| tool_input.get("file_path"));
+    if let Some(path) = file_path {
+        env.push((
+            "CRUSH_TOOL_INPUT_FILE_PATH".to_string(),
+            go_scalar_string(path),
+        ));
+    }
+    env
+}
+
+/// One hook's decision (Go `Decision` ordering none < allow < deny).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HookDecision {
+    #[default]
+    None,
+    Allow,
+    Deny,
+}
+
+/// One hook execution's parsed result (Go `HookResult`, PreToolUse
+/// fields only — `updated_output` is parsed for completeness but
+/// the PreToolUse outcome does not carry it).
+#[derive(Debug, Clone, Default)]
+struct HookResult {
+    decision: HookDecision,
+    halt: bool,
+    reason: String,
+    context: String,
+    updated_input: Option<Value>,
+}
+
+/// Executes one hook command with the payload on stdin and the
+/// hook env, applying Go `runOne`'s exit-code semantics (see the
+/// module docs). The per-hook timeout races the execution; on
+/// timeout or parent cancellation the child token cancels the
+/// process group and the future is abandoned after a 1s grace
+/// (Go `abandonGrace`), yielding no opinion.
+async fn run_one(
+    hook: &HookConfig,
+    cwd: &Path,
+    env: &[(String, String)],
+    payload: &[u8],
+    token: &CancellationToken,
+) -> HookResult {
+    let child_token = token.child();
+    let stdout = Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT));
+    let stderr = Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT));
+    let shell = Shell::new();
+    let exec = shell.exec_stream_with_stdin(
+        &child_token,
+        &hook.command,
+        cwd,
+        env,
+        Some(payload),
+        stdout.clone(),
+        stderr.clone(),
+    );
+    tokio::pin!(exec);
+
+    enum End {
+        Done(i32),
+        Interrupted,
+    }
+    let end = tokio::select! {
+        biased;
+        _ = token.cancelled() => End::Interrupted,
+        _ = tokio::time::sleep(hook.timeout_duration()) => {
+            child_token.cancel();
+            End::Interrupted
+        }
+        outcome = &mut exec => End::Done(outcome.exit_code),
+    };
+    let exit_code = match end {
+        End::Interrupted => {
+            // Grace for the escalation to land or the future to
+            // yield; dropping the future afterwards kills the
+            // leader (`kill_on_drop`) while the escalation task
+            // finishes the group.
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut exec).await;
+            let _ = child_token.is_cancelled();
+            return HookResult::default();
+        }
+        End::Done(code) => code,
+    };
+
+    let (mut result, has_json) = parse_stdout(&stdout.string());
+    let stderr_text = stderr.string();
+    if exit_code == 0 {
+        return result;
+    }
+    // Exit 2 blocks and 49 halts; stderr is the reason, falling
+    // back to any reason the JSON carried. Any other non-zero
+    // exit is no opinion unless stdout carried a JSON object.
+    let mut reason = stderr_text.trim().to_string();
+    if reason.is_empty() {
+        reason = result.reason.clone();
+    }
+    match exit_code {
+        2 => {
+            if reason.is_empty() {
+                reason = "blocked by hook".to_string();
+            }
+            result.decision = HookDecision::Deny;
+            result.reason = reason;
+            result
+        }
+        49 => {
+            if reason.is_empty() {
+                reason = "turn halted by hook".to_string();
+            }
+            result.decision = HookDecision::Deny;
+            result.halt = true;
+            result.reason = reason;
+            result
+        }
+        _ => {
+            if has_json {
+                result
+            } else {
+                HookResult::default()
+            }
+        }
+    }
+}
+
+/// Parses a hook's stdout (Go `parseStdout`): the Crush envelope
+/// plus the Claude Code forms. The bool is false when stdout is
+/// not a JSON object.
+fn parse_stdout(stdout: &str) -> (HookResult, bool) {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return (HookResult::default(), false);
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return (HookResult::default(), false);
+    };
+    let get_str = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut result = HookResult {
+        decision: parse_decision_str(&get_str("decision")),
+        halt: obj.get("halt").and_then(Value::as_bool).unwrap_or(false),
+        reason: get_str("reason"),
+        context: parse_context_value(obj.get("context")),
+        updated_input: obj.get("updated_input").filter(|v| !v.is_null()).cloned(),
+    };
+    if obj.get("continue").and_then(Value::as_bool) == Some(false) {
+        result.halt = true;
+        let stop_reason = get_str("stopReason");
+        if !stop_reason.is_empty() {
+            result.reason = stop_reason;
+        }
+    }
+    if let Some(hso) = obj.get("hookSpecificOutput").filter(|v| !v.is_null()) {
+        apply_claude_code_output(&mut result, hso);
+    }
+    (result, true)
+}
+
+/// Folds a Claude Code `hookSpecificOutput` object into the
+/// result (Go `applyClaudeCodeOutput`).
+fn apply_claude_code_output(result: &mut HookResult, hso: &Value) {
+    let Some(obj) = hso.as_object() else {
+        return;
+    };
+    let decision = obj
+        .get("permissionDecision")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let decision @ (HookDecision::Allow | HookDecision::Deny) = parse_decision_str(decision) {
+        result.decision = decision;
+    }
+    let reason = obj
+        .get("permissionDecisionReason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !reason.is_empty() {
+        result.reason = reason.to_string();
+    }
+    let additional = obj
+        .get("additionalContext")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !additional.is_empty() {
+        result.context = format!("{}\n{}", result.context, additional)
+            .trim()
+            .to_string();
+    }
+    if let Some(updated) = obj.get("updatedInput").filter(|v| !v.is_null()) {
+        result.updated_input = Some(updated.clone());
+    }
+}
+
+/// Parses the `context` field: a string, or an array of strings
+/// joined with newlines (empties dropped).
+fn parse_context_value(raw: Option<&Value>) -> String {
+    match raw {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Maps Crush (`allow`/`deny`) and Claude Code (`block`,
+/// deprecated `approve`) spellings onto a decision.
+fn parse_decision_str(s: &str) -> HookDecision {
+    match s.to_ascii_lowercase().as_str() {
+        "allow" | "approve" => HookDecision::Allow,
+        "deny" | "block" => HookDecision::Deny,
+        _ => HookDecision::None,
+    }
+}
+
+/// Shallow-merges an `updated_input` patch over `base` (both must
+/// resolve to JSON objects; a JSON-string patch is parsed first,
+/// as Go's `rawToString` + `shallowMerge` accept stringified
+/// patches). Returns None when either side is not an object —
+/// Go logs and ignores such patches.
+fn shallow_merge_patch(base: &Value, patch: &Value) -> Option<Value> {
+    let patch_value = match patch {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
+        other => other.clone(),
+    };
+    let (Value::Object(mut merged), Value::Object(patch_obj)) = (base.clone(), patch_value) else {
+        return None;
+    };
+    for (key, value) in patch_obj {
+        merged.insert(key, value);
+    }
+    Some(Value::Object(merged))
+}
+
+// --- Hook matcher: a Thompson-NFA subset of RE2 -------------------
+//
+// The supervisor carries no regex crate dep, so matcher patterns
+// compile to a small NFA program supporting the constructs hook
+// configs use: literals, `.`, anchors, character classes (ranges
+// and negation), `\d\w\s\D\W\S` escapes, groups, alternation, and
+// `*`/`+`/`?`/`{m,n}` repetition. Anything outside that subset
+// (or malformed) fails to compile and the hook is skipped, which
+// is Go's behavior for a matcher that does not compile.
+
+/// Whether `pattern` matches `text` (unanchored search, Go
+/// `Regexp.MatchString`); an empty pattern matches everything.
+/// Returns false when the pattern does not compile.
+fn matcher_matches(pattern: &str, text: &str) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    regex_is_match(pattern, text).unwrap_or_default()
+}
+
+/// Compiles `pattern` and reports whether it matches `text`
+/// anywhere; `None` when the pattern does not compile under the
+/// supported subset.
+fn regex_is_match(pattern: &str, text: &str) -> Option<bool> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut parser = ReParser { chars, pos: 0 };
+    let node = parser.parse_alt().ok()?;
+    if parser.pos != parser.chars.len() {
+        return None;
+    }
+    let mut compiler = ReCompiler { prog: Vec::new() };
+    compiler.emit(&node);
+    compiler.prog.push(ReInst::Match);
+    let text_chars: Vec<char> = text.chars().collect();
+    Some(re_vm(&compiler.prog, &text_chars))
+}
+
+#[derive(Debug, Clone)]
+enum ReNode {
+    Empty,
+    Char(char),
+    AnyChar,
+    Class(ReClass),
+    BeginText,
+    EndText,
+    Concat(Vec<ReNode>),
+    Alt(Vec<ReNode>),
+    Star(Box<ReNode>),
+    Plus(Box<ReNode>),
+    Quest(Box<ReNode>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReKind {
+    Digit,
+    Word,
+    Space,
+}
+
+#[derive(Debug, Clone)]
+struct ReClass {
+    negated: bool,
+    ranges: Vec<(char, char)>,
+    /// `(negated, kind)` predicates such as `\d` or `\D`.
+    kinds: Vec<(bool, ReKind)>,
+}
+
+impl ReClass {
+    fn single_kind(negated: bool, kind: ReKind) -> Self {
+        ReClass {
+            negated: false,
+            ranges: Vec::new(),
+            kinds: vec![(negated, kind)],
+        }
+    }
+
+    fn matches(&self, c: char) -> bool {
+        let mut hit = self.ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+        if !hit {
+            for (negated, kind) in &self.kinds {
+                let kind_hit = match kind {
+                    ReKind::Digit => c.is_ascii_digit(),
+                    ReKind::Word => c.is_ascii_alphanumeric() || c == '_',
+                    ReKind::Space => c.is_whitespace(),
+                };
+                if kind_hit != *negated {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        hit != self.negated
+    }
+}
+
+struct ReParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl ReParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_alt(&mut self) -> Result<ReNode, ()> {
+        let mut branches = vec![self.parse_concat()?];
+        while self.peek() == Some('|') {
+            self.bump();
+            branches.push(self.parse_concat()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().expect("one branch"))
+        } else {
+            Ok(ReNode::Alt(branches))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Result<ReNode, ()> {
+        let mut nodes = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            nodes.push(self.parse_repeat()?);
+        }
+        Ok(match nodes.len() {
+            0 => ReNode::Empty,
+            1 => nodes.pop().expect("one node"),
+            _ => ReNode::Concat(nodes),
+        })
+    }
+
+    fn parse_repeat(&mut self) -> Result<ReNode, ()> {
+        let mut node = self.parse_atom()?;
+        loop {
+            match self.peek() {
+                Some('*') => {
+                    self.bump();
+                    self.skip_lazy();
+                    node = ReNode::Star(Box::new(node));
+                }
+                Some('+') => {
+                    self.bump();
+                    self.skip_lazy();
+                    node = ReNode::Plus(Box::new(node));
+                }
+                Some('?') => {
+                    self.bump();
+                    self.skip_lazy();
+                    node = ReNode::Quest(Box::new(node));
+                }
+                Some('{') => {
+                    let saved = self.pos;
+                    match self.parse_bounds() {
+                        Ok((min, max)) => {
+                            self.skip_lazy();
+                            node = expand_repeat(node, min, max)?;
+                        }
+                        Err(()) => {
+                            // Not a valid quantifier: `{` is a
+                            // literal in RE2 when it does not form
+                            // a counted repetition.
+                            self.pos = saved;
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(node)
+    }
+
+    /// Consumes a lazy suffix (`*?`, `+?`, `??`): greediness is
+    /// irrelevant to an existence match.
+    fn skip_lazy(&mut self) {
+        if self.peek() == Some('?') {
+            self.bump();
+        }
+    }
+
+    fn parse_bounds(&mut self) -> Result<(usize, Option<usize>), ()> {
+        // At '{'.
+        self.bump();
+        let min = self.parse_number()?;
+        if self.peek() == Some('}') {
+            self.bump();
+            return Ok((min, Some(min)));
+        }
+        if self.bump() != Some(',') {
+            return Err(());
+        }
+        if self.peek() == Some('}') {
+            self.bump();
+            return Ok((min, None));
+        }
+        let max = self.parse_number()?;
+        if self.bump() != Some('}') || max < min {
+            return Err(());
+        }
+        Ok((min, Some(max)))
+    }
+
+    fn parse_number(&mut self) -> Result<usize, ()> {
+        let start = self.pos;
+        let mut value: usize = 0;
+        while let Some(c) = self.peek() {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            value = value
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(c as usize - '0' as usize))
+                .ok_or(())?;
+            self.pos += 1;
+        }
+        if self.pos == start {
+            Err(())
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<ReNode, ()> {
+        match self.bump().ok_or(())? {
+            '(' => {
+                // `(?:...` non-capturing; named/flag groups are
+                // outside the subset.
+                if self.peek() == Some('?') {
+                    self.bump();
+                    if self.bump() != Some(':') {
+                        return Err(());
+                    }
+                }
+                let node = self.parse_alt()?;
+                if self.bump() != Some(')') {
+                    return Err(());
+                }
+                Ok(node)
+            }
+            '[' => self.parse_class().map(ReNode::Class),
+            '.' => Ok(ReNode::AnyChar),
+            '^' => Ok(ReNode::BeginText),
+            '$' => Ok(ReNode::EndText),
+            '\\' => self.parse_escape(),
+            c => Ok(ReNode::Char(c)),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<ReNode, ()> {
+        match self.bump().ok_or(())? {
+            'd' => Ok(ReNode::Class(ReClass::single_kind(false, ReKind::Digit))),
+            'D' => Ok(ReNode::Class(ReClass::single_kind(true, ReKind::Digit))),
+            'w' => Ok(ReNode::Class(ReClass::single_kind(false, ReKind::Word))),
+            'W' => Ok(ReNode::Class(ReClass::single_kind(true, ReKind::Word))),
+            's' => Ok(ReNode::Class(ReClass::single_kind(false, ReKind::Space))),
+            'S' => Ok(ReNode::Class(ReClass::single_kind(true, ReKind::Space))),
+            'n' => Ok(ReNode::Char('\n')),
+            't' => Ok(ReNode::Char('\t')),
+            'r' => Ok(ReNode::Char('\r')),
+            c => Ok(ReNode::Char(c)),
+        }
+    }
+
+    fn parse_class(&mut self) -> Result<ReClass, ()> {
+        let mut negated = false;
+        if self.peek() == Some('^') {
+            self.bump();
+            negated = true;
+        }
+        let mut ranges = Vec::new();
+        let mut kinds = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.bump().ok_or(())?;
+            if c == ']' && !first {
+                break;
+            }
+            first = false;
+            if c == '\\' {
+                match self.bump().ok_or(())? {
+                    'd' => kinds.push((false, ReKind::Digit)),
+                    'D' => kinds.push((true, ReKind::Digit)),
+                    'w' => kinds.push((false, ReKind::Word)),
+                    'W' => kinds.push((true, ReKind::Word)),
+                    's' => kinds.push((false, ReKind::Space)),
+                    'S' => kinds.push((true, ReKind::Space)),
+                    'n' => ranges.push(('\n', '\n')),
+                    't' => ranges.push(('\t', '\t')),
+                    'r' => ranges.push(('\r', '\r')),
+                    other => ranges.push((other, other)),
+                }
+                continue;
+            }
+            // Range when '-' follows and is not the closer.
+            if self.peek() == Some('-')
+                && self
+                    .chars
+                    .get(self.pos + 1)
+                    .is_some_and(|next| *next != ']')
+            {
+                self.bump();
+                let hi = self.bump().ok_or(())?;
+                let hi = if hi == '\\' {
+                    match self.bump().ok_or(())? {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        other => other,
+                    }
+                } else {
+                    hi
+                };
+                if hi < c {
+                    return Err(());
+                }
+                ranges.push((c, hi));
+            } else {
+                ranges.push((c, c));
+            }
+        }
+        Ok(ReClass {
+            negated,
+            ranges,
+            kinds,
+        })
+    }
+}
+
+/// Expands `{min,max}` repetition into copies (existence
+/// semantics make sequential optional copies equivalent). Counts
+/// are capped so a hostile pattern cannot blow up compilation.
+fn expand_repeat(node: ReNode, min: usize, max: Option<usize>) -> Result<ReNode, ()> {
+    const MAX_EXPANDED: usize = 200;
+    if min > MAX_EXPANDED || max.is_some_and(|m| m > MAX_EXPANDED) {
+        return Err(());
+    }
+    let mut nodes: Vec<ReNode> = Vec::new();
+    for _ in 0..min {
+        nodes.push(node.clone());
+    }
+    match max {
+        None => nodes.push(ReNode::Star(Box::new(node))),
+        Some(limit) => {
+            for _ in min..limit {
+                nodes.push(ReNode::Quest(Box::new(node.clone())));
+            }
+        }
+    }
+    Ok(match nodes.len() {
+        0 => ReNode::Empty,
+        1 => nodes.pop().expect("one node"),
+        _ => ReNode::Concat(nodes),
+    })
+}
+
+#[derive(Debug, Clone)]
+enum ReInst {
+    Char(char),
+    AnyChar,
+    Class(ReClass),
+    BeginText,
+    EndText,
+    Split(usize, usize),
+    Jmp(usize),
+    Match,
+}
+
+struct ReCompiler {
+    prog: Vec<ReInst>,
+}
+
+impl ReCompiler {
+    fn emit(&mut self, node: &ReNode) {
+        match node {
+            ReNode::Empty => {}
+            ReNode::Char(c) => self.prog.push(ReInst::Char(*c)),
+            ReNode::AnyChar => self.prog.push(ReInst::AnyChar),
+            ReNode::Class(class) => self.prog.push(ReInst::Class(class.clone())),
+            ReNode::BeginText => self.prog.push(ReInst::BeginText),
+            ReNode::EndText => self.prog.push(ReInst::EndText),
+            ReNode::Concat(nodes) => {
+                for node in nodes {
+                    self.emit(node);
+                }
+            }
+            ReNode::Alt(branches) => {
+                // Chain of splits with jumps over later branches.
+                let mut jmp_slots = Vec::new();
+                for (i, branch) in branches.iter().enumerate() {
+                    if i + 1 == branches.len() {
+                        self.emit(branch);
+                    } else {
+                        let split_pos = self.prog.len();
+                        self.prog.push(ReInst::Split(split_pos + 1, usize::MAX));
+                        self.emit(branch);
+                        let jmp_pos = self.prog.len();
+                        self.prog.push(ReInst::Jmp(usize::MAX));
+                        jmp_slots.push(jmp_pos);
+                        let next_branch = self.prog.len();
+                        self.prog[split_pos] = ReInst::Split(split_pos + 1, next_branch);
+                    }
+                }
+                let end = self.prog.len();
+                for slot in jmp_slots {
+                    self.prog[slot] = ReInst::Jmp(end);
+                }
+            }
+            ReNode::Star(inner) => {
+                let split_pos = self.prog.len();
+                self.prog.push(ReInst::Split(split_pos + 1, usize::MAX));
+                self.emit(inner);
+                self.prog.push(ReInst::Jmp(split_pos));
+                let end = self.prog.len();
+                self.prog[split_pos] = ReInst::Split(split_pos + 1, end);
+            }
+            ReNode::Plus(inner) => {
+                let body = self.prog.len();
+                self.emit(inner);
+                self.prog.push(ReInst::Split(body, self.prog.len() + 1));
+            }
+            ReNode::Quest(inner) => {
+                let split_pos = self.prog.len();
+                self.prog.push(ReInst::Split(split_pos + 1, usize::MAX));
+                self.emit(inner);
+                let end = self.prog.len();
+                self.prog[split_pos] = ReInst::Split(split_pos + 1, end);
+            }
+        }
+    }
+}
+
+/// Thompson NFA simulation (Russ Cox's algorithm): unanchored
+/// search by seeding the start state at every position.
+fn re_vm(prog: &[ReInst], text: &[char]) -> bool {
+    fn add_state(
+        prog: &[ReInst],
+        pc: usize,
+        pos: usize,
+        text_len: usize,
+        list: &mut Vec<usize>,
+        visited: &mut HashSet<usize>,
+    ) {
+        if !visited.insert(pc) {
+            return;
+        }
+        match &prog[pc] {
+            ReInst::Split(a, b) => {
+                add_state(prog, *a, pos, text_len, list, visited);
+                add_state(prog, *b, pos, text_len, list, visited);
+            }
+            ReInst::Jmp(target) => add_state(prog, *target, pos, text_len, list, visited),
+            ReInst::BeginText => {
+                if pos == 0 {
+                    add_state(prog, pc + 1, pos, text_len, list, visited);
+                }
+            }
+            ReInst::EndText => {
+                if pos == text_len {
+                    add_state(prog, pc + 1, pos, text_len, list, visited);
+                }
+            }
+            _ => list.push(pc),
+        }
+    }
+
+    let mut clist: Vec<usize> = Vec::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    for pos in 0..=text.len() {
+        // Seed a fresh start state at each position (unanchored).
+        let mut seed: Vec<usize> = Vec::new();
+        let mut seed_visited: HashSet<usize> = HashSet::new();
+        add_state(prog, 0, pos, text.len(), &mut seed, &mut seed_visited);
+        for pc in seed {
+            if visited.insert(pc) {
+                clist.push(pc);
+            }
+        }
+        if clist.iter().any(|pc| matches!(prog[*pc], ReInst::Match)) {
+            return true;
+        }
+        if pos == text.len() {
+            break;
+        }
+        let c = text[pos];
+        let mut nlist: Vec<usize> = Vec::new();
+        let mut nvisited: HashSet<usize> = HashSet::new();
+        for pc in std::mem::take(&mut clist) {
+            let matched = match &prog[pc] {
+                ReInst::Char(want) => *want == c,
+                ReInst::AnyChar => c != '\n',
+                ReInst::Class(class) => class.matches(c),
+                _ => false,
+            };
+            if matched {
+                add_state(prog, pc + 1, pos + 1, text.len(), &mut nlist, &mut nvisited);
+            }
+        }
+        clist = nlist;
+        visited = nvisited;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::Broker;
+    use crate::events;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("crush-sup-gate-{}-{tag}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn snapshot(hooks: Value) -> Value {
+        json!({ "hooks": hooks })
+    }
+
+    #[cfg(unix)]
+    async fn run_hook(
+        snap: &Value,
+        dir: &Path,
+        tool_name: &str,
+        input: Value,
+    ) -> PreToolUseOutcome {
+        let runner = HookRunner::from_snapshot(snap);
+        let token = CancellationToken::new();
+        runner
+            .run_pre_tool_use_detailed("sess-1", tool_name, "call-1", input, dir, &token)
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_deny_json_blocks_with_reason() {
+        let dir = temp_dir("deny");
+        let snap = snapshot(json!({
+            "PreToolUse": [
+                {"command": "cat >/dev/null; echo '{\"decision\":\"deny\",\"reason\":\"nope\"}'"}
+            ]
+        }));
+        let out = run_hook(&snap, &dir, "shell", json!({"command": "ls"})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Deny(r) if r.contains("nope")),
+            "expected Deny(nope), got {:?}",
+            out.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_allow_json_proceeds_and_marks_hook_approved() {
+        let dir = temp_dir("allow");
+        let snap = snapshot(json!({
+            "PreToolUse": [
+                {"command": "echo '{\"decision\":\"allow\"}'"}
+            ]
+        }));
+        let out = run_hook(&snap, &dir, "shell", json!({"command": "ls"})).await;
+        assert_eq!(out.outcome, HookOutcome::Allow);
+        assert!(out.hook_approved, "explicit allow pre-approves: {out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_payload_on_stdin_and_env_vars() {
+        let dir = temp_dir("payload");
+        let snap = snapshot(json!({
+            "PreToolUse": [
+                {"command": "cat > payload.json; printf '%s|%s|%s|%s' \"$CRUSH_TOOL_NAME\" \"$CRUSH_TOOL_INPUT_COMMAND\" \"$CRUSH_EVENT\" \"$CRUSH_SESSION_ID\" > env.txt"}
+            ]
+        }));
+        let out = run_hook(
+            &snap,
+            &dir,
+            "shell",
+            json!({"command": "ls -la", "path": "/somewhere"}),
+        )
+        .await;
+        assert_eq!(out.outcome, HookOutcome::Allow, "{out:?}");
+        let payload: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("payload.json")).expect("payload"),
+        )
+        .expect("payload parses");
+        assert_eq!(payload["event"], "PreToolUse");
+        assert_eq!(payload["hook_event_name"], "PreToolUse");
+        assert_eq!(payload["session_id"], "sess-1");
+        assert_eq!(payload["tool_name"], "shell");
+        assert_eq!(payload["tool_use_id"], "call-1");
+        assert_eq!(payload["tool_input"]["command"], "ls -la");
+        assert_eq!(
+            payload["cwd"].as_str(),
+            Some(dir.display().to_string()).as_deref(),
+            "cwd is the run dir"
+        );
+        let env = std::fs::read_to_string(dir.join("env.txt")).expect("env file");
+        assert_eq!(env, "shell|ls -la|PreToolUse|sess-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_exit2_denies_with_stderr_reason() {
+        let dir = temp_dir("exit2");
+        let snap = snapshot(json!({
+            "PreToolUse": [{"command": "echo blocked-out >&2; exit 2"}]
+        }));
+        let out = run_hook(&snap, &dir, "shell", json!({})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Deny(r) if r.contains("blocked-out")),
+            "expected Deny(stderr), got {:?}",
+            out.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_exit49_halts_with_stderr_reason() {
+        let dir = temp_dir("exit49");
+        let snap = snapshot(json!({
+            "PreToolUse": [{"command": "echo halt-reason >&2; exit 49"}]
+        }));
+        let out = run_hook(&snap, &dir, "shell", json!({})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Halt(r) if r.contains("halt-reason")),
+            "expected Halt(stderr), got {:?}",
+            out.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_is_no_opinion_and_returns_promptly() {
+        // Go runner pin: a hook that times out (or is cancelled)
+        // yields DecisionNone — the call proceeds to permission.
+        let dir = temp_dir("timeout");
+        let snap = snapshot(json!({
+            "PreToolUse": [{"command": "sleep 30", "timeout": 1}]
+        }));
+        let started = std::time::Instant::now();
+        let out = run_hook(&snap, &dir, "shell", json!({})).await;
+        assert_eq!(out.outcome, HookOutcome::Allow, "{out:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout hook must not hang: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_nonzero_exit_with_json_still_counts() {
+        let dir = temp_dir("nonzero");
+        let snap = snapshot(json!({
+            "PreToolUse": [{"command": "echo '{\"decision\":\"deny\",\"reason\":\"jsondeny\"}'; exit 3"}]
+        }));
+        let out = run_hook(&snap, &dir, "shell", json!({})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Deny(r) if r.contains("jsondeny")),
+            "got {:?}",
+            out.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_claude_compat_block_and_continue_false() {
+        let dir = temp_dir("claude");
+        let snap_block = snapshot(json!({
+            "PreToolUse": [{"command": "echo '{\"decision\":\"block\",\"reason\":\"cb\"}'"}]
+        }));
+        let out = run_hook(&snap_block, &dir, "shell", json!({})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Deny(r) if r.contains("cb")),
+            "block maps to deny: {:?}",
+            out.outcome
+        );
+        let snap_stop = snapshot(json!({
+            "PreToolUse": [{"command": "echo '{\"continue\":false,\"stopReason\":\"stop-why\"}'"}]
+        }));
+        let out = run_hook(&snap_stop, &dir, "shell", json!({})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Halt(r) if r.contains("stop-why")),
+            "continue:false maps to halt: {:?}",
+            out.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_updated_input_shallow_merges() {
+        let dir = temp_dir("rewrite");
+        let snap = snapshot(json!({
+            "PreToolUse": [{"command": "echo '{\"decision\":\"allow\",\"updated_input\":{\"command\":\"whoami\"}}'"}]
+        }));
+        let out = run_hook(&snap, &dir, "shell", json!({"command": "ls", "timeout": 5})).await;
+        let merged = out.updated_input.expect("updated input present");
+        assert_eq!(merged["command"], "whoami", "patch wins: {merged}");
+        assert_eq!(merged["timeout"], 5, "other keys preserved: {merged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_matcher_filters_by_tool_name() {
+        let dir = temp_dir("matcher");
+        let snap = snapshot(json!({
+            "PreToolUse": [
+                {"command": "echo shell-only > shell.txt; echo '{\"decision\":\"deny\",\"reason\":\"shellno\"}'", "matcher": "^shell$"},
+                {"command": "touch read.txt", "matcher": "^read$"}
+            ]
+        }));
+        let out = run_hook(&snap, &dir, "read", json!({})).await;
+        assert_eq!(out.outcome, HookOutcome::Allow, "{out:?}");
+        assert!(dir.join("read.txt").exists(), "read hook ran");
+        assert!(!dir.join("shell.txt").exists(), "shell hook filtered out");
+        let out = run_hook(&snap, &dir, "shell", json!({})).await;
+        assert!(
+            matches!(&out.outcome, HookOutcome::Deny(r) if r.contains("shellno")),
+            "got {:?}",
+            out.outcome
+        );
+        assert!(dir.join("shell.txt").exists(), "shell hook ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hooks_for_event_reads_snapshot_variants() {
+        // Exact, snake_case, and folded keys all resolve; malformed
+        // entries are skipped.
+        assert_eq!(
+            HookRunner::hooks_for_event(
+                &snapshot(json!({"PreToolUse": [{"command": "a"}]})),
+                "PreToolUse"
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            HookRunner::hooks_for_event(
+                &snapshot(json!({"pre_tool_use": [{"command": "b", "timeout": 7}]})),
+                "PreToolUse"
+            )[0]
+            .command,
+            "b"
+        );
+        assert_eq!(
+            HookRunner::hooks_for_event(
+                &snapshot(json!({"PreToolUse": [{"name": "x"}]})),
+                "PreToolUse"
+            )
+            .len(),
+            0,
+            "commandless entries are skipped"
+        );
+        let cfg = HookConfig {
+            timeout_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(cfg.timeout_duration(), Duration::from_secs(30));
+    }
+
+    // --- PermissionBroker ---------------------------------------------------
+
+    fn broker_with(mode: PermissionMode) -> (PermissionBroker, Broker, PathBuf) {
+        let dir = temp_dir("broker");
+        let broker = Broker::new();
+        let pb = PermissionBroker::new("ws1", broker.clone(), dir.clone(), mode);
+        (pb, broker, dir)
+    }
+
+    fn unsafe_req(session: &str) -> PermissionCheckReq {
+        PermissionCheckReq {
+            session_id: session.to_string(),
+            tool_call_id: "call-1".to_string(),
+            tool_name: "shell".to_string(),
+            description: "run ls".to_string(),
+            action: "execute".to_string(),
+            params: json!({"command": "ls"}),
+            path: ".".to_string(),
+            danger: String::new(),
+            grant_key: "ls".to_string(),
+            safe: false,
+            dangerous: false,
+            hook_approved: false,
+        }
+    }
+
+    /// Drains broker events until `pred` accepts or the deadline passes.
+    async fn collect_until(
+        sub: &mut crate::broker::Subscription,
+        timeout: Duration,
+        pred: impl Fn(&[crate::events::Payload]) -> bool,
+    ) -> Vec<crate::events::Payload> {
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + timeout;
+        while !pred(&out) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, sub.recv()).await {
+                Ok(Some(p)) => out.push(p),
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn payloads_of<'a>(events: &'a [crate::events::Payload], ty: &str) -> Vec<&'a Value> {
+        events
+            .iter()
+            .filter(|e| e.payload_type == ty)
+            .map(|e| &e.payload["payload"])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sysadmin_allows_everything_without_prompt() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Sysadmin);
+        let mut sub = broker.subscribe("ws1");
+        let mut req = unsafe_req("s1");
+        req.dangerous = true;
+        let token = CancellationToken::new();
+        let decision = pb.check(req, &token).await;
+        assert_eq!(decision, GateDecision::Allow);
+        assert_eq!(pb.pending_count(), 0);
+        let events = collect_until(&mut sub, Duration::from_millis(50), |_| false).await;
+        assert!(
+            payloads_of(&events, events::payload_type::PERMISSION_REQUEST).is_empty(),
+            "sysadmin must not prompt: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn yolo_denies_dangerous_allows_rest_without_prompt() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Yolo);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let mut req = unsafe_req("s1");
+        req.dangerous = true;
+        req.description = "rm -rf /".to_string();
+        let decision = pb.check(req, &token).await;
+        assert!(
+            matches!(&decision, GateDecision::Deny(r) if r.contains("yolo")),
+            "yolo dangerous must deny naming yolo: {decision:?}"
+        );
+        let decision = pb.check(unsafe_req("s1"), &token).await;
+        assert_eq!(decision, GateDecision::Allow);
+        assert_eq!(pb.pending_count(), 0);
+        let events = collect_until(&mut sub, Duration::from_millis(50), |_| false).await;
+        assert!(
+            payloads_of(&events, events::payload_type::PERMISSION_REQUEST).is_empty(),
+            "yolo must not prompt: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn normal_safe_and_hook_approved_allow_without_prompt() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let token = CancellationToken::new();
+        let mut req = unsafe_req("s1");
+        req.safe = true;
+        assert_eq!(pb.check(req, &token).await, GateDecision::Allow);
+        assert_eq!(pb.pending_count(), 0);
+
+        let mut sub = broker.subscribe("ws1");
+        let mut req = unsafe_req("s1");
+        req.hook_approved = true;
+        assert_eq!(pb.check(req, &token).await, GateDecision::Allow);
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_NOTIFICATION).is_empty()
+        })
+        .await;
+        let notifs = payloads_of(&events, events::payload_type::PERMISSION_NOTIFICATION);
+        assert!(
+            notifs.iter().any(|n| n["granted"] == true),
+            "hook approval publishes a granted notification: {notifs:?}"
+        );
+        assert!(
+            payloads_of(&events, events::payload_type::PERMISSION_REQUEST).is_empty(),
+            "hook approval must not prompt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn normal_prompt_grant_allows_and_notifies() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let pb2 = Arc::new(pb);
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(unsafe_req("s1"), &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        let requests = payloads_of(&events, events::payload_type::PERMISSION_REQUEST);
+        assert_eq!(requests.len(), 1, "one prompt published: {events:?}");
+        let id = requests[0]["id"].as_str().expect("request id").to_string();
+        assert_eq!(requests[0]["session_id"], "s1");
+        assert_eq!(requests[0]["tool_call_id"], "call-1");
+        assert_eq!(pb2.pending_count(), 1);
+        assert!(pb2.grant(&id), "grant resolves the pending request");
+        let decision = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("check resolves")
+            .expect("task ok");
+        assert_eq!(decision, GateDecision::Allow);
+        assert_eq!(pb2.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn normal_prompt_deny_blocks() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let pb2 = Arc::new(pb);
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(unsafe_req("s1"), &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        let id = payloads_of(&events, events::payload_type::PERMISSION_REQUEST)[0]["id"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert!(pb2.deny(&id));
+        let decision = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("check resolves")
+            .expect("task ok");
+        assert!(
+            matches!(&decision, GateDecision::Deny(r) if r.contains("denied")),
+            "got {decision:?}"
+        );
+        assert_eq!(pb2.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_while_pending_cancels_and_frees_prompt() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let pb2 = Arc::new(pb);
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(unsafe_req("s1"), &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        let id = payloads_of(&events, events::payload_type::PERMISSION_REQUEST)[0]["id"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        token.cancel();
+        let decision = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("check resolves after cancel")
+            .expect("task ok");
+        assert_eq!(decision, GateDecision::Cancelled);
+        assert_eq!(pb2.pending_count(), 0, "prompt freed after cancel");
+        assert!(!pb2.grant(&id), "late grant must not resolve");
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            payloads_of(evs, events::payload_type::PERMISSION_NOTIFICATION)
+                .iter()
+                .any(|n| n["cancelled"] == true)
+        })
+        .await;
+        assert!(
+            payloads_of(&events, events::payload_type::PERMISSION_NOTIFICATION)
+                .iter()
+                .any(|n| n["cancelled"] == true),
+            "cancelled notification published: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_grant_persistent_skips_later_prompt_same_key() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let pb2 = Arc::new(pb);
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(unsafe_req("s1"), &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        let id = payloads_of(&events, events::payload_type::PERMISSION_REQUEST)[0]["id"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert!(pb2.grant_persistent(&id));
+        let decision = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("check resolves")
+            .expect("task ok");
+        assert_eq!(decision, GateDecision::Allow);
+
+        // Same key again: allows immediately, never pending.
+        let decision =
+            tokio::time::timeout(Duration::from_secs(2), pb2.check(unsafe_req("s1"), &token))
+                .await
+                .expect("session grant must not prompt");
+        assert_eq!(decision, GateDecision::Allow);
+        assert_eq!(pb2.pending_count(), 0);
+
+        // Different grant key (different program): prompts again.
+        let mut other = unsafe_req("s1");
+        other.grant_key = "sudo ls".to_string();
+        let task = tokio::spawn({
+            let pb = pb2.clone();
+            let token = token.clone();
+            async move { pb.check(other, &token).await }
+        });
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_REQUEST).is_empty()
+        })
+        .await;
+        assert_eq!(pb2.pending_count(), 1, "different key prompts: {events:?}");
+        token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_approved_session_skips_prompt() {
+        let (pb, _broker, dir) = broker_with(PermissionMode::Normal);
+        pb.auto_approve_session("s1");
+        let token = CancellationToken::new();
+        let decision =
+            tokio::time::timeout(Duration::from_secs(2), pb.check(unsafe_req("s1"), &token))
+                .await
+                .expect("auto-approve must not prompt");
+        assert_eq!(decision, GateDecision::Allow);
+        assert_eq!(pb.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn set_mode_publishes_mode_changed_event() {
+        let (pb, broker, dir) = broker_with(PermissionMode::Normal);
+        let mut sub = broker.subscribe("ws1");
+        pb.set_mode(PermissionMode::Yolo);
+        assert_eq!(pb.mode(), PermissionMode::Yolo);
+        let events = collect_until(&mut sub, Duration::from_secs(2), |evs| {
+            !payloads_of(evs, events::payload_type::PERMISSION_MODE_CHANGED).is_empty()
+        })
+        .await;
+        let modes = payloads_of(&events, events::payload_type::PERMISSION_MODE_CHANGED);
+        assert_eq!(modes.len(), 1, "one mode event: {events:?}");
+        assert_eq!(modes[0]["mode"], "yolo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_parse_roundtrip_and_unknown_is_normal() {
+        assert_eq!(PermissionMode::parse("yolo"), PermissionMode::Yolo);
+        assert_eq!(PermissionMode::parse("sysadmin"), PermissionMode::Sysadmin);
+        assert_eq!(PermissionMode::parse("normal"), PermissionMode::Normal);
+        assert_eq!(PermissionMode::parse("bogus"), PermissionMode::Normal);
+        assert_eq!(PermissionMode::Yolo.as_str(), "yolo");
+        assert_eq!(PermissionMode::Sysadmin.as_str(), "sysadmin");
+        assert_eq!(PermissionMode::Normal.as_str(), "normal");
+    }
+}

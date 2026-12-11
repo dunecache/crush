@@ -12,6 +12,7 @@ pub mod payload_type {
     pub const CONFIG_CHANGED: &str = "config_changed";
     pub const PERMISSION_REQUEST: &str = "permission_request";
     pub const PERMISSION_NOTIFICATION: &str = "permission_notification";
+    pub const PERMISSION_MODE_CHANGED: &str = "permission_mode_changed";
     pub const QUESTION_REQUEST: &str = "question_batch_request";
     pub const QUESTION_NOTIFICATION: &str = "question_batch_notification";
     pub const TOOL_PROGRESS: &str = "tool_progress";

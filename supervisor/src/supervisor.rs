@@ -22,7 +22,7 @@
 //! before the first provider call.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,7 @@ use crate::broker::Broker;
 use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db};
 use crate::events;
+use crate::gate::{GateDecision, HookOutcome, HookRunner, PermissionBroker, PermissionMode};
 use crate::proto;
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
@@ -305,6 +306,10 @@ struct SupervisorInner {
     /// Process-shared background shell manager (one per supervisor
     /// process, Go singleton parity), keyed by workspace owner.
     background: Arc<BackgroundShellManager>,
+    /// The workspace's permission broker: mode, session grants,
+    /// and the pending prompts the grant endpoint resolves. Shared
+    /// by every clone of this supervisor.
+    permission_broker: Arc<PermissionBroker>,
 }
 
 impl SupervisorInner {
@@ -650,13 +655,31 @@ impl Supervisor {
         broker: Broker,
         provider: Arc<dyn Provider>,
     ) -> Self {
+        let workspace_id = workspace_id.into();
+        // The permission broker seeds its mode from the workspace's
+        // create-payload `permission_mode` and its cwd from the
+        // registry's resolved path (both may be absent when a
+        // supervisor is built before its workspace registers;
+        // the mode endpoint and later checks still work).
+        let initial_mode = registry
+            .get(&workspace_id)
+            .map(|ws| PermissionMode::parse(&ws.permission_mode))
+            .unwrap_or_default();
+        let cwd = registry
+            .workspace_path(&workspace_id)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let permission_broker = Arc::new(
+            PermissionBroker::new(workspace_id.clone(), broker.clone(), cwd, initial_mode)
+                .with_registry(registry.clone()),
+        );
         let inner = Arc::new(SupervisorInner {
             state: Mutex::new(SupervisorState::new(CancellationToken::new())),
-            workspace_id: workspace_id.into(),
+            workspace_id,
             registry,
             broker,
             turn_uids: AtomicU64::new(0),
             background: BackgroundShellManager::global(),
+            permission_broker,
         });
         Supervisor {
             inner,
@@ -708,6 +731,30 @@ impl Supervisor {
     /// id, and `cancel_all` tears them down with the runs.
     pub fn background_manager(&self) -> Arc<BackgroundShellManager> {
         self.inner.background.clone()
+    }
+
+    /// The workspace's permission broker (mode, pending prompts,
+    /// session grants), shared by every clone of this supervisor.
+    /// The grant/mode/auto-approve endpoints reach it through here.
+    pub fn permission_broker(&self) -> Arc<PermissionBroker> {
+        self.inner.permission_broker.clone()
+    }
+
+    /// The currently enforced permission mode.
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.inner.permission_broker.mode()
+    }
+
+    /// Sets the permission mode: the broker enforces and publishes
+    /// `permission_mode_changed`, and the registry's wire view is
+    /// updated to match (Go keeps the reported mode in sync with
+    /// the enforced one).
+    pub fn set_permission_mode(&self, mode: PermissionMode) {
+        self.inner.permission_broker.set_mode(mode);
+        let _ = self
+            .inner
+            .registry
+            .set_permission_mode(&self.inner.workspace_id, mode.as_str());
     }
 
     /// Configured foreground/background ceiling for this workspace,
@@ -894,6 +941,145 @@ impl Supervisor {
 
         drop_guard.disarm();
         ForegroundOutcome::Backgrounded { job_id, detached }
+    }
+
+    /// Dispatches one step's tool calls through the gate, in
+    /// order: PreToolUse hooks first (deny/halt short-circuit to
+    /// an error result without executing), then the permission
+    /// broker for calls whose dispatcher supplied check metadata
+    /// (denied/cancelled likewise become error results), then the
+    /// underlying dispatcher for the survivors in one batch.
+    /// Hook `updated_input` rewrites reach both the permission
+    /// check and the dispatcher; hook context is appended to the
+    /// executed results (Go `hookedTool` feedback). A halt stops
+    /// the remaining calls (error results, unexecuted) and ends
+    /// the turn. Cancellation during the underlying dispatch
+    /// reports `cancelled` so the caller takes the cancelled
+    /// terminal path, discarding the batch as before.
+    async fn gated_dispatch(
+        &self,
+        dispatcher: &Arc<dyn ToolDispatcher>,
+        ctx: &ToolCtx,
+        session_id: &str,
+        calls: &[ToolCall],
+        token: &CancellationToken,
+    ) -> GatedDispatch {
+        let cwd = self
+            .inner
+            .registry
+            .workspace_path(&self.inner.workspace_id)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let hooks = HookRunner::from_snapshot(&self.config_snapshot_value());
+        let mut slots: Vec<Option<proto::ToolResult>> = vec![None; calls.len()];
+        let mut contexts: Vec<String> = vec![String::new(); calls.len()];
+        let mut allowed: Vec<ToolCall> = Vec::new();
+        let mut allowed_idx: Vec<usize> = Vec::new();
+        let mut halt_turn = false;
+        let mut halt_text = String::new();
+
+        for (idx, call) in calls.iter().enumerate() {
+            if halt_turn {
+                slots[idx] = Some(error_tool_result(call, &halt_text));
+                continue;
+            }
+            let input_value: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
+            let pre = hooks
+                .run_pre_tool_use_detailed(
+                    session_id,
+                    &call.name,
+                    &call.id,
+                    input_value,
+                    &cwd,
+                    token,
+                )
+                .await;
+            match &pre.outcome {
+                HookOutcome::Deny(reason) => {
+                    slots[idx] = Some(error_tool_result(
+                        call,
+                        &format!("Tool call blocked by hook. Reason: {reason}"),
+                    ));
+                    continue;
+                }
+                HookOutcome::Halt(reason) => {
+                    halt_text = format!("Turn halted by hook. Reason: {reason}");
+                    slots[idx] = Some(error_tool_result(call, &halt_text));
+                    halt_turn = true;
+                    continue;
+                }
+                HookOutcome::Allow => {}
+            }
+            contexts[idx] = pre.context.clone();
+            let effective_call = match &pre.updated_input {
+                Some(rewritten) => ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: serde_json::to_string(rewritten).unwrap_or_else(|_| call.input.clone()),
+                },
+                None => call.clone(),
+            };
+            if let Some(mut req) = dispatcher.permission_check(ctx, &effective_call) {
+                req.session_id = session_id.to_string();
+                req.tool_call_id = call.id.clone();
+                req.tool_name = call.name.clone();
+                req.hook_approved = pre.hook_approved;
+                if req.params.is_null() {
+                    req.params = serde_json::from_str(&effective_call.input).unwrap_or(Value::Null);
+                }
+                match self.inner.permission_broker.check(req, token).await {
+                    GateDecision::Allow => {}
+                    GateDecision::Deny(reason) => {
+                        slots[idx] = Some(error_tool_result(call, &reason));
+                        continue;
+                    }
+                    GateDecision::Cancelled => {
+                        slots[idx] = Some(error_tool_result(call, "permission request cancelled"));
+                        continue;
+                    }
+                }
+            }
+            allowed_idx.push(idx);
+            allowed.push(effective_call);
+        }
+
+        if !allowed.is_empty() {
+            let dispatched = tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                results = dispatcher.dispatch(ctx, &allowed) => Some(results),
+            };
+            let Some(results) = dispatched else {
+                return GatedDispatch {
+                    results: Vec::new(),
+                    halt_turn,
+                    cancelled: true,
+                };
+            };
+            let aligned = align_tool_results(&allowed, results);
+            for (position, mut result) in aligned.into_iter().enumerate() {
+                let idx = allowed_idx[position];
+                if !contexts[idx].is_empty() {
+                    if !result.content.is_empty() {
+                        result.content.push('\n');
+                    }
+                    result.content.push_str(&contexts[idx]);
+                }
+                slots[idx] = Some(result);
+            }
+        }
+
+        let results = slots
+            .into_iter()
+            .zip(calls.iter())
+            .map(|(slot, call)| {
+                slot.unwrap_or_else(|| error_tool_result(call, "tool call was not executed"))
+            })
+            .collect();
+        GatedDispatch {
+            results,
+            halt_turn,
+            cancelled: false,
+        }
     }
 
     /// Persists one bang-mode shell command result as a user
@@ -2202,12 +2388,20 @@ impl Supervisor {
                     session_id: session_id.to_string(),
                     run_token: run_token.clone(),
                 };
-                let dispatched = tokio::select! {
-                    biased;
-                    _ = run_token.cancelled() => None,
-                    results = dispatcher.dispatch(&tool_ctx, &pending_tool_calls) => Some(results),
-                };
-                let Some(results) = dispatched else {
+                // Every call passes the hook + permission gate in
+                // order before the dispatcher sees the survivors;
+                // gated-out calls carry error results and never
+                // execute.
+                let gated = self
+                    .gated_dispatch(
+                        &dispatcher,
+                        &tool_ctx,
+                        session_id,
+                        &pending_tool_calls,
+                        run_token,
+                    )
+                    .await;
+                if gated.cancelled {
                     append_finish_part(
                         &mut assistant_msg.parts,
                         "canceled",
@@ -2224,7 +2418,8 @@ impl Supervisor {
                         cancelled: true,
                     };
                 };
-                let results = align_tool_results(&pending_tool_calls, results);
+                let results = gated.results;
+                let halt_turn = gated.halt_turn;
                 // Each result persists as its own tool message (the
                 // Go `OnToolResult` shape), never inside the
                 // assistant message.
@@ -2243,6 +2438,26 @@ impl Supervisor {
                         }
                         Err(err) => return error_complete(session_id, run_id, &err),
                     }
+                }
+                if halt_turn {
+                    // A halting hook ended the turn (Go
+                    // `resp.StopTurn`): the results above are the
+                    // last word, with no further provider step.
+                    append_finish_part(
+                        &mut assistant_msg.parts,
+                        &mapped.reason,
+                        &mapped.banner_message,
+                        &mapped.banner_details,
+                    );
+                    self.update_and_publish(&assistant_msg);
+                    return proto::RunComplete {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        message_id: assistant_msg.id.clone(),
+                        text: message_text_content(&assistant_msg),
+                        error: mapped.error_text(&reason),
+                        cancelled: false,
+                    };
                 }
                 if step_idx >= max_steps {
                     return self
@@ -3138,6 +3353,30 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Outcome of [`Supervisor::gated_dispatch`]: one result per
+/// call in call order, whether a hook halted the turn, and
+/// whether the run token cancelled the underlying dispatch.
+struct GatedDispatch {
+    results: Vec<proto::ToolResult>,
+    halt_turn: bool,
+    cancelled: bool,
+}
+
+/// Builds the error result a gated-out call carries (`is_error`
+/// with the gate's reason as content, never executed).
+fn error_tool_result(call: &ToolCall, content: &str) -> proto::ToolResult {
+    proto::ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: content.to_string(),
+        data: String::new(),
+        mime_type: String::new(),
+        metadata: String::new(),
+        is_error: true,
+        finished_at_ms: now_millis(),
+    }
+}
+
 /// Aligns dispatcher results to the dispatched calls by
 /// `tool_call_id`: each call takes its matching result, a call
 /// with no match gets an error result synthesized here, and
@@ -3382,6 +3621,36 @@ mod tests {
         if fixed {
             supervisor = supervisor.with_fixed_provider();
         }
+        Harness {
+            supervisor,
+            registry,
+            broker,
+            ws_id: ws.id,
+        }
+    }
+
+    /// Harness variant whose workspace carries a create-payload
+    /// `permission_mode` (the gate tests' starting mode).
+    fn harness_gated(
+        tag: &str,
+        provider: Arc<dyn Provider>,
+        config: Option<Value>,
+        permission_mode: &str,
+    ) -> Harness {
+        let data_dir = temp_data_dir(tag);
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: CLIENT_ID.to_string(),
+                permission_mode: permission_mode.to_string(),
+                config,
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let broker = Broker::new();
+        let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
+            .with_fixed_provider();
         Harness {
             supervisor,
             registry,
@@ -4241,6 +4510,453 @@ mod tests {
             name: "shell".to_string(),
             input: "{\"command\":\"ls\"}".to_string(),
         }
+    }
+
+    // --- Gate (Task 2, P4): hooks + permission broker ----------------
+
+    /// Dispatcher double supplying explicit permission metadata:
+    /// every call checks as `safe`/`dangerous` per its flags and
+    /// executes by recording the call (and touching `marker` when
+    /// set, so "never executed" is a filesystem fact).
+    #[derive(Default)]
+    struct GatedDispatcher {
+        seen: Mutex<Vec<ToolCall>>,
+        safe: bool,
+        dangerous: bool,
+        marker: Option<PathBuf>,
+    }
+
+    impl GatedDispatcher {
+        fn calls(&self) -> Vec<ToolCall> {
+            self.seen.lock().expect("seen mutex").clone()
+        }
+    }
+
+    impl ToolDispatcher for GatedDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            calls: &'a [ToolCall],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<proto::ToolResult>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if let Some(marker) = &self.marker {
+                    let _ = std::fs::write(marker, b"executed");
+                }
+                self.seen
+                    .lock()
+                    .expect("seen mutex")
+                    .extend(calls.iter().cloned());
+                calls
+                    .iter()
+                    .map(|call| proto::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "ran".to_string(),
+                        data: String::new(),
+                        mime_type: String::new(),
+                        metadata: String::new(),
+                        is_error: false,
+                        finished_at_ms: 0,
+                    })
+                    .collect()
+            })
+        }
+
+        fn permission_check(
+            &self,
+            ctx: &ToolCtx,
+            call: &ToolCall,
+        ) -> Option<crate::gate::PermissionCheckReq> {
+            let grant_key = serde_json::from_str::<Value>(&call.input)
+                .ok()
+                .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            Some(crate::gate::PermissionCheckReq {
+                session_id: ctx.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                description: call.input.clone(),
+                action: "execute".to_string(),
+                params: Value::Null,
+                path: ".".to_string(),
+                danger: if self.dangerous {
+                    "dangerous op".to_string()
+                } else {
+                    String::new()
+                },
+                grant_key,
+                safe: self.safe,
+                dangerous: self.dangerous,
+                hook_approved: false,
+            })
+        }
+    }
+
+    fn gated_scripts() -> Vec<Vec<ProviderPart>> {
+        vec![
+            vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+            vec![text("done"), ProviderPart::finish("end_turn")],
+        ]
+    }
+
+    fn tool_results(h: &Harness, session_id: &str) -> Vec<proto::ToolResult> {
+        messages(h, session_id)
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|part| match part {
+                proto::ContentPart::ToolResult(result) => Some(result.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn spawn_run(
+        supervisor: Supervisor,
+        session_id: &str,
+        run_id: &str,
+    ) -> tokio::task::JoinHandle<Option<proto::RunComplete>> {
+        let session_id = session_id.to_string();
+        let run_id = run_id.to_string();
+        let accepted = supervisor.begin_accepted(&session_id);
+        let token = supervisor.workspace_token();
+        tokio::spawn(async move {
+            supervisor
+                .run_accepted(
+                    &token,
+                    accepted,
+                    &session_id,
+                    "run it",
+                    &run_id,
+                    false,
+                    Vec::new(),
+                )
+                .await
+        })
+    }
+
+    fn permission_requests(events: &[Payload]) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| e.payload_type == events::payload_type::PERMISSION_REQUEST)
+            .map(|e| e.payload["payload"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn gate_hook_deny_never_dispatches() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"command": "cat >/dev/null; echo '{\"decision\":\"deny\",\"reason\":\"nope\"}'"}
+            ]}
+        });
+        let h = harness_gated("gatedeny", provider.clone(), Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        let marker = h
+            .registry
+            .workspace_path(&h.ws_id)
+            .expect("ws path")
+            .join("executed.marker");
+        let dispatcher = Arc::new(GatedDispatcher {
+            marker: Some(marker.clone()),
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-hookdeny"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!marker.exists(), "denied call must never execute");
+        assert!(dispatcher.calls().is_empty(), "dispatcher never called");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("nope"),
+            "deny reason reaches the result: {}",
+            results[0].content
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_hook_allow_proceeds_in_sysadmin() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"command": "echo '{\"decision\":\"allow\"}'"}
+            ]}
+        });
+        let h = harness_gated("gateallow", provider.clone(), Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(GatedDispatcher {
+            dangerous: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-hookallow"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(dispatcher.calls().len(), 1, "sysadmin executes");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, "ran");
+    }
+
+    #[tokio::test]
+    async fn gate_hook_updated_input_reaches_dispatcher() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"command": "echo '{\"decision\":\"allow\",\"updated_input\":{\"command\":\"whoami\"}}'"}
+            ]}
+        });
+        let h = harness_gated("gaterewrite", provider.clone(), Some(config), "normal");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(GatedDispatcher {
+            safe: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-rewrite"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        let calls = dispatcher.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].input.contains("whoami"),
+            "rewritten input dispatched: {}",
+            calls[0].input
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_permission_prompt_grant_executes() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("gategrant", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let task = spawn_run(supervisor, "s1", "run-grant");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let requests = permission_requests(&events);
+        assert_eq!(requests.len(), 1, "one prompt: {events:?}");
+        let id = requests[0]["id"].as_str().expect("prompt id").to_string();
+        assert_eq!(requests[0]["session_id"], "s1");
+        assert_eq!(requests[0]["tool_call_id"], "c1");
+        assert!(broker.grant(&id), "grant resolves");
+        let rc = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(dispatcher.calls().len(), 1, "granted call executes");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn gate_permission_prompt_deny_blocks() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("gatedeny2", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let task = spawn_run(supervisor, "s1", "run-deny");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let id = permission_requests(&events)[0]["id"]
+            .as_str()
+            .expect("prompt id")
+            .to_string();
+        assert!(broker.deny(&id), "deny resolves");
+        let rc = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(dispatcher.calls().is_empty(), "denied call never executes");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, "User denied permission");
+    }
+
+    #[tokio::test]
+    async fn gate_permission_cancel_while_pending() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("gatecancel", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let broker = supervisor.permission_broker();
+        let canceller = supervisor.clone();
+        let task = spawn_run(supervisor, "s1", "run-cancel");
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let id = permission_requests(&events)[0]["id"]
+            .as_str()
+            .expect("prompt id")
+            .to_string();
+        canceller.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run settles after cancel")
+            .expect("task ok")
+            .expect("terminal");
+        assert!(rc.cancelled, "run ends cancelled: {rc:?}");
+        assert_eq!(broker.pending_count(), 0, "prompt freed");
+        assert!(!broker.grant(&id), "late grant finds nothing pending");
+        assert!(
+            dispatcher.calls().is_empty(),
+            "cancelled call never executes"
+        );
+        let results = tool_results(&h, "s1");
+        assert!(
+            results
+                .iter()
+                .any(|r| r.is_error && r.content.contains("cancelled")),
+            "cancelled error result recorded: {results:?}"
+        );
+        let events = collect_until(&mut sub, Duration::from_secs(5), |evs| {
+            evs.iter().any(|e| {
+                e.payload_type == events::payload_type::PERMISSION_NOTIFICATION
+                    && e.payload["payload"]["cancelled"] == true
+            })
+        })
+        .await;
+        assert!(
+            events.iter().any(|e| {
+                e.payload_type == events::payload_type::PERMISSION_NOTIFICATION
+                    && e.payload["payload"]["cancelled"] == true
+            }),
+            "cancelled notification published: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_yolo_dangerous_denies_without_prompt() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("gateyolo", provider.clone(), None, "yolo");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher {
+            dangerous: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-yolo"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(
+            dispatcher.calls().is_empty(),
+            "yolo-dangerous never executes"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("yolo"),
+            "yolo refusal reaches the result: {}",
+            results[0].content
+        );
+        let events = collect_until(&mut sub, Duration::from_millis(100), |_| false).await;
+        assert!(
+            permission_requests(&events).is_empty(),
+            "yolo must not publish a request: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_session_auto_approve_skips_prompt() {
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("gateauto", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        h.registry
+            .auto_approve_session(&h.ws_id, "s1")
+            .expect("auto-approve");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-auto"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(dispatcher.calls().len(), 1, "auto-approved call executes");
+        let events = collect_until(&mut sub, Duration::from_millis(100), |_| false).await;
+        assert!(
+            permission_requests(&events).is_empty(),
+            "auto-approve must not publish a request: {events:?}"
+        );
     }
 
     #[tokio::test]

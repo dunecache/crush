@@ -246,6 +246,27 @@ pub trait ToolDispatcher: Send + Sync {
     fn tool_defs(&self) -> Vec<ToolDef> {
         Vec::new()
     }
+
+    /// Permission metadata for one call: the dispatch wrapper
+    /// turns this into a [`crate::gate::PermissionCheckReq`] (the
+    /// wrapper owns session/tool-call identity, the hook-approval
+    /// flag, and the params default from the call input) and runs
+    /// it through the permission broker before dispatch. The
+    /// tool's check fn computes `safe`/`dangerous`/`danger`/
+    /// `grant_key` here (the shell classification lands with its
+    /// Task 3 check fn; file tools follow in Task 4).
+    ///
+    /// `None` (the default) means the dispatcher supplied no check
+    /// metadata — the harness dispatchers predating the tool
+    /// registry. A production registry dispatcher must return
+    /// `Some` for every tool it executes.
+    fn permission_check(
+        &self,
+        _ctx: &ToolCtx,
+        _call: &ToolCall,
+    ) -> Option<crate::gate::PermissionCheckReq> {
+        None
+    }
 }
 
 /// A scripted provider step: parts emitted in order, sleeping

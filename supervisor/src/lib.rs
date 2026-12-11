@@ -5,6 +5,7 @@ pub mod capped_buffer;
 pub mod config_sync;
 pub mod db;
 pub mod events;
+pub mod gate;
 pub mod openai_provider;
 pub mod proto;
 pub mod provider;
