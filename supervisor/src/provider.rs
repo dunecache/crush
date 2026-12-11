@@ -223,12 +223,20 @@ pub trait Provider: Send + Sync {
 /// the workspace base), resolved once per dispatch batch by the
 /// supervisor; an empty path means "workspace base" for callers
 /// that build a context outside a dispatch batch.
+/// `agent_name` names the agent whose effective tool set gates
+/// this batch (the main agent for top-level runs, the subagent
+/// variant for child runs; empty falls back to the supervisor's
+/// main agent). `tool_allow`, when set, replaces the snapshot
+/// resolution with this explicit allowlist (subagent child runs;
+/// the delegation surface is already stripped by the caller).
 #[derive(Debug, Clone)]
 pub struct ToolCtx {
     pub workspace_id: String,
     pub session_id: String,
     pub run_token: CancellationToken,
     pub session_dir: std::path::PathBuf,
+    pub agent_name: String,
+    pub tool_allow: Option<Vec<String>>,
 }
 
 /// Executes tool calls for a step that finished with

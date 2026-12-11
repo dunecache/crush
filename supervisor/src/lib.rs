@@ -11,6 +11,7 @@ pub mod proto;
 pub mod provider;
 pub mod retry;
 pub mod shell;
+pub mod subagent;
 pub mod supervisor;
 pub mod tools;
 pub mod transport;

@@ -645,6 +645,46 @@ pub struct Supervisor {
     provider_fixed: bool,
     tool_dispatcher: Option<Arc<dyn ToolDispatcher>>,
     max_steps: usize,
+    /// Subagent dispatch state shared with the tool registry
+    /// (entry registry, auto-background threshold, and the
+    /// supervisor handle child runs dispatch through).
+    subagent: Arc<crate::subagent::SubagentRuntime>,
+}
+
+/// Options for one `run_active` execution beyond the top-level
+/// shape: an explicit child tool allowlist + agent label (the
+/// subagent tool's resolved variant) and an optional provider
+/// override (a subagent's `provider/model` model override).
+/// Defaults (`None`/empty) reproduce the top-level main-agent run.
+#[derive(Clone, Default)]
+pub struct RunOptions {
+    pub tool_allow: Option<Vec<String>>,
+    pub agent_label: String,
+    pub provider_override: Option<Arc<dyn Provider>>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("tool_allow", &self.tool_allow)
+            .field("agent_label", &self.agent_label)
+            .field("provider_override", &self.provider_override.is_some())
+            .finish()
+    }
+}
+
+/// Terminal fields of one isolated child run (no `RunComplete` is
+/// published for it; the subagent tool turns these into its
+/// result/report).
+#[derive(Debug, Clone, Default)]
+pub struct ChildRunOutcome {
+    pub text: String,
+    pub error: String,
+    pub cancelled: bool,
+    /// The final assistant finish reason ("end_turn",
+    /// "content_filter", "max_tokens", "canceled", …), for the
+    /// refused/truncated response mapping.
+    pub finish_reason: String,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -688,6 +728,7 @@ impl Supervisor {
         );
         let background = BackgroundShellManager::global();
         let question_broker = Arc::new(QuestionBroker::new(workspace_id.clone(), broker.clone()));
+        let subagent = Arc::new(crate::subagent::SubagentRuntime::new());
         // Production tool dispatch: the tools registry (shell tool)
         // with its fail-closed permission check. Tests and embeddings
         // replace it via `with_tool_dispatcher`.
@@ -697,6 +738,7 @@ impl Supervisor {
             background.clone(),
             broker.clone(),
             question_broker.clone(),
+            subagent.clone(),
         ));
         let inner = Arc::new(SupervisorInner {
             state: Mutex::new(SupervisorState::new(CancellationToken::new())),
@@ -708,13 +750,18 @@ impl Supervisor {
             permission_broker,
             question_broker,
         });
-        Supervisor {
+        let supervisor = Supervisor {
             inner,
             provider,
             provider_fixed: false,
             tool_dispatcher: Some(tool_dispatcher),
             max_steps: MAX_STEPS,
-        }
+            subagent: subagent.clone(),
+        };
+        // The registry's subagent executor dispatches child runs
+        // through this handle (see `SubagentRuntime::attach`).
+        subagent.attach(supervisor.clone());
+        supervisor
     }
 
     /// Returns a copy of this supervisor always streaming steps
@@ -723,6 +770,7 @@ impl Supervisor {
     /// their own provider).
     pub fn with_fixed_provider(mut self) -> Self {
         self.provider_fixed = true;
+        self.subagent.attach(self.clone());
         self
     }
 
@@ -730,6 +778,7 @@ impl Supervisor {
     /// through `dispatcher` (only behind a `tool_use` finish).
     pub fn with_tool_dispatcher(mut self, dispatcher: Arc<dyn ToolDispatcher>) -> Self {
         self.tool_dispatcher = Some(dispatcher);
+        self.subagent.attach(self.clone());
         self
     }
 
@@ -739,7 +788,101 @@ impl Supervisor {
     /// without scripting the full default.
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps;
+        self.subagent.attach(self.clone());
         self
+    }
+
+    /// Sets how long a blocking subagent call runs in the
+    /// foreground before it is moved to the background (Go
+    /// `coordinator.backgroundAfter`; a field so tests can shorten
+    /// it). The default is `subAgentBackgroundAfter` (60s).
+    pub fn set_subagent_background_after(&self, after: Duration) {
+        self.subagent.set_background_after(after);
+    }
+
+    /// The workspace's synced config snapshot (see
+    /// `config_snapshot_value`).
+    pub(crate) fn snapshot_value(&self) -> Value {
+        self.config_snapshot_value()
+    }
+
+    /// The injected provider when it always wins (fixed flag or
+    /// stub env), else `None`: a subagent model override resolves
+    /// a real provider only in the latter case.
+    pub(crate) fn fixed_or_stub_provider(&self) -> Option<Arc<dyn Provider>> {
+        if self.provider_fixed || stub_enabled_from_env() {
+            Some(self.provider.clone())
+        } else {
+            None
+        }
+    }
+
+    /// `provider/model` for the snapshot's selected model (empty
+    /// when nothing is selected), for subagent report display.
+    pub(crate) fn selected_model_display(&self) -> String {
+        let (model, provider) = self.selected_model();
+        if provider.is_empty() && model.is_empty() {
+            String::new()
+        } else {
+            format!("{provider}/{model}")
+        }
+    }
+
+    /// Looks up a session row by id (subagent resume linkage).
+    pub(crate) fn child_session(&self, session_id: &str) -> Option<db::Session> {
+        self.with_db(|db| db.get_session(session_id)).ok().flatten()
+    }
+
+    /// Creates a child session linked to `parent_session_id` (Go
+    /// `CreateTaskSession`): title from the subagent description,
+    /// directory inherited from the parent session.
+    pub(crate) fn create_child_session(
+        &self,
+        parent_session_id: &str,
+        title: &str,
+        directory: Option<&str>,
+    ) -> Result<db::Session, String> {
+        let params = db::CreateSessionParams {
+            id: new_uuid(),
+            parent_session_id: Some(parent_session_id.to_string()),
+            title: title.to_string(),
+            message_count: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cost: 0.0,
+            directory: directory.map(str::to_string),
+        };
+        self.with_db(|db| db.create_session(&params).map_err(|e| e.to_string()))
+    }
+
+    /// The session working directory for `session_id` (Go
+    /// `SessionDir`), for child-session inheritance.
+    pub(crate) fn session_directory_for(&self, session_id: &str) -> PathBuf {
+        let ws_cwd = self
+            .inner
+            .registry
+            .workspace_path(&self.inner.workspace_id)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        self.session_directory(session_id, &ws_cwd)
+    }
+
+    /// Records a detached subagent's report in the parent session
+    /// (Go `recordDispatchReport`): one user message carrying the
+    /// `SubAgentReport` part, published created, no turn started.
+    pub(crate) fn record_subagent_report(
+        &self,
+        parent_session_id: &str,
+        report: &proto::SubAgentReport,
+    ) -> Result<(), String> {
+        let msg = self.persist_message(
+            parent_session_id,
+            "user",
+            vec![proto::ContentPart::SubAgentReport(report.clone())],
+            "",
+            "",
+        )?;
+        self.publish_message(&msg, true);
+        Ok(())
     }
 
     /// The workspace id this supervisor serves.
@@ -1045,27 +1188,42 @@ impl Supervisor {
         let mut gated_ctx = ctx.clone();
         gated_ctx.session_dir = session_dir.clone();
         let snapshot = self.config_snapshot_value();
-        let hooks =
-            HookRunner::from_snapshot(&snapshot).with_project_dir(ws_cwd.clone());
+        let hooks = HookRunner::from_snapshot(&snapshot).with_project_dir(ws_cwd.clone());
         // Snapshot `permissions.allowed_tools` rides into the broker
         // read fresh per dispatch (like the hooks above), so config
         // reloads apply; listed tools skip the prompt there.
         self.inner
             .permission_broker
             .set_allowed_tools(snapshot_allowed_tools(&snapshot));
-        // Effective tool set for the main agent (plan read-only
-        // surface, snapshot `allowed_tools`, minus
+        // Effective tool set for the dispatching agent (plan
+        // read-only surface, snapshot `allowed_tools`, minus
         // `disabled_tools`), intersected with what this dispatcher
         // actually registers. A dispatcher advertising no defs
-        // imposes no filter (legacy doubles keep their shape).
-        let agent_name = self.main_agent();
+        // imposes no filter (legacy doubles keep their shape). A
+        // child run's explicit `tool_allow` (subagent variant)
+        // replaces the snapshot resolution; the disabled set still
+        // subtracts.
+        let agent_name = if ctx.agent_name.is_empty() {
+            self.main_agent()
+        } else {
+            ctx.agent_name.clone()
+        };
         let def_names: HashSet<String> = dispatcher
             .tool_defs()
             .iter()
             .map(|def| def.name.clone())
             .collect();
+        let disabled = snapshot_disabled_tools(&snapshot);
         let effective: Option<HashSet<String>> = if def_names.is_empty() {
             None
+        } else if let Some(allow) = &ctx.tool_allow {
+            Some(
+                allow
+                    .iter()
+                    .filter(|name| def_names.contains(*name) && !disabled.contains(*name))
+                    .cloned()
+                    .collect(),
+            )
         } else {
             Some(effective_tool_set(&snapshot, &agent_name, &def_names))
         };
@@ -1090,7 +1248,10 @@ impl Supervisor {
                 && !effective.contains(&call.name)
             {
                 let reason = if def_names.contains(&call.name) {
-                    format!("tool {} is not available for agent {}", call.name, agent_name)
+                    format!(
+                        "tool {} is not available for agent {}",
+                        call.name, agent_name
+                    )
                 } else {
                     format!("unknown tool: {}", call.name)
                 };
@@ -1195,10 +1356,7 @@ impl Supervisor {
                     cancelled: true,
                 };
             };
-            let mut aligned = align_tool_results(
-                std::slice::from_ref(&effective_call),
-                results,
-            );
+            let mut aligned = align_tool_results(std::slice::from_ref(&effective_call), results);
             let mut result = aligned.remove(0);
             if !pre.context.is_empty() {
                 if !result.content.is_empty() {
@@ -1286,8 +1444,7 @@ impl Supervisor {
         }
         for request in self.inner.permission_broker.pending() {
             if self.session_matches(&request.session_id, session_id) {
-                let value =
-                    serde_json::to_value(&request).expect("permission request serializes");
+                let value = serde_json::to_value(&request).expect("permission request serializes");
                 self.inner.broker.publish(
                     &self.inner.workspace_id,
                     events::payload_type::PERMISSION_REQUEST,
@@ -1298,8 +1455,7 @@ impl Supervisor {
         }
         for request in self.inner.question_broker.pending() {
             if self.session_matches(&request.session_id, session_id) {
-                let value =
-                    serde_json::to_value(&request).expect("question request serializes");
+                let value = serde_json::to_value(&request).expect("question request serializes");
                 self.inner.broker.publish(
                     &self.inner.workspace_id,
                     events::payload_type::QUESTION_REQUEST,
@@ -2120,6 +2276,11 @@ impl Supervisor {
     ) -> Option<proto::RunComplete> {
         accepted.close();
         self.inner.sync_busy_flag(session_id);
+        let top_opts = RunOptions {
+            tool_allow: None,
+            agent_label: self.main_agent(),
+            provider_override: None,
+        };
         let rc = self
             .run_active(
                 run_token,
@@ -2128,6 +2289,7 @@ impl Supervisor {
                 run_id,
                 hidden_user_message,
                 &attachments,
+                &top_opts,
             )
             .await;
         // Atomic handoff: unregister ours, register the next turn,
@@ -2304,6 +2466,9 @@ impl Supervisor {
 
     /// Executes one active turn and returns its terminal payload
     /// (published by the caller through its exactly-once guard).
+    /// `opts` carries the top-level shape by default; a subagent
+    /// child run passes its resolved tool allowlist, agent label,
+    /// and provider override (see `run_isolated_turn`).
     #[allow(clippy::too_many_arguments)]
     async fn run_active(
         &self,
@@ -2313,6 +2478,7 @@ impl Supervisor {
         run_id: &str,
         hidden_user_message: bool,
         attachments: &[proto::Attachment],
+        opts: &RunOptions,
     ) -> proto::RunComplete {
         // Session must exist; mirror Go's early session-load error
         // (no messages are persisted on this path).
@@ -2403,7 +2569,11 @@ impl Supervisor {
         // RunComplete, banner title preserved) — never a hang. The
         // error path persists its own assistant record so the
         // recorded shape matches the old single-step path.
-        let step_provider = match self.step_provider() {
+        let step_provider = match &opts.provider_override {
+            Some(provider) => Ok(provider.clone()),
+            None => self.step_provider(),
+        };
+        let step_provider = match step_provider {
             Ok(provider) => provider,
             Err(err) => {
                 let (model_id, provider_id) = self.selected_model();
@@ -2444,13 +2614,29 @@ impl Supervisor {
             .map(|dispatcher| dispatcher.tool_defs())
             .unwrap_or_default();
         let tool_defs: Vec<ToolDef> = {
-            let available: HashSet<String> =
-                tool_defs.iter().map(|def| def.name.clone()).collect();
+            let available: HashSet<String> = tool_defs.iter().map(|def| def.name.clone()).collect();
             if available.is_empty() {
                 tool_defs
             } else {
-                let effective =
-                    effective_tool_set(&self.config_snapshot_value(), &self.main_agent(), &available);
+                let snapshot = self.config_snapshot_value();
+                let effective = match &opts.tool_allow {
+                    Some(allow) => {
+                        let disabled = snapshot_disabled_tools(&snapshot);
+                        allow
+                            .iter()
+                            .filter(|name| available.contains(*name) && !disabled.contains(*name))
+                            .cloned()
+                            .collect()
+                    }
+                    None => {
+                        let agent_label = if opts.agent_label.is_empty() {
+                            self.main_agent()
+                        } else {
+                            opts.agent_label.clone()
+                        };
+                        effective_tool_set(&snapshot, &agent_label, &available)
+                    }
+                };
                 tool_defs
                     .into_iter()
                     .filter(|def| effective.contains(&def.name))
@@ -2790,6 +2976,12 @@ impl Supervisor {
                     // Resolved per dispatch batch from the DB
                     // session row inside `gated_dispatch`.
                     session_dir: PathBuf::new(),
+                    agent_name: if opts.agent_label.is_empty() {
+                        self.main_agent()
+                    } else {
+                        opts.agent_label.clone()
+                    },
+                    tool_allow: opts.tool_allow.clone(),
                 };
                 // Every call passes the hook + permission gate in
                 // order before the dispatcher sees the survivors;
@@ -2936,6 +3128,85 @@ impl Supervisor {
                 error: mapped.error_text(&reason),
                 cancelled: false,
             };
+        }
+    }
+
+    /// Runs one isolated child turn for the subagent tool (Go
+    /// `SessionAgent.Run` for a subagent): registers `session_id`
+    /// active under `run_token` (the dispatched entry's claim
+    /// token), executes the ordinary step loop with `opts`, and
+    /// unregisters — publishing no `RunComplete` (the parent's
+    /// tool result carries the outcome). A session already active
+    /// refuses with an error outcome instead of queueing (Go's
+    /// claim guarantees idleness; this is the belt).
+    pub(crate) async fn run_isolated_turn(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        run_token: CancellationToken,
+        opts: &RunOptions,
+    ) -> ChildRunOutcome {
+        let turn_uid = self.inner.next_turn_uid();
+        {
+            let mut state = self.inner.lock();
+            if state.active.contains_key(session_id) {
+                return ChildRunOutcome {
+                    text: String::new(),
+                    error: "subagent session is busy".to_string(),
+                    cancelled: false,
+                    finish_reason: "error".to_string(),
+                };
+            }
+            state.active.insert(
+                session_id.to_string(),
+                ActiveRun {
+                    session_token: run_token.clone(),
+                    run_token: run_token.clone(),
+                    started_at: Instant::now(),
+                    run_id: String::new(),
+                    turn_uid,
+                },
+            );
+        }
+        self.inner.sync_busy_flag(session_id);
+        let rc = self
+            .run_active(&run_token, session_id, prompt, "", false, &[], opts)
+            .await;
+        {
+            let mut state = self.inner.lock();
+            let ours = state
+                .active
+                .get(session_id)
+                .is_some_and(|active| Arc::ptr_eq(&active.run_token.inner, &run_token.inner));
+            if ours {
+                state.active.remove(session_id);
+            }
+        }
+        self.inner.sync_busy_flag(session_id);
+        // The final finish reason decides the refused/truncated
+        // response mapping (Go `subAgentResponse`): read it back
+        // from the child's last assistant message.
+        let finish_reason = self
+            .with_db(|db| db.list_messages(session_id))
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .rev()
+                    .filter_map(|row| {
+                        let msg = db_message_to_proto(row);
+                        msg.parts.into_iter().rev().find_map(|part| match part {
+                            proto::ContentPart::Finish(finish) => Some(finish.reason),
+                            _ => None,
+                        })
+                    })
+                    .next()
+            })
+            .unwrap_or_default();
+        ChildRunOutcome {
+            text: rc.text,
+            error: rc.error,
+            cancelled: rc.cancelled,
+            finish_reason,
         }
     }
 
@@ -3837,14 +4108,25 @@ fn effective_tool_set(
     } else {
         available.clone()
     };
-    let disabled: HashSet<String> = string_list(
-        snapshot
-            .get("options")
-            .and_then(|options| options.get("disabled_tools")),
-    )
-    .unwrap_or_default();
+    let disabled = snapshot_disabled_tools(snapshot);
     base.retain(|name| available.contains(name) && !disabled.contains(name));
     base
+}
+
+/// `options.disabled_tools` from a config snapshot (absent or
+/// malformed → empty). Non-string entries are dropped.
+fn snapshot_disabled_tools(snapshot: &Value) -> HashSet<String> {
+    snapshot
+        .get("options")
+        .and_then(|options| options.get("disabled_tools"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `permissions.allowed_tools` from a config snapshot (absent or
@@ -5891,7 +6173,8 @@ mod tests {
                 "glob".to_string(),
                 "grep".to_string(),
                 "question".to_string(),
-                "read".to_string()
+                "read".to_string(),
+                "subagent".to_string()
             ],
             "plan step-1 defs: {names:?}"
         );
@@ -5973,7 +6256,10 @@ mod tests {
         .await;
         let first = permission_requests(&events);
         assert_eq!(first[0]["tool_name"], "write", "{first:?}");
-        let id1 = first[0]["id"].as_str().expect("write prompt id").to_string();
+        let id1 = first[0]["id"]
+            .as_str()
+            .expect("write prompt id")
+            .to_string();
         assert!(broker.grant(&id1), "write grant resolves");
         // The edit prompt is computed only after the write
         // executed: its params must carry the post-write content.
@@ -5989,7 +6275,10 @@ mod tests {
             second[0]
         );
         assert_eq!(second[0]["params"]["new_content"], "v2", "{}", second[0]);
-        let id2 = second[0]["id"].as_str().expect("edit prompt id").to_string();
+        let id2 = second[0]["id"]
+            .as_str()
+            .expect("edit prompt id")
+            .to_string();
         assert!(broker.grant(&id2), "edit grant resolves");
         let rc = tokio::time::timeout(Duration::from_secs(10), task)
             .await
@@ -6178,6 +6467,7 @@ mod tests {
                 "glob".to_string(),
                 "question".to_string(),
                 "skill".to_string(),
+                "subagent".to_string(),
             ],
             "step-1 tools from the production registry"
         );

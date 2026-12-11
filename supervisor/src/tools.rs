@@ -469,6 +469,9 @@ pub struct ToolRegistry {
     /// record on successful text reads; writes and edits record
     /// after they land. In-memory per registry (one workspace).
     reads: Arc<Mutex<HashMap<(String, String), SystemTime>>>,
+    /// Subagent dispatch state shared with the supervisor (entry
+    /// registry + the supervisor handle child runs go through).
+    subagent: Arc<crate::subagent::SubagentRuntime>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -489,6 +492,7 @@ impl ToolRegistry {
         background: Arc<BackgroundShellManager>,
         broker: Broker,
         question_broker: Arc<QuestionBroker>,
+        subagent: Arc<crate::subagent::SubagentRuntime>,
     ) -> Self {
         ToolRegistry {
             workspace_id: workspace_id.into(),
@@ -497,6 +501,7 @@ impl ToolRegistry {
             broker,
             question_broker,
             reads: Arc::new(Mutex::new(HashMap::new())),
+            subagent,
         }
     }
 
@@ -595,6 +600,9 @@ impl ToolRegistry {
             GLOB_TOOL_NAME => return self.execute_glob(ctx, call).await,
             QUESTION_TOOL_NAME => return self.execute_question(ctx, call).await,
             SKILL_TOOL_NAME => return self.execute_skill(ctx, call),
+            crate::subagent::SUBAGENT_TOOL_NAME => {
+                return self.execute_subagent(ctx, call).await;
+            }
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -765,6 +773,16 @@ impl ToolRegistry {
                 error_result(call, &message)
             }
         }
+    }
+
+    // --- Subagent tool executor ------------------------------------------------
+
+    /// Delegates to `crate::subagent` (the dispatch machinery
+    /// lives there); the registered def names feed the variant's
+    /// fallback allowlists.
+    async fn execute_subagent(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let def_names: Vec<String> = self.tool_defs().into_iter().map(|def| def.name).collect();
+        crate::subagent::execute_subagent(&self.subagent, &def_names, ctx, call).await
     }
 
     // --- File tool executors ---------------------------------------------------
@@ -3835,6 +3853,7 @@ impl ToolDispatcher for ToolRegistry {
             glob_tool_def(),
             question_tool_def(),
             skill_tool_def(),
+            crate::subagent::subagent_tool_def(),
         ]
     }
 
@@ -3842,6 +3861,26 @@ impl ToolDispatcher for ToolRegistry {
         match call.name.as_str() {
             READ_TOOL_NAME | WRITE_TOOL_NAME | EDIT_TOOL_NAME | GREP_TOOL_NAME | GLOB_TOOL_NAME => {
                 return self.file_permission_check(ctx, call);
+            }
+            // The subagent tool itself never prompts (Go registers
+            // no `permissions.Request` for delegation; the child's
+            // own tools check individually inside its run). The
+            // safe check keeps the fail-closed gate explicit.
+            crate::subagent::SUBAGENT_TOOL_NAME => {
+                return Some(PermissionCheckReq {
+                    session_id: ctx.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    description: "Run a subagent".to_string(),
+                    action: "execute".to_string(),
+                    params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
+                    path: String::new(),
+                    danger: String::new(),
+                    grant_key: String::new(),
+                    safe: true,
+                    dangerous: false,
+                    hook_approved: false,
+                });
             }
             // Go registers no permission prompt for either tool: the
             // question tool is itself the prompt, and the skill tool
@@ -4587,11 +4626,8 @@ fn peeled_argv0_word<'a>(words: &[&'a Word]) -> Option<&'a Word> {
                 break;
             }
             if is_flag_token(tok) {
-                let consumes_value = wrapper
-                    .value_flags
-                    .iter()
-                    .any(|f| *f == flag_name(tok))
-                    && !tok.contains('=');
+                let consumes_value =
+                    wrapper.value_flags.iter().any(|f| *f == flag_name(tok)) && !tok.contains('=');
                 pos += 1;
                 if consumes_value {
                     if pos >= current.len() {
@@ -6249,36 +6285,38 @@ impl Lexer {
                 };
                 let mut value: u32 = 0;
                 let mut digits = 0usize;
-                while digits < max_digits
-                    && matches!(self.peek(), Some(d) if d.is_ascii_hexdigit())
+                while digits < max_digits && matches!(self.peek(), Some(d) if d.is_ascii_hexdigit())
                 {
-                    value = value * 16 + self.bump().expect("hex digit peeked").to_digit(16).expect("hex digit");
+                    value = value * 16
+                        + self
+                            .bump()
+                            .expect("hex digit peeked")
+                            .to_digit(16)
+                            .expect("hex digit");
                     digits += 1;
                 }
                 if digits == 0 {
                     return Ok(format!("\\{c}"));
                 }
-                Ok(char::from_u32(value)
-                    .unwrap_or('\u{fffd}')
-                    .to_string())
+                Ok(char::from_u32(value).unwrap_or('\u{fffd}').to_string())
             }
             'c' => {
                 let Some(control) = self.bump() else {
                     return Err(());
                 };
                 let value = (control as u32) & 0x1f;
-                Ok(char::from_u32(value)
-                    .unwrap_or('\u{fffd}')
-                    .to_string())
+                Ok(char::from_u32(value).unwrap_or('\u{fffd}').to_string())
             }
             '0'..='7' => {
                 let mut value = c.to_digit(8).expect("octal digit") as i64;
                 let mut digits = 1usize;
-                while digits < 3
-                    && matches!(self.peek(), Some(d) if ('0'..='7').contains(&d))
-                {
+                while digits < 3 && matches!(self.peek(), Some(d) if ('0'..='7').contains(&d)) {
                     value = value * 8
-                        + self.bump().expect("octal digit peeked").to_digit(8).expect("octal digit") as i64;
+                        + self
+                            .bump()
+                            .expect("octal digit peeked")
+                            .to_digit(8)
+                            .expect("octal digit") as i64;
                     digits += 1;
                 }
                 Ok(char::from_u32(value as u32)
@@ -7018,6 +7056,7 @@ mod tests {
             manager.clone(),
             broker,
             question_broker.clone(),
+            Arc::new(crate::subagent::SubagentRuntime::new()),
         );
         Harness {
             dispatcher,
@@ -7034,6 +7073,8 @@ mod tests {
             session_id: "s1".to_string(),
             run_token: CancellationToken::new(),
             session_dir: PathBuf::new(),
+            agent_name: String::new(),
+            tool_allow: None,
         }
     }
 
@@ -8664,6 +8705,8 @@ mod tests {
             session_id: "s1".to_string(),
             run_token: token.clone(),
             session_dir: PathBuf::new(),
+            agent_name: String::new(),
+            tool_allow: None,
         };
         let result = dispatch_question_while_pending(
             &h,

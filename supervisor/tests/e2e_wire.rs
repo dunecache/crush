@@ -3216,3 +3216,179 @@ fn skill_tool_e2e_loads_skill_content() {
     cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
     server.shutdown_and_wait();
 }
+
+// --- Task P5-1: subagent tool over the wire --------------------------------
+
+/// Finds the first `sub_agent_report` part's data in a messages list.
+fn find_subagent_report(v: &serde_json::Value) -> Option<serde_json::Value> {
+    v.as_array()?
+        .iter()
+        .find_map(|m| {
+            m["parts"]
+                .as_array()
+                .iter()
+                .flat_map(|parts| parts.iter())
+                .find(|p| p["type"] == "sub_agent_report")
+        })
+        .map(|p| p["data"].clone())
+}
+
+/// Reads one session row's linkage from the workspace DB
+/// (`<path>/.crush/crush.db`, Go parity).
+fn session_linkage(path: &str, session_id: &str) -> (Option<String>, String) {
+    let conn =
+        rusqlite::Connection::open(std::path::Path::new(path).join(".crush").join("crush.db"))
+            .expect("open workspace db");
+    conn.query_row(
+        "SELECT parent_session_id, title FROM sessions WHERE id = ?1",
+        rusqlite::params![session_id],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+    )
+    .expect("session row")
+}
+
+#[test]
+fn subagent_tool_sync_dispatches_child_over_wire() {
+    // The stub replays the same script on every step: the parent's
+    // first step launches a read subagent; the child's steps replay
+    // the same tool call, but `subagent` is excluded from the
+    // child's tools, so the child loops on gated error results
+    // until its step cap and the parent's first subagent result is
+    // the child's failure text. (The clean-answer sync path is
+    // covered by the in-process tests in `subagent.rs`.)
+    let input = r#"{"description":"wire child","prompt":"inspect the workspace"}"#;
+    let script = format!(
+        r#"[{{"tool_call":{{"id":"c1","name":"subagent","input":{input:?}}}}},{{"finish":"tool_use"}}]"#
+    );
+    let mut server = Server::spawn_stub(&script, 10);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-subagent","prompt":"delegate"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(30), |v| {
+        find_tool_result(v, |r| {
+            r["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("step limit exceeded"))
+        })
+        .is_some()
+    });
+    let result = find_tool_result(&msgs, |r| {
+        r["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("step limit exceeded"))
+    })
+    .expect("sync subagent result persisted in the parent transcript");
+    assert_eq!(result["tool_call_id"], "c1", "result: {result}");
+    assert_eq!(
+        result["is_error"], true,
+        "child failure is an error result: {result}"
+    );
+    let meta_text = result["metadata"].as_str().expect("metadata string");
+    let meta: serde_json::Value = serde_json::from_str(meta_text).expect("metadata parses");
+    let child_sid = meta["session_id"]
+        .as_str()
+        .expect("child session id in metadata");
+
+    let (parent_id, title) = session_linkage(&path, child_sid);
+    assert_eq!(
+        parent_id.as_deref(),
+        Some(sid.as_str()),
+        "child links to the parent session"
+    );
+    assert_eq!(
+        title, "wire child",
+        "child title comes from the description"
+    );
+
+    cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn subagent_tool_background_notice_and_report_over_wire() {
+    // `background=true`: the tool result is the handoff notice at
+    // once; the detached child later settles (here by exhausting
+    // its step cap on the replayed stub script, since `subagent`
+    // is excluded from its tools) and records a failed
+    // `SubAgentReport` into the parent session.
+    let input = r#"{"description":"wire bg","prompt":"work in background","background":true}"#;
+    let script = format!(
+        r#"[{{"tool_call":{{"id":"c1","name":"subagent","input":{input:?}}}}},{{"finish":"tool_use"}}]"#
+    );
+    let mut server = Server::spawn_stub(&script, 10);
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let sid = create_session(&server, &ws_id);
+
+    let agent_path = format!("/v1/workspaces/{ws_id}/agent");
+    let body = format!(r#"{{"session_id":"{sid}","run_id":"run-subbg","prompt":"delegate bg"}}"#);
+    let (status, resp) = http(&server, "POST", &agent_path, Some(&body)).expect("post agent");
+    assert_eq!(status, 202, "dispatch accepted: {resp}");
+
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    let msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(15), |v| {
+        find_tool_result(v, |r| {
+            r["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("moved to the background"))
+        })
+        .is_some()
+    });
+    let notice = find_tool_result(&msgs, |r| {
+        r["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("moved to the background"))
+    })
+    .expect("background notice persisted");
+    assert_ne!(notice["is_error"], true, "notice is not an error: {notice}");
+    let meta_text = notice["metadata"].as_str().expect("metadata string");
+    let meta: serde_json::Value = serde_json::from_str(meta_text).expect("metadata parses");
+    assert_eq!(meta["backgrounded"], true, "{meta}");
+    let child_sid = meta["session_id"]
+        .as_str()
+        .expect("child session id")
+        .to_string();
+    let label = meta["label"].as_str().expect("dispatch label").to_string();
+    assert!(label.starts_with("agent-"), "label: {label}");
+
+    let (parent_id, title) = session_linkage(&path, &child_sid);
+    assert_eq!(parent_id.as_deref(), Some(sid.as_str()));
+    assert_eq!(title, "wire bg");
+
+    // Stop the parent loop (it would keep spawning background
+    // children on the replayed stub script); the detached child
+    // continues under its entry token regardless.
+    cancel_run_to_idle(&server, &ws_id, &sid, &agent_path);
+
+    // The detached child settles without the parent advancing and
+    // records its report into the parent session.
+    let _msgs = poll_json_until(&server, &msgs_path, Duration::from_secs(30), |v| {
+        find_subagent_report(v).is_some()
+    });
+    let report = find_subagent_report(&_msgs).expect("report recorded in parent session");
+    assert_eq!(report["label"], label, "report: {report}");
+    assert_eq!(
+        report["failed"], true,
+        "step-capped child reports failed: {report}"
+    );
+    assert!(
+        report["output"]
+            .as_str()
+            .expect("output")
+            .contains("step limit exceeded"),
+        "report: {report}"
+    );
+
+    server.shutdown_and_wait();
+}
