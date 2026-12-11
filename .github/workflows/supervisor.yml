@@ -1,0 +1,53 @@
+name: supervisor
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supervisor-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  supervisor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            supervisor/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('supervisor/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Install Rust stable (minimal)
+        shell: bash
+        run: |
+          command -v rustup >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          command -v cargo >/dev/null 2>&1 || rustup toolchain install stable --profile minimal
+          rustup component add clippy
+          cargo --version
+          rustc --version
+          cargo clippy --version
+      - name: Cargo test
+        shell: bash
+        run: cargo test --manifest-path supervisor/Cargo.toml
+      - name: Cargo clippy
+        shell: bash
+        run: cargo clippy --manifest-path supervisor/Cargo.toml --all-targets -- -D warnings
+      - name: Migration drift check
+        shell: bash
+        run: diff -r internal/db/migrations supervisor/src/migrations
+      - name: Release build smoke
+        shell: bash
+        run: cargo build --release --manifest-path supervisor/Cargo.toml
