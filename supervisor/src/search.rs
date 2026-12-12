@@ -16,7 +16,11 @@
 //! `scraper` dependency: it builds a lightweight element tree and
 //! walks it in document order with the same semantics (text content
 //! is the concatenation of descendant text, entity-decoded and
-//! trimmed; results without a link never surface).
+//! trimmed; results without a link never surface). Known deferred
+//! divergences from Go's HTML5 parser: `script`/`style` raw-text
+//! handling and HTML5 implied-close rules (e.g. auto-closed
+//! table cells) are not modeled; DuckDuckGo's well-formed result
+//! pages are unaffected.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -243,8 +247,14 @@ async fn maybe_delay_with(
     let wait = {
         let mut last = state.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
+        // `*last` is a reserved slot: it may sit in the future when
+        // an earlier caller is still sleeping out its gap (or was
+        // cancelled before its slot). Never call `duration_since`
+        // with a later instant — that panics. A future slot means
+        // the wait runs to that slot, plus a fresh gap.
         let wait = match *last {
             None => Duration::ZERO,
+            Some(previous) if previous > now => previous - now + min_gap,
             Some(previous) => min_gap
                 .checked_sub(now.duration_since(previous))
                 .unwrap_or(Duration::ZERO),
@@ -351,8 +361,13 @@ fn parse_html(html: &str) -> Vec<Node> {
             text_from = i;
             continue;
         }
-        // A '<' that starts no tag is literal text.
+        // A '<' that starts no tag is literal text. The text before
+        // it was already flushed above, so flush the '<' itself and
+        // advance the segment start — otherwise the next flush
+        // re-emits everything from `text_from` and duplicates it.
+        push_text(&mut stack, &html[pos..pos + 1]);
         i = pos + 1;
+        text_from = i;
     }
     if text_from < bytes.len() {
         push_text(&mut stack, &html[text_from..]);
@@ -701,6 +716,10 @@ fn decode_entities(text: &str) -> String {
 }
 
 fn decode_entity(entity: &str) -> Option<String> {
+    // The common HTML named references (Latin-1 vocabulary, marks
+    // and punctuation, Greek letters, arrows and math symbols).
+    // Anything not listed here falls through to the numeric branch
+    // below and, failing that, passes through verbatim.
     let named = match entity {
         "amp" => "&",
         "lt" => "<",
@@ -708,23 +727,247 @@ fn decode_entity(entity: &str) -> Option<String> {
         "quot" => "\"",
         "apos" => "'",
         "nbsp" => "\u{00A0}",
-        "copy" => "\u{00A9}",
-        "reg" => "\u{00AE}",
-        "hellip" => "\u{2026}",
-        "mdash" => "\u{2014}",
-        "ndash" => "\u{2013}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
+        "zwnj" => "\u{200C}",
+        "zwj" => "\u{200D}",
+        "lrm" => "\u{200E}",
+        "rlm" => "\u{200F}",
+        "shy" => "\u{00AD}",
+        "macr" => "\u{00AF}",
+        "acute" => "\u{00B4}",
+        "cedil" => "\u{00B8}",
+        "uml" => "\u{00A8}",
+        "circ" => "\u{02C6}",
+        "tilde" => "\u{02DC}",
+        "iexcl" => "\u{00A1}",
+        "iquest" => "\u{00BF}",
+        "cent" => "\u{00A2}",
+        "pound" => "\u{00A3}",
+        "curren" => "\u{00A4}",
+        "yen" => "\u{00A5}",
+        "brvbar" => "\u{00A6}",
+        "sect" => "\u{00A7}",
+        "para" => "\u{00B6}",
+        "middot" => "\u{00B7}",
         "laquo" => "\u{00AB}",
         "raquo" => "\u{00BB}",
-        "times" => "\u{00D7}",
+        "lsaquo" => "\u{2039}",
+        "rsaquo" => "\u{203A}",
         "deg" => "\u{00B0}",
         "plusmn" => "\u{00B1}",
-        "middot" => "\u{00B7}",
-        "bull" => "\u{2022}",
+        "micro" => "\u{00B5}",
+        "times" => "\u{00D7}",
+        "divide" => "\u{00F7}",
+        "sup1" => "\u{00B9}",
+        "sup2" => "\u{00B2}",
+        "sup3" => "\u{00B3}",
+        "frac14" => "\u{00BC}",
+        "frac12" => "\u{00BD}",
+        "frac34" => "\u{00BE}",
+        "not" => "\u{00AC}",
+        "ordf" => "\u{00AA}",
+        "ordm" => "\u{00BA}",
+        "copy" => "\u{00A9}",
+        "reg" => "\u{00AE}",
         "trade" => "\u{2122}",
         "euro" => "\u{20AC}",
-        "pound" => "\u{00A3}",
-        "yen" => "\u{00A5}",
-        "cent" => "\u{00A2}",
+        "bull" => "\u{2022}",
+        "hellip" => "\u{2026}",
+        "dagger" => "\u{2020}",
+        "Dagger" => "\u{2021}",
+        "permil" => "\u{2030}",
+        "prime" => "\u{2032}",
+        "Prime" => "\u{2033}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "sbquo" => "\u{201A}",
+        "ldquo" => "\u{201C}",
+        "rdquo" => "\u{201D}",
+        "bdquo" => "\u{201E}",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "minus" => "\u{2212}",
+        "lowast" => "\u{2217}",
+        "fnof" => "\u{0192}",
+        "OElig" => "\u{0152}",
+        "oelig" => "\u{0153}",
+        "Scaron" => "\u{0160}",
+        "scaron" => "\u{0161}",
+        "Yuml" => "\u{0178}",
+        "Aacute" => "\u{00C1}",
+        "Acirc" => "\u{00C2}",
+        "Agrave" => "\u{00C0}",
+        "Aring" => "\u{00C5}",
+        "Atilde" => "\u{00C3}",
+        "Auml" => "\u{00C4}",
+        "AElig" => "\u{00C6}",
+        "Ccedil" => "\u{00C7}",
+        "Eacute" => "\u{00C9}",
+        "Ecirc" => "\u{00CA}",
+        "Egrave" => "\u{00C8}",
+        "Euml" => "\u{00CB}",
+        "Iacute" => "\u{00CD}",
+        "Icirc" => "\u{00CE}",
+        "Igrave" => "\u{00CC}",
+        "Iuml" => "\u{00CF}",
+        "Ntilde" => "\u{00D1}",
+        "Oacute" => "\u{00D3}",
+        "Ocirc" => "\u{00D4}",
+        "Ograve" => "\u{00D2}",
+        "Oslash" => "\u{00D8}",
+        "Otilde" => "\u{00D5}",
+        "Ouml" => "\u{00D6}",
+        "THORN" => "\u{00DE}",
+        "Uacute" => "\u{00DA}",
+        "Ucirc" => "\u{00DB}",
+        "Ugrave" => "\u{00D9}",
+        "Uuml" => "\u{00DC}",
+        "Yacute" => "\u{00DD}",
+        "aacute" => "\u{00E1}",
+        "acirc" => "\u{00E2}",
+        "agrave" => "\u{00E0}",
+        "aring" => "\u{00E5}",
+        "atilde" => "\u{00E3}",
+        "auml" => "\u{00E4}",
+        "aelig" => "\u{00E6}",
+        "ccedil" => "\u{00E7}",
+        "eacute" => "\u{00E9}",
+        "ecirc" => "\u{00EA}",
+        "egrave" => "\u{00E8}",
+        "euml" => "\u{00EB}",
+        "iacute" => "\u{00ED}",
+        "icirc" => "\u{00EE}",
+        "igrave" => "\u{00EC}",
+        "iuml" => "\u{00EF}",
+        "ntilde" => "\u{00F1}",
+        "oacute" => "\u{00F3}",
+        "ocirc" => "\u{00F4}",
+        "ograve" => "\u{00F2}",
+        "oslash" => "\u{00F8}",
+        "otilde" => "\u{00F5}",
+        "ouml" => "\u{00F6}",
+        "szlig" => "\u{00DF}",
+        "thorn" => "\u{00FE}",
+        "eth" => "\u{00F0}",
+        "ETH" => "\u{00D0}",
+        "uacute" => "\u{00FA}",
+        "ucirc" => "\u{00FB}",
+        "ugrave" => "\u{00F9}",
+        "uuml" => "\u{00FC}",
+        "yacute" => "\u{00FD}",
+        "yuml" => "\u{00FF}",
+        "Alpha" => "\u{0391}",
+        "Beta" => "\u{0392}",
+        "Gamma" => "\u{0393}",
+        "Delta" => "\u{0394}",
+        "Epsilon" => "\u{0395}",
+        "Zeta" => "\u{0396}",
+        "Eta" => "\u{0397}",
+        "Theta" => "\u{0398}",
+        "Iota" => "\u{0399}",
+        "Kappa" => "\u{039A}",
+        "Lambda" => "\u{039B}",
+        "Mu" => "\u{039C}",
+        "Nu" => "\u{039D}",
+        "Xi" => "\u{039E}",
+        "Omicron" => "\u{039F}",
+        "Pi" => "\u{03A0}",
+        "Rho" => "\u{03A1}",
+        "Sigma" => "\u{03A3}",
+        "Tau" => "\u{03A4}",
+        "Upsilon" => "\u{03A5}",
+        "Phi" => "\u{03A6}",
+        "Chi" => "\u{03A7}",
+        "Psi" => "\u{03A8}",
+        "Omega" => "\u{03A9}",
+        "alpha" => "\u{03B1}",
+        "beta" => "\u{03B2}",
+        "gamma" => "\u{03B3}",
+        "delta" => "\u{03B4}",
+        "epsilon" => "\u{03B5}",
+        "zeta" => "\u{03B6}",
+        "eta" => "\u{03B7}",
+        "theta" => "\u{03B8}",
+        "iota" => "\u{03B9}",
+        "kappa" => "\u{03BA}",
+        "lambda" => "\u{03BB}",
+        "mu" => "\u{03BC}",
+        "nu" => "\u{03BD}",
+        "xi" => "\u{03BE}",
+        "omicron" => "\u{03BF}",
+        "pi" => "\u{03C0}",
+        "rho" => "\u{03C1}",
+        "sigmaf" => "\u{03C2}",
+        "sigma" => "\u{03C3}",
+        "tau" => "\u{03C4}",
+        "upsilon" => "\u{03C5}",
+        "phi" => "\u{03C6}",
+        "chi" => "\u{03C7}",
+        "psi" => "\u{03C8}",
+        "omega" => "\u{03C9}",
+        "thetasym" => "\u{03D1}",
+        "upsih" => "\u{03D2}",
+        "piv" => "\u{03D6}",
+        "alefsym" => "\u{2135}",
+        "forall" => "\u{2200}",
+        "exist" => "\u{2203}",
+        "empty" => "\u{2205}",
+        "nabla" => "\u{2207}",
+        "isin" => "\u{2208}",
+        "notin" => "\u{2209}",
+        "ni" => "\u{220B}",
+        "prod" => "\u{220F}",
+        "sum" => "\u{2211}",
+        "radic" => "\u{221A}",
+        "prop" => "\u{221D}",
+        "infin" => "\u{221E}",
+        "ang" => "\u{2220}",
+        "and" => "\u{2227}",
+        "or" => "\u{2228}",
+        "cap" => "\u{2229}",
+        "cup" => "\u{222A}",
+        "int" => "\u{222B}",
+        "there4" => "\u{2234}",
+        "sim" => "\u{223C}",
+        "cong" => "\u{2245}",
+        "asymp" => "\u{2248}",
+        "ne" => "\u{2260}",
+        "equiv" => "\u{2261}",
+        "le" => "\u{2264}",
+        "ge" => "\u{2265}",
+        "sub" => "\u{2282}",
+        "sup" => "\u{2283}",
+        "nsub" => "\u{2284}",
+        "sube" => "\u{2286}",
+        "supe" => "\u{2287}",
+        "oplus" => "\u{2295}",
+        "otimes" => "\u{2297}",
+        "perp" => "\u{22A5}",
+        "sdot" => "\u{22C5}",
+        "lceil" => "\u{2308}",
+        "rceil" => "\u{2309}",
+        "lfloor" => "\u{230A}",
+        "rfloor" => "\u{230B}",
+        "lang" => "\u{27E8}",
+        "rang" => "\u{27E9}",
+        "loz" => "\u{25CA}",
+        "spades" => "\u{2660}",
+        "clubs" => "\u{2663}",
+        "hearts" => "\u{2665}",
+        "diams" => "\u{2666}",
+        "larr" => "\u{2190}",
+        "uarr" => "\u{2191}",
+        "rarr" => "\u{2192}",
+        "darr" => "\u{2193}",
+        "harr" => "\u{2194}",
+        "crarr" => "\u{21B5}",
+        "lArr" => "\u{21D0}",
+        "uArr" => "\u{21D1}",
+        "rArr" => "\u{21D2}",
+        "dArr" => "\u{21D3}",
+        "hArr" => "\u{21D4}",
         _ => "",
     };
     if !named.is_empty() {
@@ -785,6 +1028,7 @@ mod tests {
     struct CapturedRequest {
         request_line: String,
         headers: Vec<(String, String)>,
+        received_at: Instant,
     }
 
     impl CapturedRequest {
@@ -838,6 +1082,7 @@ mod tests {
                     cap.lock().expect("capture mutex").push(CapturedRequest {
                         request_line,
                         headers,
+                        received_at: Instant::now(),
                     });
                     let reason = match status {
                         200 => "OK",
@@ -1131,5 +1376,98 @@ mod tests {
             .expect_err("cancel during delay must abort");
         assert_eq!(err, "request canceled");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_delay_then_immediate_retry_waits_for_reserved_slot() {
+        // Regression: the reservation stores a future slot; a retry
+        // computing `now.duration_since(slot)` used to panic. The
+        // pinned behavior: the retry waits out the remainder of the
+        // reserved slot plus a fresh gap, then completes.
+        let state = Arc::new(Mutex::new(Some(Instant::now())));
+        let gap = Duration::from_millis(120);
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        let delayed_state = state.clone();
+        let delayed =
+            tokio::spawn(async move { maybe_delay_with(&token, &delayed_state, gap).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        canceller.cancel();
+        let err = delayed
+            .await
+            .expect("delay task panicked")
+            .expect_err("cancel during delay must abort");
+        assert_eq!(err, "request canceled");
+
+        let start = Instant::now();
+        maybe_delay_with(&CancellationToken::new(), &state, gap)
+            .await
+            .expect("immediate retry must complete");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "retry returned after {elapsed:?}, expected reserved-slot remainder + fresh gap"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_searches_are_spaced_and_do_not_panic() {
+        // Regression: concurrent callers reserve future slots; the
+        // next caller's gap computation must not panic, and the
+        // requests must arrive at least one minimum gap apart
+        // (Go's gap floor is 500ms; allow scheduling slack).
+        let (base, captured) = spawn_stub(200, TWO_RESULTS_PAGE).await;
+        let client = reqwest::Client::new();
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let client = client.clone();
+            let base = base.clone();
+            handles.push(tokio::spawn(async move {
+                let token = CancellationToken::new();
+                search_duckduckgo(&client, &base, "concurrent", 10, &token).await
+            }));
+        }
+        for handle in handles {
+            let results = handle
+                .await
+                .expect("search task panicked")
+                .expect("concurrent search must succeed");
+            assert_eq!(results.len(), 2);
+        }
+        let captured = captured.lock().expect("capture mutex");
+        assert_eq!(captured.len(), 3);
+        for pair in captured.windows(2) {
+            let spacing = pair[1].received_at.duration_since(pair[0].received_at);
+            assert!(
+                spacing >= Duration::from_millis(400),
+                "request spacing {spacing:?} below the minimum search gap"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_less_than_in_title_is_not_duplicated() {
+        let page = concat!(
+            "<a class=\"result-link\" href=\"https://a.example/lt\">a < b</a>",
+            "<td class=\"result-snippet\">s</td>",
+        );
+        let results = parse_lite_search_results(page, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "a < b");
+    }
+
+    #[test]
+    fn named_entities_decode_in_title() {
+        let page = concat!(
+            "<a class=\"result-link\" href=\"https://a.example/cafe\">",
+            "Caf&eacute; &ldquo;quoted&rsquo;s&rdquo; &agrave; la mode</a>",
+            "<td class=\"result-snippet\">s</td>",
+        );
+        let results = parse_lite_search_results(page, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].title,
+            "Caf\u{00E9} \u{201C}quoted\u{2019}s\u{201D} \u{00E0} la mode"
+        );
     }
 }
