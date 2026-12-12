@@ -132,7 +132,9 @@ Known limitations / follow-ons (honest status):
   rate-limit detection never parsed as empty results, global
   throttle pacing raced against the run token) over the shared
   transport client, classified safe (network read-only: never
-  prompts in normal mode). Provider-defined `web_search`
+  prompts in normal mode). Queries go to DuckDuckGo by default;
+  disable the tool by adding `search` to `disabled_tools`.
+  Provider-defined `web_search`
   forwarding (Anthropic/OpenAI server tools) remains a follow-on.
   Limitations: the MCP (#115) tool is deferred (tracked as a
   follow-up issue); LSP was removed

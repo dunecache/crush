@@ -22,7 +22,6 @@
 //! table cells) are not modeled; DuckDuckGo's well-formed result
 //! pages are unaffected.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +39,17 @@ pub const RATE_LIMITED_TEXT: &str = "DuckDuckGo is rate-limiting this machine. \
 
 /// The cancellation failure (same text the transport layer uses).
 const REQUEST_CANCELLED: &str = "request canceled";
+
+/// Cap on the response body read for one search (2 MiB): a genuine
+/// Lite results page is a few tens of KiB, so anything larger is a
+/// broken or hostile peer, not results.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Overall budget for reading one search response body. Distinct
+/// from user cancellation: expiry yields a `failed to read
+/// response: timed out after ...` error, while the run token
+/// yields the cancelled path.
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Substrings of the bot-detection page DuckDuckGo Lite serves
 /// (with HTTP 200) once a client trips its rate limiter. Parsing
@@ -100,6 +110,21 @@ pub async fn search_duckduckgo(
     max_results: usize,
     token: &CancellationToken,
 ) -> Result<Vec<SearchResult>, String> {
+    search_duckduckgo_with_timeout(client, base_url, query, max_results, token, SEARCH_TIMEOUT)
+        .await
+}
+
+/// `search_duckduckgo` with an explicit body-read budget (the seam
+/// tests use small budgets instead of waiting out
+/// [`SEARCH_TIMEOUT`]).
+async fn search_duckduckgo_with_timeout(
+    client: &reqwest::Client,
+    base_url: &str,
+    query: &str,
+    max_results: usize,
+    token: &CancellationToken,
+    timeout: Duration,
+) -> Result<Vec<SearchResult>, String> {
     maybe_delay(token).await?;
 
     let max_results = if max_results == 0 { 10 } else { max_results };
@@ -138,21 +163,9 @@ pub async fn search_duckduckgo(
         ));
     }
 
-    let text = response.text();
-    tokio::pin!(text);
-    let content = tokio::select! {
-        biased;
-        _ = token.cancelled() => return Err(REQUEST_CANCELLED.to_string()),
-        result = &mut text => match result {
-            Ok(content) => content,
-            Err(err) => {
-                return Err(if token.is_cancelled() {
-                    REQUEST_CANCELLED.to_string()
-                } else {
-                    format!("failed to read response: {err}")
-                });
-            }
-        },
+    let content = match read_body_capped(response, token, timeout).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) => return Err(err),
     };
 
     for marker in DDG_ANOMALY_MARKERS {
@@ -162,6 +175,50 @@ pub async fn search_duckduckgo(
     }
 
     Ok(parse_lite_search_results(&content, max_results))
+}
+
+/// Streams a response body under the byte cap and the overall
+/// read deadline, racing every chunk against the run token.
+/// Cancellation, timeout, overflow, and transport failures are
+/// distinct errors (Go's `failed to read response: ...` wrapping
+/// shape for the latter three).
+async fn read_body_capped(
+    mut response: reqwest::Response,
+    token: &CancellationToken,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(REQUEST_CANCELLED.to_string()),
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(format!(
+                    "failed to read response: timed out after {timeout:?}"
+                ));
+            }
+            chunk = response.chunk() => match chunk {
+                Ok(Some(bytes)) => {
+                    if body.len() + bytes.len() > MAX_BODY_BYTES {
+                        return Err(format!(
+                            "failed to read response: response body exceeds {MAX_BODY_BYTES} byte limit"
+                        ));
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    return Err(if token.is_cancelled() {
+                        REQUEST_CANCELLED.to_string()
+                    } else {
+                        format!("failed to read response: {err}")
+                    });
+                }
+            },
+        }
+    }
+    Ok(body)
 }
 
 /// Formats results exactly like Go's `formatSearchResults`.
@@ -218,16 +275,24 @@ fn set_randomized_headers(request: reqwest::RequestBuilder) -> reqwest::RequestB
     request
 }
 
-/// Go's `lastSearchTime` pacing state.
-static LAST_SEARCH_TIME: Mutex<Option<Instant>> = Mutex::new(None);
+/// Go's `lastSearchTime` pacing state, serialized by an async
+/// mutex held across the wait itself (see [`maybe_delay_with`]).
+/// `tokio::sync::Mutex::new` is not const in this tokio version,
+/// so the state is initialized once via `OnceLock`.
+fn last_search_time() -> &'static tokio::sync::Mutex<Option<Instant>> {
+    static STATE: std::sync::OnceLock<tokio::sync::Mutex<Option<Instant>>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
 
-/// Waits out the randomized minimum gap since the last search
-/// (500-2000ms, Go's `maybeDelaySearch`), reserving the slot under
-/// the lock so concurrent searches pace off each other. The sleep
-/// races the token; a cancellation leaves the reservation in place
-/// (the next search simply paces from the reserved slot).
+/// Waits out the randomized minimum gap since the last completed
+/// search (500-2000ms, Go's `maybeDelaySearch`). Searches serialize
+/// through the throttle lock, so concurrent callers queue instead
+/// of stacking reservations: a cancelled waiter drops out without
+/// consuming a slot, and the last-search instant is recorded only
+/// when a wait actually completes.
 async fn maybe_delay(token: &CancellationToken) -> Result<(), String> {
-    maybe_delay_with(token, &LAST_SEARCH_TIME, random_gap()).await
+    maybe_delay_with(token, last_search_time(), random_gap()).await
 }
 
 fn random_gap() -> Duration {
@@ -236,40 +301,42 @@ fn random_gap() -> Duration {
 
 /// `maybe_delay` over an explicit state and gap: the seam tests use
 /// to exercise pacing and cancellation with short, isolated gaps.
+///
+/// The lock is held across the token-raced sleep: Go's
+/// `maybeDelaySearch` holds its mutex across `time.Sleep` the same
+/// way, which is what keeps concurrent searches one gap apart
+/// without pile-up. Lock acquisition and the sleep both race the
+/// token; a cancellation at either point returns without recording
+/// a slot. The recorded instant is never in the future (it is
+/// stamped at completion), so the elapsed computation cannot
+/// underflow.
 async fn maybe_delay_with(
     token: &CancellationToken,
-    state: &Mutex<Option<Instant>>,
+    state: &tokio::sync::Mutex<Option<Instant>>,
     min_gap: Duration,
 ) -> Result<(), String> {
-    if token.is_cancelled() {
-        return Err(REQUEST_CANCELLED.to_string());
-    }
-    let wait = {
-        let mut last = state.lock().unwrap_or_else(|err| err.into_inner());
-        let now = Instant::now();
-        // `*last` is a reserved slot: it may sit in the future when
-        // an earlier caller is still sleeping out its gap (or was
-        // cancelled before its slot). Never call `duration_since`
-        // with a later instant — that panics. A future slot means
-        // the wait runs to that slot, plus a fresh gap.
-        let wait = match *last {
-            None => Duration::ZERO,
-            Some(previous) if previous > now => previous - now + min_gap,
-            Some(previous) => min_gap
-                .checked_sub(now.duration_since(previous))
-                .unwrap_or(Duration::ZERO),
-        };
-        *last = Some(now + wait);
-        wait
-    };
-    if wait.is_zero() {
-        return Ok(());
-    }
-    tokio::select! {
+    let mut last = tokio::select! {
         biased;
-        _ = token.cancelled() => Err(REQUEST_CANCELLED.to_string()),
-        _ = tokio::time::sleep(wait) => Ok(()),
+        _ = token.cancelled() => return Err(REQUEST_CANCELLED.to_string()),
+        guard = state.lock() => guard,
+    };
+    let now = Instant::now();
+    let wait = match *last {
+        None => Duration::ZERO,
+        Some(previous) if previous > now => min_gap,
+        Some(previous) => min_gap
+            .checked_sub(now.duration_since(previous))
+            .unwrap_or(Duration::ZERO),
+    };
+    if !wait.is_zero() {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(REQUEST_CANCELLED.to_string()),
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
+    *last = Some(Instant::now());
+    Ok(())
 }
 
 /// One parsed node of the lightweight HTML tree.
@@ -298,6 +365,10 @@ impl Frame {
         }
     }
 }
+
+/// Maximum element nesting depth kept as tree frames; deeper
+/// open tags are flattened (see `parse_open_tag`).
+const MAX_ELEMENT_DEPTH: usize = 256;
 
 /// HTML elements that never have children or a close tag.
 const VOID_ELEMENTS: [&str; 14] = [
@@ -495,7 +566,13 @@ fn parse_open_tag(html: &str, pos: usize, stack: &mut Vec<Frame>) -> usize {
         attrs,
         children: Vec::new(),
     };
-    if self_closing || VOID_ELEMENTS.contains(&name.as_str()) {
+    // Depth cap: beyond MAX_ELEMENT_DEPTH open elements, further
+    // tags are flattened into the current frame instead of pushing
+    // a new one. This bounds the tree depth, which in turn bounds
+    // the recursive result walk, text collection, node drop, and
+    // the close-tag scan (`rposition` over the stack).
+    let depth_capped = stack.len() > MAX_ELEMENT_DEPTH;
+    if self_closing || VOID_ELEMENTS.contains(&name.as_str()) || depth_capped {
         stack
             .last_mut()
             .expect("root frame")
@@ -1105,6 +1182,31 @@ mod tests {
         (format!("http://{addr}/lite/?q="), captured)
     }
 
+    /// Stub that sends response headers plus a partial body, then
+    /// stalls: the client must hit its read deadline, not hang.
+    async fn spawn_drip_stub() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind drip stub listener");
+        let addr = listener.local_addr().expect("drip stub addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                                content-length: 100000\r\nconnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(b"<html>partial").await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/lite/?q=")
+    }
+
     const TWO_RESULTS_PAGE: &str = concat!(
         "<html><body><table>",
         "<tr><td class=\"result-snippet\">orphan snippet ignored</td></tr>",
@@ -1342,7 +1444,7 @@ mod tests {
 
     #[tokio::test]
     async fn throttle_second_call_waits_for_gap() {
-        let state = Mutex::new(None);
+        let state = tokio::sync::Mutex::new(None);
         let token = CancellationToken::new();
         let gap = Duration::from_millis(80);
         maybe_delay_with(&token, &state, gap)
@@ -1363,7 +1465,7 @@ mod tests {
     async fn throttle_delay_aborts_on_cancel() {
         // Primed state: a search just happened, so the full 30s gap
         // would be waited out unless the token fires first.
-        let state = Mutex::new(Some(Instant::now()));
+        let state = tokio::sync::Mutex::new(Some(Instant::now()));
         let token = CancellationToken::new();
         let canceller = token.clone();
         tokio::spawn(async move {
@@ -1380,11 +1482,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_during_delay_then_immediate_retry_waits_for_reserved_slot() {
-        // Regression: the reservation stores a future slot; a retry
-        // computing `now.duration_since(slot)` used to panic. The
-        // pinned behavior: the retry waits out the remainder of the
-        // reserved slot plus a fresh gap, then completes.
-        let state = Arc::new(Mutex::new(Some(Instant::now())));
+        // Pinned behavior: a caller cancelled mid-delay records no
+        // slot, so the immediate retry waits only the remainder of
+        // the gap since the primed last search (~120ms from priming,
+        // ~90ms after the 30ms cancel point), not a stacked second
+        // gap — and never panics.
+        let state = Arc::new(tokio::sync::Mutex::new(Some(Instant::now())));
         let gap = Duration::from_millis(120);
         let token = CancellationToken::new();
         let canceller = token.clone();
@@ -1405,15 +1508,14 @@ mod tests {
             .expect("immediate retry must complete");
         let elapsed = start.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(150),
-            "retry returned after {elapsed:?}, expected reserved-slot remainder + fresh gap"
+            elapsed >= Duration::from_millis(50),
+            "retry returned after {elapsed:?}, expected the remaining primed gap"
         );
     }
 
     #[tokio::test]
     async fn concurrent_searches_are_spaced_and_do_not_panic() {
-        // Regression: concurrent callers reserve future slots; the
-        // next caller's gap computation must not panic, and the
+        // Concurrent callers serialize through the throttle lock:
         // requests must arrive at least one minimum gap apart
         // (Go's gap floor is 500ms; allow scheduling slack).
         let (base, captured) = spawn_stub(200, TWO_RESULTS_PAGE).await;
@@ -1469,5 +1571,135 @@ mod tests {
             results[0].title,
             "Caf\u{00E9} \u{201C}quoted\u{2019}s\u{201D} \u{00E0} la mode"
         );
+    }
+
+    #[tokio::test]
+    async fn ten_cancelled_waiters_do_not_pile_up_throttle() {
+        // Regression: queued cancellations must not stack reserved
+        // slots. Ten concurrent waiters on a 5s gap are cancelled;
+        // the next search then proceeds within ~one small gap
+        // instead of ~ten stacked gaps.
+        let state = Arc::new(tokio::sync::Mutex::new(Some(Instant::now())));
+        let mut tokens = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let token = CancellationToken::new();
+            tokens.push(token.clone());
+            let state = state.clone();
+            handles.push(tokio::spawn(async move {
+                maybe_delay_with(&token, &state, Duration::from_secs(5)).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for token in &tokens {
+            token.cancel();
+        }
+        for handle in handles {
+            let err = handle
+                .await
+                .expect("waiter panicked")
+                .expect_err("cancelled waiter must abort");
+            assert_eq!(err, "request canceled");
+        }
+        let start = Instant::now();
+        maybe_delay_with(
+            &CancellationToken::new(),
+            &state,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("next search must proceed");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "next search took {elapsed:?}; cancelled waiters piled up throttle slots"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_body_errors_at_cap() {
+        let body = format!("<html>{}</html>", "x".repeat(MAX_BODY_BYTES + 1024));
+        let (base, _captured) = spawn_stub(200, &body).await;
+        let client = reqwest::Client::new();
+        let token = CancellationToken::new();
+        let start = Instant::now();
+        let err = search_duckduckgo(&client, &base, "big", 10, &token)
+            .await
+            .expect_err("oversized body must fail");
+        assert!(err.starts_with("failed to read response: "), "{err}");
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "oversized body took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_drip_body_times_out() {
+        // Small injected deadline (seam) instead of the 30s default:
+        // a stalled body must surface the timeout error promptly.
+        let base = spawn_drip_stub().await;
+        let client = reqwest::Client::new();
+        let token = CancellationToken::new();
+        let start = Instant::now();
+        let err = search_duckduckgo_with_timeout(
+            &client,
+            &base,
+            "slow",
+            10,
+            &token,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("drip body must time out");
+        assert!(
+            err.starts_with("failed to read response: timed out"),
+            "{err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "drip timeout took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn deeply_nested_page_parses_promptly() {
+        // Without the depth cap, walk/text/drop recursion over
+        // 100k nested elements would overflow the stack.
+        let mut page = "<div>".repeat(100_000);
+        page.push_str("<a class=\"result-link\" href=\"https://a.example/deep\">Deep</a>");
+        page.push_str(&"</div>".repeat(100_000));
+        let start = Instant::now();
+        let results = parse_lite_search_results(&page, 10);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "deep parse took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].link, "https://a.example/deep");
+        // The <a> sits beyond the depth cap, so it is flattened:
+        // its text lands as a sibling in the capped frame rather
+        // than inside the element, and the title comes out empty.
+        // Real result pages nest ~10 deep; only hostile markup
+        // reaches the cap.
+        assert_eq!(results[0].title, "");
+    }
+
+    #[test]
+    fn many_stray_close_tags_complete_promptly() {
+        let mut page = "</div>".repeat(50_000);
+        page.push_str("<a class=\"result-link\" href=\"https://a.example/ok\">Ok</a>");
+        let start = Instant::now();
+        let results = parse_lite_search_results(&page, 10);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "stray-close parse took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Ok");
     }
 }

@@ -381,7 +381,7 @@ pub fn background_notice_text(label: &str, after: Duration) -> String {
 /// snapshot's `agents.task` carries no `allowed_tools` (Go
 /// `resolveTaskTools`: the read-only set plus `shell`, plus the
 /// `skill` surface `SetupAgents` keeps).
-pub const READ_DEFAULT_TOOLS: &[&str] = &["read", "grep", "glob", "skill", "shell"];
+pub const READ_DEFAULT_TOOLS: &[&str] = &["read", "grep", "glob", "skill", "shell", "search"];
 
 /// One resolved subagent variant (Go `resolveSubAgent` plus the
 /// `taskAgentConfig`/`customSubagent` branches of `agentTool`).
@@ -439,7 +439,7 @@ pub fn custom_can_write(allowed: Option<&[String]>) -> bool {
 
 /// Go `customReadOnly`: a nil tool list (every tool) is never
 /// read-only; otherwise every effective tool must be in
-/// {glob, grep, read} (delegation/question names skipped).
+/// {glob, grep, read, search} (delegation/question names skipped).
 pub fn custom_read_only(allowed: Option<&[String]>) -> bool {
     let Some(tools) = allowed else {
         return false;
@@ -447,7 +447,7 @@ pub fn custom_read_only(allowed: Option<&[String]>) -> bool {
     tools.iter().all(|name| {
         name == SUBAGENT_TOOL_NAME
             || name == QUESTION_TOOL_NAME
-            || matches!(name.as_str(), "glob" | "grep" | "read")
+            || matches!(name.as_str(), "glob" | "grep" | "read" | "search")
     })
 }
 
@@ -1607,7 +1607,7 @@ mod tests {
         assert_eq!(resolved.title, "look around");
         assert_eq!(
             resolved.allow,
-            vec!["read", "grep", "glob", "skill", "shell"]
+            vec!["read", "grep", "glob", "skill", "shell", "search"]
         );
     }
 
@@ -1685,7 +1685,8 @@ mod tests {
         assert!(custom_read_only(Some(&[
             "read".into(),
             "subagent".into(),
-            "question".into()
+            "question".into(),
+            "search".into()
         ])));
         assert!(!custom_read_only(Some(&["skill".into()])));
         assert!(!custom_read_only(Some(&["read".into(), "shell".into()])));

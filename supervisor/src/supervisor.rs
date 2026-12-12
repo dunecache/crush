@@ -6793,7 +6793,7 @@ async fn codemode_fetch(
 /// coordinator additionally strips `question` for subagents and
 /// non-interactive runs; that stripping is still deferred in
 /// Rust (noted, not ported).
-const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read"];
+const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read", "search"];
 
 /// Computes the effective tool set for `agent_name` (Go
 /// `SetupAgents` + coordinator filtering): the snapshot's
@@ -10236,7 +10236,7 @@ mod tests {
     #[test]
     fn effective_tool_set_plan_disabled_and_configured_allowed() {
         let available: HashSet<String> = [
-            "shell", "read", "write", "edit", "grep", "glob", "question", "skill",
+            "shell", "read", "write", "edit", "grep", "glob", "question", "skill", "search",
         ]
         .iter()
         .map(|name| (*name).to_string())
@@ -10251,7 +10251,8 @@ mod tests {
                 "glob".to_string(),
                 "grep".to_string(),
                 "question".to_string(),
-                "read".to_string()
+                "read".to_string(),
+                "search".to_string()
             ])
         );
         let disabled = serde_json::json!({"options": {"disabled_tools": ["shell", "write"]}});
@@ -10270,6 +10271,39 @@ mod tests {
             effective_tool_set(&allowed, "coder", &available),
             HashSet::from(["read".to_string()])
         );
+    }
+
+    #[test]
+    fn go_shaped_snapshot_advertises_search_for_coder_and_plan() {
+        // Snapshot in Go `SetupAgents` shape: coder carries the
+        // full `allToolNames` list (now including `search`), plan
+        // carries the `resolvePlanTools` list (also incl. `search`).
+        let available: HashSet<String> = ["search", "read", "glob", "grep", "question", "subagent"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let snapshot = serde_json::json!({
+            "agents": {
+                "coder": {"allowed_tools": [
+                    "subagent", "shell", "edit", "glob", "grep", "question",
+                    "read", "write", "list_mcp_resources", "read_mcp_resource",
+                    "skill", "execute", "search"
+                ]},
+                "plan": {"allowed_tools": [
+                    "subagent", "glob", "grep", "question", "read", "search"
+                ]}
+            }
+        });
+        assert!(
+            effective_tool_set(&snapshot, "coder", &available).contains("search"),
+            "coder snapshot must advertise search"
+        );
+        assert!(
+            effective_tool_set(&snapshot, "plan", &available).contains("search"),
+            "plan snapshot must advertise search"
+        );
+        // Bare snapshot: plan falls back to PLAN_TOOLS (incl. search).
+        assert!(effective_tool_set(&serde_json::json!({}), "plan", &available).contains("search"));
     }
 
     #[cfg(unix)]
@@ -10387,6 +10421,7 @@ mod tests {
                 "grep".to_string(),
                 "question".to_string(),
                 "read".to_string(),
+                "search".to_string(),
                 "subagent".to_string()
             ],
             "plan step-1 defs: {names:?}"

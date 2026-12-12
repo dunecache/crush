@@ -353,6 +353,11 @@ fn parse_glob_params(input: &str) -> Result<GlobParams, String> {
     })
 }
 
+/// Upper bound on `max_results` for the `search` tool: larger
+/// requests clamp to this instead of asking the client (and
+/// DuckDuckGo) for an unbounded result page.
+const MAX_SEARCH_RESULTS: usize = 50;
+
 /// Parsed `search` parameters. Go main has no registered search
 /// tool wrapper (`search.go` is the DDG client library only), so
 /// this defines the shape: `query` required, `max_results`
@@ -377,7 +382,7 @@ fn parse_search_params(input: &str) -> Result<SearchParams, String> {
         max_results: if max_results <= 0 {
             0
         } else {
-            max_results as usize
+            (max_results as usize).min(MAX_SEARCH_RESULTS)
         },
     })
 }
@@ -9352,6 +9357,16 @@ mod tests {
         let result = dispatch_tool(&h, "search", serde_json::json!({"query": "anything"})).await;
         assert!(result.is_error, "{result:?}");
         assert_eq!(result.content, crate::search::RATE_LIMITED_TEXT);
+    }
+
+    #[test]
+    fn search_params_clamp_max_results() {
+        let clamped = parse_search_params(r#"{"query":"x","max_results":500}"#).expect("parses");
+        assert_eq!(clamped.max_results, MAX_SEARCH_RESULTS);
+        let unbounded = parse_search_params(r#"{"query":"x","maxResults":99999}"#).expect("parses");
+        assert_eq!(unbounded.max_results, MAX_SEARCH_RESULTS);
+        let within = parse_search_params(r#"{"query":"x","max_results":25}"#).expect("parses");
+        assert_eq!(within.max_results, 25);
     }
 
     #[tokio::test]
