@@ -59,6 +59,12 @@ fn snapshot_with_env(
         "MOCK_MCP_SPAWNS".into(),
         json!(base.join("spawns.log").display().to_string()),
     );
+    // Terminate marker for the TERM-delay seam (fixture only
+    // writes it when MCP_MOCK_TERM_DELAY_MS is set).
+    env.insert(
+        "MCP_MOCK_TERM_MARKER".into(),
+        json!(base.join("term.marker").display().to_string()),
+    );
     for (key, value) in extra_env {
         env.insert((*key).to_string(), json!(value));
     }
@@ -1434,6 +1440,115 @@ async fn disable_mid_handshake_renew_does_not_resurrect() {
     );
 
     // Re-enable: a forced start succeeds against a fresh session.
+    let configs = mcp_configs_from_snapshot(&snap);
+    let config = configs.get("mock").expect("mock config");
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.start_single_forced("mock", config, &token),
+    )
+    .await
+    .expect("forced start settles")
+    .expect("forced start succeeds");
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert!(
+        !manager.tools("mock").is_empty(),
+        "defs back after re-enable"
+    );
+    let echoed = manager
+        .call_tool("mock", "echo", &json!({"text": "back"}), &token)
+        .await
+        .expect("echo after re-enable");
+    assert_eq!(echoed.content, "back");
+
+    manager.shutdown_all(Duration::from_secs(3)).await;
+    for pid in spawn_pids(&log) {
+        assert!(
+            wait_pid_gone(pid, Duration::from_secs(5)).await,
+            "spawned pid {pid} survived shutdown"
+        );
+    }
+}
+
+/// I-2 round 2 (park window): the fixture lingers 3s on terminate
+/// (EOF/SIGTERM seam), so `disable_single`'s terminate await spans
+/// a wide, marker-observable window. A renew fired inside that
+/// window must see the synchronously-parked Disabled state, error
+/// without spawning, and leave no live pid under Disabled. The
+/// marker file makes "terminate in progress" deterministic — no
+/// wall-clock guessing.
+#[tokio::test]
+async fn disable_park_window_renew_cannot_resurrect() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) = snapshot_with_env(
+        "normal",
+        "parkwin",
+        5,
+        &[("MCP_MOCK_TERM_DELAY_MS", "3000")],
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    let token = CancellationToken::new();
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert_eq!(spawn_count(&log), 1);
+    let pid1 = spawn_pids(&log)[0];
+    let marker = log.with_file_name("term.marker");
+
+    // Disable in the background; its graceful terminate lingers.
+    let disable_manager = manager.clone();
+    let disable = tokio::spawn(async move { disable_manager.disable_single("mock").await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "mock never observed termination (no marker)"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Terminate is in progress (mock still alive, lingering) but
+    // the park already landed synchronously.
+    assert!(pid_alive(pid1), "mock still lingering in terminate window");
+    assert_eq!(
+        manager.state("mock"),
+        Some(McpState::Disabled),
+        "Disabled parked before the terminate await"
+    );
+
+    // Fire a would-renew call inside the window.
+    let call_manager = manager.clone();
+    let call_token = token.clone();
+    let call = tokio::spawn(async move {
+        call_manager
+            .call_tool("mock", "echo", &json!({"text": "window"}), &call_token)
+            .await
+    });
+    let call_result = tokio::time::timeout(Duration::from_secs(15), call)
+        .await
+        .expect("window call settles")
+        .expect("call task");
+    assert!(
+        call_result.is_err(),
+        "window call must error, got: {call_result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(15), disable)
+        .await
+        .expect("disable settles")
+        .expect("disable task");
+
+    assert_eq!(manager.state("mock"), Some(McpState::Disabled));
+    assert!(manager.tools("mock").is_empty(), "no defs while disabled");
+    assert_eq!(
+        spawn_count(&log),
+        1,
+        "no renew spawn fired inside the park window"
+    );
+    assert!(
+        wait_pid_gone(pid1, Duration::from_secs(5)).await,
+        "lingering pid {pid1} reaped by disable's escalation"
+    );
+
+    // Re-enable from the parked Disabled session works.
     let configs = mcp_configs_from_snapshot(&snap);
     let config = configs.get("mock").expect("mock config");
     tokio::time::timeout(

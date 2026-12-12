@@ -1105,6 +1105,18 @@ impl ServerSession {
         inner.error = error;
     }
 
+    /// Transitions to Failed unless a terminal lifecycle state
+    /// (Disabled/Closed) has already landed. A disable/shutdown
+    /// parked concurrently owns the final state; failure
+    /// close-outs racing it must not overwrite the park.
+    fn set_failed_unless_terminal(&self, error: String) {
+        let mut inner = lock(&self.inner);
+        if !matches!(inner.state, McpState::Disabled | McpState::Closed) {
+            inner.state = McpState::Failed;
+            inner.error = Some(error);
+        }
+    }
+
     /// Bumps the lifecycle episode generation, invalidating any
     /// in-flight `connect` commit on this session (Go teardown
     /// generation bump). Callers invoke this synchronously at
@@ -1695,9 +1707,8 @@ async fn request(
         if matches!(err, McpError::Cancelled) {
             // The frame may be queued or partly written: kill the
             // transport rather than leave corrupt framing live.
-            session.set_state(
-                McpState::Failed,
-                Some("call cancelled mid-write; transport torn down".to_string()),
+            session.set_failed_unless_terminal(
+                "call cancelled mid-write; transport torn down".to_string(),
             );
             terminate_transport(session, Duration::from_secs(1), true, "write cancelled").await;
         }
@@ -1717,9 +1728,8 @@ async fn request(
                 // to a server that stopped reading): tear the
                 // transport down instead of leaving a partial
                 // frame queued in the live pipe.
-                session.set_state(
-                    McpState::Failed,
-                    Some("call cancelled mid-write; transport torn down".to_string()),
+                session.set_failed_unless_terminal(
+                    "call cancelled mid-write; transport torn down".to_string(),
                 );
                 terminate_transport(
                     session,
@@ -2826,17 +2836,33 @@ impl McpManager {
             lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
             session
         });
-        session.bump_episode();
-        terminate_transport(&session, Duration::from_secs(2), false, "server disabled").await;
+        // Park Disabled synchronously with the episode bump,
+        // BEFORE the terminate await (Go `DisableSingle`:
+        // teardown + `StateDisabled` with no await between, as
+        // every other fence here already does). A renew connect
+        // entering during the terminate window then sees the
+        // terminal state at episode entry and refuses — it can
+        // no longer bump itself into currency after our bump
+        // and commit Ready over the park (or strand a live pid
+        // the snapshot-pid terminate below never sees). Cache
+        // clears ride the same lock hold so defs vanish with
+        // the park.
         {
             let mut inner = lock(&session.inner);
-            inner.tools.clear();
-            inner.prompts.clear();
-            inner.resources.clear();
+            inner.episode += 1;
             inner.state = McpState::Disabled;
             inner.error = None;
             inner.shutdown = false;
+            inner.tools.clear();
+            inner.prompts.clear();
+            inner.resources.clear();
         }
+        terminate_transport(&session, Duration::from_secs(2), false, "server disabled").await;
+        // Preserve the pre-fix final flag semantics (parked
+        // Disabled with shutdown cleared); the terminal state
+        // above — not this flag — is the fence during the
+        // terminate window.
+        lock(&session.inner).shutdown = false;
     }
 
     /// Servers parked in NeedsAuth, as `(name, config url)` pairs
@@ -3655,9 +3681,13 @@ async fn connect_inner(
     // the handshake caches and fails the episode; `connect`'s
     // error path then terminates the transport so no process is
     // orphaned and no Disabled/Closed state is overwritten.
+    // Defense in depth: a terminal Disabled/Closed state also
+    // discards the commit even if the episode matches (e.g. a
+    // park that landed after this episode's entry bump).
     {
         let mut inner = lock(&session.inner);
-        if inner.episode != episode {
+        if inner.episode != episode || matches!(inner.state, McpState::Disabled | McpState::Closed)
+        {
             inner.tools.clear();
             inner.prompts.clear();
             inner.resources.clear();

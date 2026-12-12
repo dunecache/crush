@@ -10,10 +10,30 @@ MOCK_MCP_PIDFILE (write pid at startup).
 import base64
 import json
 import os
+import signal
 import sys
 import time
 
 MODE = os.environ.get("MOCK_MCP_MODE", "normal")
+
+# Terminate-delay seam (round-2 park-window test): when set, the
+# process lingers this many ms on SIGTERM and after stdin EOF
+# (then exits), appending to MCP_MOCK_TERM_MARKER when termination
+# begins. Unset = historical behavior (immediate exit).
+TERM_DELAY_MS = int(os.environ.get("MCP_MOCK_TERM_DELAY_MS", "0") or "0")
+TERM_MARKER = os.environ.get("MCP_MOCK_TERM_MARKER", "")
+
+
+def mark_terminating():
+    if TERM_MARKER:
+        with open(TERM_MARKER, "a", encoding="utf-8") as fh:
+            fh.write("TERM\n")
+
+
+def _term_delay_handler(signum, frame):
+    mark_terminating()
+    time.sleep(TERM_DELAY_MS / 1000)
+    os._exit(0)
 LOG = os.environ.get("MOCK_MCP_LOG", "")
 PIDFILE = os.environ.get("MOCK_MCP_PIDFILE", "")
 SPAWNS = os.environ.get("MOCK_MCP_SPAWNS", "")
@@ -59,6 +79,8 @@ CHANNEL_PUSHED = False
 
 def main():
     global CHANGED, LIST_CALLS, CHANNEL_PUSHED
+    if TERM_DELAY_MS:
+        signal.signal(signal.SIGTERM, _term_delay_handler)
     if PIDFILE:
         with open(PIDFILE, "w", encoding="utf-8") as fh:
             fh.write(str(os.getpid()))
@@ -424,6 +446,13 @@ def main():
                     },
                 }
             )
+    # stdin EOF: the client's graceful terminate is in progress.
+    # With the delay seam set, linger (SIGTERM handler likewise)
+    # until the client's SIGKILL escalation reaps us.
+    if TERM_DELAY_MS:
+        mark_terminating()
+        time.sleep(TERM_DELAY_MS / 1000)
+        os._exit(0)
 
 
 if __name__ == "__main__":
