@@ -19,8 +19,8 @@ use crush_supervisor::google_provider::GoogleProvider;
 use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
-    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolDef, Usage,
-    resolve_provider, resolve_provider_config,
+    NotConfiguredProvider, Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest,
+    ToolDef, Usage, resolve_provider, resolve_provider_config,
 };
 use crush_supervisor::responses_provider::ResponsesProvider;
 use crush_supervisor::retry::retry_reason;
@@ -2862,4 +2862,285 @@ async fn azure_chat_effort_high_sets_reasoning_effort() {
         cap.body
     );
     assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
+}
+
+// ---------------------------------------------------------------------------
+// Subagent `#effort` end-to-end (Task 3, #118): a real supervisor run over
+// real provider resolution — the injected provider is the fail-fast
+// `NotConfiguredProvider` and `with_fixed_provider` is NOT called, so every
+// step resolves its client from the workspace config snapshot (the stub /
+// fixed-provider path skips resolution and its effort validation entirely).
+// A recording mock HTTP server captures every request in order and plays
+// back scripted chat SSE. Chat protocol is used because its tool-call SSE
+// shape is already pinned above and the model ids (`parent-model` /
+// `child-model`) miss the Responses prefix heuristic, keeping one wire
+// shape for parent and child.
+// ---------------------------------------------------------------------------
+
+async fn read_one_captured_request(sock: &mut tokio::net::TcpStream) -> Captured {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let n = sock.read(&mut chunk).await.expect("read request");
+        if n == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+    let request_line = head.lines().next().unwrap_or_default().to_string();
+    let mut content_length = 0usize;
+    let mut req_headers: Vec<(String, String)> = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            req_headers.push((name, value));
+        }
+    }
+    while buf.len() < head_end + content_length {
+        let n = sock.read(&mut chunk).await.expect("read body");
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body_bytes = &buf[head_end.min(buf.len())..];
+    Captured {
+        request_line,
+        headers: req_headers,
+        body: serde_json::from_slice(body_bytes).unwrap_or_default(),
+    }
+}
+
+/// Multi-request variant of [`spawn_mock_impl`]: accepts one connection per
+/// scripted response, in order, capturing every request body. The parent →
+/// child → parent flow here is strictly sequential (a sync subagent blocks
+/// the parent step), so request order is deterministic.
+async fn spawn_mock_sequence(bodies: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    tokio::spawn(async move {
+        for body in bodies {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let req = read_one_captured_request(&mut sock).await;
+            cap.lock().expect("capture mutex").push(req);
+            let resp = format!(
+                "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+            let _ = sock.flush().await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+fn chat_text_sse(text: &str) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "choices": [{"delta": {"content": text}, "finish_reason": "stop"}]
+    });
+    format!("data: {payload}\n\ndata: [DONE]\n\n").into_bytes()
+}
+
+fn chat_tool_call_sse(id: &str, name: &str, args: &serde_json::Value) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "choices": [{
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": args.to_string()},
+            }]},
+        }]
+    });
+    format!("data: {payload}\n\ndata: [DONE]\n\n").into_bytes()
+}
+
+/// Drives one parent run whose first step delegates to a subagent, over real
+/// resolution against the mock server. The parent snapshot's selected model
+/// deliberately carries NO `reasoning_effort`, so any effort on a parent
+/// request could only leak from the child's override.
+async fn run_parent_delegation(
+    tag: &str,
+    subagent_input: serde_json::Value,
+    child_reply: Option<Vec<u8>>,
+) -> (Vec<Captured>, proto::RunComplete) {
+    // Real resolution only: the stub env would pin steps to the injected
+    // provider and skip resolution (and its effort validation).
+    unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+    let mut bodies = vec![chat_tool_call_sse("call_1", "subagent", &subagent_input)];
+    if let Some(reply) = child_reply {
+        bodies.push(reply);
+    }
+    bodies.push(chat_text_sse("parent done"));
+    let (base, captured) = spawn_mock_sequence(bodies).await;
+    // Parent snapshot: selected model with NO reasoning_effort field.
+    let config = serde_json::json!({
+        "providers": {
+            "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
+        },
+        "models": {
+            "large": {"model": "parent-model", "provider": "openai"}
+        },
+    });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let dir = std::env::temp_dir().join(format!(
+        "crush-sup-effort-e2e-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create data dir");
+    let registry = Registry::new(dir.clone());
+    let ws = registry
+        .create(proto::Workspace {
+            path: dir.display().to_string(),
+            client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            config: Some(config),
+            ..Default::default()
+        })
+        .expect("create workspace");
+    registry
+        .with_db(&ws.id, |db: &Db| {
+            let mut params = CreateSessionParams::new("s1", "Parent");
+            params.directory = Some(dir.display().to_string());
+            db.create_session(&params)
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+            Ok(())
+        })
+        .expect("seed parent session");
+    // No `with_fixed_provider`: each step resolves a real client from the
+    // snapshot; the injected provider fails fast if it is ever used.
+    let injected: Arc<dyn Provider> = Arc::new(NotConfiguredProvider);
+    let supervisor = Supervisor::new(ws.id.clone(), registry, Broker::new(), injected);
+    let token = supervisor.workspace_token();
+    let rc = tokio::time::timeout(
+        Duration::from_secs(20),
+        supervisor.run(&token, "s1", "delegate", &format!("run-{tag}")),
+    )
+    .await
+    .expect("parent run completes within bound")
+    .expect("terminal payload");
+    let captures = std::mem::take(&mut *captured.lock().expect("capture mutex"));
+    (captures, rc)
+}
+
+#[tokio::test]
+async fn subagent_effort_override_reaches_child_chat_request_only() {
+    // Parent delegates with `openai/child-model#high`: the recording server
+    // must see parent (no effort) → child (`reasoning_effort: "high"` under
+    // the override model) → parent (still no effort, child answer folded in).
+    let input = serde_json::json!({
+        "description": "effort child",
+        "prompt": "inspect the workspace",
+        "model": "openai/child-model#high",
+    });
+    let (captures, rc) =
+        run_parent_delegation("valid", input, Some(chat_text_sse("child answer"))).await;
+    assert!(!rc.cancelled && rc.error.is_empty(), "run ok: {rc:?}");
+    assert_eq!(
+        captures.len(),
+        3,
+        "parent step, child step, parent step: {}",
+        captures
+            .iter()
+            .map(|c| c.body.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    // Parent first step: snapshot model, no effort field.
+    assert_eq!(
+        captures[0].body["model"], "parent-model",
+        "{}",
+        captures[0].body
+    );
+    assert!(
+        captures[0].body.get("reasoning_effort").is_none(),
+        "parent carries no effort: {}",
+        captures[0].body
+    );
+    // Child step: override model, effort on the wire (chat field).
+    assert_eq!(
+        captures[1].body["model"], "child-model",
+        "{}",
+        captures[1].body
+    );
+    assert_eq!(
+        captures[1].body["reasoning_effort"], "high",
+        "child body carries the override effort: {}",
+        captures[1].body
+    );
+    // Parent resumes: model unchanged, still no effort, child answer in context.
+    assert_eq!(
+        captures[2].body["model"], "parent-model",
+        "{}",
+        captures[2].body
+    );
+    assert!(
+        captures[2].body.get("reasoning_effort").is_none(),
+        "parent unaffected by the child override: {}",
+        captures[2].body
+    );
+    let resumed = captures[2].body["messages"].to_string();
+    assert!(
+        resumed.contains("child answer"),
+        "child answer folded into the parent's next request: {resumed}"
+    );
+}
+
+#[tokio::test]
+async fn subagent_invalid_effort_override_errors_without_child_request() {
+    // `openai/child-model#ultra`: real resolution rejects the unknown effort
+    // in the subagent tool (the stub/fixed path would skip this), the error
+    // names the invalid value, and NO child provider request is ever sent —
+    // only the two parent steps hit the server.
+    let input = serde_json::json!({
+        "description": "bad effort child",
+        "prompt": "inspect the workspace",
+        "model": "openai/child-model#ultra",
+    });
+    let (captures, rc) = run_parent_delegation("invalid", input, None).await;
+    assert!(!rc.cancelled && rc.error.is_empty(), "run ok: {rc:?}");
+    assert_eq!(
+        captures.len(),
+        2,
+        "parent step + parent resume only (no child request): {}",
+        captures
+            .iter()
+            .map(|c| c.body.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for cap in &captures {
+        assert_eq!(cap.body["model"], "parent-model", "{}", cap.body);
+        assert!(
+            cap.body.get("reasoning_effort").is_none(),
+            "no effort leaks to the parent: {}",
+            cap.body
+        );
+    }
+    let resumed = captures[1].body["messages"].to_string();
+    assert!(
+        resumed.contains("does not support reasoning effort")
+            && resumed.contains("ultra")
+            && resumed.contains("accepted values: none, minimal, low, medium, high, xhigh, max"),
+        "tool error names the invalid effort: {resumed}"
+    );
 }
