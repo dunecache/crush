@@ -580,7 +580,10 @@ impl std::fmt::Debug for ResolvedProviderConfig {
 /// `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — the union
 /// of the per-protocol sets; Anthropic's own set is the same minus
 /// `none`/`minimal`). Mirrors Go `slices.Contains` matching in
-/// `ValidateReasoningEffort` (`internal/config/config.go`).
+/// `ValidateReasoningEffort` (`internal/config/config.go`) for the
+/// override layer; the snapshot layer applies the same exact
+/// match leniently (drop, never error), mirroring Go's
+/// `applySelection` normalization (`internal/config/load.go`).
 pub const REASONING_EFFORT_VALUES: [&str; 7] =
     ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -940,13 +943,16 @@ pub fn resolve_provider_config(
 /// [`resolve_provider_config`] with an explicit reasoning-effort
 /// override (a subagent child's `#effort` segment). Precedence:
 /// the override when given, else the selected model's own
-/// snapshot `reasoning_effort`, else `None`. A chosen effort
+/// snapshot `reasoning_effort`, else `None`. The layers validate
+/// differently, mirroring their Go counterparts: an override
 /// outside [`REASONING_EFFORT_VALUES`] (exact, case-sensitive
 /// match) fails resolution with the Go `ValidateReasoningEffort`
-/// error text; validation runs last so every existing
-/// not-configured failure keeps its precedence. An
-/// empty-string snapshot value counts as absent; an explicit
-/// empty override is invalid like any other value.
+/// error text, while a snapshot value outside the enum is
+/// silently dropped to `None` (Go `applySelection` normalization:
+/// keep only exact declared levels, never error). Validation
+/// runs last so every existing not-configured failure keeps its
+/// precedence. An explicit empty override is invalid like any
+/// other value; an empty snapshot value counts as absent.
 pub fn resolve_provider_config_with_effort(
     snapshot: &Value,
     selected: &Value,
@@ -1159,24 +1165,38 @@ pub fn resolve_provider_config_with_effort(
     } else {
         Some(configured_timeout)
     };
-    // The run's reasoning effort: the explicit override wins, the
-    // selected model's snapshot value is next, absence is `None`
-    // (no behavior change). Validated last, after every existing
-    // resolution failure above has had its say (Go checks provider
-    // and model existence before effort is ever consulted).
+    // The run's reasoning effort, by layer:
+    //
+    // - Explicit override (a subagent child's `#effort`): strict.
+    //   An unknown value fails resolution (the plan-mandated
+    //   deviation from Go's silent catalog fallback on that path).
+    // - Snapshot selected-model value: lenient, mirroring Go's
+    //   `applySelection` normalization (`internal/config/load.go`
+    //   971-980) and `effectiveReasoningEffort` (`internal/agent/
+    //   coordinator.go` 571-587): exact match only (no trim, no
+    //   case fold), a value outside the union enum is dropped to
+    //   `None` — resolution never fails on the snapshot layer, so
+    //   main runs and compaction/titling keep their pre-effort
+    //   behavior for stale or exotic catalog values. (Go falls
+    //   back to the catalog default/first level where Rust
+    //   resolution has no catalog default to fall back to.)
+    //
+    // Both run last, after every existing resolution failure
+    // above has had its say (Go checks provider and model
+    // existence before effort is ever consulted).
     let effort = match effort_override {
-        Some(value) => Some(value.to_string()),
+        Some(value) => {
+            if !REASONING_EFFORT_VALUES.contains(&value) {
+                return Err(invalid_effort_error(&model, value));
+            }
+            Some(value.to_string())
+        }
         None => selected
             .get("reasoning_effort")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+            .filter(|value| REASONING_EFFORT_VALUES.contains(value))
             .map(str::to_string),
     };
-    if let Some(value) = &effort
-        && !REASONING_EFFORT_VALUES.contains(&value.as_str())
-    {
-        return Err(invalid_effort_error(&model, value));
-    }
     Ok(ResolvedProviderConfig {
         anthropic,
         anthropic_auth,
@@ -1577,19 +1597,61 @@ mod tests {
     }
 
     #[test]
-    fn effort_invalid_snapshot_reasoning_effort_errors() {
+    fn effort_invalid_snapshot_reasoning_effort_is_none_not_error() {
+        // Go's snapshot path silently normalizes: `applySelection`
+        // keeps the selected effort only when it exactly matches a
+        // declared level (`internal/config/load.go:971-980`), else
+        // a declared default/first level or "" — never an error.
+        // Rust resolution mirrors the lenient half: a snapshot
+        // value outside the union enum resolves Ok with effort
+        // None, so main runs and compaction/titling never fail on
+        // a stale/exotic snapshot value (pre-T1 behavior).
         let snap = snapshot(serde_json::json!({
             "openai": {"type": "openai", "api_key": "lit-key"}
         }));
         let mut sel = selected("openai", "gpt-x");
         sel["reasoning_effort"] = serde_json::json!("ultra");
-        let err = resolve_provider_config_with_effort(&snap, &sel, None)
-            .expect_err("an invalid snapshot effort must error, not propagate");
-        assert_eq!(
-            err.message,
-            "model \"gpt-x\" does not support reasoning effort \"ultra\", \
-             accepted values: none, minimal, low, medium, high, xhigh, max"
-        );
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None)
+            .expect("invalid snapshot effort must not fail resolution");
+        assert_eq!(cfg.effort, None);
+        // The pre-existing main-run entry point agrees.
+        let cfg = resolve_provider_config(&snap, &sel).expect("main-run style resolution succeeds");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_snapshot_value_is_not_trimmed_or_case_folded() {
+        // Go does no trim/case normalization anywhere on this path
+        // (exact `slices.Contains`, `internal/config/load.go:978`
+        // and `internal/agent/coordinator.go:577`): "HIGH" and
+        // " high" simply do not match a declared level and are
+        // dropped. The snapshot layer mirrors that: no match ->
+        // None, still Ok.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        for value in ["HIGH", " high", "high ", "High"] {
+            let mut sel = selected("openai", "gpt-x");
+            sel["reasoning_effort"] = serde_json::json!(value);
+            let cfg = resolve_provider_config_with_effort(&snap, &sel, None)
+                .expect("snapshot effort variants never fail resolution");
+            assert_eq!(cfg.effort, None, "{value:?} is not an exact enum match");
+        }
+    }
+
+    #[test]
+    fn effort_override_wins_over_invalid_snapshot_reasoning_effort() {
+        // With an explicit override the snapshot layer is ignored
+        // entirely: a valid override resolves Ok even when the
+        // snapshot value would not validate.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("ultra");
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, Some("high"))
+            .expect("valid override ignores invalid snapshot value");
+        assert_eq!(cfg.effort, Some("high".to_string()));
     }
 
     #[test]
