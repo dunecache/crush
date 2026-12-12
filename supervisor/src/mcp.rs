@@ -1,0 +1,2019 @@
+//! MCP stdio client and per-workspace session lifecycle.
+//!
+//! Port of the stdio subset of Go's `internal/agent/tools/mcp`
+//! (`init.go`, `lifecycle.go`, `tools.go`, `resources.go`,
+//! `prompts.go`, `process_unix.go`):
+//!
+//! - Servers spawn per workspace from the snapshot `mcp` map
+//!   (`command`/`args`/`env`, Go `config.MCPConfig` tags) in their
+//!   own process group (`Setpgid`, Go `configureStdioProcess`), so
+//!   teardown can kill the whole group and grandchildren cannot be
+//!   orphaned with PPID 1. Cancellation/shutdown closes stdin, then
+//!   escalates SIGTERM -> SIGKILL to the group within the caller's
+//!   timeout (process-group patterns from the P3 shell core).
+//! - The JSON-RPC lifecycle is the legacy `initialize` handshake.
+//!   Protocol/capabilities mirror the Go SDK client as Crush
+//!   configures it (`mcp.NewClient` with Implementation
+//!   crush/Crush/version and no sampling/elicitation handlers):
+//!   the SDK first probes `server/discover` at 2026-07-28 and falls
+//!   back to `initialize` at 2025-11-25 for legacy servers; this
+//!   client implements that fallback path directly (the discover
+//!   path is a documented deferral). Capabilities therefore
+//!   advertise the SDK default `{"roots":{"listChanged":true}}`,
+//!   followed by the `notifications/initialized` notification.
+//! - Requests correlate by id over newline-delimited JSON; server
+//!   notifications are forwarded to subscribers, server requests
+//!   answer `ping` and `-32601` otherwise, and server stderr is
+//!   passed through to supervisor logs (eprintln, like the rest of
+//!   the supervisor) and retained in a bounded tail for diagnostics.
+//! - Session states mirror Go `ClientInfo.State` semantics under
+//!   the brief's names: Connecting (Go starting), Ready (connected),
+//!   Failed (error), Disabled. Init waits are bounded by
+//!   [`INIT_WAIT_BUDGET`] (Go `InitWaitBudget`, 10s), anchored at
+//!   arming time so sequential waiters share one deadline.
+//! - HTTP/SSE transports and OAuth (Go `MCPHttp`/`MCPSSE`) are not
+//!   spawned here: those configs land in the Failed state with an
+//!   explicit unsupported-transport error instead of failing
+//!   silently. Tools/list filtering (enabled/disabled lists) and
+//!   `toolResultFromCall` media folding mirror Go (`tools.go`).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot, watch};
+
+use crate::config_sync::ConfigSnapshot;
+use crate::supervisor::CancellationToken;
+
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+#[cfg(unix)]
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Protocol version sent in `initialize`: the Go SDK (v1.8.0)
+/// legacy-fallback version, used after its 2026-07-28
+/// `server/discover` probe fails (see module docs).
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Protocol versions accepted in the server's initialize result
+/// (Go SDK `supportedProtocolVersions`, newest first).
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// How long a turn/tool call waits for MCP initialization before
+/// proceeding (Go `InitWaitBudget`).
+pub const INIT_WAIT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Default per-server handshake/request timeout when `timeout` is
+/// unset or non-positive (Go `mcpTimeout` without OAuth).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// JSON-RPC error code for unknown methods (Go SDK
+/// `CodeMethodNotFound`).
+pub const CODE_METHOD_NOT_FOUND: i64 = -32601;
+
+/// Bounded stderr tail retained per session for diagnostics.
+pub const STDERR_TAIL_CAPACITY: usize = 50;
+
+/// Client name advertised in `initialize` (Go `mcp.Implementation`).
+pub const CLIENT_NAME: &str = "crush";
+/// Client title advertised in `initialize`.
+pub const CLIENT_TITLE: &str = "Crush";
+
+/// Lifecycle state of one MCP server session, mirroring Go
+/// `ClientInfo.State` (starting/connected/error/disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpState {
+    /// Server is disabled in config; never spawned.
+    Disabled,
+    /// Handshake in flight (Go `StateStarting`).
+    Connecting,
+    /// Handshake complete; calls may proceed (Go `StateConnected`).
+    Ready,
+    /// Spawn/handshake/transport failure (Go `StateError`).
+    Failed,
+    /// Manager shut this session down.
+    Closed,
+}
+
+impl McpState {
+    /// Go `State.String()` spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            McpState::Disabled => "disabled",
+            McpState::Connecting => "starting",
+            McpState::Ready => "connected",
+            McpState::Failed => "error",
+            McpState::Closed => "closed",
+        }
+    }
+}
+
+impl std::fmt::Display for McpState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Errors from MCP client operations, mirroring Go error texts
+/// where the Go code pins them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpError {
+    /// Server name not present in the workspace config.
+    UnknownServer(String),
+    /// Server known but has no live session (Go `getOrRenewClient`).
+    NotAvailable(String),
+    /// Server is disabled in config.
+    Disabled(String),
+    /// Session exists but is not ready (connecting/failed).
+    NotReady {
+        server: String,
+        state: McpState,
+        error: Option<String>,
+    },
+    /// Transport type other than stdio (HTTP/SSE deferred).
+    UnsupportedTransport { server: String, transport: String },
+    /// Invalid per-server configuration.
+    InvalidConfig(String),
+    /// Request exceeded the server timeout (Go `maybeTimeoutErr`).
+    Timeout { server: String, timeout: Duration },
+    /// Transport failure: spawn, EOF, server exit, broken pipe.
+    Transport(String),
+    /// Protocol failure: malformed messages, unsupported version.
+    Protocol(String),
+    /// JSON-RPC error object returned by the server.
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    /// Caller cancellation token fired.
+    Cancelled,
+}
+
+impl McpError {
+    /// True for JSON-RPC `-32601` (method not found), which some
+    /// Go call sites treat as "server answered; feature absent".
+    pub fn is_method_not_found(&self) -> bool {
+        matches!(self, McpError::Rpc { code, .. } if *code == CODE_METHOD_NOT_FOUND)
+    }
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            McpError::UnknownServer(name) => {
+                write!(f, "mcp '{name}' not found in configuration")
+            }
+            McpError::NotAvailable(name) => write!(f, "mcp '{name}' not available"),
+            McpError::Disabled(name) => write!(f, "mcp '{name}' is disabled"),
+            McpError::NotReady {
+                server,
+                state,
+                error,
+            } => {
+                write!(f, "mcp '{server}' not ready (state={state})")?;
+                if let Some(err) = error {
+                    write!(f, ": {err}")?;
+                }
+                Ok(())
+            }
+            McpError::UnsupportedTransport { server, transport } => {
+                write!(
+                    f,
+                    "unsupported mcp type: {transport} for server '{server}' (stdio only)"
+                )
+            }
+            McpError::InvalidConfig(msg) => write!(f, "{msg}"),
+            McpError::Timeout { server, timeout } => {
+                let _ = server;
+                write!(f, "timed out after {}", format_go_duration(*timeout))
+            }
+            McpError::Transport(msg) => write!(f, "{msg}"),
+            McpError::Protocol(msg) => write!(f, "{msg}"),
+            McpError::Rpc { code, message, .. } => {
+                write!(f, "JSON-RPC error {code}: {message}")
+            }
+            McpError::Cancelled => write!(f, "context canceled"),
+        }
+    }
+}
+
+impl std::error::Error for McpError {}
+
+/// Formats a duration the way Go's `%s` on `time.Duration` does for
+/// the whole-second values MCP timeouts take (`10s`, `1s`).
+fn format_go_duration(d: Duration) -> String {
+    if d == Duration::ZERO {
+        return "0s".to_string();
+    }
+    let secs = d.as_secs();
+    let millis = d.subsec_millis();
+    if millis == 0 {
+        format!("{secs}s")
+    } else {
+        format!("{}.{}s", secs, format!("{millis:03}").trim_end_matches('0'))
+    }
+}
+
+/// One MCP server's config, mirroring Go `config.MCPConfig` JSON
+/// tags (`internal/config/config.go`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct McpServerConfig {
+    /// `command`: executable for stdio servers.
+    pub command: String,
+    /// `args`: arguments for `command`.
+    pub args: Vec<String>,
+    /// `env`: environment entries for stdio servers.
+    pub env: BTreeMap<String, String>,
+    /// `type`: `stdio` (default when empty), `http`, or `sse`.
+    pub transport: String,
+    /// `url`: endpoint for HTTP/SSE servers.
+    pub url: String,
+    /// `headers`: HTTP headers for HTTP/SSE servers.
+    pub headers: BTreeMap<String, String>,
+    /// `disabled`: whether this server is disabled.
+    pub disabled: bool,
+    /// `disabled_tools`: deny list applied to tools/list.
+    pub disabled_tools: Vec<String>,
+    /// `enabled_tools`: allow list applied to tools/list.
+    pub enabled_tools: Vec<String>,
+    /// `timeout`: timeout in seconds; 0 means the default.
+    pub timeout: i64,
+    /// `sessionless`: accepted for parity; only affects the
+    /// deferred HTTP transports.
+    pub sessionless: Option<bool>,
+    /// `oauth`: enables OAuth for HTTP transports (deferred).
+    pub oauth: bool,
+    /// `oauth_client_id` (deferred HTTP/OAuth surface).
+    pub oauth_client_id: String,
+    /// `oauth_client_secret` (deferred HTTP/OAuth surface).
+    pub oauth_client_secret: String,
+    /// `oauth_callback_port` (deferred HTTP/OAuth surface).
+    pub oauth_callback_port: i64,
+    /// `channel_enabled` (channel surface lands in a later task).
+    pub channel_enabled: bool,
+}
+
+impl McpServerConfig {
+    /// Effective transport: empty defaults to stdio.
+    pub fn effective_transport(&self) -> &str {
+        if self.transport.is_empty() {
+            "stdio"
+        } else {
+            &self.transport
+        }
+    }
+
+    /// True when this config names a stdio server.
+    pub fn is_stdio(&self) -> bool {
+        let t = self.effective_transport();
+        t == "stdio"
+    }
+
+    /// Per-server timeout, mirroring Go `mcpTimeout`: configured
+    /// seconds when positive, 30s for OAuth, else 10s.
+    pub fn timeout_duration(&self) -> Duration {
+        if self.timeout > 0 {
+            Duration::from_secs(self.timeout as u64)
+        } else if self.oauth {
+            Duration::from_secs(30)
+        } else {
+            DEFAULT_TIMEOUT
+        }
+    }
+}
+
+fn get_str<'a>(obj: &'a Value, key: &str) -> &'a str {
+    obj.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn get_str_vec(obj: &Value, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn get_str_map(obj: &Value, key: &str) -> BTreeMap<String, String> {
+    obj.get(key)
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn get_bool(obj: &Value, key: &str) -> bool {
+    obj.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn get_i64(obj: &Value, key: &str) -> i64 {
+    obj.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// Parses one server's config value tolerantly (wrongly-typed
+/// fields fall back to defaults, as a JSON round-trip through the
+/// Go struct would leave them zero).
+pub fn parse_server_config(value: &Value) -> McpServerConfig {
+    McpServerConfig {
+        command: get_str(value, "command").to_string(),
+        args: get_str_vec(value, "args"),
+        env: get_str_map(value, "env"),
+        transport: get_str(value, "type").to_string(),
+        url: get_str(value, "url").to_string(),
+        headers: get_str_map(value, "headers"),
+        disabled: get_bool(value, "disabled"),
+        disabled_tools: get_str_vec(value, "disabled_tools"),
+        enabled_tools: get_str_vec(value, "enabled_tools"),
+        timeout: get_i64(value, "timeout"),
+        sessionless: value.get("sessionless").and_then(Value::as_bool),
+        oauth: get_bool(value, "oauth"),
+        oauth_client_id: get_str(value, "oauth_client_id").to_string(),
+        oauth_client_secret: get_str(value, "oauth_client_secret").to_string(),
+        oauth_callback_port: get_i64(value, "oauth_callback_port"),
+        channel_enabled: get_bool(value, "channel_enabled"),
+    }
+}
+
+/// Parses the workspace snapshot `mcp` servers map (Go
+/// `MCPs map[string]MCPConfig` under the `mcp` key).
+pub fn parse_mcp_configs(root: &Value) -> BTreeMap<String, McpServerConfig> {
+    let mut out = BTreeMap::new();
+    if let Some(map) = root.get("mcp").and_then(Value::as_object) {
+        for (name, cfg) in map {
+            out.insert(name.clone(), parse_server_config(cfg));
+        }
+    }
+    out
+}
+
+/// Parses server configs from a [`ConfigSnapshot`].
+pub fn mcp_configs_from_snapshot(snapshot: &ConfigSnapshot) -> BTreeMap<String, McpServerConfig> {
+    parse_mcp_configs(snapshot.as_value())
+}
+
+/// Session key identifying a server's effective config (Go
+/// `sessionKey`): name plus canonical config JSON excluding the
+/// internally-managed OAuth token / channel-reply mutation and the
+/// disabled flag.
+pub fn session_key(name: &str, config: &McpServerConfig) -> String {
+    let canonical = json!({
+        "command": config.command,
+        "args": config.args,
+        "env": config.env,
+        "type": config.effective_transport(),
+        "url": config.url,
+        "headers": config.headers,
+        "disabled_tools": config.disabled_tools,
+        "enabled_tools": config.enabled_tools,
+        "timeout": config.timeout,
+        "sessionless": config.sessionless,
+        "oauth": config.oauth,
+        "oauth_client_id": config.oauth_client_id,
+        "oauth_client_secret": config.oauth_client_secret,
+        "oauth_callback_port": config.oauth_callback_port,
+        "channel_enabled": config.channel_enabled,
+    });
+    format!("{name}\u{0}{canonical}")
+}
+
+/// One advertised MCP tool definition. `input_schema` and `raw`
+/// keep the server's `tools/list` entry verbatim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolDef {
+    /// Tool name as advertised by the server.
+    pub name: String,
+    /// Optional display title from the server.
+    pub title: Option<String>,
+    /// Optional description from the server.
+    pub description: Option<String>,
+    /// `inputSchema`, verbatim.
+    pub input_schema: Value,
+    /// The full `tools/list` entry, verbatim.
+    pub raw: Value,
+}
+
+impl McpToolDef {
+    /// Parses one `tools/list` entry.
+    pub fn from_value(value: &Value) -> McpToolDef {
+        McpToolDef {
+            name: get_str(value, "name").to_string(),
+            title: value
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            description: value
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            input_schema: value.get("inputSchema").cloned().unwrap_or(Value::Null),
+            raw: value.clone(),
+        }
+    }
+}
+
+/// Go `filterTools`: `enabled_tools` allow list first, then
+/// `disabled_tools` deny list.
+fn filter_tools(config: &McpServerConfig, tools: Vec<McpToolDef>) -> Vec<McpToolDef> {
+    let mut tools = tools;
+    if !config.enabled_tools.is_empty() {
+        tools.retain(|t| config.enabled_tools.iter().any(|n| n == &t.name));
+    }
+    if !config.disabled_tools.is_empty() {
+        tools.retain(|t| !config.disabled_tools.iter().any(|n| n == &t.name));
+    }
+    tools
+}
+
+/// Result of an MCP `tools/call`, mirroring Go `mcp.ToolResult`:
+/// text content joined with newlines, at most one image or audio
+/// payload kept (`toolResultFromCall`). Result capping/spilling
+/// is the T2 wiring layer's job, as in Go (`RunTool` caps).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct McpToolResult {
+    /// `"text"`, `"image"`, or `"media"` (Go `ToolResult.Type`).
+    pub type_: String,
+    /// Joined text content blocks.
+    pub content: String,
+    /// Decoded image/audio bytes, when present.
+    pub data: Vec<u8>,
+    /// Media MIME type, when `data` is present.
+    pub media_type: String,
+    /// The server's `isError` flag.
+    pub is_error: bool,
+}
+
+/// Decodes base64 media data into raw bytes (`ensureRawBytes`
+/// parity): base64-looking ASCII is decoded (padded or raw);
+/// anything else is already raw bytes and returned unchanged.
+fn ensure_raw_bytes(data: &str) -> Vec<u8> {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+    let normalized: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    if normalized.is_ascii() {
+        if let Ok(decoded) = STANDARD.decode(&normalized) {
+            return decoded;
+        }
+        if let Ok(decoded) = STANDARD_NO_PAD.decode(&normalized) {
+            return decoded;
+        }
+    }
+    data.as_bytes().to_vec()
+}
+
+#[derive(Default)]
+struct MediaPayload {
+    data: Vec<u8>,
+    mime_type: String,
+    seen: bool,
+}
+
+impl MediaPayload {
+    fn offer(&mut self, data: &str, mime_type: &str) {
+        if self.seen && !self.data.is_empty() {
+            return;
+        }
+        *self = MediaPayload {
+            data: ensure_raw_bytes(data),
+            mime_type: mime_type.to_string(),
+            seen: true,
+        };
+    }
+}
+
+/// Folds a `tools/call` result object into [`McpToolResult`]
+/// (Go `toolResultFromCall`).
+pub fn tool_result_from_call(result: &Value) -> McpToolResult {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return McpToolResult {
+            type_: "text".to_string(),
+            is_error,
+            ..Default::default()
+        };
+    };
+    if content.is_empty() {
+        return McpToolResult {
+            type_: "text".to_string(),
+            is_error,
+            ..Default::default()
+        };
+    }
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut image = MediaPayload::default();
+    let mut audio = MediaPayload::default();
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                text_parts.push(get_str(block, "text").to_string());
+            }
+            Some("image") => {
+                image.offer(get_str(block, "data"), get_str(block, "mimeType"));
+            }
+            Some("audio") => {
+                audio.offer(get_str(block, "data"), get_str(block, "mimeType"));
+            }
+            _ => text_parts.push(block.to_string()),
+        }
+    }
+    let text_content = text_parts.join("\n");
+    if image.seen && (!image.data.is_empty() || !audio.seen) {
+        McpToolResult {
+            type_: "image".to_string(),
+            content: text_content,
+            data: image.data,
+            media_type: image.mime_type,
+            is_error,
+        }
+    } else if audio.seen {
+        McpToolResult {
+            type_: "media".to_string(),
+            content: text_content,
+            data: audio.data,
+            media_type: audio.mime_type,
+            is_error,
+        }
+    } else {
+        McpToolResult {
+            type_: "text".to_string(),
+            content: text_content,
+            is_error,
+            ..Default::default()
+        }
+    }
+}
+
+/// Result of `prompts/get`: raw messages preserved.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct McpPromptResult {
+    /// Optional prompt description from the server.
+    pub description: Option<String>,
+    /// Raw message objects (`{role, content}`).
+    pub messages: Vec<Value>,
+}
+
+/// Point-in-time snapshot of one server's session state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpServerState {
+    /// Server name.
+    pub name: String,
+    /// Current lifecycle state.
+    pub state: McpState,
+    /// Failure detail for the Failed state.
+    pub error: Option<String>,
+    /// Negotiated protocol version.
+    pub protocol_version: Option<String>,
+    /// Server `serverInfo` from initialize.
+    pub server_info: Value,
+    /// Server capabilities from initialize.
+    pub capabilities: Value,
+    /// Number of cached (filtered) tools.
+    pub tool_count: usize,
+    /// Number of cached prompts.
+    pub prompt_count: usize,
+    /// Number of cached resources.
+    pub resource_count: usize,
+    /// Child pid when a stdio process is (or was) spawned.
+    pub pid: Option<u32>,
+}
+
+struct SessionInner {
+    state: McpState,
+    error: Option<String>,
+    generation: u64,
+    next_id: u64,
+    pending: HashMap<u64, oneshot::Sender<Result<Value, McpError>>>,
+    tools: Vec<McpToolDef>,
+    resources: Vec<Value>,
+    prompts: Vec<Value>,
+    server_info: Value,
+    capabilities: Value,
+    protocol_version: Option<String>,
+    pid: Option<u32>,
+    exited: bool,
+    shutdown: bool,
+    stderr_tail: VecDeque<String>,
+}
+
+impl SessionInner {
+    fn new() -> Self {
+        SessionInner {
+            state: McpState::Connecting,
+            error: None,
+            generation: 0,
+            next_id: 1,
+            pending: HashMap::new(),
+            tools: Vec::new(),
+            resources: Vec::new(),
+            prompts: Vec::new(),
+            server_info: Value::Null,
+            capabilities: Value::Null,
+            protocol_version: None,
+            pid: None,
+            exited: false,
+            shutdown: false,
+            stderr_tail: VecDeque::new(),
+        }
+    }
+}
+
+struct ServerSession {
+    name: String,
+    config: McpServerConfig,
+    inner: Mutex<SessionInner>,
+    #[cfg(unix)]
+    writer: AsyncMutex<Option<ChildStdin>>,
+    #[cfg(unix)]
+    child: AsyncMutex<Option<Arc<AsyncMutex<Child>>>>,
+    renew_lock: AsyncMutex<()>,
+    exit_notify: Notify,
+    notifications: broadcast::Sender<Value>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ServerSession {
+    fn new(name: String, config: McpServerConfig) -> Self {
+        ServerSession {
+            name,
+            config,
+            inner: Mutex::new(SessionInner::new()),
+            #[cfg(unix)]
+            writer: AsyncMutex::new(None),
+            #[cfg(unix)]
+            child: AsyncMutex::new(None),
+            renew_lock: AsyncMutex::new(()),
+            exit_notify: Notify::new(),
+            notifications: broadcast::channel(64).0,
+        }
+    }
+
+    fn state_info(&self) -> (McpState, Option<String>) {
+        let inner = lock(&self.inner);
+        (inner.state, inner.error.clone())
+    }
+
+    fn set_state(&self, state: McpState, error: Option<String>) {
+        let mut inner = lock(&self.inner);
+        inner.state = state;
+        inner.error = error;
+    }
+
+    fn snapshot(&self) -> McpServerState {
+        let inner = lock(&self.inner);
+        McpServerState {
+            name: self.name.clone(),
+            state: inner.state,
+            error: inner.error.clone(),
+            protocol_version: inner.protocol_version.clone(),
+            server_info: inner.server_info.clone(),
+            capabilities: inner.capabilities.clone(),
+            tool_count: inner.tools.len(),
+            prompt_count: inner.prompts.len(),
+            resource_count: inner.resources.len(),
+            pid: inner.pid,
+        }
+    }
+}
+
+/// Marks a session's transport exited: fails every pending request
+/// with `reason`, wakes exit waiters, and moves the session to
+/// Failed unless it is Closed/Disabled. Stale reader/waiter tasks
+/// from a previous generation are ignored.
+fn mark_exited(session: &ServerSession, generation: u64, reason: String) {
+    let pending: Vec<oneshot::Sender<Result<Value, McpError>>> = {
+        let mut inner = lock(&session.inner);
+        if inner.generation != generation {
+            return;
+        }
+        inner.exited = true;
+        if !matches!(inner.state, McpState::Closed | McpState::Disabled) && !inner.shutdown {
+            inner.state = McpState::Failed;
+            if inner.error.is_none() {
+                inner.error = Some(reason.clone());
+            }
+        }
+        inner.pending.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in pending {
+        let _ = tx.send(Err(McpError::Transport(reason.clone())));
+    }
+    session.exit_notify.notify_waiters();
+}
+
+#[cfg(unix)]
+fn signal_target(target: i32, signal: i32) -> std::io::Result<()> {
+    if target == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid signal target",
+        ));
+    }
+    // SAFETY: `kill` takes plain ints; no memory is dereferenced.
+    let rc = unsafe { libc::kill(target, signal) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
+    let pid_i = i32::try_from(pid)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid out of range"))?;
+    if pid_i <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid pid",
+        ));
+    }
+    signal_target(-pid_i, signal)
+}
+
+#[cfg(unix)]
+async fn child_arc(session: &ServerSession) -> Option<Arc<AsyncMutex<Child>>> {
+    session.child.lock().await.clone()
+}
+
+#[cfg(unix)]
+async fn wait_child_exit(session: &ServerSession, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // Reap before trusting the exited flag: the reader sets it
+        // at EOF while the child may still be an unreaped zombie,
+        // and kill(pid, 0) still succeeds on a zombie.
+        if let Some(child) = child_arc(session).await {
+            let mut guard = child.lock().await;
+            match guard.try_wait() {
+                Ok(Some(_)) => {
+                    lock(&session.inner).exited = true;
+                    return true;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    lock(&session.inner).exited = true;
+                    return true;
+                }
+            }
+        } else if lock(&session.inner).exited || lock(&session.inner).pid.is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Terminates a session's transport: fails pending requests, closes
+/// stdin, then (graceful) SIGTERM -> SIGKILL the process group, or
+/// (immediate, Go context-cancel parity) SIGKILL the group at
+/// once. Bounded by `timeout` plus a short reap allowance.
+#[cfg(unix)]
+async fn terminate_transport(
+    session: &Arc<ServerSession>,
+    timeout: Duration,
+    immediate_kill: bool,
+    reason: &str,
+) {
+    let (pid, pending): (Option<u32>, Vec<oneshot::Sender<Result<Value, McpError>>>) = {
+        let mut inner = lock(&session.inner);
+        inner.shutdown = true;
+        (inner.pid, inner.pending.drain().map(|(_, tx)| tx).collect())
+    };
+    for tx in pending {
+        let _ = tx.send(Err(McpError::Transport(reason.to_string())));
+    }
+    // Closing stdin gives well-behaved servers their EOF exit.
+    let writer = session.writer.lock().await.take();
+    drop(writer);
+
+    if immediate_kill {
+        if let Some(pid) = pid {
+            let _ = signal_group(pid, libc::SIGKILL);
+        }
+        wait_child_exit(session, timeout.max(Duration::from_secs(1))).await;
+    } else {
+        let phase = if timeout.is_zero() {
+            Duration::ZERO
+        } else {
+            (timeout / 3).max(Duration::from_millis(10))
+        };
+        if !wait_child_exit(session, phase).await {
+            if let Some(pid) = pid {
+                let _ = signal_group(pid, libc::SIGTERM);
+            }
+            if !wait_child_exit(session, phase).await {
+                if let Some(pid) = pid {
+                    let _ = signal_group(pid, libc::SIGKILL);
+                }
+                wait_child_exit(session, phase + Duration::from_secs(1)).await;
+            }
+        }
+    }
+    // Retire reader/waiter tasks from this generation.
+    {
+        let mut inner = lock(&session.inner);
+        inner.generation += 1;
+        inner.exited = true;
+    }
+    session.exit_notify.notify_waiters();
+}
+
+#[cfg(not(unix))]
+async fn terminate_transport(
+    session: &Arc<ServerSession>,
+    _timeout: Duration,
+    _immediate_kill: bool,
+    reason: &str,
+) {
+    let pending: Vec<oneshot::Sender<Result<Value, McpError>>> = {
+        let mut inner = lock(&session.inner);
+        inner.shutdown = true;
+        inner.generation += 1;
+        inner.exited = true;
+        inner.pending.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in pending {
+        let _ = tx.send(Err(McpError::Transport(reason.to_string())));
+    }
+    session.exit_notify.notify_waiters();
+}
+
+#[cfg(unix)]
+async fn write_line(session: &ServerSession, value: &Value) -> Result<(), McpError> {
+    let mut line = serde_json::to_string(value)
+        .map_err(|e| McpError::Protocol(format!("failed to serialize message: {e}")))?;
+    line.push('\n');
+    let mut writer = session.writer.lock().await;
+    let Some(stdin) = writer.as_mut() else {
+        return Err(McpError::Transport(format!(
+            "mcp server '{}' stdin is closed",
+            session.name
+        )));
+    };
+    stdin.write_all(line.as_bytes()).await.map_err(|e| {
+        McpError::Transport(format!(
+            "failed to write to mcp server '{}': {e}",
+            session.name
+        ))
+    })?;
+    stdin.flush().await.map_err(|e| {
+        McpError::Transport(format!(
+            "failed to write to mcp server '{}': {e}",
+            session.name
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn write_line(_session: &ServerSession, _value: &Value) -> Result<(), McpError> {
+    Err(McpError::Transport(
+        "stdio transport unavailable on this platform".to_string(),
+    ))
+}
+
+/// Sends one JSON-RPC request and awaits the correlated response,
+/// bounded by `timeout` and the optional caller token. Used for
+/// the handshake too (session in Connecting state).
+async fn request(
+    session: &Arc<ServerSession>,
+    method: &str,
+    params: Value,
+    token: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<Value, McpError> {
+    if let Some(token) = token
+        && token.is_cancelled()
+    {
+        return Err(McpError::Cancelled);
+    }
+    let (id, mut rx) = {
+        let mut inner = lock(&session.inner);
+        if inner.exited {
+            let reason = inner
+                .error
+                .clone()
+                .unwrap_or_else(|| "connection closed".to_string());
+            return Err(McpError::Transport(reason));
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        inner.pending.insert(id, tx);
+        (id, rx)
+    };
+    let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    if let Err(err) = write_line(session, &message).await {
+        lock(&session.inner).pending.remove(&id);
+        return Err(err);
+    }
+    let response = tokio::select! {
+        biased;
+        _ = async {
+            match token {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            lock(&session.inner).pending.remove(&id);
+            return Err(McpError::Cancelled);
+        }
+        _ = tokio::time::sleep(timeout) => {
+            lock(&session.inner).pending.remove(&id);
+            return Err(McpError::Timeout {
+                server: session.name.clone(),
+                timeout,
+            });
+        }
+        _ = session.exit_notify.notified() => {
+            lock(&session.inner).pending.remove(&id);
+            // The exit path also fails pending senders; prefer the
+            // receiver's transport error when it is already queued.
+            match rx.await {
+                Ok(Err(err)) => return Err(err),
+                _ => {
+                    return Err(McpError::Transport(
+                        lock(&session.inner)
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "connection closed".to_string()),
+                    ));
+                }
+            }
+        }
+        result = &mut rx => {
+            match result {
+                Ok(Ok(value)) => value,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(McpError::Transport(format!(
+                        "connection closed while awaiting '{method}' response"
+                    )));
+                }
+            }
+        }
+    };
+    if let Some(error) = response.get("error") {
+        return Err(McpError::Rpc {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            data: error.get("data").cloned(),
+        });
+    }
+    match response.get("result") {
+        Some(result) => Ok(result.clone()),
+        None => Err(McpError::Protocol(format!(
+            "malformed response to '{method}': missing result"
+        ))),
+    }
+}
+
+struct InitState {
+    started: bool,
+    armed_at: Option<Instant>,
+    in_flight: usize,
+    done: watch::Sender<bool>,
+    // Kept alive so `send` always has a receiver: a watch send
+    // with no receivers fails and does not update the value.
+    _done_template: watch::Receiver<bool>,
+}
+
+struct ManagerInner {
+    sessions: Mutex<HashMap<String, Arc<ServerSession>>>,
+    init: Mutex<InitState>,
+}
+
+/// Per-workspace MCP manager: owns every server session spawned
+/// from the workspace snapshot. Clone shares the same sessions
+/// (spawn `start_all` in a background task and call `call_tool`
+/// concurrently, as Go's coordinator does).
+#[derive(Clone)]
+pub struct McpManager {
+    workspace_dir: PathBuf,
+    inner: Arc<ManagerInner>,
+}
+
+impl std::fmt::Debug for McpManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpManager")
+            .field("workspace_dir", &self.workspace_dir)
+            .field("servers", &self.server_names())
+            .finish()
+    }
+}
+
+impl McpManager {
+    /// Creates a manager whose stdio servers run in `workspace_dir`.
+    pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
+        let (done, done_template) = watch::channel(false);
+        McpManager {
+            workspace_dir: workspace_dir.into(),
+            inner: Arc::new(ManagerInner {
+                sessions: Mutex::new(HashMap::new()),
+                init: Mutex::new(InitState {
+                    started: false,
+                    armed_at: None,
+                    in_flight: 0,
+                    done,
+                    _done_template: done_template,
+                }),
+            }),
+        }
+    }
+
+    /// The directory stdio servers are spawned in.
+    pub fn workspace_dir(&self) -> &Path {
+        &self.workspace_dir
+    }
+
+    /// Names of all known servers (any state), sorted.
+    pub fn server_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.inner.sessions).keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn session(&self, name: &str) -> Option<Arc<ServerSession>> {
+        lock(&self.inner.sessions).get(name).cloned()
+    }
+
+    /// Current state of a server, if known.
+    pub fn state(&self, name: &str) -> Option<McpState> {
+        self.session(name).map(|s| s.state_info().0)
+    }
+
+    /// Full state snapshot of a server, if known.
+    pub fn server_state(&self, name: &str) -> Option<McpServerState> {
+        self.session(name).map(|s| s.snapshot())
+    }
+
+    /// Snapshots of every known server, keyed by name.
+    pub fn states(&self) -> BTreeMap<String, McpServerState> {
+        lock(&self.inner.sessions)
+            .iter()
+            .map(|(name, s)| (name.clone(), s.snapshot()))
+            .collect()
+    }
+
+    /// Spawned child pid for a server, if any.
+    pub fn pid(&self, name: &str) -> Option<u32> {
+        self.session(name).and_then(|s| lock(&s.inner).pid)
+    }
+
+    /// Cached (filtered) tool definitions for a server.
+    pub fn tools(&self, name: &str) -> Vec<McpToolDef> {
+        self.session(name)
+            .map(|s| lock(&s.inner).tools.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cached resource definitions for a server.
+    pub fn resources(&self, name: &str) -> Vec<Value> {
+        self.session(name)
+            .map(|s| lock(&s.inner).resources.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cached prompt definitions for a server.
+    pub fn prompts(&self, name: &str) -> Vec<Value> {
+        self.session(name)
+            .map(|s| lock(&s.inner).prompts.clone())
+            .unwrap_or_default()
+    }
+
+    /// Bounded stderr tail retained for a server.
+    pub fn stderr_tail(&self, name: &str) -> Vec<String> {
+        self.session(name)
+            .map(|s| lock(&s.inner).stderr_tail.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Subscribes to server notifications (raw JSON-RPC objects)
+    /// for one server. Buffer is broadcast(64); lagging receivers
+    /// observe an error and should resubscribe.
+    pub fn subscribe_notifications(&self, name: &str) -> Option<broadcast::Receiver<Value>> {
+        self.session(name).map(|s| s.notifications.subscribe())
+    }
+
+    // --- Init arming / waiting (Go ArmInit/WaitForInitBudget) ---
+
+    /// Marks initialization expected so waits block until it
+    /// completes. Call synchronously before launching `start_all`
+    /// in a background task.
+    pub fn arm_init(&self) {
+        let mut init = lock(&self.inner.init);
+        init.started = true;
+        init.armed_at = Some(Instant::now());
+        let _ = init.done.send(false);
+    }
+
+    fn begin_init(&self) {
+        let mut init = lock(&self.inner.init);
+        if !init.started {
+            init.started = true;
+            init.armed_at = Some(Instant::now());
+        }
+        if *init.done.borrow() {
+            let _ = init.done.send(false);
+        }
+        init.in_flight += 1;
+    }
+
+    fn end_init(&self) {
+        let mut init = lock(&self.inner.init);
+        init.in_flight = init.in_flight.saturating_sub(1);
+        if init.in_flight == 0 {
+            let _ = init.done.send(true);
+        }
+    }
+
+    /// Waits for in-flight initialization, bounded by `budget`
+    /// measured from arming (Go `WaitForInitBudget`): returns Ok
+    /// when init completes, when it was never armed, or when the
+    /// budget elapses (callers proceed with whatever registered).
+    /// Caller cancellation is an error.
+    pub async fn wait_for_init_budget(
+        &self,
+        token: &CancellationToken,
+        budget: Duration,
+    ) -> Result<(), McpError> {
+        let (started, armed_at, mut done_rx) = {
+            let init = lock(&self.inner.init);
+            (init.started, init.armed_at, init.done.subscribe())
+        };
+        if !started {
+            return Ok(());
+        }
+        if token.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
+        if *done_rx.borrow() {
+            return Ok(());
+        }
+        let deadline = armed_at.unwrap_or_else(Instant::now) + budget;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(McpError::Cancelled),
+            waited = tokio::time::timeout(remaining, done_rx.wait_for(|done| *done)) => {
+                match waited {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(_)) => Ok(()),
+                    Err(_) => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Waits for initialization with no budget of its own (Go
+    /// `WaitForInit`); still bounded by caller cancellation.
+    pub async fn wait_for_init(&self, token: &CancellationToken) -> Result<(), McpError> {
+        self.wait_for_init_budget(token, Duration::from_secs(3600))
+            .await
+    }
+
+    // --- Lifecycle ---
+
+    /// Starts every server in the snapshot's `mcp` map: disabled
+    /// servers are recorded Disabled, non-stdio servers Failed
+    /// (unsupported transport), and stdio servers are spawned and
+    /// handshaked concurrently. Per-server failures land in the
+    /// server's Failed state and do not stop the others (Go
+    /// `Initialize` semantics). Servers removed from the snapshot
+    /// are torn down; servers whose config changed are restarted;
+    /// unchanged Ready servers keep their sessions.
+    pub async fn start_all(&self, snapshot: &ConfigSnapshot) {
+        self.start_all_with_configs(&mcp_configs_from_snapshot(snapshot))
+            .await;
+    }
+
+    /// [`McpManager::start_all`] from pre-parsed configs.
+    pub async fn start_all_with_configs(&self, configs: &BTreeMap<String, McpServerConfig>) {
+        self.begin_init();
+        let manager = self.clone();
+
+        // Tear down sessions whose server vanished from config.
+        let removed: Vec<Arc<ServerSession>> = {
+            let mut sessions = lock(&manager.inner.sessions);
+            let names: Vec<String> = sessions
+                .keys()
+                .filter(|name| !configs.contains_key(*name))
+                .cloned()
+                .collect();
+            names
+                .iter()
+                .filter_map(|name| sessions.remove(name))
+                .collect()
+        };
+        for session in &removed {
+            lock(&session.inner).state = McpState::Closed;
+            terminate_transport(session, Duration::from_secs(2), false, "server removed").await;
+        }
+
+        let mut handles = Vec::new();
+        for (name, config) in configs {
+            if let Some(existing) = manager.session(name) {
+                let unchanged = existing.config == *config;
+                let (state, _) = existing.state_info();
+                if unchanged
+                    && matches!(
+                        state,
+                        McpState::Ready | McpState::Connecting | McpState::Disabled
+                    )
+                {
+                    continue;
+                }
+                // Changed config, or a failed session: replace it.
+                lock(&existing.inner).state = McpState::Closed;
+                terminate_transport(
+                    &existing,
+                    Duration::from_secs(2),
+                    false,
+                    "server restarting",
+                )
+                .await;
+            }
+
+            let session = Arc::new(ServerSession::new(name.clone(), config.clone()));
+            lock(&manager.inner.sessions).insert(name.clone(), Arc::clone(&session));
+
+            if config.disabled {
+                session.set_state(McpState::Disabled, None);
+                continue;
+            }
+            if !config.is_stdio() {
+                let transport = config.effective_transport().to_string();
+                session.set_state(
+                    McpState::Failed,
+                    Some(
+                        McpError::UnsupportedTransport {
+                            server: name.clone(),
+                            transport,
+                        }
+                        .to_string(),
+                    ),
+                );
+                eprintln!("MCP server {name}: unsupported transport (stdio only in this build)");
+                continue;
+            }
+            if config.command.trim().is_empty() {
+                session.set_state(
+                    McpState::Failed,
+                    Some("mcp stdio config requires a non-empty 'command' field".to_string()),
+                );
+                continue;
+            }
+
+            let connect_session = Arc::clone(&session);
+            let dir = manager.workspace_dir.clone();
+            handles.push(tokio::spawn(async move {
+                let token = CancellationToken::new();
+                if let Err(err) = connect(&connect_session, &dir, &token).await {
+                    eprintln!(
+                        "MCP server {} failed to initialize: {err}",
+                        connect_session.name
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        manager.end_init();
+    }
+
+    /// Shuts down every session: closes stdin and escalates
+    /// SIGTERM -> SIGKILL to each process group within `timeout`
+    /// (concurrently), reaping every child before returning.
+    /// Sessions end in the Closed state.
+    pub async fn shutdown_all(&self, timeout: Duration) {
+        let sessions: Vec<Arc<ServerSession>> = {
+            let mut map = lock(&self.inner.sessions);
+            map.drain().map(|(_, s)| s).collect()
+        };
+        // Stash drained sessions under Closed state for post-hoc
+        // inspection via server_state on a cloned manager? The
+        // map is the registry; keep entries but closed so callers
+        // can still read pid/state after shutdown.
+        {
+            let mut map = lock(&self.inner.sessions);
+            for session in &sessions {
+                map.insert(session.name.clone(), Arc::clone(session));
+            }
+        }
+        let mut handles = Vec::new();
+        for session in sessions {
+            lock(&session.inner).state = McpState::Closed;
+            handles.push(tokio::spawn(async move {
+                terminate_transport(&session, timeout, false, "server shut down").await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        let mut init = lock(&self.inner.init);
+        init.started = false;
+        let _ = init.done.send(true);
+    }
+
+    // --- Ready gate with init wait + lazy renew ---
+
+    async fn ready_session(
+        &self,
+        name: &str,
+        token: &CancellationToken,
+    ) -> Result<Arc<ServerSession>, McpError> {
+        self.wait_for_init_budget(token, INIT_WAIT_BUDGET).await?;
+        let Some(session) = self.session(name) else {
+            return Err(McpError::UnknownServer(name.to_string()));
+        };
+        // Connecting: wait (bounded) for the handshake to settle.
+        let deadline = Instant::now() + INIT_WAIT_BUDGET;
+        loop {
+            let (state, error) = session.state_info();
+            match state {
+                McpState::Ready => return Ok(session),
+                McpState::Disabled => return Err(McpError::Disabled(name.to_string())),
+                McpState::Closed => return Err(McpError::NotAvailable(name.to_string())),
+                McpState::Connecting => {
+                    if token.is_cancelled() {
+                        return Err(McpError::Cancelled);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(McpError::NotReady {
+                            server: name.to_string(),
+                            state,
+                            error,
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                McpState::Failed => break,
+            }
+        }
+        // Failed: lazy renew once (Go getOrRenewClient), serialized
+        // per server so concurrent callers cannot race a rebuild.
+        if !session.config.is_stdio() || session.config.disabled {
+            let (state, error) = session.state_info();
+            return Err(McpError::NotReady {
+                server: name.to_string(),
+                state,
+                error,
+            });
+        }
+        let _guard = session.renew_lock.lock().await;
+        match session.state_info().0 {
+            McpState::Ready => return Ok(Arc::clone(&session)),
+            McpState::Disabled => return Err(McpError::Disabled(name.to_string())),
+            McpState::Closed => return Err(McpError::NotAvailable(name.to_string())),
+            _ => {}
+        }
+        connect(&session, &self.workspace_dir, token).await?;
+        let (state, error) = session.state_info();
+        if state == McpState::Ready {
+            Ok(Arc::clone(&session))
+        } else {
+            Err(McpError::NotReady {
+                server: name.to_string(),
+                state,
+                error,
+            })
+        }
+    }
+
+    // --- MCP surfaces ---
+
+    /// Calls a tool on a server. Waits for init within
+    /// [`INIT_WAIT_BUDGET`], lazily renews a failed session once,
+    /// and returns the folded result (Go `RunTool` minus the T2
+    /// cap/registry layers).
+    pub async fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        args: &Value,
+        token: &CancellationToken,
+    ) -> Result<McpToolResult, McpError> {
+        let session = self.ready_session(server, token).await?;
+        let arguments = match args {
+            Value::Null => json!({}),
+            Value::Object(_) => args.clone(),
+            _ => {
+                return Err(McpError::Protocol(
+                    "error parsing parameters: arguments must be a JSON object".to_string(),
+                ));
+            }
+        };
+        let params = json!({"name": tool, "arguments": arguments});
+        let result = request(
+            &session,
+            "tools/call",
+            params,
+            Some(token),
+            session.config.timeout_duration(),
+        )
+        .await?;
+        Ok(tool_result_from_call(&result))
+    }
+
+    /// Lists tools fresh from the server, updates the filtered
+    /// cache, and returns the advertised definitions.
+    pub async fn list_tools(
+        &self,
+        server: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<McpToolDef>, McpError> {
+        let session = self.ready_session(server, token).await?;
+        let result = request(
+            &session,
+            "tools/list",
+            json!({}),
+            Some(token),
+            session.config.timeout_duration(),
+        )
+        .await?;
+        let tools = parse_defs(&result, "tools")?;
+        let tools = filter_tools(&session.config, tools);
+        lock(&session.inner).tools = tools.clone();
+        Ok(tools)
+    }
+
+    /// Lists resources, updating the cache. Servers that do not
+    /// advertise resources (or answer method-not-found) yield an
+    /// empty list, mirroring Go `getResources`.
+    pub async fn list_resources(
+        &self,
+        server: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<Value>, McpError> {
+        let session = self.ready_session(server, token).await?;
+        if lock(&session.inner).capabilities.get("resources").is_none() {
+            return Ok(Vec::new());
+        }
+        let result = match request(
+            &session,
+            "resources/list",
+            json!({}),
+            Some(token),
+            session.config.timeout_duration(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) if e.is_method_not_found() => {
+                eprintln!("MCP server {server} does not support resources/list: {e}");
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        };
+        let resources = parse_array(&result, "resources")?;
+        lock(&session.inner).resources = resources.clone();
+        Ok(resources)
+    }
+
+    /// Reads one resource's contents (raw content objects).
+    pub async fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<Value>, McpError> {
+        let session = self.ready_session(server, token).await?;
+        let result = request(
+            &session,
+            "resources/read",
+            json!({"uri": uri}),
+            Some(token),
+            session.config.timeout_duration(),
+        )
+        .await?;
+        parse_array(&result, "contents")
+    }
+
+    /// Lists prompts, updating the cache. Servers that do not
+    /// advertise prompts yield an empty list (Go `getPrompts`).
+    pub async fn list_prompts(
+        &self,
+        server: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<Value>, McpError> {
+        let session = self.ready_session(server, token).await?;
+        if lock(&session.inner).capabilities.get("prompts").is_none() {
+            return Ok(Vec::new());
+        }
+        let result = request(
+            &session,
+            "prompts/list",
+            json!({}),
+            Some(token),
+            session.config.timeout_duration(),
+        )
+        .await?;
+        let prompts = parse_array(&result, "prompts")?;
+        lock(&session.inner).prompts = prompts.clone();
+        Ok(prompts)
+    }
+
+    /// Gets one prompt with JSON-object arguments (raw result).
+    pub async fn get_prompt(
+        &self,
+        server: &str,
+        prompt: &str,
+        args: &Value,
+        token: &CancellationToken,
+    ) -> Result<McpPromptResult, McpError> {
+        let session = self.ready_session(server, token).await?;
+        let arguments = match args {
+            Value::Null => json!({}),
+            Value::Object(_) => args.clone(),
+            _ => {
+                return Err(McpError::Protocol(
+                    "error parsing parameters: arguments must be a JSON object".to_string(),
+                ));
+            }
+        };
+        let result = request(
+            &session,
+            "prompts/get",
+            json!({"name": prompt, "arguments": arguments}),
+            Some(token),
+            session.config.timeout_duration(),
+        )
+        .await?;
+        Ok(McpPromptResult {
+            description: result
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            messages: parse_array(&result, "messages")?,
+        })
+    }
+
+    /// Gets one prompt with string arguments and returns only the
+    /// user-role text messages (Go `GetPromptMessages`).
+    pub async fn get_prompt_messages_text(
+        &self,
+        server: &str,
+        prompt: &str,
+        args: &Value,
+        token: &CancellationToken,
+    ) -> Result<Vec<String>, McpError> {
+        let result = self.get_prompt(server, prompt, args, token).await?;
+        let mut texts = Vec::new();
+        for message in &result.messages {
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            if let Some(content) = message.get("content")
+                && content.get("type").and_then(Value::as_str) == Some("text")
+            {
+                texts.push(get_str(content, "text").to_string());
+            }
+        }
+        Ok(texts)
+    }
+}
+
+fn parse_array(result: &Value, key: &str) -> Result<Vec<Value>, McpError> {
+    match result.get(key) {
+        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(_) => Err(McpError::Protocol(format!(
+            "malformed response: '{key}' is not an array"
+        ))),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn parse_defs(result: &Value, key: &str) -> Result<Vec<McpToolDef>, McpError> {
+    Ok(parse_array(result, key)?
+        .iter()
+        .map(McpToolDef::from_value)
+        .collect())
+}
+
+// --- Connection establishment (spawn + initialize handshake) ---
+
+#[cfg(unix)]
+fn expand_tilde(command: &str) -> String {
+    // Go spawns `home.Long(command)`: a leading `~/` expands to the
+    // user's home directory.
+    if let Some(rest) = command.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return Path::new(&home).join(rest).display().to_string();
+    }
+    command.to_string()
+}
+
+#[cfg(unix)]
+fn nul_error(command: &str, args: &[String], env: &BTreeMap<String, String>) -> Option<String> {
+    if command.contains('\0') {
+        return Some("command contains a NUL byte".to_string());
+    }
+    for arg in args {
+        if arg.contains('\0') {
+            return Some("argument contains a NUL byte".to_string());
+        }
+    }
+    for (key, value) in env {
+        if key.contains('\0') || value.contains('\0') {
+            return Some(format!("environment variable {key:?} contains a NUL byte"));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+async fn spawn_transport(
+    session: &Arc<ServerSession>,
+    workspace_dir: &Path,
+) -> Result<(), McpError> {
+    let config = &session.config;
+    if let Some(err) = nul_error(&config.command, &config.args, &config.env) {
+        return Err(McpError::InvalidConfig(err));
+    }
+    let mut cmd = Command::new(expand_tilde(&config.command));
+    cmd.args(&config.args)
+        .envs(&config.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if !workspace_dir.as_os_str().is_empty() {
+        cmd.current_dir(workspace_dir);
+    }
+    // Own process group (Go `Setpgid=true`, `process_unix.go`):
+    // pgid == pid, so `kill(-pid, ...)` reaps grandchildren too.
+    //
+    // SAFETY: `pre_exec` runs in the child after fork, before exec.
+    // `setpgid` touches no memory and is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        McpError::Transport(format!(
+            "failed to start MCP server '{}': {e}",
+            session.name
+        ))
+    })?;
+    let pid = child.id();
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(McpError::Transport(format!(
+            "mcp server '{}' pipes unavailable",
+            session.name
+        )));
+    };
+    let child_arc = Arc::new(AsyncMutex::new(child));
+    let generation = {
+        let mut inner = lock(&session.inner);
+        inner.generation += 1;
+        inner.exited = false;
+        inner.shutdown = false;
+        inner.pid = pid;
+        inner.generation
+    };
+    *session.writer.lock().await = Some(stdin);
+    *session.child.lock().await = Some(Arc::clone(&child_arc));
+
+    spawn_stderr_pump(Arc::clone(session), stderr);
+    spawn_reader(Arc::clone(session), generation, stdout);
+    spawn_waiter(Arc::clone(session), generation, child_arc);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn spawn_transport(
+    _session: &Arc<ServerSession>,
+    _workspace_dir: &Path,
+) -> Result<(), McpError> {
+    Err(McpError::Transport(
+        "stdio transport unavailable on this platform".to_string(),
+    ))
+}
+
+#[cfg(unix)]
+fn spawn_stderr_pump(session: Arc<ServerSession>, stderr: tokio::process::ChildStderr) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            {
+                let mut inner = lock(&session.inner);
+                inner.stderr_tail.push_back(line.clone());
+                while inner.stderr_tail.len() > STDERR_TAIL_CAPACITY {
+                    inner.stderr_tail.pop_front();
+                }
+            }
+            eprintln!("MCP server {}: {line}", session.name);
+        }
+    });
+}
+
+#[cfg(unix)]
+fn spawn_reader(session: Arc<ServerSession>, generation: u64, stdout: ChildStdout) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("MCP server {} sent invalid JSON: {e}: {line}", session.name);
+                    continue;
+                }
+            };
+            if let Some(method) = value.get("method").and_then(Value::as_str) {
+                let method = method.to_string();
+                if let Some(id) = value.get("id").cloned() {
+                    // Server -> client request. Crush installs no
+                    // sampling/elicitation handlers: answer ping,
+                    // refuse the rest as method-not-found.
+                    let response = if method == "ping" {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": CODE_METHOD_NOT_FOUND,
+                                "message": format!("Method not found: {method}"),
+                            }
+                        })
+                    };
+                    let _ = write_line(&session, &response).await;
+                } else {
+                    // Server notification: forward to subscribers
+                    // (list-changed, logging, channel pushes land
+                    // in later tasks).
+                    let _ = session.notifications.send(value);
+                }
+                continue;
+            }
+            if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                let sender = lock(&session.inner).pending.remove(&id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(Ok(value));
+                }
+            }
+        }
+        mark_exited(
+            &session,
+            generation,
+            "server exited: connection closed (EOF)".to_string(),
+        );
+    });
+}
+
+#[cfg(unix)]
+fn spawn_waiter(session: Arc<ServerSession>, generation: u64, child: Arc<AsyncMutex<Child>>) {
+    tokio::spawn(async move {
+        loop {
+            // Reap first: try_wait reaps a zombie even if this
+            // generation was already retired by terminate_transport.
+            let exited = {
+                let mut guard = child.lock().await;
+                match guard.try_wait() {
+                    Ok(Some(status)) => Some(format!("server exited ({status})")),
+                    Ok(None) => None,
+                    Err(e) => Some(format!("server exited: failed to wait: {e}")),
+                }
+            };
+            if let Some(reason) = exited {
+                lock(&session.inner).exited = true;
+                mark_exited(&session, generation, reason);
+                return;
+            }
+            // Retire when this transport generation is replaced.
+            if lock(&session.inner).generation != generation {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+}
+
+/// Spawns the transport and runs the initialize handshake, then
+/// populates the tools/prompts caches and marks the session Ready.
+/// Any failure kills the process group (Go cancel parity), lands
+/// the session in Failed, and returns the error.
+async fn connect(
+    session: &Arc<ServerSession>,
+    workspace_dir: &Path,
+    token: &CancellationToken,
+) -> Result<(), McpError> {
+    session.set_state(McpState::Connecting, None);
+    match connect_inner(session, workspace_dir, token).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Go: session context cancel SIGKILLs the whole group.
+            terminate_transport(session, Duration::from_secs(1), true, "connection closed").await;
+            if !lock(&session.inner).shutdown {
+                // terminate sets shutdown; clear it so lazy renew is
+                // allowed, then record the failure.
+                lock(&session.inner).shutdown = false;
+            }
+            session.set_state(McpState::Failed, Some(err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+async fn connect_inner(
+    session: &Arc<ServerSession>,
+    workspace_dir: &Path,
+    token: &CancellationToken,
+) -> Result<(), McpError> {
+    spawn_transport(session, workspace_dir).await?;
+    let timeout = session.config.timeout_duration();
+
+    let params = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {"roots": {"listChanged": true}},
+        "clientInfo": {
+            "name": CLIENT_NAME,
+            "title": CLIENT_TITLE,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    });
+    let init = request(session, "initialize", params, Some(token), timeout).await?;
+
+    let protocol_version = init
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol_version.as_str()) {
+        return Err(McpError::Protocol(format!(
+            "unsupported protocol version: {protocol_version:?}"
+        )));
+    }
+    {
+        let mut inner = lock(&session.inner);
+        inner.protocol_version = Some(protocol_version);
+        inner.server_info = init.get("serverInfo").cloned().unwrap_or(Value::Null);
+        inner.capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
+    }
+
+    write_line(
+        session,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+    )
+    .await?;
+
+    // tools/list always (Go registerSessionTools), filtered.
+    let tools_result = request(session, "tools/list", json!({}), Some(token), timeout).await?;
+    let tools = filter_tools(&session.config, parse_defs(&tools_result, "tools")?);
+    lock(&session.inner).tools = tools;
+
+    // prompts/list only when advertised (Go getPrompts gate).
+    if lock(&session.inner).capabilities.get("prompts").is_some() {
+        let prompts_result =
+            request(session, "prompts/list", json!({}), Some(token), timeout).await?;
+        lock(&session.inner).prompts = parse_array(&prompts_result, "prompts")?;
+    }
+
+    if lock(&session.inner).shutdown {
+        return Err(McpError::Transport("connection closed".to_string()));
+    }
+    session.set_state(McpState::Ready, None);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_parsing_matches_go_json_tags() {
+        let configs = parse_mcp_configs(&json!({
+            "mcp": {
+                "fs": {
+                    "command": "npx",
+                    "args": ["-y", "server-fs"],
+                    "env": {"ROOT": "/tmp"},
+                    "type": "stdio",
+                    "timeout": 30,
+                    "disabled_tools": ["rm"],
+                    "enabled_tools": ["ls"],
+                },
+                "remote": {"type": "http", "url": "http://x/mcp", "headers": {"A": "b"}},
+                "off": {"command": "x", "disabled": true},
+            }
+        }));
+        assert_eq!(configs.len(), 3);
+        let fs = &configs["fs"];
+        assert_eq!(fs.command, "npx");
+        assert_eq!(fs.args, vec!["-y".to_string(), "server-fs".to_string()]);
+        assert_eq!(fs.env["ROOT"], "/tmp");
+        assert!(fs.is_stdio());
+        assert_eq!(fs.timeout_duration(), Duration::from_secs(30));
+        assert_eq!(configs["remote"].url, "http://x/mcp");
+        assert_eq!(configs["remote"].headers["A"], "b");
+        assert!(!configs["remote"].is_stdio());
+        assert!(configs["off"].disabled);
+        assert!(configs["off"].is_stdio(), "empty type defaults to stdio");
+        assert_eq!(configs["off"].timeout_duration(), DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn tool_result_folding_matches_go() {
+        // Empty content -> empty text.
+        let r = tool_result_from_call(&json!({"content": []}));
+        assert_eq!(r.type_, "text");
+        assert_eq!(r.content, "");
+        // Text join + first non-empty image wins.
+        let r = tool_result_from_call(&json!({
+            "content": [
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "image", "data": "", "mimeType": "image/png"},
+                {"type": "image", "data": "aGk=", "mimeType": "image/png"},
+            ]
+        }));
+        assert_eq!(r.type_, "image");
+        assert_eq!(r.content, "a\nb");
+        assert_eq!(r.data, b"hi");
+        // Audio when no image.
+        let r = tool_result_from_call(&json!({
+            "content": [{"type": "audio", "data": "aGk=", "mimeType": "audio/wav"}]
+        }));
+        assert_eq!(r.type_, "media");
+        assert_eq!(r.media_type, "audio/wav");
+        assert_eq!(r.data, b"hi");
+    }
+
+    #[test]
+    fn filter_tools_allow_then_deny() {
+        let cfg = McpServerConfig {
+            enabled_tools: vec!["a".into(), "b".into()],
+            disabled_tools: vec!["b".into()],
+            ..Default::default()
+        };
+        let mk = |name: &str| McpToolDef {
+            name: name.into(),
+            title: None,
+            description: None,
+            input_schema: Value::Null,
+            raw: Value::Null,
+        };
+        let out = filter_tools(&cfg, vec![mk("a"), mk("b"), mk("c")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "a");
+    }
+
+    #[test]
+    fn state_spellings_match_go() {
+        assert_eq!(McpState::Disabled.as_str(), "disabled");
+        assert_eq!(McpState::Connecting.as_str(), "starting");
+        assert_eq!(McpState::Ready.as_str(), "connected");
+        assert_eq!(McpState::Failed.as_str(), "error");
+    }
+}
