@@ -470,7 +470,8 @@ pub struct McpToolResult {
 /// Decodes base64 media data into raw bytes (`ensureRawBytes`
 /// parity): base64-looking ASCII is decoded (padded or raw);
 /// anything else is already raw bytes and returned unchanged.
-fn ensure_raw_bytes(data: &str) -> Vec<u8> {
+/// Shared with the tools registry's resource-blob decoding.
+pub(crate) fn ensure_raw_bytes(data: &str) -> Vec<u8> {
     use base64::{
         Engine as _,
         engine::general_purpose::{STANDARD, STANDARD_NO_PAD},

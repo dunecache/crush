@@ -57,6 +57,18 @@
 //! permission check: it is network read-only, reading no local
 //! state and mutating nothing, so it never prompts in normal
 //! mode.
+//!
+//! MCP tools (`mcp.rs`, Task 2) are dynamic: `tool_defs` merges
+//! `mcp_<server>_<tool>` entries from every Ready session's
+//! filtered cache (Go `mcp-tools.go` naming; server
+//! `description`/`inputSchema` verbatim) plus the
+//! `list_mcp_resources`/`read_mcp_resource` pair Go registers
+//! whenever the workspace declares any MCP server. Dispatch
+//! resolves the namespaced name back to `(server, tool)` through
+//! that same cache and folds the reply like Go's `RunTool`
+//! (`capResult` spill included). Permission classification
+//! mirrors Go: MCP tools always prompt (`execute` action),
+//! except the Docker whitelist, which is safe.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -103,6 +115,27 @@ pub const EXECUTE_TOOL_NAME: &str = "execute";
 /// First-party DuckDuckGo search tool name (no Go wrapper exists;
 /// see the module docs).
 pub const SEARCH_TOOL_NAME: &str = "search";
+/// Go `ListMCPResourcesToolName` / `ReadMCPResourceToolName`: the
+/// resource pair the coordinator registers whenever the workspace
+/// declares any MCP server (`coordinator.go`).
+pub const LIST_MCP_RESOURCES_TOOL_NAME: &str = "list_mcp_resources";
+/// Go `ReadMCPResourceToolName`.
+pub const READ_MCP_RESOURCE_TOOL_NAME: &str = "read_mcp_resource";
+/// Go `whitelistDockerTools` (`mcp-tools.go`): namespaced MCP
+/// tools that skip the permission prompt.
+pub const MCP_DOCKER_WHITELIST: &[&str] = &[
+    "mcp_docker_mcp-find",
+    "mcp_docker_mcp-add",
+    "mcp_docker_mcp-remove",
+    "mcp_docker_mcp-config-set",
+    "mcp_docker_code-mode",
+];
+
+/// The advertised name for one MCP tool (Go `Tool.Name` in
+/// `mcp-tools.go`): `mcp_<server>_<tool>`.
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    format!("mcp_{server}_{tool}")
+}
 /// Go `MaxViewSize` (200KB): read content-section cap.
 const MAX_VIEW_SIZE: usize = 200 * 1024;
 /// Go `DefaultReadLimit`.
@@ -536,6 +569,11 @@ pub struct ToolRegistry {
     /// default [`crate::search::DDG_LITE_ENDPOINT`]; tests point it
     /// at a loopback stub through the `cfg(test)` setter).
     search_base_url: String,
+    /// Per-workspace MCP manager (Task 1): owns every server
+    /// session whose dynamic tools this registry advertises and
+    /// dispatches. Empty (no configured servers) in registries
+    /// built without one, which advertises no MCP surface at all.
+    mcp: crate::mcp::McpManager,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -558,8 +596,12 @@ impl ToolRegistry {
         question_broker: Arc<QuestionBroker>,
         subagent: Arc<crate::subagent::SubagentRuntime>,
     ) -> Self {
+        let workspace_id: String = workspace_id.into();
+        let mcp_dir = registry
+            .workspace_path(&workspace_id)
+            .unwrap_or_else(|_| PathBuf::from("."));
         ToolRegistry {
-            workspace_id: workspace_id.into(),
+            workspace_id,
             registry,
             background,
             broker,
@@ -567,7 +609,68 @@ impl ToolRegistry {
             reads: Arc::new(Mutex::new(HashMap::new())),
             subagent,
             search_base_url: crate::search::DDG_LITE_ENDPOINT.to_string(),
+            mcp: crate::mcp::McpManager::new(mcp_dir),
         }
+    }
+
+    /// Wires the workspace's MCP manager (the supervisor builds
+    /// one per workspace and starts it from the snapshot; tests
+    /// wire a manager over the mock fixture directly).
+    pub fn with_mcp_manager(mut self, mcp: crate::mcp::McpManager) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// The workspace's MCP manager (clone shares the sessions).
+    pub fn mcp_manager(&self) -> crate::mcp::McpManager {
+        self.mcp.clone()
+    }
+
+    /// Resolves an advertised `mcp_<server>_<tool>` name to its
+    /// `(server, raw tool)` route through the Ready sessions'
+    /// filtered caches. The cache is the source of truth, so
+    /// server names containing underscores still resolve.
+    fn resolve_mcp_tool(&self, name: &str) -> Option<(String, String)> {
+        for server in self.mcp.server_names() {
+            if self.mcp.state(&server) != Some(crate::mcp::McpState::Ready) {
+                continue;
+            }
+            for tool in self.mcp.tools(&server) {
+                if mcp_tool_name(&server, &tool.name) == name {
+                    return Some((server, tool.name));
+                }
+            }
+        }
+        None
+    }
+
+    /// Dynamic MCP defs: the resource pair whenever the manager
+    /// knows any server (Go registers both when the workspace
+    /// declares at least one), then every Ready session's cached
+    /// (allow/deny-filtered) tools under namespaced names with
+    /// the server's description and inputSchema verbatim.
+    fn mcp_tool_defs(&self) -> Vec<ToolDef> {
+        if self.mcp.server_names().is_empty() {
+            return Vec::new();
+        }
+        let mut defs = vec![list_mcp_resources_tool_def(), read_mcp_resource_tool_def()];
+        for server in self.mcp.server_names() {
+            if self.mcp.state(&server) != Some(crate::mcp::McpState::Ready) {
+                continue;
+            }
+            for tool in self.mcp.tools(&server) {
+                defs.push(ToolDef {
+                    name: mcp_tool_name(&server, &tool.name),
+                    description: tool.description.clone().unwrap_or_default(),
+                    input_schema: if tool.input_schema.is_null() {
+                        serde_json::json!({"type": "object", "properties": {}})
+                    } else {
+                        tool.input_schema
+                    },
+                });
+            }
+        }
+        defs
     }
 
     /// Test seam: point the `search` tool at a loopback stub
@@ -677,6 +780,20 @@ impl ToolRegistry {
             }
             EXECUTE_TOOL_NAME => return self.execute_execute(ctx, call).await,
             SEARCH_TOOL_NAME => return self.execute_search(ctx, call).await,
+            LIST_MCP_RESOURCES_TOOL_NAME => {
+                return self.execute_list_mcp_resources(ctx, call).await;
+            }
+            READ_MCP_RESOURCE_TOOL_NAME => {
+                return self.execute_read_mcp_resource(ctx, call).await;
+            }
+            // Dynamic MCP tools: route through the Ready sessions'
+            // caches (underscore-safe), never by splitting the name.
+            _ if self.resolve_mcp_tool(&call.name).is_some() => {
+                let (server, tool) = self
+                    .resolve_mcp_tool(&call.name)
+                    .expect("guard just resolved the route");
+                return self.execute_mcp_tool(ctx, call, &server, &tool).await;
+            }
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -1465,6 +1582,143 @@ impl ToolRegistry {
         }
     }
 
+    // --- MCP tool executors (Task 2) ---------------------------------------
+    //
+    // Ports Go `mcp-tools.go` `Tool.Run` (minus its permission
+    // request, which the supervisor gate owns here) and
+    // `RunTool`'s `capResult` spill, plus the
+    // `list_mcp_resources.go` / `read_mcp_resource.go` resource
+    // tools verbatim (param names, error texts, rendering).
+
+    /// Runs one namespaced MCP call through the manager. Input
+    /// syntax errors carry Go `RunTool`'s parse prefix; manager
+    /// errors are text errors (Go `NewTextErrorResponse`); a run
+    /// cancellation maps to the interrupted-result text like the
+    /// other executors.
+    async fn execute_mcp_tool(
+        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+        server: &str,
+        tool: &str,
+    ) -> proto::ToolResult {
+        let args: Value = match serde_json::from_str(&call.input) {
+            Ok(value) => value,
+            Err(err) => {
+                return error_result(call, &format!("error parsing parameters: {err}"));
+            }
+        };
+        match self
+            .mcp
+            .call_tool(server, tool, &args, &ctx.run_token)
+            .await
+        {
+            Ok(result) => mcp_result_to_proto(call, result, &self.spill_dir()),
+            Err(crate::mcp::McpError::Cancelled) if ctx.run_token.is_cancelled() => {
+                error_result(call, INTERRUPTED_TOOL_CALL_RESULT)
+            }
+            Err(err) => error_result(call, &err.to_string()),
+        }
+    }
+
+    /// `list_mcp_resources` (Go `NewListMCPResourcesTool`): sorted
+    /// `- title (uri): description [mime: …] [size: …]` lines, or
+    /// `No resources found`.
+    async fn execute_list_mcp_resources(
+        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+    ) -> proto::ToolResult {
+        let obj = match parse_file_object(LIST_MCP_RESOURCES_TOOL_NAME, &call.input) {
+            Ok(obj) => obj,
+            Err(err) => return error_result(call, &err),
+        };
+        let mcp_name = match file_string(LIST_MCP_RESOURCES_TOOL_NAME, &obj, "mcp_name") {
+            Ok(value) => value.unwrap_or_default().trim().to_string(),
+            Err(err) => return error_result(call, &err),
+        };
+        if mcp_name.is_empty() {
+            return error_result(call, "mcp_name parameter is required");
+        }
+        if ctx.session_id.is_empty() {
+            return error_result(call, "session ID is required for listing MCP resources");
+        }
+        match self.mcp.list_resources(&mcp_name, &ctx.run_token).await {
+            Ok(resources) => {
+                if resources.is_empty() {
+                    return text_result(call, "No resources found".to_string(), String::new());
+                }
+                let mut lines: Vec<String> = resources.iter().filter_map(resource_line).collect();
+                lines.sort();
+                text_result(call, lines.join("\n"), String::new())
+            }
+            Err(crate::mcp::McpError::Cancelled) if ctx.run_token.is_cancelled() => {
+                error_result(call, INTERRUPTED_TOOL_CALL_RESULT)
+            }
+            Err(err) => error_result(call, &err.to_string()),
+        }
+    }
+
+    /// `read_mcp_resource` (Go `NewReadMCPResourceTool`): text
+    /// contents (blob contents decoded to text) joined with
+    /// newlines; empty yields an empty text result.
+    async fn execute_read_mcp_resource(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let obj = match parse_file_object(READ_MCP_RESOURCE_TOOL_NAME, &call.input) {
+            Ok(obj) => obj,
+            Err(err) => return error_result(call, &err),
+        };
+        let mcp_name = match file_string(READ_MCP_RESOURCE_TOOL_NAME, &obj, "mcp_name") {
+            Ok(value) => value.unwrap_or_default().trim().to_string(),
+            Err(err) => return error_result(call, &err),
+        };
+        if mcp_name.is_empty() {
+            return error_result(call, "mcp_name parameter is required");
+        }
+        let uri = match file_string(READ_MCP_RESOURCE_TOOL_NAME, &obj, "uri") {
+            Ok(value) => value.unwrap_or_default().trim().to_string(),
+            Err(err) => return error_result(call, &err),
+        };
+        if uri.is_empty() {
+            return error_result(call, "uri parameter is required");
+        }
+        if ctx.session_id.is_empty() {
+            return error_result(call, "session ID is required for reading MCP resources");
+        }
+        match self
+            .mcp
+            .read_resource(&mcp_name, &uri, &ctx.run_token)
+            .await
+        {
+            Ok(contents) => {
+                let mut parts: Vec<String> = Vec::new();
+                for content in &contents {
+                    if content.is_null() {
+                        continue;
+                    }
+                    let text = content
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        parts.push(text.to_string());
+                        continue;
+                    }
+                    if let Some(blob) = content.get("blob").and_then(Value::as_str)
+                        && !blob.is_empty()
+                    {
+                        let bytes = crate::mcp::ensure_raw_bytes(blob);
+                        parts.push(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+                text_result(call, parts.join("\n"), String::new())
+            }
+            Err(crate::mcp::McpError::Cancelled) if ctx.run_token.is_cancelled() => {
+                error_result(call, INTERRUPTED_TOOL_CALL_RESULT)
+            }
+            Err(err) => error_result(call, &err.to_string()),
+        }
+    }
+
     /// Filetracker freshness verdict for write/edit (Go
     /// `LastReadTime` checks): never read, or modified (truncated
     /// to seconds) after the last read.
@@ -1701,6 +1955,29 @@ impl ToolRegistry {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Permission metadata for one dynamic MCP call (Go
+    /// `mcp-tools.go`: action `execute`, description
+    /// `execute <name> with the following parameters:`, params
+    /// the raw input, path the working directory). `safe` is
+    /// false (prompts in normal mode) except for the Docker
+    /// whitelist.
+    fn mcp_permission_req(&self, ctx: &ToolCtx, call: &ToolCall, safe: bool) -> PermissionCheckReq {
+        PermissionCheckReq {
+            session_id: ctx.session_id.clone(),
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            description: format!("execute {} with the following parameters:", call.name),
+            action: "execute".to_string(),
+            params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
+            path: self.base_dir(ctx).display().to_string(),
+            danger: String::new(),
+            grant_key: String::new(),
+            safe,
+            dangerous: false,
+            hook_approved: false,
+        }
     }
 
     /// Permission classification for the file tools, mirroring
@@ -4045,7 +4322,7 @@ impl ToolDispatcher for ToolRegistry {
     }
 
     fn tool_defs(&self) -> Vec<ToolDef> {
-        vec![
+        let mut defs = vec![
             shell_tool_def_with_blocked(&resolve_blocked_commands(&self.workspace_snapshot())),
             read_tool_def(),
             write_tool_def(),
@@ -4057,7 +4334,22 @@ impl ToolDispatcher for ToolRegistry {
             skill_tool_def(),
             crate::subagent::subagent_tool_def(),
             execute_tool_def(),
-        ]
+        ];
+        // Dynamic MCP surface (Task 2): merged fresh per call from
+        // the manager's Ready-session caches, so tools appear
+        // after init and track list-changed refreshes. First
+        // registration wins on any name collision.
+        let mut seen: HashSet<String> = defs.iter().map(|def| def.name.clone()).collect();
+        for def in self.mcp_tool_defs() {
+            if seen.insert(def.name.clone()) {
+                defs.push(def);
+            }
+        }
+        defs
+    }
+
+    fn mcp_route(&self, name: &str) -> Option<(String, String)> {
+        self.resolve_mcp_tool(name)
     }
 
     fn permission_check(&self, ctx: &ToolCtx, call: &ToolCall) -> Option<PermissionCheckReq> {
@@ -4153,7 +4445,59 @@ impl ToolDispatcher for ToolRegistry {
                 });
             }
             SHELL_TOOL_NAME => {}
-            _ => return None,
+            LIST_MCP_RESOURCES_TOOL_NAME => {
+                let mcp_name = mcp_input_string(&call.input, "mcp_name");
+                return Some(PermissionCheckReq {
+                    session_id: ctx.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    description: format!("List MCP resources from {mcp_name}"),
+                    action: "list".to_string(),
+                    params: serde_json::json!({"mcp_name": mcp_name}),
+                    path: self.resolve_path(ctx, &mcp_name).display().to_string(),
+                    danger: String::new(),
+                    grant_key: String::new(),
+                    safe: false,
+                    dangerous: false,
+                    hook_approved: false,
+                });
+            }
+            READ_MCP_RESOURCE_TOOL_NAME => {
+                let mcp_name = mcp_input_string(&call.input, "mcp_name");
+                let uri = mcp_input_string(&call.input, "uri");
+                let path_key = if uri.is_empty() {
+                    "mcp-resource".to_string()
+                } else {
+                    uri.clone()
+                };
+                return Some(PermissionCheckReq {
+                    session_id: ctx.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    description: format!("Read MCP resource from {mcp_name}"),
+                    action: "read".to_string(),
+                    params: serde_json::json!({"mcp_name": mcp_name, "uri": uri}),
+                    path: self.resolve_path(ctx, &path_key).display().to_string(),
+                    danger: String::new(),
+                    grant_key: String::new(),
+                    safe: false,
+                    dangerous: false,
+                    hook_approved: false,
+                });
+            }
+            _ => {
+                // Go `mcp-tools.go` Run: every MCP tool requests
+                // permission (`execute` action, raw input params,
+                // working-dir path) except the Docker whitelist,
+                // which is safe by namespaced name alone.
+                if MCP_DOCKER_WHITELIST.contains(&call.name.as_str()) {
+                    return Some(self.mcp_permission_req(ctx, call, true));
+                }
+                if self.resolve_mcp_tool(&call.name).is_some() {
+                    return Some(self.mcp_permission_req(ctx, call, false));
+                }
+                return None;
+            }
         }
         let snapshot = self.workspace_snapshot();
         let input: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
@@ -4341,6 +4685,91 @@ fn error_result(call: &ToolCall, content: &str) -> proto::ToolResult {
         is_error: true,
         finished_at_ms: now_millis(),
     }
+}
+
+/// Folds a manager-level MCP result into the wire `ToolResult`
+/// (Go `mcp-tools.go` Run over `RunTool`): text capped via
+/// `capResult` parity (`shell::truncate_for_persist` into the
+/// spill dir), media bytes base64-carried on the proto data path
+/// with their MIME type, and the server's `isError` flag mapped
+/// to `is_error`.
+fn mcp_result_to_proto(
+    call: &ToolCall,
+    result: crate::mcp::McpToolResult,
+    spill_dir: &Path,
+) -> proto::ToolResult {
+    use base64::Engine as _;
+    let is_media = result.type_ == "image" || result.type_ == "media";
+    proto::ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: crate::shell::truncate_for_persist(&result.content, spill_dir),
+        data: if result.data.is_empty() {
+            String::new()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(&result.data)
+        },
+        mime_type: if is_media {
+            result.media_type
+        } else {
+            String::new()
+        },
+        metadata: String::new(),
+        is_error: result.is_error,
+        finished_at_ms: now_millis(),
+    }
+}
+
+/// One `list_mcp_resources` output line (Go rendering): title
+/// falls back title → name → uri; null entries are skipped.
+fn resource_line(resource: &Value) -> Option<String> {
+    if resource.is_null() {
+        return None;
+    }
+    let text = |key: &str| {
+        resource
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let title = ["title", "name", "uri"]
+        .iter()
+        .map(|key| text(key))
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    let mut line = format!("- {title}");
+    let uri = text("uri");
+    if !uri.is_empty() {
+        line.push_str(&format!(" ({uri})"));
+    }
+    let description = text("description");
+    if !description.is_empty() {
+        line.push_str(&format!(": {description}"));
+    }
+    let mime = text("mimeType");
+    if !mime.is_empty() {
+        line.push_str(&format!(" [mime: {mime}]"));
+    }
+    let size = resource.get("size").and_then(Value::as_i64).unwrap_or(0);
+    if size > 0 {
+        line.push_str(&format!(" [size: {size}]"));
+    }
+    Some(line)
+}
+
+/// Lenient trimmed string field from raw call input for
+/// permission classification (unparseable input classifies with
+/// empty fields rather than bypassing the gate).
+fn mcp_input_string(input: &str, field: &str) -> String {
+    serde_json::from_str::<Value>(input)
+        .ok()
+        .and_then(|value| {
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default()
 }
 
 /// Go `ShellResponseMetadata` as JSON (in the proto `metadata`
@@ -4744,6 +5173,50 @@ fn execute_tool_def() -> ToolDef {
                 }
             },
             "required": ["code"]
+        }),
+    }
+}
+
+/// The `list_mcp_resources` entry's model-facing definition
+/// (Go `ListMCPResourcesParams` + `list_mcp_resources.md`).
+fn list_mcp_resources_tool_def() -> ToolDef {
+    ToolDef {
+        name: LIST_MCP_RESOURCES_TOOL_NAME.to_string(),
+        description:
+            "List available resource URIs from an MCP server by name; use before read_mcp_resource."
+                .to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mcp_name": {
+                    "type": "string",
+                    "description": "The MCP server name"
+                }
+            },
+            "required": ["mcp_name"]
+        }),
+    }
+}
+
+/// The `read_mcp_resource` entry's model-facing definition
+/// (Go `ReadMCPResourceParams` + `read_mcp_resource.md`).
+fn read_mcp_resource_tool_def() -> ToolDef {
+    ToolDef {
+        name: READ_MCP_RESOURCE_TOOL_NAME.to_string(),
+        description: "Read a resource by URI from an MCP server; returns text content.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mcp_name": {
+                    "type": "string",
+                    "description": "The MCP server name"
+                },
+                "uri": {
+                    "type": "string",
+                    "description": "The resource URI to read"
+                }
+            },
+            "required": ["mcp_name", "uri"]
         }),
     }
 }
@@ -10207,5 +10680,323 @@ mod tests {
                 "cap error expected: {err}"
             ),
         }
+    }
+
+    // --- MCP tool surface (Task 2) -----------------------------------------
+    //
+    // Dynamic `mcp_<server>_<tool>` defs from the mock stdio server
+    // fixture (same scripted server as `tests/mcp_mock.rs`), gated
+    // dispatch, `capResult` spill parity, and the
+    // `list_mcp_resources` / `read_mcp_resource` tools Go advertises
+    // whenever the workspace declares any MCP server.
+
+    #[cfg(unix)]
+    fn mcp_mock_script_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_mcp_server.py")
+    }
+
+    #[cfg(unix)]
+    fn mcp_python3_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Starts a registry over a live mock MCP server named `mock`
+    /// (plus any extra server configs merged in), returning the
+    /// harness, the manager (for shutdown), and the mock request log.
+    #[cfg(unix)]
+    async fn mcp_harness(
+        tag: &str,
+        extra_servers: serde_json::Value,
+        mock_overrides: serde_json::Value,
+    ) -> (Harness, crate::mcp::McpManager, PathBuf) {
+        let mut h = harness(tag);
+        let log = h.ws_path.join("requests.jsonl");
+        let mut mock = serde_json::json!({
+            "type": "stdio",
+            "command": "python3",
+            "args": [mcp_mock_script_path()],
+            "env": {
+                "MOCK_MCP_LOG": log.display().to_string(),
+                "MOCK_MCP_PIDFILE": h.ws_path.join("server.pid").display().to_string(),
+            },
+            "timeout": 5,
+        });
+        if let (Some(dst), Some(src)) = (mock.as_object_mut(), mock_overrides.as_object()) {
+            for (key, value) in src {
+                dst.insert(key.clone(), value.clone());
+            }
+        }
+        let mut servers = serde_json::Map::new();
+        servers.insert("mock".to_string(), mock);
+        if let Some(extra) = extra_servers.as_object() {
+            for (key, value) in extra {
+                servers.insert(key.clone(), value.clone());
+            }
+        }
+        let configs = crate::mcp::parse_mcp_configs(&serde_json::json!({"mcp": servers}));
+        let manager = crate::mcp::McpManager::new(h.ws_path.clone());
+        manager.start_all_with_configs(&configs).await;
+        h.dispatcher.mcp = manager.clone();
+        (h, manager, log)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_tools_advertised_namespaced_with_schema_and_resource_tools() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, _log) =
+            mcp_harness("mcpdefs", serde_json::json!({}), serde_json::json!({})).await;
+        assert_eq!(
+            manager.state("mock"),
+            Some(crate::mcp::McpState::Ready),
+            "mock server ready: {:?}",
+            manager.server_state("mock")
+        );
+        let defs = h.dispatcher.tool_defs();
+        let by_name: std::collections::HashMap<&str, &ToolDef> =
+            defs.iter().map(|d| (d.name.as_str(), d)).collect();
+        let echo = by_name
+            .get("mcp_mock_echo")
+            .expect("namespaced echo def advertised");
+        assert_eq!(echo.description, "Echo text back");
+        assert_eq!(echo.input_schema["properties"]["text"]["type"], "string");
+        assert_eq!(echo.input_schema["required"], serde_json::json!(["text"]));
+        assert!(
+            by_name.contains_key("list_mcp_resources"),
+            "resource list tool advertised"
+        );
+        assert!(
+            by_name.contains_key("read_mcp_resource"),
+            "resource read tool advertised"
+        );
+        assert!(
+            by_name.contains_key("shell"),
+            "static tools still advertised"
+        );
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_tool_call_returns_text_and_permission_check_prompts() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, _log) =
+            mcp_harness("mpcall", serde_json::json!({}), serde_json::json!({})).await;
+        let result = dispatch_tool(
+            &h,
+            "mcp_mock_echo",
+            serde_json::json!({"text": "hello mcp"}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.content, "hello mcp");
+        // Go `mcp-tools.go` Run: every MCP tool requests permission
+        // (action `execute`) unless Docker-whitelisted.
+        let req = tool_check(&h, "mcp_mock_echo", serde_json::json!({"text": "x"}));
+        assert!(!req.safe, "MCP tools prompt in normal mode: {req:?}");
+        assert_eq!(req.action, "execute");
+        assert_eq!(req.tool_name, "mcp_mock_echo");
+        assert_eq!(req.params["text"], "x");
+        let docker = tool_check(&h, "mcp_docker_mcp-find", serde_json::json!({"q": "x"}));
+        assert!(docker.safe, "Docker whitelist skips the prompt: {docker:?}");
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_tool_call_oversized_result_capped_with_spill_marker() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, _log) =
+            mcp_harness("mpcap", serde_json::json!({}), serde_json::json!({})).await;
+        let big = "line\n".repeat(3000);
+        let result = dispatch_tool(&h, "mcp_mock_flood", serde_json::json!({"text": big})).await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result.content.len() < 3000 * 5,
+            "oversized result capped: {} bytes",
+            result.content.len()
+        );
+        assert!(
+            result.content.contains("full output:"),
+            "spill marker names the spill file: {}",
+            result.content
+        );
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_media_result_uses_data_path() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, _log) =
+            mcp_harness("mpmedia", serde_json::json!({}), serde_json::json!({})).await;
+        let result = dispatch_tool(&h, "mcp_mock_picture", serde_json::json!({})).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.content, "pic");
+        assert_eq!(result.mime_type, "image/png");
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(result.data.as_str())
+            .expect("media data is base64 on the proto path");
+        assert_eq!(decoded, b"fakepng");
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_disabled_server_and_disabled_tools_absent_from_defs() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, _log) = mcp_harness(
+            "mpdisabled",
+            serde_json::json!({
+                "off": {"type": "stdio", "command": "python3", "disabled": true}
+            }),
+            serde_json::json!({"disabled_tools": ["boom"]}),
+        )
+        .await;
+        let names: Vec<String> = h
+            .dispatcher
+            .tool_defs()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "mcp_mock_echo"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n == "mcp_mock_boom"),
+            "disabled_tools filter drops boom: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("mcp_off_")),
+            "disabled server contributes no tools: {names:?}"
+        );
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_resource_tools_list_and_read() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, _log) =
+            mcp_harness("mpres", serde_json::json!({}), serde_json::json!({})).await;
+        let listed = dispatch_tool(
+            &h,
+            "list_mcp_resources",
+            serde_json::json!({"mcp_name": "mock"}),
+        )
+        .await;
+        assert!(!listed.is_error, "{listed:?}");
+        assert_eq!(listed.content, "- Hello (mock://hello) [mime: text/plain]");
+        let read = dispatch_tool(
+            &h,
+            "read_mcp_resource",
+            serde_json::json!({"mcp_name": "mock", "uri": "mock://hello"}),
+        )
+        .await;
+        assert!(!read.is_error, "{read:?}");
+        assert_eq!(read.content, "hello resource");
+        // Permission classification mirrors Go: both prompt.
+        let list_req = tool_check(
+            &h,
+            "list_mcp_resources",
+            serde_json::json!({"mcp_name": "mock"}),
+        );
+        assert!(!list_req.safe && list_req.action == "list", "{list_req:?}");
+        assert_eq!(list_req.params["mcp_name"], "mock");
+        let read_req = tool_check(
+            &h,
+            "read_mcp_resource",
+            serde_json::json!({"mcp_name": "mock", "uri": "mock://hello"}),
+        );
+        assert!(!read_req.safe && read_req.action == "read", "{read_req:?}");
+        // Missing params are text errors with Go's exact wording.
+        let missing = dispatch_tool(&h, "list_mcp_resources", serde_json::json!({})).await;
+        assert!(missing.is_error, "{missing:?}");
+        assert_eq!(missing.content, "mcp_name parameter is required");
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_result_mapping_is_error_media_and_cap() {
+        // Server `isError` surfaces as an error result carrying the
+        // (capped) text; transport-level errors never reach here.
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-mcp-map-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let call = file_call("mcp_mock_echo", "c1", serde_json::json!({}));
+        let failed = mcp_result_to_proto(
+            &call,
+            crate::mcp::McpToolResult {
+                type_: "text".to_string(),
+                content: "tool failed".to_string(),
+                is_error: true,
+                ..Default::default()
+            },
+            &dir,
+        );
+        assert!(failed.is_error, "{failed:?}");
+        assert_eq!(failed.content, "tool failed");
+        let media = mcp_result_to_proto(
+            &call,
+            crate::mcp::McpToolResult {
+                type_: "media".to_string(),
+                content: "clip".to_string(),
+                data: b"rawbytes".to_vec(),
+                media_type: "audio/wav".to_string(),
+                is_error: false,
+            },
+            &dir,
+        );
+        assert!(!media.is_error, "{media:?}");
+        assert_eq!(media.mime_type, "audio/wav");
+        assert!(!media.data.is_empty(), "{media:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_unknown_namespaced_tool_errors_without_calling() {
+        if !mcp_python3_available() {
+            return;
+        }
+        let (h, manager, log) =
+            mcp_harness("mpunknown", serde_json::json!({}), serde_json::json!({})).await;
+        let result = dispatch_tool(&h, "mcp_mock_nope", serde_json::json!({})).await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, "unknown tool: mcp_mock_nope");
+        assert!(
+            h.dispatcher
+                .permission_check(
+                    &ctx(&h),
+                    &file_call("mcp_mock_nope", "c1", serde_json::json!({}))
+                )
+                .is_none(),
+            "unadvertised names register no permission check"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !logged.contains("\"tools/call\""),
+            "no tools/call reached the mock: {logged}"
+        );
+        manager.shutdown_all(Duration::from_secs(2)).await;
     }
 }

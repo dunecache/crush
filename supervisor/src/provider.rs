@@ -308,6 +308,19 @@ pub trait ToolDispatcher: Send + Sync {
     ) -> Option<crate::gate::PermissionCheckReq> {
         None
     }
+
+    /// Resolves an advertised dynamic MCP tool name
+    /// (`mcp_<server>_<tool>`, Go `mcp-tools.go` naming) to its
+    /// `(server, raw tool name)` route, when this dispatcher
+    /// currently advertises that name. The supervisor's
+    /// effective-set computation uses it for Go's `allowed_mcp`
+    /// admission (per-server tool lists keyed by the raw name),
+    /// which the name alone cannot express when server names
+    /// contain underscores. `None` for every non-MCP name (the
+    /// default).
+    fn mcp_route(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// A scripted provider step: parts emitted in order, sleeping

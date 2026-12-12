@@ -865,6 +865,11 @@ pub struct Supervisor {
     /// (entry registry, auto-background threshold, and the
     /// supervisor handle child runs dispatch through).
     subagent: Arc<crate::subagent::SubagentRuntime>,
+    /// Per-workspace MCP manager (Task 2): started from the
+    /// snapshot at construction when a runtime is available,
+    /// shared with the tool registry's dynamic `mcp_*` surface,
+    /// and shut down on workspace teardown (`cancel_all`).
+    mcp: crate::mcp::McpManager,
 }
 
 /// Options for one `run_active` execution beyond the top-level
@@ -949,6 +954,7 @@ impl Supervisor {
         let cwd = registry
             .workspace_path(&workspace_id)
             .unwrap_or_else(|_| PathBuf::from("."));
+        let mcp = crate::mcp::McpManager::new(cwd.clone());
         let permission_broker = Arc::new(
             PermissionBroker::new(workspace_id.clone(), broker.clone(), cwd, initial_mode)
                 .with_registry(registry.clone()),
@@ -959,14 +965,17 @@ impl Supervisor {
         // Production tool dispatch: the tools registry (shell tool)
         // with its fail-closed permission check. Tests and embeddings
         // replace it via `with_tool_dispatcher`.
-        let tool_dispatcher: Arc<dyn ToolDispatcher> = Arc::new(crate::tools::ToolRegistry::new(
-            workspace_id.clone(),
-            registry.clone(),
-            background.clone(),
-            broker.clone(),
-            question_broker.clone(),
-            subagent.clone(),
-        ));
+        let tool_dispatcher: Arc<dyn ToolDispatcher> = Arc::new(
+            crate::tools::ToolRegistry::new(
+                workspace_id.clone(),
+                registry.clone(),
+                background.clone(),
+                broker.clone(),
+                question_broker.clone(),
+                subagent.clone(),
+            )
+            .with_mcp_manager(mcp.clone()),
+        );
         let inner = Arc::new(SupervisorInner {
             state: Mutex::new(SupervisorState::new(CancellationToken::new())),
             workspace_id,
@@ -984,11 +993,47 @@ impl Supervisor {
             tool_dispatcher: Some(tool_dispatcher),
             max_steps: MAX_STEPS,
             subagent: subagent.clone(),
+            mcp: mcp.clone(),
         };
         // The registry's subagent executor dispatches child runs
         // through this handle (see `SubagentRuntime::attach`).
         subagent.attach(supervisor.clone());
+        // Start this workspace's MCP servers from the synced
+        // snapshot (Go `ArmInit` + `Initialize` at app startup).
+        // No-op without a runtime or without configured servers:
+        // turns then proceed with no MCP surface, as Go's
+        // unarmed wait does.
+        supervisor.start_mcp_servers();
         supervisor
+    }
+
+    /// Starts the workspace's MCP servers from the current
+    /// snapshot in a background task (when a runtime is
+    /// available), arming the init gate first so the first turn's
+    /// bounded wait covers the handshake. List-changed watchers
+    /// subscribe after the start pass so refreshed defs track
+    /// server-side tool/resource/prompt changes.
+    fn start_mcp_servers(&self) {
+        let configs = crate::mcp::parse_mcp_configs(&self.config_snapshot_value());
+        if configs.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.mcp.arm_init();
+        let mcp = self.mcp.clone();
+        let token = self.workspace_token();
+        handle.spawn(async move {
+            mcp.start_all_with_configs(&configs).await;
+            spawn_mcp_list_changed_watchers(mcp, token);
+        });
+    }
+
+    /// The workspace's MCP manager (clone shares the sessions;
+    /// Task 3's management endpoints read/write through it).
+    pub fn mcp_manager(&self) -> crate::mcp::McpManager {
+        self.mcp.clone()
     }
 
     /// Returns a copy of this supervisor always streaming steps
@@ -2248,7 +2293,12 @@ impl Supervisor {
                     .collect(),
             )
         } else {
-            Some(effective_tool_set(&snapshot, &agent_name, &def_names))
+            Some(effective_tool_set_with_mcp(
+                &snapshot,
+                &agent_name,
+                &def_names,
+                &|name| dispatcher.mcp_route(name),
+            ))
         };
         let mut slots: Vec<Option<proto::ToolResult>> = vec![None; calls.len()];
         let mut halt_turn = false;
@@ -3849,6 +3899,16 @@ impl Supervisor {
                 .await;
             });
         }
+        // Workspace teardown also shuts down this workspace's MCP
+        // servers, reaping every owned subprocess (bounded
+        // SIGTERM -> SIGKILL escalation inside the manager);
+        // spawned the same way as the shell waiter above.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mcp = self.mcp.clone();
+            handle.spawn(async move {
+                mcp.shutdown_all(Duration::from_secs(3)).await;
+            });
+        }
         self.settle_dropped_spawn(dropped);
     }
 
@@ -4613,6 +4673,19 @@ impl Supervisor {
         // config snapshot (config changes apply to the next run).
         let policy = self.retry_policy();
 
+        // MCP initialization wait (Go `WaitForInitBudget` at turn
+        // start): bounded by the shared anchored budget measured
+        // from arming. On expiry the turn proceeds with whatever
+        // servers have registered so far and stragglers appear on
+        // a later step or turn; unarmed managers (no MCP servers
+        // configured, or no runtime at construction) return at
+        // once. Cancellation is an error the checks below already
+        // handle as the cancelled terminal.
+        let _ = self
+            .mcp
+            .wait_for_init_budget(run_token, crate::mcp::INIT_WAIT_BUDGET)
+            .await;
+
         // Tool definitions offered on every step: the wired
         // dispatcher's defs (empty when no dispatcher is wired,
         // which keeps the P1 single-step behavior), filtered to
@@ -4645,7 +4718,12 @@ impl Supervisor {
                         } else {
                             opts.agent_label.clone()
                         };
-                        effective_tool_set(&snapshot, &agent_label, &available)
+                        let route = |name: &str| {
+                            self.tool_dispatcher
+                                .as_ref()
+                                .and_then(|dispatcher| dispatcher.mcp_route(name))
+                        };
+                        effective_tool_set_with_mcp(&snapshot, &agent_label, &available, &route)
                     }
                 };
                 tool_defs
@@ -6828,6 +6906,134 @@ fn effective_tool_set(
     let disabled = snapshot_disabled_tools(snapshot);
     base.retain(|name| available.contains(name) && !disabled.contains(name));
     base
+}
+
+/// Effective tool set including dynamic MCP admission (Go
+/// coordinator `AllowedMCP` filtering): namespaced `mcp_*` tools
+/// are governed by the agent's `allowed_mcp` map — absent admits
+/// every dynamic tool of every declared server, an empty map
+/// admits none, otherwise a tool is admitted when its server is
+/// listed with an empty tool list or the raw tool name — never
+/// by `allowed_tools`. `options.disabled_tools` still wins.
+/// Non-MCP names keep [`effective_tool_set`] semantics exactly.
+fn effective_tool_set_with_mcp(
+    snapshot: &Value,
+    agent_name: &str,
+    available: &HashSet<String>,
+    mcp_route: &dyn Fn(&str) -> Option<(String, String)>,
+) -> HashSet<String> {
+    let mut base = effective_tool_set(snapshot, agent_name, available);
+    let dynamic: Vec<String> = available
+        .iter()
+        .filter(|name| mcp_route(name).is_some())
+        .cloned()
+        .collect();
+    for name in &dynamic {
+        base.remove(name);
+    }
+    if dynamic.is_empty() {
+        return base;
+    }
+    let allowed_mcp = snapshot_allowed_mcp(snapshot, agent_name);
+    let disabled = snapshot_disabled_tools(snapshot);
+    for name in dynamic {
+        if disabled.contains(&name) {
+            continue;
+        }
+        let Some((server, tool)) = mcp_route(&name) else {
+            continue;
+        };
+        let admitted = match &allowed_mcp {
+            None => true,
+            Some(map) => match map.get(&server) {
+                Some(tools) => tools.is_empty() || tools.iter().any(|listed| listed == &tool),
+                None => false,
+            },
+        };
+        if admitted {
+            base.insert(name);
+        }
+    }
+    base
+}
+
+/// `agents[<name>].allowed_mcp` from a config snapshot: `None`
+/// when the key is absent (Go nil map: all MCP tools admitted),
+/// `Some` when present as an object (an empty object admits
+/// none). Non-array values read as empty lists; non-string
+/// entries are dropped.
+fn snapshot_allowed_mcp(
+    snapshot: &Value,
+    agent_name: &str,
+) -> Option<HashMap<String, Vec<String>>> {
+    let value = snapshot
+        .get("agents")
+        .and_then(|agents| agents.get(agent_name))
+        .and_then(|agent| agent.get("allowed_mcp"))?;
+    let obj = value.as_object()?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (server, tools) in obj {
+        let list = tools
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(server.clone(), list);
+    }
+    Some(out)
+}
+
+/// Subscribes one watcher per MCP server session: list-changed
+/// notifications refresh the manager's cached
+/// tools/resources/prompts so the next `tool_defs` reflects the
+/// server (Go `RefreshTools`/`RefreshResources` on events).
+/// Watchers end on workspace-token cancellation or a closed
+/// session channel; lagging receivers resubscribe once.
+fn spawn_mcp_list_changed_watchers(mcp: crate::mcp::McpManager, token: CancellationToken) {
+    for server in mcp.server_names() {
+        let Some(mut rx) = mcp.subscribe_notifications(&server) else {
+            continue;
+        };
+        let mcp = mcp.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            loop {
+                let note = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    note = rx.recv() => note,
+                };
+                match note {
+                    Ok(value) => {
+                        let refresh = CancellationToken::new();
+                        match value.get("method").and_then(Value::as_str) {
+                            Some("notifications/tools/list_changed") => {
+                                let _ = mcp.list_tools(&server, &refresh).await;
+                            }
+                            Some("notifications/resources/list_changed") => {
+                                let _ = mcp.list_resources(&server, &refresh).await;
+                            }
+                            Some("notifications/prompts/list_changed") => {
+                                let _ = mcp.list_prompts(&server, &refresh).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        match mcp.subscribe_notifications(&server) {
+                            Some(fresh) => rx = fresh,
+                            None => break,
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 }
 
 /// `options.disabled_tools` from a config snapshot (absent or
@@ -15594,5 +15800,164 @@ mod tests {
         assert_eq!(completes.len(), 1, "exactly one terminal: {events:?}");
         assert_eq!(completes[0]["cancelled"], Value::Bool(true));
         provider.release_summary();
+    }
+
+    // --- MCP tool surface (Task 2) -----------------------------------------
+
+    #[test]
+    fn effective_tool_set_mcp_allowed_mcp_governs_dynamic_names() {
+        let available: HashSet<String> = ["read", "mcp_mock_echo", "mcp_mock_boom", "mcp_other_x"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let route = |name: &str| -> Option<(String, String)> {
+            match name {
+                "mcp_mock_echo" => Some(("mock".to_string(), "echo".to_string())),
+                "mcp_mock_boom" => Some(("mock".to_string(), "boom".to_string())),
+                "mcp_other_x" => Some(("other".to_string(), "x".to_string())),
+                _ => None,
+            }
+        };
+        // `allowed_tools` without MCP names + no `allowed_mcp`:
+        // Go admits every MCP tool (AllowedMCP nil), independent of
+        // the native allowed list.
+        let snap = serde_json::json!({
+            "agents": {"coder": {"allowed_tools": ["read"]}}
+        });
+        let eff = effective_tool_set_with_mcp(&snap, "coder", &available, &route);
+        assert_eq!(eff, available, "nil allowed_mcp admits all dynamic tools");
+        // `allowed_mcp` restricts by server + raw tool name.
+        let snap = serde_json::json!({
+            "agents": {"coder": {
+                "allowed_tools": ["read"],
+                "allowed_mcp": {"mock": ["echo"]}
+            }}
+        });
+        let eff = effective_tool_set_with_mcp(&snap, "coder", &available, &route);
+        assert_eq!(
+            eff,
+            HashSet::from(["read".to_string(), "mcp_mock_echo".to_string()]),
+            "{eff:?}"
+        );
+        // An empty `allowed_mcp` map admits none (Go `len == 0`).
+        let snap = serde_json::json!({
+            "agents": {"coder": {
+                "allowed_tools": ["read"],
+                "allowed_mcp": {}
+            }}
+        });
+        let eff = effective_tool_set_with_mcp(&snap, "coder", &available, &route);
+        assert_eq!(eff, HashSet::from(["read".to_string()]), "{eff:?}");
+        // `options.disabled_tools` still wins over admission. A
+        // server entry with an empty list admits all its tools.
+        let snap = serde_json::json!({
+            "agents": {"coder": {"allowed_mcp": {"mock": []}}},
+            "options": {"disabled_tools": ["mcp_mock_echo"]}
+        });
+        let eff = effective_tool_set_with_mcp(&snap, "coder", &available, &route);
+        assert!(
+            eff.contains("mcp_mock_boom")
+                && !eff.contains("mcp_mock_echo")
+                && !eff.contains("mcp_other_x"),
+            "{eff:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_hook_deny_blocks_call_and_teardown_reaps_server() {
+        // The mock server fixture logs every JSON-RPC request; a
+        // hook-denied MCP call must never reach it, and workspace
+        // teardown (`cancel_all`) must reap the spawned process.
+        let python3_ok = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !python3_ok {
+            return;
+        }
+        let aux = temp_data_dir("mcpdenyaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let log = aux.join("requests.jsonl");
+        let pidfile = aux.join("server.pid");
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_mcp_server.py");
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "mcp_mock_echo", r#"{"text":"hi"}"#),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let config = serde_json::json!({
+            "mcp": {
+                "mock": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": {
+                        "MOCK_MCP_LOG": log.display().to_string(),
+                        "MOCK_MCP_PIDFILE": pidfile.display().to_string(),
+                    },
+                    "timeout": 5,
+                }
+            },
+            "hooks": {"PreToolUse": [
+                {"command": "echo '{\"decision\":\"deny\",\"reason\":\"no mcp today\"}'"}
+            ]}
+        });
+        let h = harness_gated("mcpdeny", provider.clone(), Some(config), "normal");
+        seed_session(&h, "s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(20),
+            spawn_run(h.supervisor.clone(), "s1", "run-mcp-deny"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("no mcp today"),
+            "hook deny reason reaches the result: {}",
+            results[0].content
+        );
+        // Marker: the mock saw initialize/tools/list but no call.
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(logged.contains("tools/list"), "server started: {logged}");
+        assert!(
+            !logged.contains("tools/call"),
+            "hook-denied MCP call never reached the server: {logged}"
+        );
+        // Teardown reaps the MCP subprocess.
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("pidfile written")
+            .trim()
+            .parse()
+            .expect("pid parses");
+        h.supervisor.cancel_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // SAFETY: signal 0 probes existence; no memory is dereferenced.
+            let alive = (unsafe { libc::kill(pid, 0) }) == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mock MCP pid {pid} survived workspace teardown"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
