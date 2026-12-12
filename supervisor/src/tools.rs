@@ -36,6 +36,18 @@
 //! permission broker), and the skill tool only reads an already
 //! discovered skill file. Hooks still wrap both, as Go's
 //! `hookedTool` wraps every catalogued tool.
+//!
+//! The `execute` tool (`execute.go`) runs a JavaScript program in
+//! the `codemode` sandbox against the effective tool set minus the
+//! execute exclusions, bridging every catalog call back through
+//! the supervisor's gate. Like Go's wiring (the coordinator wraps
+//! `execute` with hooks but registers no permission prompt for it;
+//! catalog calls check individually inside the program), the
+//! `execute` entry itself registers an always-safe check. The
+//! executor reaches the supervisor through the same attached
+//! handle the subagent/watch paths use, and maps decision-B gate
+//! stops onto error results carrying an internal stop marker the
+//! supervisor's gate translates into halt/stop-turn terminals.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -77,6 +89,8 @@ pub const GLOB_TOOL_NAME: &str = "glob";
 pub const QUESTION_TOOL_NAME: &str = "question";
 /// Go `SkillToolName`.
 pub const SKILL_TOOL_NAME: &str = "skill";
+/// Go `ExecuteToolName`.
+pub const EXECUTE_TOOL_NAME: &str = "execute";
 /// Go `MaxViewSize` (200KB): read content-section cap.
 const MAX_VIEW_SIZE: usize = 200 * 1024;
 /// Go `DefaultReadLimit`.
@@ -603,6 +617,7 @@ impl ToolRegistry {
             crate::subagent::SUBAGENT_TOOL_NAME => {
                 return self.execute_subagent(ctx, call).await;
             }
+            EXECUTE_TOOL_NAME => return self.execute_execute(ctx, call).await,
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -808,6 +823,71 @@ impl ToolRegistry {
     async fn execute_subagent(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
         let def_names: Vec<String> = self.tool_defs().into_iter().map(|def| def.name).collect();
         crate::subagent::execute_subagent(&self.subagent, &def_names, ctx, call).await
+    }
+
+    // --- Execute tool executor -------------------------------------------------
+
+    /// Runs one `execute` (Code Mode) call through the supervisor's
+    /// bridged codemode execution (Go `NewExecuteTool`): empty code
+    /// is an error result, success returns the program output (or
+    /// `(no output)`) with `{toolCalls, files}` metadata, and
+    /// execution errors return Go-shaped error text. Options mirror
+    /// the Go coordinator wiring (`codemode.Options{}`), i.e. the
+    /// engine defaults. Decision-B gate stops map to an error
+    /// result carrying the stop reason plus an internal stop
+    /// marker the supervisor's gate turns into the matching
+    /// halt/stop-turn terminal.
+    async fn execute_execute(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let input: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
+        let code = input
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if code.trim().is_empty() {
+            return error_result(call, "code is required");
+        }
+        if ctx.session_id.is_empty() {
+            return error_result(call, "session id missing from context");
+        }
+        let Some(supervisor) = self.subagent.supervisor() else {
+            return error_result(call, "execute supervisor unavailable");
+        };
+        let outcome = supervisor
+            .run_codemode(
+                ctx,
+                &ctx.session_id,
+                code,
+                &crate::codemode::ExecuteOptions::default(),
+            )
+            .await;
+        let exec = outcome.execution;
+        if let Some(kind) = exec.stop_kind {
+            let reason = exec.stop_reason.unwrap_or_default();
+            let mut result = error_result(call, &reason);
+            result.metadata = serde_json::json!({
+                "stopKind": match kind {
+                    crate::codemode::StopKind::Halt => "halt",
+                    crate::codemode::StopKind::DenyStop => "denyStop",
+                },
+                "stopReason": reason,
+            })
+            .to_string();
+            return result;
+        }
+        if let Some(err) = outcome.error {
+            return error_result(call, &err);
+        }
+        let content = if exec.output.is_empty() {
+            "(no output)".to_string()
+        } else {
+            exec.output
+        };
+        let metadata = serde_json::json!({
+            "toolCalls": exec.tool_calls,
+            "files": exec.files,
+        })
+        .to_string();
+        text_result(call, content, metadata)
     }
 
     // --- File tool executors ---------------------------------------------------
@@ -3879,6 +3959,7 @@ impl ToolDispatcher for ToolRegistry {
             question_tool_def(),
             skill_tool_def(),
             crate::subagent::subagent_tool_def(),
+            execute_tool_def(),
         ]
     }
 
@@ -3923,6 +4004,27 @@ impl ToolDispatcher for ToolRegistry {
                     tool_name: call.name.clone(),
                     description,
                     action: action.to_string(),
+                    params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
+                    path: String::new(),
+                    danger: String::new(),
+                    grant_key: String::new(),
+                    safe: true,
+                    dangerous: false,
+                    hook_approved: false,
+                });
+            }
+            // Go registers no permission prompt for `execute`
+            // itself (the coordinator only wraps it with hooks;
+            // catalog calls inside the program check individually).
+            // The safe check keeps the fail-closed gate explicit,
+            // mirroring the subagent arm above.
+            EXECUTE_TOOL_NAME => {
+                return Some(PermissionCheckReq {
+                    session_id: ctx.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    description: "Run a JavaScript program".to_string(),
+                    action: "execute".to_string(),
                     params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
                     path: String::new(),
                     danger: String::new(),
@@ -4481,6 +4583,53 @@ fn skill_tool_def() -> ToolDef {
         }),
     }
 }
+
+/// The `execute` entry's model-facing definition (Go
+/// `NewExecuteTool` schema from `ExecuteParams` + `execute.md`;
+/// the description is the embedded file text verbatim).
+fn execute_tool_def() -> ToolDef {
+    ToolDef {
+        name: EXECUTE_TOOL_NAME.to_string(),
+        description: EXECUTE_TOOL_DESCRIPTION.to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "JavaScript code to run"
+                }
+            },
+            "required": ["code"]
+        }),
+    }
+}
+
+/// Go `executeDescription` (`tools/execute.md`, embedded verbatim;
+/// the file carries no template conditionals).
+const EXECUTE_TOOL_DESCRIPTION: &str = r#"Run JavaScript in a sandbox to orchestrate tools and HTTP requests in one
+program. The code is freeform JavaScript and runs asynchronously inside the
+Crush process.
+
+The sandbox exposes two globals:
+
+- `tools` — an object of the agent's other tools. Call them by name, for
+  example `const out = tools.read({ path: "internal/main.go" })`. Arguments
+  are passed as a plain object. Tool errors throw JavaScript errors, so wrap
+  risky calls in `try`/`catch` when you want to continue.
+- `fetch(url, init?)` — performs an HTTP request and resolves to a response
+  object with `{ ok, status, statusText, headers, text(), json() }`.
+
+`console.log` output is captured and returned alongside the program result.
+There are no imports, no filesystem access, and no timers. Programs are
+limited to a small amount of output and a short timeout, so keep them focused.
+
+Use an explicit `return` for multi-statement programs. A lone expression is
+returned automatically. For example:
+
+```js
+const files = tools.glob({ pattern: "internal/**/*.go" });
+return tools.grep({ pattern: "TODO", path: "internal" });
+```"#;
 
 fn shell_description(blocked: &[String]) -> String {
     format!(
@@ -8523,6 +8672,90 @@ mod tests {
             find("read").description.contains("Read a file by path"),
             "{}",
             find("read").description
+        );
+    }
+
+    // --- execute tool (Code Mode) ----------------------------------------------
+
+    fn execute_call(id: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "execute".to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    #[test]
+    fn execute_tool_def_and_permission_check() {
+        let h = harness("execute");
+        let defs = h.dispatcher.tool_defs();
+        let def = defs
+            .iter()
+            .find(|d| d.name == "execute")
+            .expect("execute def registered");
+        assert_eq!(def.input_schema["required"], serde_json::json!(["code"]));
+        assert_eq!(
+            def.input_schema["properties"]["code"]["type"],
+            serde_json::json!("string")
+        );
+        assert!(
+            def.description.starts_with("Run JavaScript in a sandbox"),
+            "{}",
+            def.description
+        );
+        assert!(
+            def.description.contains("`tools`"),
+            "description documents the catalog global: {}",
+            def.description
+        );
+        let check = h
+            .dispatcher
+            .permission_check(
+                &ctx(&h),
+                &execute_call("c1", serde_json::json!({"code": "1"})),
+            )
+            .expect("execute registers a permission check");
+        assert!(
+            check.safe,
+            "execute itself never prompts (Go parity): {check:?}"
+        );
+        assert!(!check.dangerous, "{check:?}");
+    }
+
+    #[tokio::test]
+    async fn execute_tool_empty_code_errors() {
+        let h = harness("executeempty");
+        for input in [
+            serde_json::json!({"code": "   "}),
+            serde_json::json!({}),
+            serde_json::json!({"code": 42}),
+        ] {
+            let results = h
+                .dispatcher
+                .dispatch(&ctx(&h), &[execute_call("c1", input)])
+                .await;
+            assert_eq!(results.len(), 1, "{results:?}");
+            assert!(results[0].is_error, "{results:?}");
+            assert_eq!(results[0].content, "code is required");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_tool_without_supervisor_errors() {
+        let h = harness("execnosup");
+        let results = h
+            .dispatcher
+            .dispatch(
+                &ctx(&h),
+                &[execute_call("c1", serde_json::json!({"code": "1"}))],
+            )
+            .await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("supervisor unavailable"),
+            "{}",
+            results[0].content
         );
     }
 

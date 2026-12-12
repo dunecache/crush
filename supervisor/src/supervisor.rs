@@ -2011,7 +2011,7 @@ impl Supervisor {
     ) -> GateOutcome {
         // Agent tool filtering: a name the main agent may not
         // use (filtered out) or that no dispatcher registers
-        // (deferred `execute`/`search`/MCP surfaces) never
+        // (deferred `search`/MCP surfaces) never
         // reaches hooks, the broker, or execution — an error
         // result the model can adapt to, without stopping the
         // turn. Registered tools missing a permission check
@@ -2382,7 +2382,7 @@ impl Supervisor {
                         token,
                     )
                     .await;
-                    let Some(result) = dispatched else {
+                    let Some(mut result) = dispatched else {
                         return GatedDispatch {
                             results: Vec::new(),
                             halt_turn,
@@ -2391,6 +2391,20 @@ impl Supervisor {
                             cancelled: true,
                         };
                     };
+                    // An `execute` result may carry the internal
+                    // decision-B stop marker from a catalog call
+                    // inside the program (hook halt / permission
+                    // deny-stop): translate it into the same
+                    // halt/stop-turn terminals a direct call
+                    // produces, stripping the marker keys.
+                    if effective_call.name == "execute" {
+                        apply_execute_stop_marker(
+                            &mut result,
+                            &mut halt_turn,
+                            &mut halt_text,
+                            &mut stop_turn,
+                        );
+                    }
                     slots[idx] = Some(result);
                 }
                 GateOutcome::Failed {
@@ -6460,6 +6474,58 @@ fn bridge_blocking<T>(
     }
 }
 
+/// Translates an `execute` result's internal stop marker (the
+/// tools registry executor records a decision-B catalog stop —
+/// hook halt or permission deny-stop inside the program — as
+/// `stopKind`/`stopReason` metadata keys) into the dispatch's
+/// halt/stop-turn flags, the same terminals a direct call
+/// produces, and strips the marker keys so the persisted result
+/// stays Go-shaped (error results carry no metadata; any other
+/// metadata keys pass through untouched).
+fn apply_execute_stop_marker(
+    result: &mut proto::ToolResult,
+    halt_turn: &mut bool,
+    halt_text: &mut String,
+    stop_turn: &mut bool,
+) {
+    let Ok(mut meta) = serde_json::from_str::<Value>(&result.metadata) else {
+        return;
+    };
+    let Some(kind) = meta
+        .get("stopKind")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let reason = meta
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.remove("stopKind");
+        obj.remove("stopReason");
+    }
+    result.metadata = if meta.as_object().is_some_and(|o| o.is_empty()) {
+        String::new()
+    } else {
+        meta.to_string()
+    };
+    match kind.as_str() {
+        "halt" => {
+            *halt_turn = true;
+            *halt_text = if reason.is_empty() {
+                result.content.clone()
+            } else {
+                reason
+            };
+        }
+        "denyStop" => *stop_turn = true,
+        _ => {}
+    }
+}
+
 /// Maps one gated single-call dispatch onto a catalog reply: a hook
 /// halt or a stop-turn refusal becomes an uncatchable stop (decision
 /// B); everything else is a plain result the JS side returns or
@@ -9060,6 +9126,329 @@ mod tests {
         );
     }
 
+    fn execute_tool_call(id: &str, code: &str) -> ProviderPart {
+        ProviderPart::ToolCall {
+            id: id.to_string(),
+            name: "execute".to_string(),
+            input: serde_json::json!({"code": code}).to_string(),
+        }
+    }
+
+    fn execute_scripts(code: &str) -> Vec<Vec<ProviderPart>> {
+        vec![
+            vec![
+                execute_tool_call("e1", code),
+                ProviderPart::finish("tool_use"),
+            ],
+            vec![text("done"), ProviderPart::finish("end_turn")],
+        ]
+    }
+
+    async fn run_execute_turn(supervisor: Supervisor, run_id: &str) -> proto::RunComplete {
+        tokio::time::timeout(Duration::from_secs(15), spawn_run(supervisor, "s1", run_id))
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal")
+    }
+
+    #[tokio::test]
+    async fn execute_tool_success_result_and_metadata() {
+        let provider = StepProvider::new(
+            execute_scripts(r#"tools.shell({command: "echo codemode-ok", description: "smoke"})"#),
+            false,
+        );
+        let h = harness_gated("executeok", provider.clone(), None, "sysadmin");
+        seed_session(&h, "s1");
+        let rc = run_execute_turn(h.supervisor.clone(), "run-execute-ok").await;
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "result feeds the next step");
+        let requests = provider.requests();
+        assert!(
+            requests[0].tools.iter().any(|t| t.name == "execute"),
+            "execute def advertised on step 1: {:?}",
+            requests[0]
+                .tools
+                .iter()
+                .map(|t| &t.name)
+                .collect::<Vec<_>>()
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].name, "execute");
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("codemode-ok"),
+            "echo output reaches the result: {}",
+            results[0].content
+        );
+        let meta: Value = serde_json::from_str(&results[0].metadata).expect("metadata is JSON");
+        assert_eq!(meta["toolCalls"][0]["name"], "shell", "{meta}");
+        assert_eq!(
+            meta["toolCalls"][0]["args"]["command"], "echo codemode-ok",
+            "{meta}"
+        );
+        assert_eq!(
+            meta["toolCalls"][0]["isError"],
+            Value::Bool(false),
+            "{meta}"
+        );
+        assert_eq!(meta["files"], Value::Array(vec![]), "{meta}");
+        assert!(results[0].metadata.find("stopKind").is_none());
+        let step2_seen: Vec<String> = requests[1]
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|part| match part {
+                proto::ContentPart::ToolResult(result) => Some(result.content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            step2_seen.iter().any(|c| c.contains("codemode-ok")),
+            "step 2 receives the execute result: {step2_seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_hook_deny_is_catchable() {
+        let provider = StepProvider::new(
+            execute_scripts(
+                r#"try { tools.shell({command: "echo HOOKMARKER123", description: "x"}) } catch (e) { return "caught:" + e.message } return "after";"#,
+            ),
+            false,
+        );
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"matcher": "^shell$", "command": "cat >/dev/null; echo '{\"decision\":\"deny\",\"reason\":\"no-shell-mode\"}'"}
+            ]}
+        });
+        let h = harness_gated(
+            "executehookdeny",
+            provider.clone(),
+            Some(config),
+            "sysadmin",
+        );
+        seed_session(&h, "s1");
+        let rc = run_execute_turn(h.supervisor.clone(), "run-execute-hookdeny").await;
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "catchable deny does not stop the turn"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.starts_with("caught:"),
+            "program caught the hook deny: {}",
+            results[0].content
+        );
+        assert!(
+            results[0].content.contains("no-shell-mode"),
+            "{}",
+            results[0].content
+        );
+        assert!(
+            !results[0].content.contains("HOOKMARKER123"),
+            "denied shell never ran: {}",
+            results[0].content
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_permission_deny_stop_is_uncatchable() {
+        let provider = StepProvider::new(
+            execute_scripts(
+                r#"try { tools.shell({command: "touch denied.marker", description: "x"}) } catch (e) { return "caught-marker"; } return "after-marker";"#,
+            ),
+            false,
+        );
+        let h = harness_gated("executeddeny", provider.clone(), None, "normal");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let broker = h.supervisor.permission_broker();
+        let ws_path = h.registry.workspace_path(&h.ws_id).expect("workspace path");
+        let handle = spawn_run(h.supervisor.clone(), "s1", "run-execute-deny");
+        let events = collect_until(&mut sub, Duration::from_secs(8), |evs| {
+            !permission_requests(evs).is_empty()
+        })
+        .await;
+        let requests = permission_requests(&events);
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the catalog shell prompts: {events:?}"
+        );
+        assert_eq!(requests[0]["tool_name"], "shell", "{requests:?}");
+        assert_eq!(
+            requests[0]["tool_call_id"], "",
+            "catalog calls carry the Go empty id: {requests:?}"
+        );
+        let id = requests[0]["id"].as_str().expect("prompt id").to_string();
+        assert!(broker.deny(&id), "deny resolves");
+        let rc = tokio::time::timeout(Duration::from_secs(8), handle)
+            .await
+            .expect("run settles after deny")
+            .expect("task ok")
+            .expect("terminal");
+        assert!(
+            rc.error.is_empty(),
+            "deny-stop is a clean stop-turn terminal: {rc:?}"
+        );
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 1, "no next provider step");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("User denied permission"),
+            "{}",
+            results[0].content
+        );
+        assert!(
+            !results[0].content.contains("caught-marker"),
+            "catch must not swallow the deny-stop: {}",
+            results[0].content
+        );
+        assert!(
+            !results[0].content.contains("after-marker"),
+            "{}",
+            results[0].content
+        );
+        assert!(
+            !ws_path.join("denied.marker").exists(),
+            "denied shell never ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_hook_halt_is_error_terminal() {
+        let provider = StepProvider::new(
+            execute_scripts(
+                r#"try { tools.shell({command: "echo HALTMARKER123", description: "x"}) } catch (e) { return "caught-marker"; } return "after-marker";"#,
+            ),
+            false,
+        );
+        let config = serde_json::json!({
+            "hooks": {"PreToolUse": [
+                {"matcher": "^shell$", "command": "echo '{\"decision\":\"deny\",\"halt\":true,\"reason\":\"halted-by-hook\"}'"}
+            ]}
+        });
+        let h = harness_gated("executehalt", provider.clone(), Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let rc = run_execute_turn(h.supervisor.clone(), "run-execute-halt").await;
+        assert!(
+            rc.error.contains("Turn halted by hook"),
+            "halt reason reaches the error terminal: {rc:?}"
+        );
+        assert!(rc.error.contains("halted-by-hook"), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(provider.call_count(), 1, "halt runs no further step");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("Turn halted by hook"),
+            "{}",
+            results[0].content
+        );
+        assert!(
+            !results[0].content.contains("caught-marker"),
+            "catch must not swallow the halt: {}",
+            results[0].content
+        );
+        assert!(
+            !results[0].content.contains("HALTMARKER123"),
+            "halted shell never ran: {}",
+            results[0].content
+        );
+        let events = collect_until(&mut sub, Duration::from_secs(3), |evs| {
+            !run_completes(evs, "run-execute-halt").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-execute-halt").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_empty_code_is_error_result() {
+        let provider = StepProvider::new(execute_scripts("   "), false);
+        let h = harness_gated("executeempty", provider.clone(), None, "sysadmin");
+        seed_session(&h, "s1");
+        let rc = run_execute_turn(h.supervisor.clone(), "run-execute-empty").await;
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "error result feeds the next step like any tool error"
+        );
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, "code is required");
+    }
+
+    #[tokio::test]
+    async fn execute_tool_catalog_exclusions() {
+        let provider = StepProvider::new(
+            execute_scripts(
+                r#"[typeof tools.execute, typeof tools.subagent, typeof tools.question, typeof tools.shell].join(",")"#,
+            ),
+            false,
+        );
+        let h = harness_gated("executeexcl", provider.clone(), None, "sysadmin");
+        seed_session(&h, "s1");
+        let rc = run_execute_turn(h.supervisor.clone(), "run-execute-excl").await;
+        assert!(rc.error.is_empty(), "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(
+            results[0]
+                .content
+                .contains("undefined,undefined,undefined,function"),
+            "execute/subagent/question excluded, shell present: {}",
+            results[0].content
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_cancel_mid_program() {
+        let provider = StepProvider::new(execute_scripts("while (true) {}"), false);
+        let h = harness_gated("executecancel", provider.clone(), None, "sysadmin");
+        seed_session(&h, "s1");
+        let handle = spawn_run(h.supervisor.clone(), "s1", "run-execute-cancel");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while provider.call_count() == 0 {
+            assert!(Instant::now() < deadline, "provider never called");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Let the JS program start looping before cancelling.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cancelled_at = Instant::now();
+        h.supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled run finishes promptly")
+            .expect("task ok")
+            .expect("terminal");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(3),
+            "cancel latency: {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(rc.cancelled, "cancelled terminal: {rc:?}");
+        assert_eq!(provider.call_count(), 1, "no further step after cancel");
+    }
+
     #[tokio::test]
     async fn codemode_bridge_deadline_cancels_inflight_dispatch() {
         let provider = StepProvider::new(gated_scripts(), false);
@@ -9883,7 +10272,7 @@ mod tests {
         let provider = StepProvider::new(
             vec![
                 vec![
-                    tool_part("c1", "execute", "{}"),
+                    tool_part("c1", "search", "{}"),
                     ProviderPart::finish("tool_use"),
                 ],
                 vec![text("done"), ProviderPart::finish("end_turn")],
@@ -10166,6 +10555,7 @@ mod tests {
                 "question".to_string(),
                 "skill".to_string(),
                 "subagent".to_string(),
+                "execute".to_string(),
             ],
             "step-1 tools from the production registry"
         );
