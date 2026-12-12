@@ -169,8 +169,15 @@ Known limitations / follow-ons (honest status):
   the run loop. The default supervisor is now Rust off Windows
   (`CRUSH_SUPERVISOR` unset); `CRUSH_SUPERVISOR=go` retains the Go
   server as fallback for one release. Limitations: the subagent
-  `model` override's `#effort` segment is parsed but not applied
-  (discarded during child model resolution); TCP bearer-token
+  `model` override's `#effort` segment is applied during child
+  model resolution (strict enum validation — an unknown effort
+  fails the tool call) and emitted per protocol per the Go
+  liteprovider mappings, as is the snapshot selected model's
+  `reasoning_effort` (lenient: unknown values dropped); the Go
+  `provider_options` effort layer is not mirrored in Rust
+  (pre-existing), and a resumed subagent must re-supply
+  `params.model` to retain its override (pre-existing
+  model-override behavior); TCP bearer-token
   authentication is available (trust-model bullet below — token
   configured via env/file is required on TCP, loopback included);
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
