@@ -44,8 +44,9 @@
 //!   is undecided behind a per-session gate, validates and renders
 //!   them fail-closed (size caps, meta key/value rules, XML
 //!   escaping with the trusted server name as `source`), and hands
-//!   them to the supervisor's channel router over an unbounded
-//!   must-deliver queue. Only the supervisor's server-side
+//!   them to the supervisor's channel router over a bounded
+//!   must-deliver queue (drops counted, never blocking the
+//!   reader). Only the supervisor's server-side
 //!   injection path can turn a push into a session turn; nothing
 //!   on the client wire can.
 //! - OAuth deferred (recorded decision, Task 4): Go's flow
@@ -145,6 +146,14 @@ pub const MAX_CHANNEL_META_VALUE_BYTES: usize = 1024;
 /// hardening cap drops beyond it so a hostile server cannot grow
 /// memory before the handshake resolves.
 pub const CHANNEL_GATE_BUFFER_CAP: usize = 256;
+
+/// Capacity of the bounded must-deliver push queue between the
+/// transport reader and the supervisor's channel router (Go
+/// `PublishMustDeliver` parity: bounded buffer + drop counting;
+/// Go blocks up to 50ms for space, this queue drops immediately
+/// via `try_send` and counts the drop — see
+/// [`McpManager::channel_dropped_count`]).
+pub const CHANNEL_QUEUE_CAPACITY: usize = 256;
 
 /// Client name advertised in `initialize` (Go `mcp.Implementation`).
 pub const CLIENT_NAME: &str = "crush";
@@ -734,9 +743,10 @@ pub struct McpServerState {
     /// `ClientInfo.ConnectedAt`, set on every Connected update and
     /// retained afterwards); `None` until first connected.
     pub connected_at: Option<String>,
-    /// Whether the server config opts this server in as a channel
-    /// (`channel_enabled`); cleared on the wire while Disabled,
-    /// mirroring Go's `StateDisabled` handling.
+    /// Whether this server is opted in as a channel (config
+    /// `channel_enabled` OR a matching `--channels` override);
+    /// cleared on the wire while Disabled, mirroring Go's
+    /// `StateDisabled` handling.
     pub channel_opt_in: bool,
     /// Whether the server declared the `claude/channel`
     /// experimental capability at handshake.
@@ -968,9 +978,15 @@ struct ServerSession {
     exit_notify: Notify,
     notifications: broadcast::Sender<Value>,
     /// Must-deliver queue for validated channel pushes (Go
-    /// `PublishMustDeliver`): unbounded, single consumer (the
+    /// `PublishMustDeliver`): bounded, single consumer (the
     /// supervisor's channel router, or a test subscriber).
-    channel_tx: mpsc::UnboundedSender<ChannelPush>,
+    channel_tx: mpsc::Sender<ChannelPush>,
+    /// Workspace `--channels` overrides shared with the manager
+    /// (seeded at Supervisor construction from the create payload).
+    channel_overrides: Arc<Mutex<Vec<String>>>,
+    /// Count of pushes dropped because the bounded queue was full
+    /// or closed (shared with the manager for stats).
+    channel_dropped: Arc<AtomicU64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -981,7 +997,9 @@ impl ServerSession {
     fn new(
         name: String,
         config: McpServerConfig,
-        channel_tx: mpsc::UnboundedSender<ChannelPush>,
+        channel_tx: mpsc::Sender<ChannelPush>,
+        channel_overrides: Arc<Mutex<Vec<String>>>,
+        channel_dropped: Arc<AtomicU64>,
     ) -> Self {
         ServerSession {
             name,
@@ -996,7 +1014,16 @@ impl ServerSession {
             exit_notify: Notify::new(),
             notifications: broadcast::channel(64).0,
             channel_tx,
+            channel_overrides,
+            channel_dropped,
         }
+    }
+
+    /// Whether this session's server is channel-opted-in via
+    /// config or the workspace `--channels` overrides (Go
+    /// `ChannelOptIn`).
+    fn channel_opt_in(&self) -> bool {
+        channel_opt_in(&self.config, &lock(&self.channel_overrides), &self.name)
     }
 
     /// Starts a fresh connect episode's channel gate: undecided,
@@ -1066,6 +1093,7 @@ impl ServerSession {
     }
 
     fn snapshot(&self) -> McpServerState {
+        let opt_in = self.channel_opt_in();
         let inner = lock(&self.inner);
         McpServerState {
             name: self.name.clone(),
@@ -1080,12 +1108,35 @@ impl ServerSession {
             pid: inner.pid,
             connect_deadline: inner.connect_deadline,
             connected_at: inner.connected_at.clone(),
-            channel_opt_in: self.config.channel_enabled,
+            channel_opt_in: opt_in,
             channel_capable: has_channel_capability(&inner.capabilities),
-            channel_active: self.config.channel_enabled
-                && has_channel_capability(&inner.capabilities),
+            channel_active: opt_in && has_channel_capability(&inner.capabilities),
         }
     }
+}
+
+/// Whether `name` was opted in via the `--channels` override
+/// list (Go `ChannelEnabled`): entries are trimmed, then match
+/// either the bare server name exactly (case-sensitive) or
+/// `server:<name>` case-insensitively.
+pub fn channel_enabled(overrides: &[String], name: &str) -> bool {
+    for entry in overrides {
+        let entry = entry.trim();
+        if entry == name {
+            return true;
+        }
+        if entry.eq_ignore_ascii_case(&format!("server:{name}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a server should be treated as a channel, considering
+/// both enablement sources (Go `ChannelOptIn`): persistent
+/// `channel_enabled` config OR the `--channels` overrides.
+pub fn channel_opt_in(config: &McpServerConfig, overrides: &[String], name: &str) -> bool {
+    config.channel_enabled || channel_enabled(overrides, name)
 }
 
 /// True when the server declared the `claude/channel`
@@ -1733,12 +1784,16 @@ struct ManagerInner {
     /// `Reinitialize`): concurrent callers wait, then re-run only
     /// if their configs differ from the completed pass.
     start_lock: AsyncMutex<()>,
-    /// Fan-out end of the must-deliver channel-push queue shared
-    /// by every session of this manager.
-    channel_tx: mpsc::UnboundedSender<ChannelPush>,
+    /// Fan-out end of the bounded must-deliver channel-push queue
+    /// shared by every session of this manager.
+    channel_tx: mpsc::Sender<ChannelPush>,
     /// The queue's single receiver, taken by
     /// `subscribe_channel_pushes` (the supervisor's router).
-    channel_rx: Mutex<Option<mpsc::UnboundedReceiver<ChannelPush>>>,
+    channel_rx: Mutex<Option<mpsc::Receiver<ChannelPush>>>,
+    /// Workspace `--channels` overrides (shared Arc with sessions).
+    channel_overrides: Arc<Mutex<Vec<String>>>,
+    /// Shared drop counter for full/closed push queue (stats).
+    channel_dropped: Arc<AtomicU64>,
     /// Configs of the last completed start_all pass.
     last_started: Mutex<Option<BTreeMap<String, McpServerConfig>>>,
 }
@@ -1766,7 +1821,7 @@ impl McpManager {
     /// Creates a manager whose stdio servers run in `workspace_dir`.
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
         let (done, done_template) = watch::channel(false);
-        let (channel_tx, channel_rx) = mpsc::unbounded_channel();
+        let (channel_tx, channel_rx) = mpsc::channel(CHANNEL_QUEUE_CAPACITY);
         McpManager {
             workspace_dir: workspace_dir.into(),
             inner: Arc::new(ManagerInner {
@@ -1782,6 +1837,8 @@ impl McpManager {
                 start_lock: AsyncMutex::new(()),
                 channel_tx,
                 channel_rx: Mutex::new(Some(channel_rx)),
+                channel_overrides: Arc::new(Mutex::new(Vec::new())),
+                channel_dropped: Arc::new(AtomicU64::new(0)),
                 last_started: Mutex::new(None),
             }),
         }
@@ -1866,11 +1923,28 @@ impl McpManager {
 
     /// Takes the manager's channel-push receiver (single
     /// consumer): validated pushes from every opted-in, capable
-    /// server, in arrival order, over an unbounded must-deliver
-    /// queue. Returns `None` once taken — the supervisor's channel
-    /// router is the consumer; tests subscribe directly.
-    pub fn subscribe_channel_pushes(&self) -> Option<mpsc::UnboundedReceiver<ChannelPush>> {
+    /// server, in arrival order, over the bounded must-deliver
+    /// queue ([`CHANNEL_QUEUE_CAPACITY`]). Returns `None` once
+    /// taken — the supervisor's channel router is the consumer;
+    /// tests subscribe directly.
+    pub fn subscribe_channel_pushes(&self) -> Option<mpsc::Receiver<ChannelPush>> {
         lock(&self.inner.channel_rx).take()
+    }
+
+    /// Sets the workspace `--channels` overrides (Go
+    /// `Overrides().EnabledChannels`): bare server names or
+    /// `server:<name>` entries, ORed with per-server
+    /// `channel_enabled` config for opt-in. Seeded by the
+    /// Supervisor from the workspace create payload.
+    pub fn set_channel_overrides(&self, overrides: Vec<String>) {
+        *lock(&self.inner.channel_overrides) = overrides;
+    }
+
+    /// Number of channel pushes dropped because the bounded push
+    /// queue was full (or its receiver closed) since manager
+    /// creation (Go `mustDeliverDropCount` parity).
+    pub fn channel_dropped_count(&self) -> u64 {
+        self.inner.channel_dropped.load(Ordering::SeqCst)
     }
 
     // --- Init arming / waiting (Go ArmInit/WaitForInitBudget) ---
@@ -2086,6 +2160,8 @@ impl McpManager {
                 name.clone(),
                 config.clone(),
                 manager.inner.channel_tx.clone(),
+                manager.inner.channel_overrides.clone(),
+                manager.inner.channel_dropped.clone(),
             ));
             lock(&manager.inner.sessions).insert(name.clone(), Arc::clone(&session));
 
@@ -2618,6 +2694,8 @@ impl McpManager {
             name.to_string(),
             forced.clone(),
             self.inner.channel_tx.clone(),
+            self.inner.channel_overrides.clone(),
+            self.inner.channel_dropped.clone(),
         ));
         lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
         if !forced.is_stdio() {
@@ -2654,6 +2732,8 @@ impl McpManager {
                 name.to_string(),
                 McpServerConfig::default(),
                 self.inner.channel_tx.clone(),
+                self.inner.channel_overrides.clone(),
+                self.inner.channel_dropped.clone(),
             ));
             lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
             session
@@ -3167,7 +3247,22 @@ fn publish_channel_push(session: &ServerSession, params: &Value) {
         content: parsed.content.clone(),
         meta: parsed.meta_with_source(&session.name),
     };
-    let _ = session.channel_tx.send(push);
+    // Bounded must-deliver: never block the reader; a full queue
+    // drops + counts (Go PublishMustDeliver drop-count parity;
+    // Go waits up to 50ms for space, we drop immediately).
+    match session.channel_tx.try_send(push) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let dropped = session.channel_dropped.fetch_add(1, Ordering::SeqCst) + 1;
+            eprintln!(
+                "Channel push dropped: queue full (server {}) dropped={dropped}",
+                session.name
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            session.channel_dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -3385,8 +3480,8 @@ async fn connect_inner(
     // buffered during negotiation so a fast server does not lose
     // early events; otherwise the buffer is discarded (fail
     // closed).
-    let is_channel = session.config.channel_enabled
-        && has_channel_capability(&lock(&session.inner).capabilities);
+    let is_channel =
+        session.channel_opt_in() && has_channel_capability(&lock(&session.inner).capabilities);
     let buffered = session.gate_resolve(is_channel);
     if is_channel {
         eprintln!(
@@ -3637,6 +3732,33 @@ mod tests {
         let rendered = render_channel("mock", &evil);
         assert_eq!(rendered.matches("</channel>").count(), 1, "{rendered}");
         assert!(!rendered.contains("<injected"), "{rendered}");
+    }
+
+    #[test]
+    fn channel_enabled_matches_go_table() {
+        // Go ChannelEnabled: trim, bare exact (case-sensitive), or
+        // server:<name> case-insensitive.
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(channel_enabled(&list(&["mock"]), "mock"));
+        assert!(channel_enabled(&list(&["server:mock"]), "mock"));
+        assert!(channel_enabled(&list(&["Server:MOCK"]), "mock"));
+        assert!(channel_enabled(&list(&["  server:mock\t"]), "mock"));
+        assert!(channel_enabled(&list(&["other", "mock"]), "mock"));
+        assert!(
+            !channel_enabled(&list(&["MOCK"]), "mock"),
+            "bare is case-sensitive"
+        );
+        assert!(!channel_enabled(&list(&["serve:mock"]), "mock"));
+        assert!(!channel_enabled(&list(&[]), "mock"));
+        // Config OR override (Go ChannelOptIn).
+        let cfg = McpServerConfig {
+            channel_enabled: true,
+            ..Default::default()
+        };
+        assert!(channel_opt_in(&cfg, &list(&[]), "mock"));
+        let cfg = McpServerConfig::default();
+        assert!(channel_opt_in(&cfg, &list(&["server:mock"]), "mock"));
+        assert!(!channel_opt_in(&cfg, &list(&["other"]), "mock"));
     }
 
     #[test]

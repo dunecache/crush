@@ -355,7 +355,12 @@ struct SupervisorInner {
     /// by `ensure_channel_router`; held here because
     /// `Supervisor::new` may run outside a tokio runtime, where
     /// spawning is a no-op — the take retries on later passes).
-    channel_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::mcp::ChannelPush>>>,
+    channel_rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::mcp::ChannelPush>>>,
+    /// Serializes channel target selection + accept reservation
+    /// (Go router: `routeChannelMessage` runs target+dispatch
+    /// synchronously per event before the next). Held only across
+    /// resolve, never across turn execution.
+    channel_inject_lock: tokio::sync::Mutex<()>,
 }
 
 impl SupervisorInner {
@@ -1099,6 +1104,16 @@ impl ChannelBinding {
     }
 }
 
+/// One channel push after synchronous target selection + accept
+/// reservation (see `resolve_channel_push`): execution consumes
+/// it on a spawned task.
+struct PreparedChannelTurn {
+    session_id: String,
+    accepted: AcceptedRun,
+    prompt: String,
+    channel: ChannelTurnInput,
+}
+
 /// Options for one `run_active` execution beyond the top-level
 /// shape: an explicit child tool allowlist + agent label (the
 /// subagent tool's resolved variant) and an optional provider
@@ -1183,10 +1198,17 @@ impl Supervisor {
             .get(&workspace_id)
             .map(|ws| PermissionMode::parse(&ws.permission_mode))
             .unwrap_or_default();
+        // `--channels` overrides seed channel opt-in the same way
+        // (Go `Overrides().EnabledChannels` from the create payload).
+        let initial_channels = registry
+            .get(&workspace_id)
+            .map(|ws| ws.channels.clone())
+            .unwrap_or_default();
         let cwd = registry
             .workspace_path(&workspace_id)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mcp = crate::mcp::McpManager::new(cwd.clone());
+        mcp.set_channel_overrides(initial_channels);
         let permission_broker = Arc::new(
             PermissionBroker::new(workspace_id.clone(), broker.clone(), cwd, initial_mode)
                 .with_registry(registry.clone()),
@@ -1218,6 +1240,7 @@ impl Supervisor {
             permission_broker,
             question_broker,
             channel_rx: Mutex::new(mcp.subscribe_channel_pushes()),
+            channel_inject_lock: tokio::sync::Mutex::new(()),
         });
         let supervisor = Supervisor {
             inner,
@@ -1435,10 +1458,19 @@ impl Supervisor {
                     push = rx.recv() => {
                         match push {
                             Some(push) => {
-                                let supervisor = supervisor.clone();
-                                tokio::spawn(async move {
-                                    supervisor.inject_channel_message(push).await;
-                                });
+                                // Resolve target + accept reservation
+                                // synchronously here (Go
+                                // routeChannelMessage + dispatchRun
+                                // parity) BEFORE the next event is
+                                // drained, then spawn execution.
+                                if let Some(prepared) =
+                                    supervisor.resolve_channel_push(&push).await
+                                {
+                                    let supervisor = supervisor.clone();
+                                    tokio::spawn(async move {
+                                        supervisor.execute_channel_push(prepared).await;
+                                    });
+                                }
                             }
                             None => break,
                         }
@@ -1457,31 +1489,66 @@ impl Supervisor {
     /// syncs to the turn's origin. Failures are logged and the
     /// push dropped for this workspace; there is no caller to
     /// return an error to.
+    #[cfg(test)]
     pub(crate) async fn inject_channel_message(&self, push: crate::mcp::ChannelPush) {
+        let Some(prepared) = self.resolve_channel_push(&push).await else {
+            return;
+        };
+        self.execute_channel_push(prepared).await;
+    }
+
+    /// Serially resolves one push's target session and takes its
+    /// accept reservation (Go `routeChannelMessage` +
+    /// `dispatchRun` synchronous portion): the inject lock is held
+    /// only across selection+accept, so concurrent pushes cannot
+    /// both target-select against a not-yet-created session or
+    /// accept out of arrival order. Execution spawns separately.
+    async fn resolve_channel_push(
+        &self,
+        push: &crate::mcp::ChannelPush,
+    ) -> Option<PreparedChannelTurn> {
+        let _guard = self.inner.channel_inject_lock.lock().await;
         self.set_interactive(false);
         let Some(session_id) = self.channel_target_session(&push.server) else {
             eprintln!(
                 "Channel message dropped: no target session server={}",
                 push.server
             );
-            return;
-        };
-        let channel = ChannelTurnInput {
-            server: push.server.clone(),
-            meta: push.meta.clone(),
+            return None;
         };
         let accepted = self.begin_accepted(&session_id);
+        Some(PreparedChannelTurn {
+            session_id,
+            accepted,
+            prompt: push.rendered.clone(),
+            channel: ChannelTurnInput {
+                server: push.server.clone(),
+                meta: push.meta.clone(),
+            },
+        })
+    }
+
+    /// Executes one resolved channel push to completion (the
+    /// spawned half of Go's `dispatchRun` goroutine).
+    async fn execute_channel_push(&self, prepared: PreparedChannelTurn) {
+        let PreparedChannelTurn {
+            session_id,
+            accepted,
+            prompt,
+            channel,
+        } = prepared;
+        let server = channel.server.clone();
         let token = self.workspace_token();
         let rc = self
-            .run_channel_accepted(&token, accepted, &session_id, &push.rendered, channel)
+            .run_channel_accepted(&token, accepted, &session_id, &prompt, channel)
             .await;
         if let Some(rc) = &rc
             && !rc.error.is_empty()
             && !rc.cancelled
         {
             eprintln!(
-                "Channel message dropped: dispatch failed server={} session={session_id}: {}",
-                push.server, rc.error
+                "Channel message dropped: dispatch failed server={server} session={session_id}: {}",
+                rc.error
             );
         }
     }
@@ -17843,5 +17910,220 @@ mod tests {
             channel_reply_text("hi", "error", ""),
             "hi\n\n(the response ended before it was complete)"
         );
+    }
+
+    /// Harness variant whose workspace create payload carries
+    /// `--channels` overrides (`proto.Workspace.channels`).
+    fn harness_gated_channels(
+        tag: &str,
+        provider: Arc<dyn Provider>,
+        config: Option<Value>,
+        permission_mode: &str,
+        channels: Vec<String>,
+    ) -> Harness {
+        let data_dir = temp_data_dir(tag);
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: CLIENT_ID.to_string(),
+                permission_mode: permission_mode.to_string(),
+                config,
+                channels,
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let broker = Broker::new();
+        let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
+            .with_fixed_provider();
+        Harness {
+            supervisor,
+            registry,
+            broker,
+            ws_id: ws.id,
+        }
+    }
+
+    /// Fix round 1 (I1): a workspace created with
+    /// `channels=["server:mock"]` activates the mock server as a
+    /// channel even though its config entry has
+    /// `channel_enabled=false` (Go `ChannelOptIn` OR semantics at
+    /// Supervisor construction, like permission_mode seeding).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_channel_workspace_override_activates_push() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("chanovraux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let mut config = mcp_mock_config(
+            &aux,
+            "normal",
+            serde_json::json!({
+                "MOCK_MCP_CHANNEL": "1",
+                "MOCK_MCP_CHANNEL_PUSH": "1",
+            }),
+            serde_json::json!({}),
+        );
+        config["mcp"]["mock"]["channel_enabled"] = serde_json::json!(false);
+        config["mcp"]["mock"]["channel_reply"] = serde_json::json!({
+            "user": {"tool": "send_message_to_user", "target_param": "user_id"},
+        });
+        let provider = StepProvider::new(
+            vec![vec![
+                text("pong via override"),
+                ProviderPart::finish("end_turn"),
+            ]],
+            false,
+        );
+        let h = harness_gated_channels(
+            "chanovr",
+            provider,
+            Some(config),
+            "normal",
+            vec!["server:mock".to_string()],
+        );
+        let log = aux.join("requests.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let state = h.supervisor.mcp_manager().server_state("mock");
+            if state.as_ref().is_some_and(|s| s.channel_active)
+                && !channel_send_calls(&log, "send_message_to_user").is_empty()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "override never activated the channel; state={state:?} log={:?}",
+                channel_log_calls(&log)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let sends = channel_send_calls(&log, "send_message_to_user");
+        assert_eq!(
+            sends[0]["params"]["arguments"]["message"],
+            "pong via override"
+        );
+        h.supervisor.cancel_all();
+    }
+
+    /// Fix round 1 (I2): two rapid pushes with no existing
+    /// sessions resolve target+accept serially (Go router parity):
+    /// exactly one session is created, transcript order matches
+    /// arrival order, and replies are not crossed (each send goes
+    /// to its own push's sender with its own turn's text; a folded
+    /// second push legitimately produces no second reply).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_channel_two_rapid_pushes_single_session_ordered() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("chanorderaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let mut config = mcp_mock_config(
+            &aux,
+            "normal",
+            serde_json::json!({"MOCK_MCP_CHANNEL": "1"}),
+            serde_json::json!({}),
+        );
+        config["mcp"]["mock"]["channel_enabled"] = serde_json::json!(true);
+        config["mcp"]["mock"]["channel_reply"] = serde_json::json!({
+            "user": {"tool": "send_message_to_user", "target_param": "user_id"},
+        });
+        // Slow provider keeps turn A active while push B lands.
+        let provider: Arc<StubProvider> = Arc::new(StubProvider::new(StubScript {
+            parts: vec![text("reply-ok"), ProviderPart::finish("end_turn")],
+            delay: Duration::from_millis(120),
+        }));
+        let h = harness_gated("chanorder", provider, Some(config), "normal");
+        wait_mock_ready(&h.supervisor).await;
+
+        let mkpush = |sender: &str, content: &str| {
+            let params = crate::mcp::parse_channel_params(&serde_json::json!({
+                "content": content,
+                "meta": {"sender": sender},
+            }))
+            .expect("valid channel params");
+            crate::mcp::ChannelPush {
+                server: "mock".to_string(),
+                rendered: crate::mcp::render_channel("mock", &params),
+                content: params.content.clone(),
+                meta: params.meta_with_source("mock"),
+            }
+        };
+        let sup_a = h.supervisor.clone();
+        let task_a = tokio::spawn(async move {
+            sup_a
+                .inject_channel_message(mkpush("+1001", "first-push"))
+                .await;
+        });
+        let sup_b = h.supervisor.clone();
+        let task_b = tokio::spawn(async move {
+            sup_b
+                .inject_channel_message(mkpush("+1002", "second-push"))
+                .await;
+        });
+        task_a.await.expect("first injection completes");
+        task_b.await.expect("second injection completes");
+
+        // Exactly one session bound to the channel.
+        let bound: Vec<_> = h
+            .registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.list_sessions()
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            })
+            .expect("list sessions")
+            .into_iter()
+            .filter(|s| s.channel.as_deref() == Some("mock"))
+            .collect();
+        assert_eq!(
+            bound.len(),
+            1,
+            "rapid pushes coalesce into one session: {bound:?}"
+        );
+
+        // Arrival order preserved in the transcript.
+        let msgs = messages(&h, &bound[0].id);
+        let user_text = msgs
+            .iter()
+            .filter(|m| m.role == "user")
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|part| match part {
+                proto::ContentPart::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first_at = user_text
+            .find("first-push")
+            .expect("first push in transcript");
+        let second_at = user_text
+            .find("second-push")
+            .expect("second push in transcript");
+        assert!(first_at < second_at, "order: {user_text:?}");
+
+        // Replies not crossed: first send goes to the first push's
+        // sender; any send carries this harness's reply text.
+        let log = aux.join("requests.jsonl");
+        let sends = channel_send_calls(&log, "send_message_to_user");
+        assert!(
+            !sends.is_empty(),
+            "at least the first reply routed: {sends:?}"
+        );
+        assert_eq!(sends[0]["params"]["arguments"]["user_id"], "+1001");
+        for send in &sends {
+            let user_id = send["params"]["arguments"]["user_id"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                user_id == "+1001" || user_id == "+1002",
+                "send to a known sender: {send:?}"
+            );
+            assert_eq!(send["params"]["arguments"]["message"], "reply-ok");
+        }
+        h.supervisor.cancel_all();
     }
 }

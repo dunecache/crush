@@ -205,6 +205,11 @@ def main():
                                 "required": ["group_id", "message"],
                             },
                         },
+                        {
+                            "name": "floodpush",
+                            "description": "Emit a burst of channel notifications",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
                     ]
                 )
             result(req_id, {"tools": tools})
@@ -269,6 +274,28 @@ def main():
                     req_id,
                     {
                         "content": [{"type": "text", "text": "notified"}],
+                        "isError": False,
+                    },
+                )
+            elif name == "floodpush":
+                # Burst of channel pushes (post-gate, for the
+                # bounded-queue test): count from env, default 300.
+                count = int(os.environ.get("MOCK_MCP_CHANNEL_PUSH_COUNT", "300"))
+                for i in range(count):
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/claude/channel",
+                            "params": {
+                                "content": f"flood-{i}",
+                                "meta": {"sender": "+1000"},
+                            },
+                        }
+                    )
+                result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": "flooded"}],
                         "isError": False,
                     },
                 )

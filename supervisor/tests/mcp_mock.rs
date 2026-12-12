@@ -947,6 +947,7 @@ fn channel_snapshot(
     channel_enabled: bool,
     capable: bool,
     push_params: &str,
+    extra_env: &[(&str, &str)],
 ) -> (ConfigSnapshot, PathBuf) {
     let base = std::env::temp_dir().join(format!(
         "crush-sup-mcp-channel-{}-{tag}-{}",
@@ -976,6 +977,9 @@ fn channel_snapshot(
     if capable {
         env.insert("MOCK_MCP_CHANNEL".into(), json!("1"));
     }
+    for (key, value) in extra_env {
+        env.insert((*key).to_string(), json!(value));
+    }
     let snap = ConfigSnapshot::from_value(json!({
         "mcp": {
             "mock": {
@@ -1004,6 +1008,7 @@ async fn channel_push_delivered_rendered_to_subscriber() {
         true,
         true,
         r#"{"content":"hello from channel","meta":{"sender":"+15551234567"}}"#,
+        &[],
     );
     let manager = McpManager::new(std::env::temp_dir());
     let mut pushes = manager
@@ -1063,6 +1068,7 @@ async fn channel_push_dropped_without_opt_in_or_capability() {
             enabled,
             capable,
             r#"{"content":"hello from channel","meta":{"sender":"+15551234567"}}"#,
+            &[],
         );
         let manager = McpManager::new(std::env::temp_dir());
         let mut pushes = manager
@@ -1102,7 +1108,7 @@ async fn channel_push_sanitizes_hostile_payload_and_fails_closed() {
             "long_value": "x".repeat(2000),
         },
     });
-    let (snap, _log) = channel_snapshot("hostile", true, true, &hostile.to_string());
+    let (snap, _log) = channel_snapshot("hostile", true, true, &hostile.to_string(), &[]);
     let manager = McpManager::new(std::env::temp_dir());
     let mut pushes = manager
         .subscribe_channel_pushes()
@@ -1168,7 +1174,7 @@ async fn channel_push_sanitizes_hostile_payload_and_fails_closed() {
         ),
         ("emptycontent", json!({"content": ""})),
     ] {
-        let (snap, _log) = channel_snapshot(tag, true, true, &params.to_string());
+        let (snap, _log) = channel_snapshot(tag, true, true, &params.to_string(), &[]);
         let manager = McpManager::new(std::env::temp_dir());
         let mut pushes = manager
             .subscribe_channel_pushes()
@@ -1225,5 +1231,122 @@ async fn oauth_http_server_pending_auth_surfaces_and_errors_cleanly() {
         ),
         "clean pending-auth error, got {err:?}"
     );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+/// Fix round 1 (I1): the `--channels` override list opts a server
+/// in even when config `channel_enabled` is false — bare entry
+/// (exact name) or `server:<name>` (case-insensitive), entries
+/// trimmed (Go `ChannelEnabled`). Non-matching entries, and a
+/// bare entry differing only by case, do not activate.
+#[tokio::test]
+async fn channel_override_opt_in_semantics() {
+    if !python3_available() {
+        return;
+    }
+    let cases: &[(&str, &[&str], bool)] = &[
+        ("bare", &["mock"], true),
+        ("prefix", &["server:mock"], true),
+        ("prefixcase", &["Server:MOCK"], true),
+        ("trimmed", &["  server:mock  "], true),
+        ("other", &["other"], false),
+        ("barecase", &["MOCK"], false),
+        ("wrongprefix", &["serve:mock"], false),
+    ];
+    for (tag, overrides, expect_push) in cases {
+        let (snap, _log) = channel_snapshot(
+            tag,
+            false,
+            true,
+            r#"{"content":"hello from channel","meta":{"sender":"+15551234567"}}"#,
+            &[],
+        );
+        let manager = McpManager::new(std::env::temp_dir());
+        manager.set_channel_overrides(overrides.iter().map(|s| s.to_string()).collect());
+        let mut pushes = manager
+            .subscribe_channel_pushes()
+            .expect("channel subscription");
+        manager.start_all(&snap).await;
+        assert_eq!(manager.state("mock"), Some(McpState::Ready), "{tag}");
+        let state = manager.server_state("mock").expect("server state");
+        assert_eq!(state.channel_opt_in, *expect_push, "{tag}: {state:?}");
+        assert_eq!(state.channel_active, *expect_push, "{tag}: {state:?}");
+        if *expect_push {
+            let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{tag}: push arrives"))
+                .expect("channel receiver open");
+            assert_eq!(push.server, "mock", "{tag}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let got = tokio::time::timeout(Duration::from_millis(200), pushes.recv()).await;
+            assert!(got.is_err(), "{tag}: gated push leaked: {got:?}");
+        }
+        manager.shutdown_all(Duration::from_secs(2)).await;
+    }
+}
+
+/// Fix round 1 (I3): the push queue is bounded (256). A burst of
+/// 300 pushes with no consumer accepts exactly capacity-sized
+/// backlog, drops the rest into the counter, and never grows
+/// memory unbounded — whether or not a router ever subscribes.
+#[tokio::test]
+async fn channel_queue_bounded_drops_and_counts() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, _log) = channel_snapshot(
+        "bounded",
+        true,
+        true,
+        r#"{"content":"unused-on-init","meta":{"sender":"+1"}}"#,
+        &[("MOCK_MCP_CHANNEL_PUSH_COUNT", "300")],
+    );
+    // Remove the init-time push so the only flood is the explicit
+    // floodpush call after the gate has resolved.
+    let manager = McpManager::new(std::env::temp_dir());
+    let mut pushes = manager
+        .subscribe_channel_pushes()
+        .expect("channel subscription");
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    // Drain the single init push so the queue starts empty.
+    let _ = tokio::time::timeout(Duration::from_secs(3), pushes.recv())
+        .await
+        .expect("init push arrives");
+
+    let token = CancellationToken::new();
+    let flooded = manager
+        .call_tool("mock", "floodpush", &json!({}), &token)
+        .await
+        .expect("floodpush call");
+    assert_eq!(flooded.content, "flooded");
+
+    // Poll until all 300 burst pushes are accounted for.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let dropped = manager.channel_dropped_count();
+        if dropped >= 44 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "burst never fully accounted: dropped={dropped}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        manager.channel_dropped_count(),
+        44,
+        "300 - 256 capacity = 44 counted drops"
+    );
+    let mut received = 0usize;
+    while tokio::time::timeout(Duration::from_millis(150), pushes.recv())
+        .await
+        .is_ok()
+    {
+        received += 1;
+    }
+    assert_eq!(received, 256, "backlog bounded at capacity");
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
