@@ -14,6 +14,7 @@ pub mod proto;
 pub mod provider;
 pub mod responses_provider;
 pub mod retry;
+pub mod search;
 pub mod shell;
 pub mod subagent;
 pub mod supervisor;
