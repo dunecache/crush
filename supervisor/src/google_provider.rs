@@ -48,6 +48,10 @@ pub struct GoogleProvider {
     /// `None` disables it. Constructors default to the 120s Go
     /// default; resolution from the config snapshot overrides.
     pub request_timeout: Option<Duration>,
+    /// Validated reasoning effort for this run (resolution in
+    /// `crate::provider`); drives `generationConfig.thinkingConfig`
+    /// when set.
+    pub effort: Option<String>,
 }
 
 impl GoogleProvider {
@@ -60,6 +64,7 @@ impl GoogleProvider {
             model,
             max_tokens: 0,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
     }
 
@@ -78,7 +83,15 @@ impl GoogleProvider {
             model,
             max_tokens: 0,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
+    }
+
+    /// Sets the validated reasoning effort driving
+    /// `generationConfig.thinkingConfig` (`None` omits it).
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// Sets `generationConfig.maxOutputTokens` (zero omits it).
@@ -123,6 +136,24 @@ impl Provider for GoogleProvider {
         });
         if self.max_tokens > 0 {
             body["generationConfig"] = json!({"maxOutputTokens": self.max_tokens});
+        }
+        // Go `applyGoogleOptions` (`internal/agent/provider_google.go`):
+        // `gemini-2*` models get the fixed `thinkingBudget` of 2000
+        // (the effort value itself is ignored); every other model
+        // gets `thinkingLevel` carrying the effort verbatim, and the
+        // liteprovider wire build passes both through unchecked
+        // (`liteprovider/google/request.go`), the two being mutually
+        // exclusive. Both branches set `includeThoughts`.
+        if let Some(effort) = &self.effort {
+            let thinking_config = if self.model.starts_with("gemini-2") {
+                json!({"thinkingBudget": 2000, "includeThoughts": true})
+            } else {
+                json!({"thinkingLevel": effort, "includeThoughts": true})
+            };
+            match body.get_mut("generationConfig") {
+                Some(config) => config["thinkingConfig"] = thinking_config,
+                None => body["generationConfig"] = json!({"thinkingConfig": thinking_config}),
+            }
         }
         if !req.tools.is_empty() {
             body["tools"] = build_tools(&req.tools);

@@ -2500,3 +2500,366 @@ async fn bedrock_non_eventstream_2xx_is_a_clean_error() {
     assert_eq!(err.title, "Provider error");
     assert!(!err.transport_retryable, "{err:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Reasoning-effort request fields (per-protocol capture). Go pins:
+// OpenAI chat `reasoning_effort` (`liteprovider/openai/chat.go`), Responses
+// `reasoning.effort` (`responses.go`), Anthropic `output_config.effort` +
+// adaptive `thinking` (`liteprovider/anthropic/request.go`), Google
+// `thinkingConfig` (`provider_google.go` + `liteprovider/google/request.go`).
+// ---------------------------------------------------------------------------
+
+const CHAT_OK_BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+const RESPONSES_OK_BODY: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_e\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+);
+
+const ANTHROPIC_OK_BODY: &str = concat!(
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_e\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+    "data: {\"type\":\"message_stop\"}\n\n",
+);
+
+const GOOGLE_OK_BODY: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+
+#[tokio::test]
+async fn responses_effort_high_sets_reasoning_effort() {
+    let (base, cap) = spawn_mock(200, vec![], vec![RESPONSES_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    )
+    .with_effort(Some("high".to_string()));
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["reasoning"]["effort"], "high",
+        "body: {}",
+        cap.body
+    );
+    assert!(
+        cap.body["reasoning"].get("summary").is_none(),
+        "effort-only reasoning object: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_effort_absent_omits_reasoning() {
+    let (base, cap) = spawn_mock(200, vec![], vec![RESPONSES_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert!(
+        cap.body.get("reasoning").is_none(),
+        "absent effort must omit reasoning: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_effort_high_sets_reasoning_effort() {
+    let (base, cap) = spawn_mock(200, vec![], vec![CHAT_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string())
+        .with_effort(Some("high".to_string()));
+    let parts = collect(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.body["reasoning_effort"], "high", "body: {}", cap.body);
+}
+
+#[tokio::test]
+async fn openai_chat_effort_absent_omits_reasoning_effort() {
+    let (base, cap) = spawn_mock(200, vec![], vec![CHAT_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "test-key".to_string(), "gpt-x".to_string());
+    let parts = collect(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body,
+        serde_json::json!({
+            "model": "gpt-x",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hello"}],
+        }),
+        "absent effort keeps the pre-effort body byte-shape: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_effort_low_sets_output_config_and_adaptive_thinking() {
+    let (base, cap) = spawn_mock(200, vec![], vec![ANTHROPIC_OK_BODY.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192)
+            .with_effort(Some("low".to_string()));
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["output_config"]["effort"], "low",
+        "body: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["thinking"],
+        serde_json::json!({"type": "adaptive"}),
+        "Go effort branch: adaptive thinking, no budget_tokens: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_effort_high_sets_output_config_and_adaptive_thinking() {
+    let (base, cap) = spawn_mock(200, vec![], vec![ANTHROPIC_OK_BODY.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192)
+            .with_effort(Some("high".to_string()));
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["output_config"]["effort"], "high",
+        "body: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["thinking"],
+        serde_json::json!({"type": "adaptive"}),
+        "body: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_effort_none_and_minimal_pass_through_like_go() {
+    // Go `request.go` passes `Effort` through unchecked: the union-valid
+    // but Anthropic-odd `none`/`minimal` still emit verbatim.
+    for level in ["none", "minimal"] {
+        let (base, cap) =
+            spawn_mock(200, vec![], vec![ANTHROPIC_OK_BODY.as_bytes().to_vec()]).await;
+        let provider =
+            AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192)
+                .with_effort(Some(level.to_string()));
+        let parts = collect_anthropic(&provider, request("hello")).await;
+        assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+        let cap = cap.lock().expect("capture mutex");
+        assert_eq!(
+            cap.body["output_config"]["effort"], level,
+            "level {level} pass-through: {}",
+            cap.body
+        );
+        assert_eq!(
+            cap.body["thinking"],
+            serde_json::json!({"type": "adaptive"}),
+            "level {level}: {}",
+            cap.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_effort_high_on_opus_4_7_sets_summarized_display() {
+    // Go `thinkingParam` + `resolveThinkingDisplay`: opus-4-7+ models
+    // default the thinking display to `summarized`.
+    let (base, cap) = spawn_mock(200, vec![], vec![ANTHROPIC_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = AnthropicProvider::new(
+        base,
+        "test-key".to_string(),
+        "claude-opus-4-7".to_string(),
+        8192,
+    )
+    .with_effort(Some("high".to_string()));
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["thinking"],
+        serde_json::json!({"type": "adaptive", "display": "summarized"}),
+        "body: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_effort_absent_omits_thinking_and_output_config() {
+    let (base, cap) = spawn_mock(200, vec![], vec![ANTHROPIC_OK_BODY.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert!(
+        cap.body.get("thinking").is_none(),
+        "absent effort must omit thinking: {}",
+        cap.body
+    );
+    assert!(
+        cap.body.get("output_config").is_none(),
+        "absent effort must omit output_config: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_effort_high_on_gemini_3_sets_thinking_level() {
+    let (base, cap) = spawn_mock(200, vec![], vec![GOOGLE_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(
+        base,
+        "test-key".to_string(),
+        "gemini-3-pro-preview".to_string(),
+    )
+    .with_max_tokens(512)
+    .with_effort(Some("high".to_string()));
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["generationConfig"]["thinkingConfig"],
+        serde_json::json!({"thinkingLevel": "high", "includeThoughts": true}),
+        "Go coordinator passes the catalog effort through verbatim: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["generationConfig"]["maxOutputTokens"], 512,
+        "thinking config merges with maxOutputTokens: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_effort_low_on_gemini_3_sets_thinking_level() {
+    let (base, cap) = spawn_mock(200, vec![], vec![GOOGLE_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(
+        base,
+        "test-key".to_string(),
+        "gemini-3-flash-preview".to_string(),
+    )
+    .with_effort(Some("low".to_string()));
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low",
+        "body: {}",
+        cap.body
+    );
+    assert!(
+        cap.body["generationConfig"]["thinkingConfig"]
+            .get("thinkingBudget")
+            .is_none(),
+        "level and budget are mutually exclusive (Go request build): {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_effort_on_gemini_2_sets_thinking_budget_2000() {
+    // Go `applyGoogleOptions`: `gemini-2*` models ignore the effort value
+    // and get the fixed budget.
+    let (base, cap) = spawn_mock(200, vec![], vec![GOOGLE_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "test-key".to_string(), "gemini-2.5-pro".to_string())
+        .with_effort(Some("high".to_string()));
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["generationConfig"]["thinkingConfig"],
+        serde_json::json!({"thinkingBudget": 2000, "includeThoughts": true}),
+        "body: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_effort_absent_omits_thinking_config() {
+    let (base, cap) = spawn_mock(200, vec![], vec![GOOGLE_OK_BODY.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(
+        base,
+        "test-key".to_string(),
+        "gemini-3-pro-preview".to_string(),
+    );
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert!(
+        cap.body.get("generationConfig").is_none(),
+        "absent effort (and no max tokens) must omit generationConfig entirely: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn bedrock_effort_high_sets_output_config_and_adaptive_thinking() {
+    let mut body = bedrock_chunk_frame(
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
+    );
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+    ));
+    body.extend(bedrock_chunk_frame(r#"{"type":"message_stop"}"#));
+    let (base, cap) = spawn_mock(200, eventstream_response_headers(), vec![body]).await;
+    let provider = bedrock_sigv4_provider(base).with_effort(Some("high".to_string()));
+    let parts = collect_bedrock(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["output_config"]["effort"], "high",
+        "Bedrock shares the Anthropic effort fields (Go sendBedrock): {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["thinking"],
+        serde_json::json!({"type": "adaptive"}),
+        "body: {}",
+        cap.body
+    );
+    assert!(cap.body.get("model").is_none(), "body: {}", cap.body);
+}
+
+#[tokio::test]
+async fn azure_chat_effort_high_sets_reasoning_effort() {
+    // Azure rides the shared chat client (`api-key` auth): the snapshot
+    // effort resolved through `resolve_provider` reaches the wire.
+    let (base, cap) = spawn_mock(200, vec![], vec![CHAT_OK_BODY.as_bytes().to_vec()]).await;
+    let snap = serde_json::json!({
+        "providers": {
+            "az": {"type": "azure", "api_key": "az-key", "base_url": base}
+        }
+    });
+    let sel = serde_json::json!({
+        "model": "gpt-4o-mini",
+        "provider": "az",
+        "reasoning_effort": "high",
+    });
+    let provider = {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        resolve_provider(&snap, &sel).expect("azure provider resolves")
+    };
+    let parts = collect_dyn(&provider, request("hello")).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["reasoning_effort"], "high",
+        "azure chat shares the OpenAI effort field: {}",
+        cap.body
+    );
+    assert_eq!(captured_header(&cap, "api-key").as_deref(), Some("az-key"));
+}

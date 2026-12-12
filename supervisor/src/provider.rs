@@ -1251,19 +1251,22 @@ pub fn resolve_provider_with_effort(
             )
             .with_base_url(cfg.base_url.clone())
             .with_max_tokens(cfg.max_tokens)
-            .with_request_timeout(cfg.request_timeout),
+            .with_request_timeout(cfg.request_timeout)
+            .with_effort(cfg.effort.clone()),
         ))
     } else if cfg.anthropic {
         Ok(Arc::new(
             AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
                 .with_auth_style(cfg.anthropic_auth)
-                .with_request_timeout(cfg.request_timeout),
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone()),
         ))
     } else if cfg.google {
         Ok(Arc::new(
             GoogleProvider::new(cfg.base_url, cfg.api_key, cfg.model)
                 .with_max_tokens(cfg.selected_max_tokens.unwrap_or(0))
-                .with_request_timeout(cfg.request_timeout),
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone()),
         ))
     } else if cfg.responses {
         // Auth style follows the kind: azure rides `api-key`,
@@ -1271,7 +1274,8 @@ pub fn resolve_provider_with_effort(
         let mut provider =
             ResponsesProvider::new(Transport::shared(), cfg.base_url, cfg.api_key, cfg.model)
                 .with_query(cfg.query.clone())
-                .with_request_timeout(cfg.request_timeout);
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone());
         if cfg.azure {
             provider = provider.with_auth(AuthStyle::ApiKey);
         }
@@ -1279,7 +1283,8 @@ pub fn resolve_provider_with_effort(
     } else {
         let mut provider = OpenAiProvider::new(cfg.base_url, cfg.api_key, cfg.model)
             .with_query(cfg.query.clone())
-            .with_request_timeout(cfg.request_timeout);
+            .with_request_timeout(cfg.request_timeout)
+            .with_effort(cfg.effort.clone());
         if cfg.azure {
             provider = provider.with_auth(AuthStyle::ApiKey);
         }

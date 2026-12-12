@@ -49,6 +49,9 @@ pub struct OpenAiProvider {
     /// `None` disables it. Constructors default to the 120s Go
     /// default; resolution from the config snapshot overrides.
     pub request_timeout: Option<Duration>,
+    /// Validated reasoning effort for this run (resolution in
+    /// `crate::provider`); sent as `reasoning_effort` when set.
+    pub effort: Option<String>,
 }
 
 impl OpenAiProvider {
@@ -62,6 +65,7 @@ impl OpenAiProvider {
             auth: AuthStyle::Bearer,
             query: Vec::new(),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
     }
 
@@ -81,7 +85,15 @@ impl OpenAiProvider {
             auth: AuthStyle::Bearer,
             query: Vec::new(),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
+    }
+
+    /// Sets the validated reasoning effort sent as
+    /// `reasoning_effort` (`None` omits the field).
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// Overrides the auth header style (Azure: [`AuthStyle::ApiKey`]).
@@ -234,6 +246,12 @@ impl Provider for OpenAiProvider {
                     }))
                     .collect::<Vec<_>>()
             );
+        }
+        // Go `liteprovider/openai/chat.go`: a set `ReasoningEffort`
+        // passes through as `reasoning_effort` (the union enum is
+        // validated there; resolution already validated it here).
+        if let Some(effort) = &self.effort {
+            body["reasoning_effort"] = json!(effort);
         }
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {

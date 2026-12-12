@@ -60,6 +60,10 @@ pub struct AnthropicProvider {
     /// `None` disables it. Constructors default to the 120s Go
     /// default; resolution from the config snapshot overrides.
     pub request_timeout: Option<Duration>,
+    /// Validated reasoning effort for this run (resolution in
+    /// `crate::provider`); drives `output_config.effort` plus the
+    /// adaptive `thinking` param when set.
+    pub effort: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -73,6 +77,7 @@ impl AnthropicProvider {
             max_tokens,
             auth_style: AnthropicAuthStyle::XApiKey,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
     }
 
@@ -93,7 +98,16 @@ impl AnthropicProvider {
             max_tokens,
             auth_style: AnthropicAuthStyle::XApiKey,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
+    }
+
+    /// Sets the validated reasoning effort driving
+    /// `output_config.effort` and the adaptive `thinking` param
+    /// (`None` omits both).
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// Overrides the auth header style (MiniMax: Bearer).
@@ -151,6 +165,53 @@ pub fn endpoint_url(base_url: &str) -> String {
     format!("{trimmed}/v1/messages")
 }
 
+/// Applies the effort fields to a Messages body when an effort is
+/// set, mirroring Go's `prepareParams` effort branch
+/// (`liteprovider/anthropic/request.go`): `output_config.effort`
+/// carries the effort verbatim (passed through unchecked, so the
+/// union-valid but Anthropic-odd `none`/`minimal` ride along) and
+/// `thinking` is `thinkingParam(..., adaptive=true)` — always
+/// `{"type": "adaptive"}`, never a `budget_tokens`. The effort
+/// branch precedes the explicit-budget branch in Go, so effort
+/// wins when both are configured. Shared with the Bedrock client,
+/// whose InvokeModel body is the same Messages shape in Go
+/// (`sendBedrock`).
+pub(crate) fn apply_effort_fields(body: &mut Value, model: &str, effort: &Option<String>) {
+    let Some(effort) = effort else { return };
+    body["output_config"] = json!({"effort": effort});
+    let mut thinking = json!({"type": "adaptive"});
+    if defaults_to_summarized_thinking_display(model) {
+        thinking["display"] = json!("summarized");
+    }
+    body["thinking"] = thinking;
+}
+
+/// Whether Go's `resolveThinkingDisplay` defaults the display to
+/// `summarized` for this model (`request.go`): the
+/// `claude-mythos-preview` adaptive default, `claude-opus-4-7` and
+/// later 4.x minors (one or two digits), and the listed 5-family
+/// prefixes, all matched case-insensitively on the trimmed id.
+fn defaults_to_summarized_thinking_display(model: &str) -> bool {
+    let model = model.trim().to_lowercase();
+    if model.contains("claude-mythos-preview") {
+        return true;
+    }
+    if let Some((_, suffix)) = model.split_once("claude-opus-4-") {
+        let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if (1..=2).contains(&digits.len()) && digits.parse::<u32>().is_ok_and(|minor| minor >= 7) {
+            return true;
+        }
+    }
+    [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-mythos-5",
+    ]
+    .iter()
+    .any(|family| model.contains(family))
+}
+
 impl Provider for AnthropicProvider {
     fn stream<'a>(
         &'a self,
@@ -179,6 +240,7 @@ impl Provider for AnthropicProvider {
                     .collect::<Vec<_>>()
             );
         }
+        apply_effort_fields(&mut body, &self.model, &self.effort);
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {
             let mut sse = transport

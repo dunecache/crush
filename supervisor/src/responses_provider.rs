@@ -50,6 +50,9 @@ pub struct ResponsesProvider {
     /// `None` disables it. Constructors default to the 120s Go
     /// default; resolution from the config snapshot overrides.
     pub request_timeout: Option<Duration>,
+    /// Validated reasoning effort for this run (resolution in
+    /// `crate::provider`); sent as `reasoning.effort` when set.
+    pub effort: Option<String>,
 }
 
 impl ResponsesProvider {
@@ -68,7 +71,15 @@ impl ResponsesProvider {
             auth: AuthStyle::Bearer,
             query: Vec::new(),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
+    }
+
+    /// Sets the validated reasoning effort sent as
+    /// `reasoning.effort` (`None` omits the field).
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// Builds a provider on the shared process transport.
@@ -135,6 +146,12 @@ impl Provider for ResponsesProvider {
                     }))
                     .collect::<Vec<_>>()
             );
+        }
+        // Go `liteprovider/openai/responses.go`: a set
+        // `ReasoningEffort` rides as `reasoning.effort`, passed
+        // through unchecked (resolution already validated it).
+        if let Some(effort) = &self.effort {
+            body["reasoning"] = json!({"effort": effort});
         }
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         Box::pin(async move {

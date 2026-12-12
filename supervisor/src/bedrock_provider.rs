@@ -27,7 +27,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::anthropic_provider::{Consume, EventState, build_messages};
+use crate::anthropic_provider::{Consume, EventState, apply_effort_fields, build_messages};
 use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
 use crate::provider::{
     DEFAULT_ANTHROPIC_MAX_TOKENS, Provider, ProviderCtx, ProviderError, ProviderPart,
@@ -196,6 +196,10 @@ pub struct BedrockProvider {
     /// Per-request idle timeout for the transport watchdog;
     /// `None` disables it.
     pub request_timeout: Option<Duration>,
+    /// Validated reasoning effort for this run (resolution in
+    /// `crate::provider`); drives the Anthropic effort fields in
+    /// the InvokeModel body when set.
+    pub effort: Option<String>,
 }
 
 impl BedrockProvider {
@@ -222,7 +226,16 @@ impl BedrockProvider {
             credentials,
             max_tokens: DEFAULT_ANTHROPIC_MAX_TOKENS,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
         }
+    }
+
+    /// Sets the validated reasoning effort driving the Anthropic
+    /// `output_config.effort` and adaptive `thinking` fields
+    /// (`None` omits both).
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// Overrides the API base the `/model/...` path appends to.
@@ -291,6 +304,9 @@ impl Provider for BedrockProvider {
                     .collect::<Vec<_>>()
             );
         }
+        // Go `sendBedrock` reuses the Anthropic Messages body, so
+        // the effort fields ride here exactly as on Messages.
+        apply_effort_fields(&mut body, &self.model, &self.effort);
         // The exact body bytes are signed, so serialize once
         // here; the transport re-serializes the same `Value`
         // deterministically for the wire.
