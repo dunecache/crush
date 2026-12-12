@@ -64,7 +64,7 @@ def main():
             fh.write(str(os.getpid()))
     print("mock mcp server ready", file=sys.stderr, flush=True)
     if MODE == "slow-init":
-        time.sleep(0.6)
+        time.sleep(float(os.environ.get("MOCK_SLOW_INIT_SECS", "0.6")))
     for line in sys.stdin:
         line = line.strip()
         if not line:

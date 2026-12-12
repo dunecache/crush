@@ -1137,6 +1137,14 @@ pub struct RunOptions {
     /// (see [`ChannelTurnInput`]); `None` for every client and
     /// subagent turn.
     pub channel: Option<ChannelBinding>,
+    /// Originating channel server inherited by a subagent child
+    /// spawned from a channel turn (the child's own binding stays
+    /// `None`: no session sync, no reply routing). Empty for
+    /// top-level turns, where the binding carries the origin.
+    /// Threaded into `ToolCtx::channel_origin` so the codemode
+    /// catalog filter and the execution-layer channel refusal
+    /// cover delegated runs too.
+    pub channel_origin: String,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1148,6 +1156,7 @@ impl std::fmt::Debug for RunOptions {
             .field("is_subagent", &self.is_subagent)
             .field("report_part", &self.report_part.is_some())
             .field("channel", &self.channel.as_ref().map(|c| &c.server))
+            .field("channel_origin", &self.channel_origin)
             .finish()
     }
 }
@@ -3272,12 +3281,25 @@ impl Supervisor {
                 dispatcher.mcp_route(name)
             })
         };
+        // Channel scoping (Go `filterToolsForChannel` parity):
+        // a channel turn's catalog drops other active-channel
+        // servers' tools exactly like its advertised defs, so the
+        // codemode surface matches the direct-call surface. The
+        // execution-layer refusal in `execute_mcp_tool` remains
+        // the backstop for hallucinated direct calls.
+        let channel_origin = ctx.channel_origin.clone();
         let catalog_names: Vec<String> = defs
             .iter()
             .map(|def| def.name.clone())
             .filter(|name| {
                 effective.contains(name)
                     && !matches!(name.as_str(), "execute" | "subagent" | "question")
+                    && (channel_origin.is_empty()
+                        || match dispatcher.mcp_route(name) {
+                            None => true,
+                            Some((server, _)) if server == channel_origin => true,
+                            Some((server, _)) => !self.mcp.is_channel_active(&server),
+                        })
             })
             .collect();
 
@@ -5131,6 +5153,7 @@ impl Supervisor {
             // its report part; ordinary turns carry none.
             report_part,
             channel: channel.as_ref().map(ChannelBinding::new),
+            channel_origin: String::new(),
         };
         let rc = self
             .run_active(
@@ -5579,7 +5602,23 @@ impl Supervisor {
         // via a different messaging backend. Tools of servers
         // that are not active channels (or unknown to the
         // manager) stay visible, as in Go.
-        let tool_defs: Vec<ToolDef> = if let Some(binding) = &opts.channel {
+        // Turn origin for channel scoping: the binding's server
+        // for a top-level channel turn, else the origin inherited
+        // by a subagent child of a channel turn. Empty = local turn
+        // (every tool visible, Go `filterToolsForChannel` parity).
+        let channel_origin: Option<String> = opts
+            .channel
+            .as_ref()
+            .map(|binding| binding.server.clone())
+            .filter(|server| !server.is_empty())
+            .or_else(|| {
+                if opts.channel_origin.is_empty() {
+                    None
+                } else {
+                    Some(opts.channel_origin.clone())
+                }
+            });
+        let tool_defs: Vec<ToolDef> = if let Some(origin) = &channel_origin {
             let states = self.mcp.states();
             let route = |name: &str| {
                 self.tool_dispatcher
@@ -5590,7 +5629,7 @@ impl Supervisor {
                 .into_iter()
                 .filter(|def| match route(&def.name) {
                     None => true,
-                    Some((server, _)) if server == binding.server => true,
+                    Some((server, _)) if &server == origin => true,
                     Some((server, _)) => !states
                         .get(&server)
                         .is_some_and(|state| state.channel_active),
@@ -6023,6 +6062,12 @@ impl Supervisor {
                     tool_allow: opts.tool_allow.clone(),
                     message_id: assistant_msg.id.clone(),
                     is_subagent: opts.is_subagent,
+                    // Go `GetChannelFromContext` parity: the turn's
+                    // channel origin rides every dispatch batch
+                    // (codemode bridge clones inherit it) so
+                    // `execute_mcp_tool` can refuse cross-channel
+                    // calls at the execution layer.
+                    channel_origin: channel_origin.clone().unwrap_or_default(),
                 };
                 // Every call passes the hook + permission gate in
                 // order before the dispatcher sees the survivors;
@@ -10179,6 +10224,7 @@ mod tests {
             tool_allow: None,
             message_id: String::new(),
             is_subagent: false,
+            channel_origin: String::new(),
         }
     }
 
@@ -17882,6 +17928,322 @@ mod tests {
             channel_send_calls(&log, "send_message_to_user").is_empty(),
             "auto-discovered reply must not fire in normal mode: {:?}",
             channel_log_calls(&log)
+        );
+        h.supervisor.cancel_all();
+    }
+
+    /// I-1(a+c): a channel turn bound to server A calling server
+    /// B's tool directly is refused at the execution layer (the
+    /// harness runs in yolo, so the permission gate auto-grants —
+    /// refusal here cannot be prompt-layer), B's mock log shows no
+    /// `tools/call`, while A's own tool succeeds in the same turn.
+    /// A subsequent normal (non-channel) turn can call B's tool.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_channel_turn_refuses_cross_channel_tool_at_execution() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("chanrefuseaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let aux2 = temp_data_dir("chanrefuseaux2");
+        std::fs::create_dir_all(&aux2).expect("aux dir");
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_mcp_server.py");
+        let mk_env = |dir: &std::path::Path| {
+            serde_json::json!({
+                "MOCK_MCP_MODE": "normal",
+                "MOCK_MCP_LOG": dir.join("requests.jsonl").display().to_string(),
+                "MOCK_MCP_PIDFILE": dir.join("server.pid").display().to_string(),
+                "MOCK_MCP_CHANNEL": "1",
+            })
+        };
+        let config = serde_json::json!({
+            "mcp": {
+                "mock": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": mk_env(&aux),
+                    "timeout": 5,
+                    "channel_enabled": true,
+                },
+                "mock2": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": mk_env(&aux2),
+                    "timeout": 5,
+                    "channel_enabled": true,
+                }
+            }
+        });
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "mcp_mock2_echo", r#"{"text":"cross"}"#),
+                    tool_part("c2", "mcp_mock_echo", r#"{"text":"own"}"#),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("channel done"), ProviderPart::finish("end_turn")],
+                vec![
+                    tool_part("c3", "mcp_mock2_echo", r#"{"text":"local-ok"}"#),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("normal done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated("chanrefuse", provider.clone(), Some(config), "yolo");
+        h.supervisor.set_interactive(false);
+        seed_session(&h, "s1");
+        wait_mock_ready(&h.supervisor).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.supervisor.mcp_manager().state("mock2") != Some(crate::mcp::McpState::Ready) {
+            assert!(Instant::now() < deadline, "mock2 never ready");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(h.supervisor.mcp_manager().is_channel_active("mock"));
+        assert!(h.supervisor.mcp_manager().is_channel_active("mock2"));
+
+        // Channel turn bound to "mock" (server A).
+        let params = crate::mcp::parse_channel_params(&serde_json::json!({
+            "content": "hi there",
+            "meta": {"sender": "+1555"},
+        }))
+        .expect("valid channel params");
+        let push = crate::mcp::ChannelPush {
+            server: "mock".to_string(),
+            rendered: crate::mcp::render_channel("mock", &params),
+            content: params.content.clone(),
+            meta: params.meta_with_source("mock"),
+        };
+        h.supervisor.inject_channel_message(push).await;
+
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results[0].name, "mcp_mock2_echo");
+        assert!(
+            results[0].is_error,
+            "cross-channel call refused: {results:?}"
+        );
+        assert!(
+            results[0]
+                .content
+                .contains("only available for messages from its originating channel"),
+            "Go mirror refusal text: {}",
+            results[0].content
+        );
+        assert_eq!(results[1].name, "mcp_mock_echo");
+        assert!(
+            !results[1].is_error,
+            "same-channel call succeeds: {results:?}"
+        );
+        assert!(results[1].content.contains("own"), "{}", results[1].content);
+
+        let log2 = aux2.join("requests.jsonl");
+        assert!(
+            channel_log_calls(&log2)
+                .iter()
+                .all(|r| r["method"] != "tools/call"),
+            "server B never invoked from A's channel turn: {:?}",
+            channel_log_calls(&log2)
+        );
+        let log1 = aux.join("requests.jsonl");
+        assert!(
+            channel_log_calls(&log1)
+                .iter()
+                .any(|r| r["method"] == "tools/call" && r["params"]["name"] == "echo"),
+            "server A's own tool reached its mock: {:?}",
+            channel_log_calls(&log1)
+        );
+
+        // Normal (non-channel) turn: B's tool is callable again.
+        let rc = tokio::time::timeout(
+            Duration::from_secs(20),
+            spawn_run(h.supervisor.clone(), "s1", "run-chanrefuse-normal"),
+        )
+        .await
+        .expect("normal run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert_eq!(results[2].name, "mcp_mock2_echo");
+        assert!(
+            !results[2].is_error,
+            "normal turn calls B freely: {results:?}"
+        );
+        assert!(
+            results[2].content.contains("local-ok"),
+            "{}",
+            results[2].content
+        );
+        assert!(
+            channel_log_calls(&log2)
+                .iter()
+                .any(|r| r["method"] == "tools/call" && r["params"]["name"] == "echo"),
+            "server B invoked from normal turn: {:?}",
+            channel_log_calls(&log2)
+        );
+        h.supervisor.cancel_all();
+    }
+
+    /// I-1(b): the codemode catalog is channel-scoped like the
+    /// advertised defs — a channel turn bound to A sees B's tool
+    /// as undefined (and calling it errors without invoking B),
+    /// while a normal turn sees and calls it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_channel_turn_codemode_catalog_scoped_and_call_refused() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("chancmaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let aux2 = temp_data_dir("chancmaux2");
+        std::fs::create_dir_all(&aux2).expect("aux dir");
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_mcp_server.py");
+        let mk_env = |dir: &std::path::Path| {
+            serde_json::json!({
+                "MOCK_MCP_MODE": "normal",
+                "MOCK_MCP_LOG": dir.join("requests.jsonl").display().to_string(),
+                "MOCK_MCP_PIDFILE": dir.join("server.pid").display().to_string(),
+                "MOCK_MCP_CHANNEL": "1",
+            })
+        };
+        let config = serde_json::json!({
+            "mcp": {
+                "mock": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": mk_env(&aux),
+                    "timeout": 5,
+                    "channel_enabled": true,
+                },
+                "mock2": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": mk_env(&aux2),
+                    "timeout": 5,
+                    "channel_enabled": true,
+                }
+            }
+        });
+        let probe = r#"[typeof tools.mcp_mock2_echo, typeof tools.mcp_mock_echo].join(",")"#;
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part(
+                        "c1",
+                        "execute",
+                        &serde_json::json!({"code": probe}).to_string(),
+                    ),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![
+                    tool_part(
+                        "c2",
+                        "execute",
+                        r#"{"code":"tools.mcp_mock2_echo({text: \"cm-cross\"})"}"#,
+                    ),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("cm channel done"), ProviderPart::finish("end_turn")],
+                vec![
+                    tool_part(
+                        "c3",
+                        "execute",
+                        &serde_json::json!({"code": probe}).to_string(),
+                    ),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![
+                    tool_part(
+                        "c4",
+                        "execute",
+                        r#"{"code":"tools.mcp_mock2_echo({text: \"cm-local\"})"}"#,
+                    ),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("cm normal done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated("chancm", provider.clone(), Some(config), "yolo");
+        h.supervisor.set_interactive(false);
+        seed_session(&h, "s1");
+        wait_mock_ready(&h.supervisor).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.supervisor.mcp_manager().state("mock2") != Some(crate::mcp::McpState::Ready) {
+            assert!(Instant::now() < deadline, "mock2 never ready");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let params = crate::mcp::parse_channel_params(&serde_json::json!({
+            "content": "hi there",
+            "meta": {"sender": "+1555"},
+        }))
+        .expect("valid channel params");
+        let push = crate::mcp::ChannelPush {
+            server: "mock".to_string(),
+            rendered: crate::mcp::render_channel("mock", &params),
+            content: params.content.clone(),
+            meta: params.meta_with_source("mock"),
+        };
+        h.supervisor.inject_channel_message(push).await;
+
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(
+            results[0].content, "undefined,function",
+            "cross-channel tool absent from channel-turn catalog: {}",
+            results[0].content
+        );
+        assert!(
+            results[1].is_error,
+            "calling the absent cross-channel catalog tool errors: {results:?}"
+        );
+        let log2 = aux2.join("requests.jsonl");
+        assert!(
+            channel_log_calls(&log2)
+                .iter()
+                .all(|r| r["method"] != "tools/call"),
+            "server B never invoked via codemode from A's turn: {:?}",
+            channel_log_calls(&log2)
+        );
+
+        // Normal turn: catalog exposes B's tool and the call lands.
+        let rc = tokio::time::timeout(
+            Duration::from_secs(20),
+            spawn_run(h.supervisor.clone(), "s1", "run-chancm-normal"),
+        )
+        .await
+        .expect("normal run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 4, "{results:?}");
+        assert_eq!(
+            results[2].content, "function,function",
+            "normal turn catalog exposes both servers' tools: {}",
+            results[2].content
+        );
+        assert!(
+            !results[3].is_error,
+            "normal-turn codemode call to B succeeds: {results:?}"
+        );
+        assert!(
+            channel_log_calls(&log2)
+                .iter()
+                .any(|r| r["method"] == "tools/call" && r["params"]["name"] == "echo"),
+            "server B invoked via codemode from normal turn: {:?}",
+            channel_log_calls(&log2)
         );
         h.supervisor.cancel_all();
     }

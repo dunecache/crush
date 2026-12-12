@@ -261,6 +261,12 @@ pub struct ToolCtx {
     /// `wrapToolsWithHooks(..., isSubAgent)`); the top-level
     /// subagent call itself is still hooked from the parent side.
     pub is_subagent: bool,
+    /// Originating channel server for a channel-originated turn
+    /// (Go `GetChannelFromContext`); empty for normal/local turns.
+    /// Subagent children spawned from a channel turn inherit it,
+    /// so the execution-layer channel refusal in `execute_mcp_tool`
+    /// covers the delegation path too.
+    pub channel_origin: String,
 }
 
 /// Executes tool calls for a step that finished with

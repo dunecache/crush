@@ -910,7 +910,19 @@ pub fn resource_contents_wire(contents: &[Value]) -> Vec<Value> {
 struct SessionInner {
     state: McpState,
     error: Option<String>,
+    /// Transport generation (reader/writer/waiter retirement);
+    /// bumped by `spawn_transport`/`terminate_transport`.
     generation: u64,
+    /// Lifecycle (connect-episode) generation, Go `gens` parity
+    /// (`init.go`): `connect` bumps+ captures it at episode entry;
+    /// teardown paths (disable, forced replace, start-pass
+    /// replace/remove, shutdown) bump it to invalidate any
+    /// in-flight connect on this session. A connect commits
+    /// Ready/Failed only when its captured episode is still
+    /// current; on mismatch the commit is discarded and the
+    /// transport terminated, so a disable landing mid-handshake
+    /// can never resurrect a Disabled session.
+    episode: u64,
     next_id: u64,
     pending: HashMap<u64, oneshot::Sender<Result<Value, McpError>>>,
     tools: Vec<McpToolDef>,
@@ -936,6 +948,7 @@ impl SessionInner {
             state: McpState::Connecting,
             error: None,
             generation: 0,
+            episode: 0,
             next_id: 1,
             pending: HashMap::new(),
             tools: Vec::new(),
@@ -1090,6 +1103,15 @@ impl ServerSession {
         let mut inner = lock(&self.inner);
         inner.state = state;
         inner.error = error;
+    }
+
+    /// Bumps the lifecycle episode generation, invalidating any
+    /// in-flight `connect` commit on this session (Go teardown
+    /// generation bump). Callers invoke this synchronously at
+    /// teardown entry, before any await, so a racing handshake
+    /// observes the mismatch at its commit point.
+    fn bump_episode(&self) {
+        lock(&self.inner).episode += 1;
     }
 
     fn snapshot(&self) -> McpServerState {
@@ -1512,6 +1534,10 @@ fn terminate_session_sync(session: &Arc<ServerSession>, timeout: Duration) {
         let mut inner = lock(&session.inner);
         inner.shutdown = true;
         inner.state = McpState::Closed;
+        // Synchronous teardown cannot take `start_lock`; the
+        // episode bump fences in-flight connects instead (their
+        // commits discard, their error paths reap transports).
+        inner.episode += 1;
         (inner.pid, inner.pending.drain().map(|(_, tx)| tx).collect())
     };
     for tx in pending {
@@ -1780,9 +1806,22 @@ struct ManagerInner {
     /// Init-wait budget in milliseconds (seam for tests; default
     /// [`INIT_WAIT_BUDGET`]). One budget anchors every waiter.
     init_budget_ms: AtomicU64,
-    /// Serializes start_all passes (single-flight, Go
-    /// `Reinitialize`): concurrent callers wait, then re-run only
-    /// if their configs differ from the completed pass.
+    /// Serializes every mutating lifecycle op (start passes,
+    /// `start_single_forced`, `disable_single`, `shutdown_all`):
+    /// concurrent callers wait, then re-run only if their configs
+    /// differ from the completed pass (single-flight, Go
+    /// `Reinitialize`).
+    ///
+    /// Lock ordering: `start_lock` -> per-session `renew_lock` ->
+    /// `SessionInner` mutex (leaf, never held across an await).
+    /// `connect` itself acquires neither async lock — start
+    /// passes hold `start_lock` across their connect tasks and
+    /// the renew path holds `renew_lock` across its connect — and
+    /// no path acquires `start_lock` while holding `renew_lock`
+    /// (ready/refresh never touch `start_lock`), so the
+    /// start-then-renew order cannot deadlock. In-flight renew
+    /// connects racing a `start_lock` lifecycle op are fenced by
+    /// the episode generation bump instead of lock exclusion.
     start_lock: AsyncMutex<()>,
     /// Fan-out end of the bounded must-deliver channel-push queue
     /// shared by every session of this manager.
@@ -1868,6 +1907,17 @@ impl McpManager {
     /// Full state snapshot of a server, if known.
     pub fn server_state(&self, name: &str) -> Option<McpServerState> {
         self.session(name).map(|s| s.snapshot())
+    }
+
+    /// Whether `name` is currently an active channel server
+    /// (Go `ClientInfo.Channel`): opted in via config/`--channels`
+    /// AND declared the `claude/channel` capability, excluding
+    /// terminal Disabled/Closed sessions (Go clears the recorded
+    /// channel flag on disable). Unknown servers are not channels.
+    pub fn is_channel_active(&self, name: &str) -> bool {
+        self.server_state(name).is_some_and(|state| {
+            state.channel_active && !matches!(state.state, McpState::Disabled | McpState::Closed)
+        })
     }
 
     /// Snapshots of every known server, keyed by name.
@@ -2128,6 +2178,9 @@ impl McpManager {
                 .collect()
         };
         for session in &removed {
+            // Invalidate any in-flight connect on the removed Arc
+            // before the first await (episode bump, Go teardown).
+            session.bump_episode();
             lock(&session.inner).state = McpState::Closed;
             terminate_transport(session, Duration::from_secs(2), false, "server removed").await;
         }
@@ -2146,6 +2199,10 @@ impl McpManager {
                     continue;
                 }
                 // Changed config, or a failed session: replace it.
+                // Bump the episode first so an in-flight renew
+                // connect on the old Arc discards (and reaps) its
+                // handshake instead of committing Ready off-map.
+                existing.bump_episode();
                 lock(&existing.inner).state = McpState::Closed;
                 terminate_transport(
                     &existing,
@@ -2221,6 +2278,11 @@ impl McpManager {
     /// (concurrently), reaping every child before returning.
     /// Sessions end in the Closed state.
     pub async fn shutdown_all(&self, timeout: Duration) {
+        // Serialized with start passes/forced starts: a pass in
+        // flight lands (and registers) its sessions first, then
+        // shutdown drains every one of them — no session can be
+        // inserted after the drain and orphan its process.
+        let _guard = self.inner.start_lock.lock().await;
         let sessions: Vec<Arc<ServerSession>> = {
             let mut map = lock(&self.inner.sessions);
             map.drain().map(|(_, s)| s).collect()
@@ -2237,6 +2299,7 @@ impl McpManager {
         }
         let mut handles = Vec::new();
         for session in sessions {
+            session.bump_episode();
             lock(&session.inner).state = McpState::Closed;
             handles.push(tokio::spawn(async move {
                 terminate_transport(&session, timeout, false, "server shut down").await;
@@ -2674,12 +2737,23 @@ impl McpManager {
         config: &McpServerConfig,
         token: &CancellationToken,
     ) -> Result<(), McpError> {
+        // Serialized with start passes for the whole
+        // check->terminate->replace->connect sequence: a
+        // concurrent start_all pass either completes first (and
+        // this call sees its Ready session) or waits and sees
+        // this call's session — never two live processes for one
+        // server slot, never an off-map orphan (the loser Arc
+        // keeps running unreachable in the pre-fix race).
+        let _guard = self.inner.start_lock.lock().await;
         let mut forced = config.clone();
         forced.disabled = false;
         if let Some(existing) = self.session(name) {
             if existing.config == forced && existing.state_info().0 == McpState::Ready {
                 return Ok(());
             }
+            // Fence any in-flight renew connect on the old Arc
+            // before tearing it down.
+            existing.bump_episode();
             lock(&existing.inner).state = McpState::Closed;
             terminate_transport(
                 &existing,
@@ -2688,7 +2762,14 @@ impl McpManager {
                 "server restarting",
             )
             .await;
-            lock(&self.inner.sessions).remove(name);
+            // Remove only if the map still points at this Arc.
+            let mut sessions = lock(&self.inner.sessions);
+            if sessions
+                .get(name)
+                .is_some_and(|current| Arc::ptr_eq(current, &existing))
+            {
+                sessions.remove(name);
+            }
         }
         let session = Arc::new(ServerSession::new(
             name.to_string(),
@@ -2727,6 +2808,13 @@ impl McpManager {
     /// Disabled placeholder session (Go records the state too),
     /// so the states endpoint shows the toggle.
     pub async fn disable_single(&self, name: &str) {
+        // Serialized with start passes/forced starts (the whole
+        // check->teardown->park sequence), and the episode bump
+        // below fences renew connects that hold no start_lock:
+        // Go `DisableSingle` teardown bumps the generation so an
+        // in-flight init cannot resurrect the server. The bump
+        // lands synchronously before the first await.
+        let _guard = self.inner.start_lock.lock().await;
         let session = self.session(name).unwrap_or_else(|| {
             let session = Arc::new(ServerSession::new(
                 name.to_string(),
@@ -2738,6 +2826,7 @@ impl McpManager {
             lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
             session
         });
+        session.bump_episode();
         terminate_transport(&session, Duration::from_secs(2), false, "server disabled").await;
         {
             let mut inner = lock(&session.inner);
@@ -2781,6 +2870,18 @@ impl McpManager {
 /// Go's removal from the sessions registry) until a fresh start
 /// pass replaces it.
 async fn fail_session_after_refresh(session: &Arc<ServerSession>, err: &McpError) {
+    // Never overwrite a terminal lifecycle state: a disable (or
+    // shutdown) that landed while the refresh fetch was in flight
+    // owns the session state — this close-out must not resurrect
+    // it as Failed (the pre-fix unconditional `set_state` did).
+    // Checked both before tearing down and again at the commit,
+    // since the state can move during the terminate await.
+    if !matches!(
+        lock(&session.inner).state,
+        McpState::Ready | McpState::Connecting
+    ) {
+        return;
+    }
     {
         let mut inner = lock(&session.inner);
         inner.tools.clear();
@@ -2792,7 +2893,13 @@ async fn fail_session_after_refresh(session: &Arc<ServerSession>, err: &McpError
     // also set `shutdown` still renew on the next call.
     session.refresh_killed.store(true, Ordering::SeqCst);
     terminate_transport(session, Duration::from_secs(1), true, "refresh failed").await;
-    session.set_state(McpState::Failed, Some(err.to_string()));
+    {
+        let mut inner = lock(&session.inner);
+        if matches!(inner.state, McpState::Ready | McpState::Connecting) {
+            inner.state = McpState::Failed;
+            inner.error = Some(err.to_string());
+        }
+    }
 }
 
 /// Lists tools on a live session (no ready/renew gate: the
@@ -3396,36 +3503,63 @@ async fn connect(
     token: &CancellationToken,
     budget: Duration,
 ) -> Result<(), McpError> {
-    // Fresh gate per connect episode (Go `newChannelGate`):
-    // pushes arriving during negotiation buffer until resolve.
-    session.gate_reset();
-    {
+    // Episode entry (Go `goInitClient` generation capture): bump
+    // + capture the lifecycle generation and stamp Connecting
+    // under one lock hold. A disable/replace/shutdown that
+    // already landed (terminal Disabled/Closed) refuses the
+    // episode outright — never stamp Connecting over it. A
+    // teardown landing AFTER this point bumps the episode, and
+    // the commit points below discard this episode's result.
+    let episode = {
+        let mut inner = lock(&session.inner);
+        if matches!(inner.state, McpState::Disabled | McpState::Closed) {
+            return Err(McpError::NotReady {
+                server: session.name.clone(),
+                state: inner.state,
+                error: inner.error.clone(),
+            });
+        }
+        inner.episode += 1;
         // Stamp this session's episode deadline at connect start:
         // every waiter on this Connecting episode (ready_session
         // calls) shares this one deadline — never re-derived from
         // a stale manager arm time, and never stacked fresh per
         // call. Repeated ready_session calls during the episode
         // all bound by this same instant.
-        let mut inner = lock(&session.inner);
         inner.state = McpState::Connecting;
         inner.error = None;
         inner.connect_deadline = Some(Instant::now() + budget);
-    }
+        inner.episode
+    };
+    // Fresh gate per connect episode (Go `newChannelGate`):
+    // pushes arriving during negotiation buffer until resolve.
+    session.gate_reset();
     // A new connect episode is alive by definition; clear the
     // refresh-kill marker alongside the shutdown reset
     // `spawn_transport` performs for the fresh transport.
     session.refresh_killed.store(false, Ordering::SeqCst);
-    match connect_inner(session, workspace_dir, token).await {
+    match connect_inner(session, workspace_dir, token, episode).await {
         Ok(()) => Ok(()),
         Err(err) => {
             // Go: session context cancel SIGKILLs the whole group.
+            // Always reap the transport (a discarded episode must
+            // not orphan its process), but commit Failed only when
+            // this episode is still current and no terminal
+            // lifecycle state has landed meanwhile — a mid-handshake
+            // disable keeps its Disabled state.
             terminate_transport(session, Duration::from_secs(1), true, "connection closed").await;
-            if !lock(&session.inner).shutdown {
-                // terminate sets shutdown; clear it so lazy renew is
-                // allowed, then record the failure.
-                lock(&session.inner).shutdown = false;
+            {
+                let mut inner = lock(&session.inner);
+                if inner.episode == episode
+                    && !matches!(inner.state, McpState::Disabled | McpState::Closed)
+                {
+                    // terminate sets shutdown; clear it so lazy renew
+                    // is allowed, then record the failure.
+                    inner.shutdown = false;
+                    inner.state = McpState::Failed;
+                    inner.error = Some(err.to_string());
+                }
             }
-            session.set_state(McpState::Failed, Some(err.to_string()));
             Err(err)
         }
     }
@@ -3435,6 +3569,7 @@ async fn connect_inner(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
     token: &CancellationToken,
+    episode: u64,
 ) -> Result<(), McpError> {
     spawn_transport(session, workspace_dir).await?;
     let timeout = session.config.timeout_duration();
@@ -3513,11 +3648,28 @@ async fn connect_inner(
         lock(&session.inner).prompts = parse_array(&prompts_result, "prompts")?;
     }
 
-    if lock(&session.inner).shutdown {
-        return Err(McpError::Transport("connection closed".to_string()));
+    // Generation-guarded commit (Go initClient session commit):
+    // Ready lands only when this connect episode is still the
+    // session's current episode. A teardown (disable/replace/
+    // shutdown) that bumped the episode mid-handshake discards
+    // the handshake caches and fails the episode; `connect`'s
+    // error path then terminates the transport so no process is
+    // orphaned and no Disabled/Closed state is overwritten.
+    {
+        let mut inner = lock(&session.inner);
+        if inner.episode != episode {
+            inner.tools.clear();
+            inner.prompts.clear();
+            inner.resources.clear();
+            return Err(McpError::Transport("connection closed".to_string()));
+        }
+        if inner.shutdown {
+            return Err(McpError::Transport("connection closed".to_string()));
+        }
+        inner.connected_at = Some(now_rfc3339());
+        inner.state = McpState::Ready;
+        inner.error = None;
     }
-    lock(&session.inner).connected_at = Some(now_rfc3339());
-    session.set_state(McpState::Ready, None);
     Ok(())
 }
 
@@ -3803,6 +3955,58 @@ mod tests {
         assert_ne!(
             session_key("sig", &configs["sig"]),
             session_key("sig", &altered)
+        );
+    }
+
+    /// I-2(c): a failed-refresh close-out landing after a disable
+    /// must not overwrite the Disabled state, and a connect
+    /// attempted on a Disabled session refuses at episode entry
+    /// without spawning or stamping Connecting.
+    #[tokio::test]
+    async fn refresh_fail_and_connect_never_overwrite_disabled() {
+        let (channel_tx, _channel_rx) = mpsc::channel(1);
+        let session = Arc::new(ServerSession::new(
+            "x".to_string(),
+            McpServerConfig::default(),
+            channel_tx,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        {
+            let mut inner = lock(&session.inner);
+            inner.state = McpState::Disabled;
+        }
+
+        fail_session_after_refresh(&session, &McpError::Transport("refresh boom".to_string()))
+            .await;
+        assert_eq!(
+            session.state_info(),
+            (McpState::Disabled, None),
+            "refresh failure must not overwrite Disabled"
+        );
+
+        let err = connect(
+            &session,
+            Path::new("."),
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("connect on a Disabled session refuses");
+        assert!(
+            matches!(
+                err,
+                McpError::NotReady {
+                    state: McpState::Disabled,
+                    ..
+                }
+            ),
+            "refusal names the Disabled state: {err:?}"
+        );
+        assert_eq!(
+            session.state_info().0,
+            McpState::Disabled,
+            "refused connect leaves state untouched"
         );
     }
 }

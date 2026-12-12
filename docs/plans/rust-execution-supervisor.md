@@ -564,7 +564,11 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   wire field (`proto.AgentMessage` has no channel field; a
   rendered-element prompt forge is covered by test). Channel
   turns see only the origin server's MCP tools plus native
-  tools, sync the session's persisted channel, and route their
+  tools — in the advertised defs and in the codemode catalog
+  alike — and the execution layer refuses cross-channel MCP
+  calls outright (Go `mcp-tools.go` parity), even when the
+  permission gate auto-grants; they sync the session's
+  persisted channel, and route their
   reply back through the server's messaging tool (`channel_reply`
   config, or auto-discovered tools in yolo/sysadmin mode only;
   a fixed notice on failure, cut-off notes on truncated turns).

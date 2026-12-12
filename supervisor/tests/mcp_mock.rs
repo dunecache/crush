@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crush_supervisor::config_sync::ConfigSnapshot;
-use crush_supervisor::mcp::{McpError, McpManager, McpState, client_info_value};
+use crush_supervisor::mcp::{
+    McpError, McpManager, McpState, client_info_value, mcp_configs_from_snapshot,
+};
 use crush_supervisor::supervisor::CancellationToken;
 use serde_json::{Value, json};
 
@@ -1349,4 +1351,175 @@ async fn channel_queue_bounded_drops_and_counts() {
     }
     assert_eq!(received, 256, "backlog bounded at capacity");
     manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+/// Reads every spawned pid recorded in the fixture's spawns log.
+fn spawn_pids(log: &std::path::Path) -> Vec<i32> {
+    let spawns = log.with_file_name("spawns.log");
+    std::fs::read_to_string(spawns)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .collect()
+}
+
+/// I-2(a): a disable landing while a renew handshake is in flight
+/// must not resurrect the server (generation-guarded connect
+/// commit): the renew settles as an error, the session stays
+/// Disabled with no cached defs, the slow spawn is reaped, and a
+/// later forced start succeeds.
+#[tokio::test]
+async fn disable_mid_handshake_renew_does_not_resurrect() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) =
+        snapshot_with_env("slow-init", "resurrect", 5, &[("MOCK_SLOW_INIT_SECS", "2")]);
+    let manager = McpManager::new(std::env::temp_dir());
+    let token = CancellationToken::new();
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    let pid1 = manager.pid("mock").expect("first pid") as i32;
+
+    // Kill the live server so the next call takes the renew path,
+    // whose handshake is delayed 2s by the fixture's slow-init.
+    // SAFETY: plain pid ints; negative pid targets the group.
+    unsafe {
+        libc::kill(-pid1, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while manager.state("mock") != Some(McpState::Failed) {
+        assert!(Instant::now() < deadline, "killed session never Failed");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let renew_manager = manager.clone();
+    let renew_token = token.clone();
+    let renew = tokio::spawn(async move {
+        renew_manager
+            .call_tool("mock", "echo", &json!({"text": "renew"}), &renew_token)
+            .await
+    });
+    // Wait until the renew episode has spawned its (slow) process.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while spawn_count(&log) < 2 {
+        assert!(Instant::now() < deadline, "renew never spawned");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pid2 = spawn_pids(&log)[1];
+    assert!(pid_alive(pid2), "renew spawn {pid2} alive mid-handshake");
+
+    // Disable mid-handshake, then let the renew settle.
+    tokio::time::timeout(Duration::from_secs(15), manager.disable_single("mock"))
+        .await
+        .expect("disable must not hang");
+    let renew_result = tokio::time::timeout(Duration::from_secs(15), renew)
+        .await
+        .expect("renew must settle")
+        .expect("renew task");
+    assert!(renew_result.is_err(), "renew discarded: {renew_result:?}");
+
+    assert_eq!(
+        manager.state("mock"),
+        Some(McpState::Disabled),
+        "disable must not be overwritten by the stale connect"
+    );
+    assert!(
+        manager.tools("mock").is_empty(),
+        "discarded handshake must not repopulate cached defs"
+    );
+    assert!(
+        wait_pid_gone(pid2, Duration::from_secs(5)).await,
+        "mid-handshake spawn {pid2} must be reaped"
+    );
+
+    // Re-enable: a forced start succeeds against a fresh session.
+    let configs = mcp_configs_from_snapshot(&snap);
+    let config = configs.get("mock").expect("mock config");
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.start_single_forced("mock", config, &token),
+    )
+    .await
+    .expect("forced start settles")
+    .expect("forced start succeeds");
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert!(
+        !manager.tools("mock").is_empty(),
+        "defs back after re-enable"
+    );
+    let echoed = manager
+        .call_tool("mock", "echo", &json!({"text": "back"}), &token)
+        .await
+        .expect("echo after re-enable");
+    assert_eq!(echoed.content, "back");
+
+    manager.shutdown_all(Duration::from_secs(3)).await;
+    for pid in spawn_pids(&log) {
+        assert!(
+            wait_pid_gone(pid, Duration::from_secs(5)).await,
+            "spawned pid {pid} survived shutdown"
+        );
+    }
+}
+
+/// I-2(b): concurrent start_all + start_single_forced (same
+/// effective config) serialize under `start_lock`: exactly one
+/// process is ever spawned (the loser sees the winner's Ready
+/// session), and shutdown reaps it — no orphan.
+#[tokio::test]
+async fn forced_start_races_start_pass_without_orphan() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) = snapshot_with_env(
+        "slow-init",
+        "forcerace",
+        5,
+        &[("MOCK_SLOW_INIT_SECS", "1.5")],
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    let configs = mcp_configs_from_snapshot(&snap);
+    let config = configs.get("mock").expect("mock config").clone();
+    let token = CancellationToken::new();
+
+    let pass_manager = manager.clone();
+    let pass = tokio::spawn(async move { pass_manager.start_all(&snap).await });
+    let forced_manager = manager.clone();
+    let forced_token = token.clone();
+    let forced = tokio::spawn(async move {
+        forced_manager
+            .start_single_forced("mock", &config, &forced_token)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        pass.await.expect("start pass task");
+        forced.await.expect("forced start task")
+    })
+    .await
+    .expect("both starts settle")
+    .expect("forced start succeeds");
+
+    // Pinned by the serialization design: the second op observes
+    // the first's Ready session with the same effective config
+    // and spawns nothing.
+    assert_eq!(
+        spawn_count(&log),
+        1,
+        "serialized starts spawn exactly one process"
+    );
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    let pids = spawn_pids(&log);
+    assert_eq!(pids.len(), 1);
+    assert!(pid_alive(pids[0]), "the one spawn is live");
+
+    manager.shutdown_all(Duration::from_secs(3)).await;
+    assert_ne!(manager.state("mock"), Some(McpState::Ready));
+    for pid in pids {
+        assert!(
+            wait_pid_gone(pid, Duration::from_secs(5)).await,
+            "spawned pid {pid} survived shutdown (orphan)"
+        );
+    }
 }

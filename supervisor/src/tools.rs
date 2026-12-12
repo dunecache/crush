@@ -1610,6 +1610,24 @@ impl ToolRegistry {
         server: &str,
         tool: &str,
     ) -> proto::ToolResult {
+        // Channel-scope refusal (Go `mcp-tools.go` `Tool.Run`:
+        // `state.Channel && ch != "" && ch != mcpName`): a turn
+        // originating on one channel may not invoke another
+        // active-channel server's tools, even when the permission
+        // gate auto-granted (yolo) — this is the execution-layer
+        // backstop behind the defs/catalog filters, covering
+        // direct calls, codemode bridge calls, and subagent
+        // children (origin inherited via `ToolCtx`). The target
+        // server is never invoked on refusal.
+        if !ctx.channel_origin.is_empty()
+            && ctx.channel_origin != server
+            && self.mcp.is_channel_active(server)
+        {
+            return error_result(
+                call,
+                "This channel tool is only available for messages from its originating channel.",
+            );
+        }
         let args: Value = match serde_json::from_str(&call.input) {
             Ok(value) => value,
             Err(err) => {
@@ -7875,6 +7893,7 @@ mod tests {
             tool_allow: None,
             message_id: String::new(),
             is_subagent: false,
+            channel_origin: String::new(),
         }
     }
 
@@ -9593,6 +9612,7 @@ mod tests {
             tool_allow: None,
             message_id: String::new(),
             is_subagent: false,
+            channel_origin: String::new(),
         };
         let result = dispatch_question_while_pending(
             &h,

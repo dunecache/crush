@@ -1419,6 +1419,11 @@ pub async fn execute_subagent(
         is_subagent: true,
         report_part: None,
         channel: None,
+        // A child spawned from a channel turn inherits the turn's
+        // origin (Go context inheritance): defs scoping and the
+        // execution-layer refusal in `execute_mcp_tool` must cover
+        // delegated runs, not just the top-level channel turn.
+        channel_origin: ctx.channel_origin.clone(),
     };
     entry.set_run_opts(opts.clone());
 
