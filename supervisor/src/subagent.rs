@@ -1391,14 +1391,21 @@ pub async fn execute_subagent(
     // Resume reuse: with no new model supplied, a resumed entry's
     // stored run options still carry the previous dispatch's
     // provider/effort overrides. Reuse each stored field only where
-    // it is `Some` — a stored `None` stays `None`, so the run's own
-    // resolution fallback handles it exactly as a first dispatch
-    // would — and reuse the entry's stored model display. An
-    // explicit `params.model` always wins (the override block above
-    // already resolved it); variant/permissions/tool-allow
-    // derivation is untouched. The `set_run_opts` overwrite after
-    // the opts construction keeps the slot current for the next
-    // resume.
+    // it is `Some`; a stored `None` stays `None`. The fields are not
+    // independent fallbacks, though: a reused provider `Arc` was
+    // resolved at dispatch time with that dispatch's effort already
+    // baked into its client config, and it short-circuits the run's
+    // own resolution (`step_provider`), so a stored effort of `None`
+    // beside a `Some` provider loses nothing — the baked effort rides
+    // the `Arc`. A stored provider of `None` beside a `Some` effort
+    // instead leaves the run to resolve fresh from the snapshot's
+    // selected model with the reused effort as its strict override.
+    // The entry's stored model display is reused on the same
+    // condition. An explicit `params.model` always wins (the
+    // override block above already resolved it);
+    // variant/permissions/tool-allow derivation is untouched. The
+    // `set_run_opts` overwrite after a successful claim (below)
+    // keeps the slot current for the next resume.
     if params.model.is_empty()
         && let Some(entry) = &resumed_entry
         && let Some(stored) = entry.run_opts()
@@ -1473,7 +1480,6 @@ pub async fn execute_subagent(
         // delegated runs, not just the top-level channel turn.
         channel_origin: ctx.channel_origin.clone(),
     };
-    entry.set_run_opts(opts.clone());
 
     let background_after = runtime.background_after();
     let Some((token, generation)) = entry.claim() else {
@@ -1482,6 +1488,13 @@ pub async fn execute_subagent(
             &format!("subagent {:?} is already running", entry.label),
         );
     };
+    // Only a claimed generation may overwrite the stored opts: the
+    // refused-claim return above must leave the slot untouched, or a
+    // later model-less resume would silently inherit this refused
+    // call's provider/model/effort instead of the running dispatch's.
+    // Both dispatch branches below consume the local `opts`; the slot
+    // is read only by a future resume's reuse.
+    entry.set_run_opts(opts.clone());
 
     // Headless runs block (Go `runSubAgentMaybeBackground`: a
     // non-interactive run exits before a later report turn could
@@ -2922,6 +2935,7 @@ mod tests {
     // issues no parent provider call, so every captured body is a
     // child request in dispatch order.
 
+    #[derive(Clone)]
     struct EffortResumeDrive {
         runtime: Arc<SubagentRuntime>,
         ws_id: String,
@@ -2931,8 +2945,13 @@ mod tests {
     }
 
     /// Loopback server answering every request with one SSE text
-    /// reply, capturing each request body in arrival order.
-    async fn spawn_child_capture_server() -> (String, Arc<Mutex<Vec<Value>>>) {
+    /// reply, capturing each request body in arrival order. When a
+    /// gate is given, the FIRST request's reply waits on it (after
+    /// capture), holding that child run in flight deterministically
+    /// while the test drives a competing call.
+    async fn spawn_child_capture_server(
+        gate: Option<Arc<tokio::sync::Notify>>,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2941,6 +2960,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let cap = captured.clone();
         tokio::spawn(async move {
+            let mut first = true;
             while let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -2977,6 +2997,10 @@ mod tests {
                 let parsed: Value =
                     serde_json::from_slice(&buf[head_end.min(buf.len())..]).unwrap_or(Value::Null);
                 cap.lock().expect("capture mutex").push(parsed);
+                if first && let Some(gate) = &gate {
+                    gate.notified().await;
+                }
+                first = false;
                 let payload = serde_json::json!({
                     "choices": [{"delta": {"content": "child answer"}, "finish_reason": "stop"}]
                 });
@@ -2995,11 +3019,19 @@ mod tests {
     }
 
     async fn effort_resume_drive(tag: &str) -> EffortResumeDrive {
+        effort_resume_drive_impl(tag, false).await.0
+    }
+
+    async fn effort_resume_drive_impl(
+        tag: &str,
+        gated: bool,
+    ) -> (EffortResumeDrive, Option<Arc<tokio::sync::Notify>>) {
         // Real resolution only: the stub env would pin steps to the
         // injected provider and skip resolution (and its effort
         // validation).
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
-        let (base, captured) = spawn_child_capture_server().await;
+        let gate = gated.then(|| Arc::new(tokio::sync::Notify::new()));
+        let (base, captured) = spawn_child_capture_server(gate.clone()).await;
         let config = serde_json::json!({
             "providers": {
                 "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
@@ -3047,13 +3079,16 @@ mod tests {
         supervisor.set_interactive(false);
         let runtime = Arc::new(SubagentRuntime::new());
         runtime.attach(supervisor);
-        EffortResumeDrive {
-            runtime,
-            ws_id: ws.id,
-            data_dir,
-            parent_session,
-            captured,
-        }
+        (
+            EffortResumeDrive {
+                runtime,
+                ws_id: ws.id,
+                data_dir,
+                parent_session,
+                captured,
+            },
+            gate,
+        )
     }
 
     async fn drive_effort_call(
@@ -3249,6 +3284,105 @@ mod tests {
                 "dispatch {index} carries no effort (no spurious reuse): {body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refused_resume_claim_does_not_poison_stored_effort_override() {
+        // A dispatch refused because the child is already running must
+        // not overwrite the entry's stored run opts: a later resume
+        // without a model reuses the RUNNING dispatch's overrides, not
+        // the refused call's.
+        let (h, gate) = effort_resume_drive_impl("poison", true).await;
+        let gate = gate.expect("gated drive carries its gate");
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+
+        // First dispatch (#high) runs in a spawned task and blocks on
+        // the gated capture server, staying in flight.
+        let first_drive = h.clone();
+        let first_task = tokio::spawn(async move {
+            drive_effort_call(
+                &first_drive,
+                "call-1",
+                serde_json::json!({
+                    "description": "effort child",
+                    "prompt": "inspect the workspace",
+                    "model": "openai/child-model#high",
+                }),
+            )
+            .await
+        });
+        // Deterministic in-flight point: the child request was
+        // captured (claim already happened) and the reply is gated.
+        wait_until(
+            || h.captured.lock().expect("capture mutex").len() == 1,
+            "first child request captured",
+        )
+        .await;
+
+        // Competing call for the same session with a different model:
+        // refused, and it must produce no child provider request.
+        let refused = drive_effort_call(
+            &h,
+            "call-2",
+            serde_json::json!({
+                "description": "competing follow up",
+                "prompt": "continue differently",
+                "sessionID": child_id,
+                "model": "openai/other-model#low",
+            }),
+        )
+        .await;
+        assert!(refused.is_error, "refused dispatch errors: {refused:?}");
+        assert!(
+            refused.content.contains("already running"),
+            "refusal names the running child: {refused:?}"
+        );
+        assert_eq!(
+            h.captured.lock().expect("capture mutex").len(),
+            1,
+            "refused call produced no child provider request"
+        );
+
+        // Release the first run and let it settle.
+        gate.notify_waiters();
+        let first = tokio::time::timeout(Duration::from_secs(20), first_task)
+            .await
+            .expect("first dispatch completes within bound")
+            .expect("first dispatch task");
+        assert!(!first.is_error, "first dispatch ok: {first:?}");
+
+        // Resume without a model: the stored #high overrides from the
+        // settled first dispatch win — NOT the refused call's #low.
+        let resumed = drive_effort_call(
+            &h,
+            "call-3",
+            serde_json::json!({
+                "description": "follow up",
+                "prompt": "continue the inspection",
+                "sessionID": child_id,
+            }),
+        )
+        .await;
+        assert!(!resumed.is_error, "resume ok: {resumed:?}");
+
+        let captured = h.captured.lock().expect("capture mutex").clone();
+        assert_eq!(
+            captured.len(),
+            2,
+            "first dispatch + resume only (refused call sent nothing): {captured:?}"
+        );
+        assert_eq!(captured[0]["model"], "child-model", "{}", captured[0]);
+        assert_eq!(captured[0]["reasoning_effort"], "high", "{}", captured[0]);
+        assert_eq!(
+            captured[1]["model"], "child-model",
+            "resume reuses the settled dispatch's model, not the refused call's: {}",
+            captured[1]
+        );
+        assert_eq!(
+            captured[1]["reasoning_effort"], "high",
+            "resume reuses the settled dispatch's effort, not the refused call's: {}",
+            captured[1]
+        );
     }
 
     #[tokio::test]
