@@ -734,6 +734,66 @@ impl Drop for ForegroundDropGuard {
 /// looping forever.
 pub const MAX_STEPS: usize = 100;
 
+/// Go's auto-summarization thresholds (`internal/agent/agent.go`):
+/// windows above [`LARGE_CONTEXT_WINDOW_THRESHOLD`] trigger within
+/// [`LARGE_CONTEXT_WINDOW_BUFFER`] remaining tokens; smaller windows
+/// trigger within [`SMALL_CONTEXT_WINDOW_RATIO`] of the window.
+pub const LARGE_CONTEXT_WINDOW_THRESHOLD: i64 = 200_000;
+/// Remaining-token buffer for large windows (see above).
+pub const LARGE_CONTEXT_WINDOW_BUFFER: i64 = 20_000;
+/// Remaining-window ratio for windows at or below the threshold.
+pub const SMALL_CONTEXT_WINDOW_RATIO: f64 = 0.2;
+
+/// Go's auto-summarize `StopWhen` predicate verbatim
+/// (`internal/agent/agent.go`): an unknown window (`cw == 0`) never
+/// fires; otherwise the trigger is
+/// `cw - (prompt + completion) <= threshold`, where the threshold is
+/// the 20k buffer for `cw > 200_000` and `int64(float64(cw) * 0.2)`
+/// (truncating cast) at or below it, and `disabled` (Go
+/// `disableAutoSummarize`) blocks firing entirely.
+pub(crate) fn budget_trigger(
+    cw: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    disabled: bool,
+) -> bool {
+    if cw == 0 {
+        return false;
+    }
+    let tokens = completion_tokens + prompt_tokens;
+    let remaining = cw - tokens;
+    let threshold = if cw > LARGE_CONTEXT_WINDOW_THRESHOLD {
+        LARGE_CONTEXT_WINDOW_BUFFER
+    } else {
+        (cw as f64 * SMALL_CONTEXT_WINDOW_RATIO) as i64
+    };
+    remaining <= threshold && !disabled
+}
+
+/// Outcome of one step-boundary budget-compaction evaluation.
+enum BudgetCompactOutcome {
+    /// Predicate false (or already compacted this turn).
+    NotDue,
+    /// The predicate fired and `summarize(Auto)` succeeded.
+    Compacted,
+    /// A `PreCompact` hook blocked compaction.
+    Blocked(String),
+    /// `summarize(Auto)` failed.
+    Failed(String),
+    /// The run was cancelled while compacting.
+    Cancelled,
+}
+
+/// The `ProviderError` a blocked compaction surfaces as (the P5
+/// overflow path's text for Go's `ErrCompactionBlocked`).
+fn compaction_blocked_provider_error(reason: &str) -> ProviderError {
+    ProviderError::new(if reason.is_empty() {
+        "compaction blocked by hook".to_string()
+    } else {
+        format!("compaction blocked by hook: {reason}")
+    })
+}
+
 /// Bounds the post-turn channel reply tool call so a wedged MCP
 /// server cannot hold the finished turn (and the session's busy
 /// state) open indefinitely (Go `channelReplyTimeout`).
@@ -5665,6 +5725,10 @@ impl Supervisor {
         // again (brief: summarize(Auto) once, then rebuild and
         // continue the step with a fresh attempt budget).
         let mut compacted = false;
+        // Budget-triggered compaction already ran for this turn:
+        // the Go `StopWhen` predicate fires at most once per turn
+        // here (Go compacts once, after its loop breaks).
+        let mut budget_compacted = false;
 
         'steps: loop {
             step_idx += 1;
@@ -6190,6 +6254,75 @@ impl Supervisor {
                         )
                         .await;
                 }
+                // Budget trigger (Go's auto-summarize `StopWhen`):
+                // this step's usage is already recorded and its tool
+                // results persisted, so a fired predicate compacts
+                // now — before the next provider request — and the
+                // loop continues from the summary-onward transcript
+                // (the overflow path's rebuild). A PreCompact block
+                // or a summarize failure ends the run as an error.
+                match self
+                    .maybe_budget_compact(session_id, run_token, budget_compacted)
+                    .await
+                {
+                    BudgetCompactOutcome::NotDue => {}
+                    BudgetCompactOutcome::Compacted => {
+                        budget_compacted = true;
+                        let rebuilt = match self.with_db(|db| db.get_session(session_id)) {
+                            Ok(Some(fresh)) => self.messages_from_summary(&fresh),
+                            Ok(None) => Err("session not found".to_string()),
+                            Err(err) => Err(err),
+                        };
+                        match rebuilt {
+                            Ok(msgs) => {
+                                history = msgs;
+                                step_messages.clear();
+                                synthetic_user = None;
+                                step_idx = step_idx.saturating_sub(1);
+                                continue 'steps;
+                            }
+                            Err(err) => return error_complete(session_id, run_id, &err),
+                        }
+                    }
+                    BudgetCompactOutcome::Blocked(reason) => {
+                        eprintln!("PreCompact hook blocked compaction session_id={session_id}");
+                        return self
+                            .finish_with_error(
+                                session_id,
+                                run_id,
+                                &assistant_msg,
+                                &compaction_blocked_provider_error(&reason),
+                            )
+                            .await;
+                    }
+                    BudgetCompactOutcome::Failed(message) => {
+                        return self
+                            .finish_with_error(
+                                session_id,
+                                run_id,
+                                &assistant_msg,
+                                &ProviderError::new(message),
+                            )
+                            .await;
+                    }
+                    BudgetCompactOutcome::Cancelled => {
+                        append_finish_part(
+                            &mut assistant_msg.parts,
+                            "canceled",
+                            "User canceled request",
+                            "",
+                        );
+                        self.update_and_publish(&assistant_msg);
+                        return proto::RunComplete {
+                            session_id: session_id.to_string(),
+                            run_id: run_id.to_string(),
+                            message_id: assistant_msg.id.clone(),
+                            text: message_text_content(&assistant_msg),
+                            error: String::new(),
+                            cancelled: true,
+                        };
+                    }
+                }
                 append_finish_part(
                     &mut assistant_msg.parts,
                     &mapped.reason,
@@ -6215,6 +6348,57 @@ impl Supervisor {
             // protocol-valid next run.
             if !pending_tool_calls.is_empty() {
                 self.settle_unanswered_tool_calls(session_id, &assistant_msg);
+            }
+            // Budget trigger on a final-answer step (Go's `StopWhen`
+            // fires after every step, then Go compacts post-loop and
+            // ends the turn): usage is recorded and any undispatched
+            // calls just settled above, so a fired predicate compacts
+            // now and the turn still ends with this step's finish. A
+            // PreCompact block or a summarize failure ends the run as
+            // an error instead.
+            match self
+                .maybe_budget_compact(session_id, run_token, budget_compacted)
+                .await
+            {
+                BudgetCompactOutcome::NotDue | BudgetCompactOutcome::Compacted => {}
+                BudgetCompactOutcome::Blocked(reason) => {
+                    eprintln!("PreCompact hook blocked compaction session_id={session_id}");
+                    return self
+                        .finish_with_error(
+                            session_id,
+                            run_id,
+                            &assistant_msg,
+                            &compaction_blocked_provider_error(&reason),
+                        )
+                        .await;
+                }
+                BudgetCompactOutcome::Failed(message) => {
+                    return self
+                        .finish_with_error(
+                            session_id,
+                            run_id,
+                            &assistant_msg,
+                            &ProviderError::new(message),
+                        )
+                        .await;
+                }
+                BudgetCompactOutcome::Cancelled => {
+                    append_finish_part(
+                        &mut assistant_msg.parts,
+                        "canceled",
+                        "User canceled request",
+                        "",
+                    );
+                    self.update_and_publish(&assistant_msg);
+                    return proto::RunComplete {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        message_id: assistant_msg.id.clone(),
+                        text: message_text_content(&assistant_msg),
+                        error: String::new(),
+                        cancelled: true,
+                    };
+                }
             }
             append_finish_part(
                 &mut assistant_msg.parts,
@@ -6445,6 +6629,62 @@ impl Supervisor {
             .map(ConfigSnapshot::from_value)
             .unwrap_or_default();
         RetryPolicy::from_config(&snapshot)
+    }
+
+    /// The selected large model's context window from the synced
+    /// snapshot's provider catalogs (0 when unknown; see
+    /// [`ConfigSnapshot::selected_model_context_window`]).
+    fn selected_model_context_window(&self) -> i64 {
+        ConfigSnapshot::from_value(self.config_snapshot_value()).selected_model_context_window()
+    }
+
+    /// Whether `options.disable_auto_summarize` is set in the synced
+    /// snapshot (default false).
+    fn disable_auto_summarize(&self) -> bool {
+        ConfigSnapshot::from_value(self.config_snapshot_value()).disable_auto_summarize()
+    }
+
+    /// Evaluates the budget predicate against the session's persisted
+    /// prompt/completion totals and, when it fires (and compaction has
+    /// not already run this turn), compacts once via
+    /// `summarize_inner(Auto)` under the run token — the overflow
+    /// path's calling pattern (no busy registration: the turn is
+    /// already active). Callers invoke this after the step's usage is
+    /// recorded and before the next provider request; at both call
+    /// sites the step's tool calls are already answered (dispatched
+    /// results persisted, or settled interrupted on the final step),
+    /// so the summary input is protocol-valid with no extra settle.
+    async fn maybe_budget_compact(
+        &self,
+        session_id: &str,
+        run_token: &CancellationToken,
+        already_compacted: bool,
+    ) -> BudgetCompactOutcome {
+        if already_compacted {
+            return BudgetCompactOutcome::NotDue;
+        }
+        let (prompt_tokens, completion_tokens) = match self.with_db(|db| db.get_session(session_id))
+        {
+            Ok(Some(session)) => (session.prompt_tokens, session.completion_tokens),
+            _ => return BudgetCompactOutcome::NotDue,
+        };
+        if !budget_trigger(
+            self.selected_model_context_window(),
+            prompt_tokens,
+            completion_tokens,
+            self.disable_auto_summarize(),
+        ) {
+            return BudgetCompactOutcome::NotDue;
+        }
+        match self
+            .summarize_inner(session_id, CompactTrigger::Auto, run_token)
+            .await
+        {
+            Ok(()) => BudgetCompactOutcome::Compacted,
+            Err(_) if run_token.is_cancelled() => BudgetCompactOutcome::Cancelled,
+            Err(SummarizeError::Blocked(reason)) => BudgetCompactOutcome::Blocked(reason),
+            Err(err) => BudgetCompactOutcome::Failed(err.to_string()),
+        }
     }
 
     /// Partitions and drains `session_id`'s queue under the state
@@ -16030,6 +16270,264 @@ mod tests {
         })
         .await;
         assert_eq!(run_completes(&events, "run-compact-second").len(), 1);
+    }
+
+    #[test]
+    fn budget_trigger_matches_go_threshold_table() {
+        // Go `StopWhen` (`internal/agent/agent.go`): cw==0 never fires;
+        // cw > 200_000 uses the fixed 20_000 buffer; otherwise the
+        // threshold is `int64(float64(cw) * 0.2)` (truncating cast);
+        // fires when `cw - (prompt + completion) <= threshold` and
+        // auto-summarize is not disabled.
+        let cases: &[(i64, i64, i64, bool, bool)] = &[
+            // (cw, prompt, completion, disabled, expected)
+            (0, 1_000_000_000, 1_000_000_000, false, false),
+            (300_000, 200_000, 79_999, false, false), // remaining 20_001
+            (300_000, 200_000, 80_000, false, true),  // remaining 20_000
+            (100_000, 79_999, 0, false, false),       // remaining 20_001
+            (100_000, 0, 80_000, false, true),        // remaining 20_000 (0.2x)
+            (200_000, 159_999, 0, false, false),      // boundary: ratio branch
+            (200_000, 160_000, 0, false, true),       // threshold 40_000
+            (200_001, 180_000, 0, false, false),      // boundary+1: buffer branch
+            (200_001, 180_001, 0, false, true),       // threshold 20_000
+            (199_999, 159_999, 0, false, false),      // int64(199999*0.2)=39_999
+            (199_999, 160_000, 0, false, true),       // truncation, not rounding
+            (300_000, 999_999, 999_999, true, false), // disabled blocks
+            (300_000, 0, 0, false, false),
+        ];
+        for (cw, prompt, completion, disabled, want) in cases {
+            assert_eq!(
+                budget_trigger(*cw, *prompt, *completion, *disabled),
+                *want,
+                "cw={cw} prompt={prompt} completion={completion} disabled={disabled}"
+            );
+        }
+    }
+
+    fn seed_session_tokens(h: &Harness, id: &str, prompt_tokens: i64, completion_tokens: i64) {
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                let session = db
+                    .get_session(id)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .expect("session");
+                db.update_session(&db::UpdateSessionParams {
+                    id: session.id.clone(),
+                    parent_session_id: session.parent_session_id.clone(),
+                    title: session.title.clone(),
+                    message_count: session.message_count,
+                    prompt_tokens,
+                    completion_tokens,
+                    cost: session.cost,
+                    summary_message_id: session.summary_message_id.clone(),
+                    channel: session.channel.clone(),
+                    directory: session.directory.clone(),
+                })
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .expect("seed session tokens");
+    }
+
+    fn budget_config(context_window: i64) -> Value {
+        serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"id": "p1", "models": [
+                {"id": "m1", "name": "M1", "context_window": context_window}
+            ]}},
+            "options": {}
+        })
+    }
+
+    #[tokio::test]
+    async fn budget_compaction_after_tool_step_rebuilds_from_summary() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("BUDGET SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("after budget summary"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetcompact",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        // cw=300_000 (>200_000, threshold 20_000): seeded total 279_000
+        // leaves 21_000; step 1 usage (+2_000/+1_000) crosses it.
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        let old_user = seed_message(&h, "s1", "user", "pre-summary history");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-compact",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget-compact run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "after budget summary", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "step 1 + summary (small-model stub) + step 2"
+        );
+
+        // The tool call dispatched (and its result persisted) before
+        // compaction ran.
+        assert_eq!(dispatcher.seen.lock().expect("seen mutex").len(), 1);
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        assert!(
+            super::message_text_content(&summaries[0]).contains("BUDGET SUMMARY"),
+            "summary persisted: {:?}",
+            summaries[0].parts
+        );
+        // Go's usage rollup on summarize: prompt reset, completion set
+        // from the summary call's output tokens (step 2 reports none).
+        let row = session_row(&h, "s1");
+        assert_eq!(row.prompt_tokens, 0, "prompt tokens reset like Go");
+        assert_eq!(row.completion_tokens, 7, "summary output rollup");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        // Summary input was protocol-valid: the dispatched tool result
+        // rode along as a tool message, and the recent-turn text was
+        // in the summary prompt.
+        assert!(
+            requests[1].messages.iter().any(|m| m.role == "tool"),
+            "summary input carries the settled tool result: {:?}",
+            requests[1]
+                .messages
+                .iter()
+                .map(|m| m.role.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            requests[1].prompt.contains("do the thing"),
+            "summary prompt carries recent context: {:?}",
+            requests[1].prompt
+        );
+        // Step 2 starts at the summary; no pre-summary history replays.
+        assert_eq!(
+            requests[2].messages.first().map(|m| m.id.as_str()),
+            Some(summaries[0].id.as_str()),
+            "step-2 request starts at the summary: {:?}",
+            requests[2]
+                .messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(requests[2].messages.len(), 1, "only the summary replays");
+        assert_eq!(
+            requests[2].messages[0].role, "user",
+            "summary replays as user"
+        );
+        assert!(
+            !requests[2].messages.iter().any(|m| m.id == old_user.id),
+            "pre-summary history is not replayed"
+        );
+        assert!(
+            requests[2].prompt.contains("do the thing"),
+            "original prompt rides the rebuilt request: {:?}",
+            requests[2].prompt
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_unknown_context_window_never_compacts() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 900_000,
+                        output_tokens: 900_000,
+                        total_tokens: 1_800_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![text("done"), ProviderPart::finish("end_turn")]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        // No providers catalog in the snapshot: the selected model's
+        // context window resolves to 0, which never triggers (Go parity).
+        let h = harness_with_config(
+            "budgetunknown",
+            provider_dyn,
+            Some(serde_json::json!({
+                "models": {"large": {"model": "m1", "provider": "p1"}}
+            })),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 999_999, 999_999);
+        seed_message(&h, "s1", "user", "original request");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-unknown",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "no summary call consumed");
+        assert!(summary_messages(&h, "s1").is_empty(), "cw=0 never compacts");
     }
 
     fn compact_deny_config() -> Value {

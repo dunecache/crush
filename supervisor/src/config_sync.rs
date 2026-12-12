@@ -219,6 +219,67 @@ impl ConfigSnapshot {
     pub fn get_request_timeout(&self) -> Duration {
         self.request_timeout()
     }
+
+    /// Whether automatic summarization is disabled
+    /// (`options.disable_auto_summarize`, Go `Options.DisableAutoSummarize`);
+    /// absent or non-bool yields false (auto-summarize enabled).
+    pub fn disable_auto_summarize(&self) -> bool {
+        match self.lookup("disable_auto_summarize") {
+            Some(v) => v.as_bool().unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Go `Options.GetDisableAutoSummarize` equivalent; see
+    /// [`ConfigSnapshot::disable_auto_summarize`].
+    pub fn get_disable_auto_summarize(&self) -> bool {
+        self.disable_auto_summarize()
+    }
+
+    /// The selected large model's context window from the snapshot's
+    /// provider catalogs, mirroring Go's `Config.GetModel`
+    /// (`internal/config/config.go`): the `models.large` selection's
+    /// `(provider, model)` is matched by `id` in
+    /// `providers[<provider>].models`, then `chatgpt_models`, then
+    /// `grok_models`, and that entry's `context_window` (the catwalk
+    /// `Model` wire field) is returned. Unknown selection or a
+    /// non-integer window yields 0 (Go's unknown-window sentinel:
+    /// auto-summarize never fires).
+    pub fn selected_model_context_window(&self) -> i64 {
+        let Some(selection) = self.get_path("models.large") else {
+            return 0;
+        };
+        let (Some(provider), Some(model)) = (
+            selection.get("provider").and_then(Value::as_str),
+            selection.get("model").and_then(Value::as_str),
+        ) else {
+            return 0;
+        };
+        if provider.is_empty() || model.is_empty() {
+            return 0;
+        }
+        let Some(entry) = self
+            .get_path("providers")
+            .and_then(Value::as_object)
+            .and_then(|providers| providers.get(provider))
+        else {
+            return 0;
+        };
+        for catalog in ["models", "chatgpt_models", "grok_models"] {
+            let Some(list) = entry.get(catalog).and_then(Value::as_array) else {
+                continue;
+            };
+            for candidate in list {
+                if candidate.get("id").and_then(Value::as_str) == Some(model) {
+                    return candidate
+                        .get("context_window")
+                        .and_then(as_go_int)
+                        .unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
 }
 
 impl Default for ConfigSnapshot {
@@ -565,6 +626,78 @@ mod tests {
         assert_eq!(snap.get_retry_initial_delay(), Duration::from_secs(1));
         assert_eq!(snap.get_retry_max_delay(), Duration::from_secs(60));
         assert_eq!(snap.get_max_background_jobs(), 200);
+    }
+
+    #[test]
+    fn budget_getters_read_disable_auto_summarize_and_selected_context_window() {
+        // Defaults: auto-summarize enabled, context window unknown (0).
+        let snap = ConfigSnapshot::default();
+        assert!(!snap.disable_auto_summarize());
+        assert!(!snap.get_disable_auto_summarize());
+        assert_eq!(snap.selected_model_context_window(), 0);
+
+        let snap = ConfigSnapshot::from_value(json!({
+            "options": {"disable_auto_summarize": true}
+        }));
+        assert!(snap.disable_auto_summarize());
+        assert!(snap.get_disable_auto_summarize());
+
+        for bogus in [json!(1), json!("true"), json!(null)] {
+            let snap = ConfigSnapshot::from_value(json!({
+                "options": {"disable_auto_summarize": bogus}
+            }));
+            assert!(
+                !snap.disable_auto_summarize(),
+                "non-bool {bogus} stays enabled (Go bool field)"
+            );
+        }
+
+        // Catalog entry: providers[<selected provider>].models[]
+        // matching models.large.model (Go `Config.GetModel`).
+        let snap = ConfigSnapshot::from_value(json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"id": "p1", "models": [
+                {"id": "other", "context_window": 111},
+                {"id": "m1", "context_window": 300000}
+            ]}}
+        }));
+        assert_eq!(snap.selected_model_context_window(), 300_000);
+
+        // Subscription catalogs are searched after `models`, in Go's
+        // order (ChatGPT, then Grok).
+        let snap = ConfigSnapshot::from_value(json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"id": "p1",
+                "chatgpt_models": [{"id": "m1", "context_window": 222}],
+                "grok_models": [{"id": "m1", "context_window": 333}]
+            }}
+        }));
+        assert_eq!(snap.selected_model_context_window(), 222);
+
+        let snap = ConfigSnapshot::from_value(json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"id": "p1",
+                "grok_models": [{"id": "m1", "context_window": 333}]
+            }}
+        }));
+        assert_eq!(snap.selected_model_context_window(), 333);
+
+        // Unknown model/provider, missing selection, and non-integer
+        // windows all resolve to 0 (never trigger).
+        for value in [
+            json!({"models": {"large": {"model": "nope", "provider": "p1"}},
+                   "providers": {"p1": {"models": [{"id": "m1", "context_window": 5}]}}}),
+            json!({"models": {"large": {"model": "m1", "provider": "ghost"}},
+                   "providers": {"p1": {"models": [{"id": "m1", "context_window": 5}]}}}),
+            json!({"providers": {"p1": {"models": [{"id": "m1", "context_window": 5}]}}}),
+            json!({"models": {"large": {"model": "m1", "provider": "p1"}},
+                   "providers": {"p1": {"models": [{"id": "m1", "context_window": 1.5}]}}}),
+            json!({"models": {"large": {"model": "m1", "provider": "p1"}},
+                   "providers": {"p1": {"models": [{"id": "m1", "context_window": "300k"}]}}}),
+        ] {
+            let snap = ConfigSnapshot::from_value(value.clone());
+            assert_eq!(snap.selected_model_context_window(), 0, "{value}");
+        }
     }
 
     #[test]
