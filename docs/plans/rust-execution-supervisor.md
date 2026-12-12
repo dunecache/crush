@@ -1,0 +1,591 @@
+# Rust Execution Supervisor — Design
+
+Status: **P5 implemented + CI/packaging polish done (default flipped;
+Go fallback retained one release)**. Subagents/lifecycle/compaction
+landed; the `execute` Code Mode tool landed (#113, rquickjs sandbox
+with gated catalog calls and decision-B uncatchable gate stops;
+turtle remains an explicit non-port); the first-party `search`
+tool landed (#114, DuckDuckGo Lite over the shared transport
+client; provider-defined `web_search` forwarding remains a
+follow-on); providers landed except
+Vertex auth, Copilot token-exchange, and Hyper (the
+`copilot`/`hyper` ids fail fast as unsupported) —
+Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
+OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
+landed (OpenRouter/Vercel serve through the OpenAI-compatible client
+with gateway default bases). Thought signatures are carried and
+replayed (Google `thoughtSignature` verbatim on the next part,
+Anthropic thinking blocks with signature); the Bedrock
+profile/SSO/IMDS chain remains a follow-up (see limitations).
+CI (`supervisor` cargo/clippy + migration-drift workflow) and release
+packaging (sibling `crush-supervisor` assets + Linux embedded
+supervisor) have landed — packaging
+gate closed pending first-tag verification: the packaging workflow is
+unexercised until the first `v*.*.*` tag push (darwin cross, ubuntu arm
+runner, and `gh release upload` unverified live); there is no Windows
+supervisor asset (Windows uses the Go server by design) — see the
+packaging bullet below.
+Approved design (topology/persistence/scope decisions below); supersedes
+the Approach-A sketch as amended by the builder check. Implementation
+detail lives in the writing-plans follow-up, not here.
+
+Known limitations / follow-ons (honest status):
+
+- Real providers landed in P2, and the provider follow-ons have
+  since completed: the retry engine (header-driven, shorten-only 8s
+  cap, auth/overflow exclusions, interruptible waits, `agent_retry`
+  events) plus Anthropic, OpenAI-compatible, Google AI Studio
+  (API-key), Azure OpenAI, OpenAI Responses, and AWS Bedrock
+  InvokeModel (SigV4/eventstream) streaming clients, resolved per
+  run from the synced workspace config snapshot.
+  OpenRouter/Vercel resolve through the OpenAI-compatible client
+  with their gateway default bases (`https://openrouter.ai/api/v1`,
+  `https://ai-gateway.vercel.sh/v1`) when no `base_url` is
+  configured. The stub provider remains only behind
+  `CRUSH_SUPERVISOR_STUB` for tests. Limitations: **Responses
+  selection is heuristic** — `provider_options.api`
+  (`responses`/`chat`) wins, else model-id prefixes (`gpt-5`, `o1`,
+  `o3`, `o4`) select Responses and everything else Chat. Per-model
+  wire routing uses the selected model's `models[].type` row from
+  the snapshot (Go `EffectiveType` parity, falling back to the
+  entry `type`), consulted for the opencode-zen/opencode-go
+  gateways and custom ids (and the openai kind's Responses pin);
+  the prefix heuristic above remains the fallback for the
+  openai/azure kinds when no wire type or `provider_options.api`
+  decides. **Vertex AI auth is deferred** —
+  the `vertexai` provider id always fails fast as not-configured,
+  as do gemini/google entries with oauth-only credentials or a
+  Vertex-shaped (`projects/`) base; only the AI Studio API-key
+  path resolves. **Bedrock is env-creds only** —
+  bearer (`AWS_BEARER_TOKEN_BEDROCK`) or SigV4 keys come from the
+  process environment, never from snapshot fields (a snapshot
+  `api_key`, bearer-shaped or not, is ignored); the shared-config
+  profile/SSO/IMDS credential chain is likewise ignored. With
+  none set, resolution fails not-configured naming the missing
+  AWS credentials. The `bedrock-europe` id defaults to region
+  `eu-west-1` (a base-host region still wins). **Thought
+  signatures are carried and replayed** — Google
+  `thoughtSignature` values ride the persisted reasoning part and
+  are emitted verbatim on the next text/functionCall part;
+  Anthropic thinking blocks replay with their signature (raw
+  string round-trip, no decode/re-encode). **Copilot/Hyper
+  are unsupported** — the `copilot` id fails fast naming GitHub
+  token-exchange unsupported and the `hyper` id fails fast as
+  unsupported (never a silent misroute). **Azure API version is
+  env-only** — Azure chat uses Go's canonical `/openai/v1` base
+  with the deployment as the body's `model`; an `api-version`
+  query is sent only when `AZURE_OPENAI_API_VERSION` is set at
+  resolution. A workspace whose selected provider has no Rust
+  client (or no default base) fails runs fast with a
+  not-configured error (naming the provider when a provider id is
+  known).
+- Shell + background jobs landed in P3: a shell process core (capped
+  per-stream output buffers with spill-to-file under the workspace
+  data dir's `shell-output/`, process-group bounded kills), the
+  background manager (foreground-to-background detach, owner-scoped
+  `KillOwned`, running ceiling, 250-job / 8h finished retention,
+  tail/sequence polling), the foreground runner (auto-background
+  threshold, cancel/detach race resolution, `tool_progress` events),
+  and the bang-mode `shell-command` endpoint (persisted
+  `ShellCommand` part, exit code, stderr combined on failure).
+  Limitations: **real-bash deviation** — the core spawns the OS
+  `bash -lc` instead of Go's embedded shell interpreter, so the Go
+  shell dangerous-command **blocklist** and **turtle** semantics do
+  not apply (`execute` has since landed as its own tool — see the
+  P4 bullet; turtle remains an explicit non-port; the shell
+  *tool*'s blocklist scan landed in P4);
+  **pinentry/askpass env deferred** — Go's `withNonInteractiveEnv`
+  also forces the integrated pinentry (`GitWrapperEnv`) and ssh
+  askpass (`AskpassEnv`) variables on every shell execution; the
+  Rust core ports only the noninteractive core list plus the Crush
+  markers and `HERDR_*` stripping, so those pinentry/askpass
+  overrides are not applied yet; the shell ***tool* dispatch** over
+  this runner landed in P4; first-message titling on the
+  shell path falls back to **title-only** (`"$ <command>"` on an
+  untitled session) when small-model titling (landed in P5) yields
+  no title.
+- Tools landed in P4: native `shell` (over the P3 runner, with Go
+  output formatting and background support; backgrounded shell jobs
+  **notify the session on completion** — idle sessions get a wake
+  turn with the notice, busy sessions fold it in hidden, exactly
+  once, and non-interactive supervisors record it without waking),
+  `read`/`write`/`edit`/
+  `grep`/`glob`, `question`, and `skill`, all behind the
+  PreToolUse-hooks-before-permissions gate (normal/yolo/sysadmin
+  modes, session grants/auto-approve, cancel-while-pending).
+  The `execute` tool (#113) has landed: a sandboxed-JS Code Mode
+  tool (rquickjs; `tools`/`fetch`/`console` globals) whose catalog
+  calls run the same hooks→permissions gate per call, with
+  **uncatchable stops (decision-B Go divergence)** — a hook halt or
+  permission deny-stop inside a program aborts execution and stops
+  the turn exactly as a direct call would, instead of throwing a
+  catchable JS error the program could swallow (plain hook/yolo
+  denies stay catchable); turtle/jq semantics are not ported (the
+  shell tool runs the OS `bash -lc`). Sandbox `fetch` is ungated
+  by design (Go parity — catalog calls pass the
+  hooks→permissions gate, program HTTP does not; only size/time
+  caps apply, so programs can reach any URL the host process can
+  — SSRF note), and its HTTP client is built per Execute
+  (connections pool across one program's fetches, not across
+  programs). The `search` tool (#114) has landed: a first-party
+  DuckDuckGo Lite tool (randomized browser headers, anomaly/202
+  rate-limit detection never parsed as empty results, global
+  throttle pacing raced against the run token) over the shared
+  transport client, classified safe (network read-only: never
+  prompts in normal mode). Queries go to DuckDuckGo by default;
+  disable the tool by adding `search` to `disabled_tools`.
+  Provider-defined `web_search`
+  forwarding (Anthropic/OpenAI server tools) remains a follow-on.
+  Limitations: the MCP host (#115) has landed (stdio lifecycle,
+  gated tools/resources/prompts, management endpoints, and
+  server-side channels — see the Channels gate below); its OAuth
+  flow and HTTP/SSE transports remain deferred; LSP was removed
+  from main by design (no port planned): a call naming one (or a tool filtered out for the main
+  agent, e.g. `write` under `plan`) returns a clear tool error
+  result and the turn continues so the model can adapt (never a
+  silent stub, never a turn stop); tool calls run in the session's
+  directory (the DB session `directory`, falling back to the
+  workspace base) with per-agent filtering (subagent tool sets
+  landed in P5; the `question` non-interactive/subagent stripping
+  is still deferred); no LSP
+  diagnostics, filetracker, or history side effects are produced
+  (in-memory read-tracking only enforces must-read-before-write/
+  edit); skill discovery comes from the creation-time config
+  snapshot (skills added/removed after workspace creation are not
+  discovered), but a discovered skill's file content is re-read
+  fresh at call time; builtin `crush://` skills are unavailable; the edit
+  tool's whitespace fallback is a bounded port (exact-match paths
+  are faithful; the fallback does whole-line matching with Go's
+  indentation adaptation within bounded scans). Go's auto-continue
+  nudge for premature `end_turn` turns is not ported.
+- Subagents + lifecycle + compaction landed in P5: the native
+  `subagent` tool (read default / write / custom variants, sync and
+  detached dispatch with parent-wake reports, `sessionID` resume,
+  parent-cancel cascade, per-variant tool filtering with
+  `subagent` excluded from children); workspace create/detach grace
+  timers and idle self-shutdown; orphan-subagent settle-on-read;
+  shutdown draining (no new runs accepted once closing); and manual/
+  auto compaction + summarization + small-model session titling in
+  the run loop. The default supervisor is now Rust off Windows
+  (`CRUSH_SUPERVISOR` unset); `CRUSH_SUPERVISOR=go` retains the Go
+  server as fallback for one release. Limitations: the subagent
+  `model` override's `#effort` segment is applied during child
+  model resolution (strict enum validation — an unknown effort
+  fails the tool call) and emitted per protocol per the Go
+  liteprovider mappings, as is the snapshot selected model's
+  `reasoning_effort` (lenient: unknown values dropped); the Go
+  `provider_options` effort layer is not mirrored in Rust
+  (pre-existing), and a resumed subagent must re-supply
+  `params.model` to retain its override (pre-existing
+  model-override behavior); TCP bearer-token
+  authentication is available (trust-model bullet below — token
+  configured via env/file is required on TCP, loopback included);
+  the provider follow-ons (Google-family/Azure/Responses/Bedrock +
+  OpenRouter/Vercel defaults) have since landed — see the P2 bullet
+  for the remaining provider limitations (Responses heuristic,
+  Vertex/Copilot/Hyper unsupported, Bedrock env-creds only,
+  thought signatures carried/replayed).
+  Fan-out: consecutive `subagent` calls in one step are gated
+  serially (hooks/permissions per call), then executed
+  concurrently with results in call order; non-subagent tools
+  stay sequential. Signal drain: SIGINT/SIGTERM latch closing,
+  tear down hosted workspaces (runs, detached subagents, shell
+  jobs) with a bounded shell-kill wait, then exit gracefully;
+  SIGHUP is ignored/logged (Go reloads config on SIGHUP — not
+  ported). Summarization divergence: Rust summarizes with the
+  configured small model (else large); Go summarizes with the
+  large model.
+- `POST agent/update` is a no-op in Rust: provider/tool/permission
+  resolution happens fresh per run from the synced config snapshot,
+  so there is nothing to reload (the route landed with the P4 gate
+  fix; unknown workspace 404s, pre-init 500s). Go's `UpdateModels`
+  rebuild — including custom-agent reconcile and ChatGPT/Grok
+  catalog refetch — has no Rust counterpart yet.
+- `GET agent/default-small-model` is a bounded port (the route
+  landed with the P4 gate fix): it returns the
+  configured `models.small` when its provider matches the queried
+  `provider_id`, else `models.large`. Go instead resolves Catwalk
+  catalog defaults and subscription picks, with unknown-provider
+  falling back to large (Rust has no catalog snapshot). Deliberate
+  divergence; the e2e test encodes it.
+- Trust model: the TCP listener is an **unauthenticated control
+  plane** — any local process that can reach the TCP port can push
+  config (`config/set` can retarget a provider `base_url` and
+  credentials resolution), trigger runs, and call the
+  `shell-command` endpoint, which — since P3 — executes arbitrary
+  bash as the supervisor uid: direct remote code execution if the
+  TCP listener is bound, especially on a non-loopback interface.
+  The unix socket (owner-only permissions) is the safe default.
+  Gate (landed in P5, bearer token added): **non-loopback TCP binds
+  are refused at startup** unless `CRUSH_ALLOW_UNAUTHENTICATED_TCP`
+  is set to a truthy spelling (`1`, `t`, `T`, `true`, `TRUE`,
+  `True`) or a bearer token is configured; loopback TCP and
+  unix/abstract sockets always bind. Bearer token
+  (`CRUSH_SUPERVISOR_TOKEN`, else `CRUSH_SUPERVISOR_TOKEN_FILE`,
+  else `<data-dir>/supervisor-token` when present) is required on
+  TCP listeners whenever configured — loopback included; the Go
+  client sends it automatically from the same env/file. No
+  guardrails for `config/set` exist yet, deliberately deferred.
+- Provider-key and refresh-oauth endpoints are not implemented in the
+  Rust supervisor yet (they fall through to the 501 fallback).
+- Rust config writes are in-memory only: `config/set|remove|model`
+  mutate the synced snapshot and are not persisted to a config file.
+- Lifecycle timers landed in P5: workspace create/detach grace
+  periods and idle self-shutdown are implemented in Rust.
+- `crush-supervisor` packaging gate
+  **closed pending first-tag verification**: Linux goreleaser builds
+  (amd64/arm64) are now single-binary — the release job builds the
+  supervisor before goreleaser (amd64 natively, arm64 cross via
+  `gcc-aarch64-linux-gnu`), stages the gitignored generated files
+  `internal/supervisorbin/crush-supervisor_linux_{amd64,arm64}`, and
+  runs goreleaser with `GOFLAGS=-tags=embedsupervisor` scoped to that
+  step only, so the Linux binary embeds the supervisor and resolves
+  it at spawn as env (`CRUSH_SUPERVISOR_BIN`) → embed (extracted to
+  the user cache) → sibling, and a post-goreleaser verification step
+  fails the job unless both Linux artifacts report the tag in their
+  `go version -m` build settings. Darwin goreleaser builds compile the
+  embed stub (`Available()=false`) and keep the sibling-asset path
+  unchanged: the release workflow still defines a sibling
+  `crush-supervisor` tarball build/upload
+  (`scripts/build-supervisor.sh`, `supervisor-assets` job in
+  `.github/workflows/release.yml`) for linux/x86_64, linux/aarch64,
+  darwin/x86_64 (cross from the arm64 runner), and darwin/aarch64
+  (4 legs). Windows has no supervisor asset and the supervisor is
+  temporarily disabled there: the crate is unix-only, and Windows
+  uses the Go server by design (the `supervisorMode` windows stub);
+  other goreleaser targets (386, armv7, BSDs, android, …) are
+  omitted until native/cross setup exists. The packaging workflow
+  is unexercised until the first `v*.*.*` tag push (darwin cross,
+  ubuntu arm runner, `gh release upload`, the arm64 cross-link, and
+  GOFLAGS propagation through goreleaser are unverified live).
+  Local/default builds (no `embedsupervisor` tag) still install the
+  binary manually: the default (unset `CRUSH_SUPERVISOR`, off
+  Windows) spawn looks for a `crush-supervisor` sibling next to the
+  `crush` executable, or honors `CRUSH_SUPERVISOR_BIN` when set;
+  without either it fails fast naming the `CRUSH_SUPERVISOR=go`
+  fallback. CI cargo job is live
+  (`.github/workflows/supervisor.yml`: `cargo test`, clippy
+  `-D warnings`, migration-drift `diff`, release-build smoke,
+  windows `embedsupervisor` cross-vet).
+Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
+UI/phase naming; this plan owns execution-supervisor scope and status only.
+
+## Intent and why
+
+Build a Rust execution supervisor **before** any Rust TUI. The strongest
+architectural case is reliability, not rendering: 429/backoff handling,
+cancellation, background jobs, and agent (subagent/session) lifecycle are
+exactly the paths where a hung process, an uncancellable tool call, or a
+botched retry costs the user a session. A Rust TUI would re-skin the
+product while leaving those weaknesses in Go.
+
+This is a project, not a small change: new binary, new run loop, tool and
+provider ports, parity harness. It is developed as a strangler behind the
+existing client/server seam so the Go TUI keeps working throughout.
+
+## Goals
+
+- Rust owns the whole execution path behind the existing proto seam
+  (Approach A, chosen over B/C below): LLM streaming + retry, tool/shell
+  execution, cancellation tree, subagent/session lifecycle, prompt queues.
+- Wire compatibility with today's v1 proto (`internal/proto/`,
+  `internal/server/endpoints.go`): HTTP over unix socket (and TCP),
+  JSON+SSE, so the Go TUI/client and `crush run` work unchanged.
+- Reliability semantics ported faithfully from Go, then hardened:
+  exactly-once terminal `RunComplete` per run (proto.go:105), lossy
+  events never the only terminal signal (backend/agent.go:82-94).
+- Parity proven by tests ported from the Go suites (retry tables,
+  background-job lifecycle, cancel races, liteprovider error fixtures),
+  plus the build-tag/provider matrix discipline already used in-repo.
+
+## Non-goals / anti-goals
+
+- No Rust TUI in this project. The Go Bubble Tea TUI stays the only UI.
+- Config loading (`crushrc`/crush.json, Bash-builtin config format),
+  OAuth/login flows, and LSP host are
+  **not** reimplemented here (MCP host process management landed
+  under #115; its OAuth flow and HTTP/SSE transports remain
+  deferred — see the Channels gate below). Rust receives resolved config via the
+  wire (`proto.Workspace.Config` + live-sync events below) and owns
+  prompts via the existing SSE request/response pairs
+  (permission/question/pinentry/sshaskpass). Note: with no Go server
+  process remaining (Approach A1, decided below), there is no Go
+  callback target — every "callback" is a wire event to the client.
+- Anti-goal: a supervisor that is "mostly compatible." Wire drift on
+  SSE event shapes, retry events, or RunComplete correlation would
+  silently hang `crush run` waiters — treated as failure even if chat works.
+
+## Constraints from the current codebase
+
+- **Seam exists and is proven.** `internal/server` speaks HTTP/1.1 over
+  unix socket/named pipe/TCP with SSE (`/v1/workspaces/{id}/events`),
+  types in `internal/proto/` (`agent.go`, `requests.go`, `proto.go`),
+  dispatch fire-and-forget in `internal/backend/agent.go:47`
+  (`dispatchRun`/`runAgent`), coordinator interface in
+  `internal/agent/coordinator.go:55`. A Rust daemon can replace the
+  server half without touching the TUI client (`internal/client/`).
+- **Retry policy is Crush-owned and specific** (`internal/agent/retry.go:41`):
+  unlimited attempts by default; `Retry-After`/`retry-after-ms` may only
+  *shorten* the wait, hard cap 8s (`retry.go:25`, `config.go:539`);
+  exponential 2s doubling; 401/`AuthError` never retried here (auth
+  refresh owns it); context-overflow never retried (compaction owns it);
+  every wait selects on cancel, and a new prompt cuts the wait short
+  (`interruptRetryWait`, retry.go:229). Status surfaces as
+  `agent_retry` events (`proto/agent.go:15,51`).
+- **Cancellation is racy by nature and already hardened in Go:**
+  cancel-before-register must not be lost (`agent.go:791,1569`),
+  `activeRequests` per session plus pending-cancel marks
+  (`agent.go:252,602,2292`), queued prompts fold on cancel/new prompt,
+  accept reservation (`BeginAccepted`) separates accepted vs running.
+- **Background shells** (`internal/shell/background.go`): singleton
+  manager, foreground-to-background detach per tool call, `KillOwned` by
+  owner, running ceiling default 50 (`config.go:589`), finished kept
+  250 jobs / 8h retention, capped output buffers with spill files,
+  kill bounded by timeout (never waits forever on stubborn descendants).
+- **Providers:** `internal/agent/liteprovider/` proves the HTTP+SSE
+  provider stack ports cleanly (OpenAI, OpenAI-compat, Anthropic,
+  Google, Azure, Vercel) and pins the streaming contract (tool calls
+  dispatched only on `FinishReasonToolCalls`; single terminal finish
+  part with usage; error parts abort). Bedrock is **not** ported there
+  either (SigV4/eventstream); this project inherits that gap, not new debt
+  (Rust has since shipped its own Bedrock client — see Status).
+- **Tool surface is large:** shell, edit, write, read, grep, glob, search,
+  LSP helpers, MCP tools, question/skill (`internal/agent/tools/`).
+  Hooks run before permission checks (`hooked_tool.go`); Rust must
+  preserve that ordering or call back at exactly that point.
+- **Rust toolchain present** (cargo/rustc 1.99.1 on the dev box); no
+  Cargo workspace exists yet. CGO stays off for Go; Rust links its own
+  stack — combined binary size is a tracked risk (see build-size plan).
+
+## Approaches considered
+
+**A1 — Rust supervisor, full execution reimplementation behind proto
+(RECOMMENDED, chosen).** New `crush-supervisor` crate serving the v1
+wire API over unix socket; Go client/TUI unchanged; Go server remains
+as fallback behind `CRUSH_SUPERVISOR=rust|go` until parity gates pass.
+Rust reimplements: run loop, retry, cancellation tree, prompt queue,
+subagents, all built-in tools, shell manager, streaming providers
+(starting OpenAI-compat + Anthropic, per liteprovider parity fixtures).
+Persistence: Rust reads/writes the **same SQLite schema** (rusqlite,
+migrations owned by Go `internal/db/migrations/`; Rust must not invent
+a parallel schema — settling transcript writes between two processes is
+the riskiest seam and is called out for the builder).
+Trade-off: largest surface, but the only approach that actually moves
+429/cancel/background/lifecycle reliability into Rust.
+
+**A2 — Hybrid callbacks.** Rust owns run loop/retry/cancel/job
+supervision but calls back into a Go sidecar for tools and persistence.
+Trade-off: faster to first working demo; keeps a Go process on the
+critical path for every tool call, reintroduces cross-process blocking
+on permission prompts, and leaves the reliability-critical tool/shell
+execution in Go — contradicts the stated why. Rejected.
+
+**B — Process babysitter only** (Rust owns shell jobs/subprocesses,
+Go keeps LLM loop + retry). Smallest step, but leaves provider
+streaming/429 handling — the weakest path — in Go. Rejected by the
+priority decision that prompted this design.
+
+**C — Full backend replacement** (Rust takes sessions, persistence,
+config, OAuth, LSP/MCP host). Cleanest end state; drags in deferred
+work and maximizes blast radius before reliability wins land. Rejected
+for this project; may become a follow-on once A1 parity holds.
+
+## Design (A1, strangler phases)
+
+Rust supervisor is a single async binary (tokio) structured to mirror
+the Go seams it replaces, so parity tests port 1:1:
+
+1. **Wire/server crate.** HTTP/1.1 over unix socket (+TCP parity),
+   routing equivalent to `endpoints.go`, JSON types mirroring
+   `internal/proto/` (generated or hand-ported with golden JSON tests),
+   SSE event stream with per-client session scoping and backpressure
+   (drop-to-close-to-reconnect contract, endpoints.go:156-173).
+2. **Run supervisor.** Per-workspace/per-session task tree with
+   structured cancellation (`CancellationToken` hierarchy:
+   workspace > session > run > step > tool call > shell job), porting
+   pending-cancel-before-register, accepted-run reservation, prompt
+   queue folding, and busy/queued probes. Exactly one terminal
+   `RunComplete{run_id,session_id,error,cancelled}` per top-level run,
+   published must-deliver even when the run fails before starting.
+3. **Retry engine.** Direct port of `retryPolicy`/`retryModel`
+   semantics: header parse (ms, seconds, HTTP-date; invalid ignored),
+   shorten-only cap at `retry_max_delay` (default 8s), exponential
+   fallback, retryable classification + text/JSON heuristics,
+   overflow/auth exclusions, cancel-and-new-prompt interruptible waits,
+   `agent_retry` status events. Streaming and generate share one loop.
+4. **Providers.** HTTP+SSE clients ported from `liteprovider`
+   contracts, starting with OpenAI-compatible and Anthropic (error-body
+   fixtures for 400/401/429/500 incl. non-JSON bodies); Google/Azure/
+   Vercel/OpenRouter follow; Bedrock deferred explicitly (since shipped
+   — see Status). Auth-refresh
+   (401) stays a Go/config concern surfaced via callbacks in v1 —
+   provider calls never retry 401 locally.
+5. **Tools + shell supervisor.** Port `internal/agent/tools/`
+   semantics tool-by-tool (shell first — it carries backgrounding),
+   hooks-before-permissions ordering preserved via callback into the
+   existing hook/permission path, and the `BackgroundShellManager`
+   contract: detach, owner-scoped kill, ceilings, retention, capped
+   buffers + spill-to-file, bounded kills, output tail/seq polling.
+6. **Subagents/lifecycle.** Detached/subagent dispatch with labels,
+   background-after threshold mirroring the shell tool, settle-on-read
+   for orphaned tool calls, shutdown draining (no new runs accepted
+   once closing; in-flight runs cancelled in tree order).
+
+Callbacks to Go (v1 only): resolved config snapshot, permission/
+question/pinentry/sshaskpass prompts, OAuth refresh, LSP/MCP host
+surfaces, hook execution. Each callback is a named proto extension or
+existing SSE request/response pair — no ad-hoc RPC.
+
+## Phasing and parity gates
+
+Each phase lands behind `CRUSH_SUPERVISOR=rust` with the Go server as
+fallback; a phase is done only when its ported Go tests pass against
+the Rust binary through the real wire:
+
+- **P0 Skeleton:** health/version, workspace CRUD, SSE connect,
+  session CRUD over the shared SQLite schema (read path first).
+- **P1 Supervisor core:** dispatch/cancel/queue/RunComplete contract
+  with a stub provider; port `backend/agent*_test.go`,
+  `agent_cancel_test.go` scenarios.
+- **P2 Retry + providers:** retry tables (`retry_test.go`), header
+  fixtures, liteprovider error fixtures per protocol.
+- **P3 Shell + background jobs:** `background_test.go` lifecycle,
+  detach, KillOwned, ceilings/retention.
+- **P4 Tools:** remaining built-ins one by one vs Go test expectations.
+- **P5 Subagents + lifecycle:** dispatch/settle/shutdown landed;
+  default flipped to Rust, Go server kept one release as fallback.
+
+Race-equivalent validation is mandatory (mirrors `task test:race`
+policy): cancel storms, concurrent queue/cancel, kill-during-output.
+
+## Cards left to the builder
+
+- Workspace layout (`crates/` split vs single crate) and async runtime
+  choices beyond tokio; HTTP/SSE crate choice (axum vs hand-rolled over
+  unix socket — axum's unix support must be verified, not assumed).
+- SQLite strategy detail: rusqlite + bundled libsqlite3 vs calling the
+  Go-owned migrations; write-concurrency when Go fallback still runs.
+- Proto type generation (codegen from Go structs vs hand-mirrored
+  serde types + golden tests).
+- Binary packaging: separate `crush-supervisor` binary spawned/
+  discovered by the Go launcher vs embedded; size budget vs
+  `docs/plans/build-size-and-time.md` constraints.
+- LLM provider crate choices (reqwest vs lighter HTTP stack) given the
+  liteprovider precedent of minimizing generated SDKs.
+
+## Decisions (approver, 2026-12-10)
+
+1. **Process topology: Rust replaces the Go server.** One Rust process
+   binds the socket, owns the workspace registry (client holds, idle
+   shutdown, first-wins join semantics, teardown/`KillOwned` ordering —
+   today `internal/backend/backend.go`, ~1550 lines), and serves the
+   wire. No Go sidecar. Every prompt surface (permission, question,
+   pinentry, sshaskpass) is a wire event to the client, as today —
+   pinentry/sshaskpass dialogs stay client-rendered. LSP and MCP host
+   process management move to Rust or are deferred per tool matrix;
+   there is no Go to call back to.
+2. **Persistence: Rust sole writer while serving.** Rust opens the same
+   SQLite DB (`internal/db/connect.go`: WAL, `busy_timeout=30000`),
+   takes the same `{dataDir}/crush.lock` flock
+   (`internal/db/datadirlock.go:23`), and runs Go-owned migrations
+   (embedded copies; schema version must stay reopenable by the Go
+   fallback). Config arrives as the `proto.Workspace.Config` snapshot
+   at creation **plus** live-sync: existing `/config/set|remove|model|
+   provider-key|refresh-oauth` endpoints applied by Rust itself, and
+   `ConfigChanged` events for other clients. Secret resolution (env
+   templates, API keys, OAuth tokens) happens in Rust from the synced
+   config; tokens never transit the wire beyond what Go sends today.
+   `Config.Agents` (`json:"-"`, config.go:1016) is sent explicitly in
+   the workspace-creation payload as a new proto field; prompt
+   templates ship with the Rust binary (porter of `internal/agent/
+   templates/`) with per-workspace overrides via `proto.Workspace.
+   Prompts`. Model catalog: Catwalk snapshot at creation + refresh
+   events; per-provider discovery probing is deferred (catalog-only v1).
+3. **Endpoint/version scope: execution subset + handshake fix.**
+   Rust implements the execution subset: health, version, control
+   (`shutdown`/`shutdown_if_idle`), clients retire, workspaces CRUD +
+   current-session + host-context, config read + set/remove/model,
+   events SSE, sessions CRUD + messages/history, agent init/set-main/
+   run/cancel/background-shell/queues/notes, shell-command, permissions
+   & questions & pinentry & ssh SSE pairs, summaries. Everything else
+   (themes, worktrees, git, filetracker, projects, skills/MCP mgmt,
+   providers list mutations) returns **501** in Rust mode until a later
+   phase; the TUI must degrade visibly, not silently. Client handshake
+   fix (in scope, P0): `/v1/version` reports supervisor identity
+   (name/version/build); `internal/cmd/root.go:1172` learns to accept a
+   compatible Rust supervisor instead of treating Version+BuildID
+   mismatch as stale-and-kill. Go server remains env-selected fallback
+   (`CRUSH_SUPERVISOR=go`) for one release after default flip.
+
+## Builder-check residues settled as calls
+
+- **Tool matrix (v1):** native in Rust — shell, read, write, edit,
+  grep, glob, question, skill (reads discovery snapshot from sync).
+  `execute` landed after this matrix was drawn (JS sandbox on
+  rquickjs with gated catalog calls and decision-B uncatchable
+  stops; turtle/jq not ported — real OS shell via the shell tool
+  covers that need). `search` landed after this matrix was drawn
+  (first-party DuckDuckGo Lite tool; provider-defined `web_search`
+  forwarding remains a follow-on). Deferred with a clear tool
+  error (never silent stub): LSP helpers (need live LSP
+  manager). MCP tools/resources/prompts landed with #115. Hooks run
+  in Rust before permission checks using synced hook config; hook
+  *execution* is local (shell commands), no cross-process blocking.
+- **Platforms:** Unix-first (filesystem socket, abstract socket,
+  process-group kills). Windows named pipes + Job-Object kills are a
+  later phase; `CRUSH_SUPERVISOR=rust` on Windows falls back to Go
+  with a logged warning. TCP mode keeps cross-origin/DNS-rebinding
+  rejection semantics ported from `internal/server/cross_origin.go`.
+- **401/auth:** retry never retries 401 (unchanged). On an
+  auth-classified error the run fails with the existing
+  `provider_id` agent-error event; token refresh is user-triggered
+  via the synced config endpoints. Subscription/OAuth providers
+  (ChatGPT, Grok, Copilot catalogs) are in v1 only where their wire
+  protocol is OpenAI/Anthropic-compatible HTTP+SSE; their interactive
+  OAuth flows stay Go-client-side.
+- **Compaction/summarization/titling:** in Rust v1 — the run loop
+  owns summarize (auto on overflow error, manual via endpoint),
+  `PreCompact` hooks block as today, small-model titling uses synced
+  config. Retry's overflow exclusion depends on this existing.
+- **Unsupported providers/transports:** per-workspace routing, not
+  per-run. A workspace whose selected provider has no Rust client
+  fails runs fast with a not-configured error (naming the provider
+  when a provider id is known); no silent routing to Go (no Go
+  process exists). Supervisor selection is per-process
+  (`CRUSH_SUPERVISOR`), never mid-flight per run.
+- **Default-flip gate:** wire-level parity via ported
+  `internal/server/e2e_agent_test.go` + `e2e_test.go` scenarios
+  against the Rust binary, ported retry/background/cancel unit
+  suites, and the `liteprovider` fixture matrix. In-process Go fake
+  tests stay Go-only (they test Go interfaces Rust doesn't have).
+- **Channels:** landed with the MCP host (#115). A server opted
+  in via `channel_enabled` that declares the `claude/channel`
+  capability may push `notifications/claude/channel`; the
+  supervisor intercepts pushes at the transport, buffers them
+  behind a negotiation gate (fail closed), validates/renders
+  them fail-closed (size caps, meta sanitization, XML escaping
+  with the trusted server name as `source`), and injects them
+  into the bound session (viewed session, else most-recent
+  channel-bound/top-level session, creating one if none) with
+  the binding attached server-side only — never a client-writable
+  wire field (`proto.AgentMessage` has no channel field; a
+  rendered-element prompt forge is covered by test). Channel
+  turns see only the origin server's MCP tools plus native
+  tools — in the advertised defs and in the codemode catalog
+  alike — and the execution layer refuses cross-channel MCP
+  calls outright (Go `mcp-tools.go` parity), even when the
+  permission gate auto-grants; they sync the session's
+  persisted channel, and route their
+  reply back through the server's messaging tool (`channel_reply`
+  config, or auto-discovered tools in yolo/sysadmin mode only;
+  a fixed notice on failure, cut-off notes on truncated turns).
+  Deferred with the HTTP transport: the OAuth flow — OAuth HTTP
+  servers park in `needs auth`, surface via `pending-auth`, and
+  error cleanly (501 on auth, empty auth-url) rather than failing
+  silently; porting streamable HTTP is the prerequisite.
+
+## Open questions for the approver
+
+- (Resolved above: topology, persistence, endpoint/version scope.)
+- Provider order and platform deferrals are recorded as calls, not
+  questions — correct them here if any should change before planning.

@@ -1,0 +1,1016 @@
+//! Anthropic Messages streaming provider over
+//! [`crate::transport::Transport`]: POSTs `{base_url}/v1/messages`
+//! with `stream: true`, maps the persisted transcript's text turns
+//! plus the current prompt into `messages`, and decodes the SSE
+//! event stream into [`ProviderPart`]s (text deltas verbatim per
+//! event; tool calls accumulated per content block and emitted
+//! when that block completes, before the finish part).
+//!
+//! A port of the event handling in Go's
+//! `internal/agent/liteprovider/anthropic/stream.go`, narrowed to
+//! the P2 contract: thinking/server-tool blocks are ignored,
+//! unknown events and delta types are skipped silently, and a
+//! stream that ends without `message_stop` simply ends (the
+//! supervisor's EOF rule turns that into a failure). The finish
+//! part is emitted on `message_stop` — `message_delta` only
+//! records the stop reason and usage — and tool blocks still open
+//! at that point are flushed first, as in Go.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
+use crate::proto::{ContentPart, Message};
+use crate::provider::{
+    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
+};
+use crate::transport::{TimeoutBudgets, Transport};
+
+/// How the API key rides an Anthropic Messages request: an
+/// `x-api-key` header (the default) or an `Authorization: Bearer`
+/// header (MiniMax ids `minimax`/`minimax-china`, mirroring Go's
+/// `buildAnthropicProvider`; a key already carrying the `Bearer `
+/// prefix rides verbatim, as in Go).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnthropicAuthStyle {
+    /// `x-api-key: <key>`.
+    #[default]
+    XApiKey,
+    /// `Authorization: Bearer <key>`.
+    Bearer,
+}
+
+/// Anthropic Messages streaming client.
+pub struct AnthropicProvider {
+    pub transport: Arc<Transport>,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub max_tokens: i64,
+    /// Auth header style ([`AnthropicAuthStyle::XApiKey`] by
+    /// default; MiniMax rows select Bearer at resolution).
+    pub auth_style: AnthropicAuthStyle,
+    /// Per-request idle timeout for the transport watchdog;
+    /// `None` disables it. Constructors default to the 120s Go
+    /// default; resolution from the config snapshot overrides.
+    pub request_timeout: Option<Duration>,
+    /// Validated reasoning effort for this run (resolution in
+    /// `crate::provider`); drives `output_config.effort` plus the
+    /// adaptive `thinking` param when set.
+    pub effort: Option<String>,
+}
+
+impl AnthropicProvider {
+    /// Builds a provider on the shared process transport.
+    pub fn new(base_url: String, api_key: String, model: String, max_tokens: i64) -> Self {
+        AnthropicProvider {
+            transport: Transport::shared(),
+            base_url,
+            api_key,
+            model,
+            max_tokens,
+            auth_style: AnthropicAuthStyle::XApiKey,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
+        }
+    }
+
+    /// Builds a provider over an explicit transport (tests, custom
+    /// clients).
+    pub fn with_transport(
+        transport: Arc<Transport>,
+        base_url: String,
+        api_key: String,
+        model: String,
+        max_tokens: i64,
+    ) -> Self {
+        AnthropicProvider {
+            transport,
+            base_url,
+            api_key,
+            model,
+            max_tokens,
+            auth_style: AnthropicAuthStyle::XApiKey,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            effort: None,
+        }
+    }
+
+    /// Sets the validated reasoning effort driving
+    /// `output_config.effort` and the adaptive `thinking` param
+    /// (`None` omits both).
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    /// Overrides the auth header style (MiniMax: Bearer).
+    pub fn with_auth_style(mut self, auth_style: AnthropicAuthStyle) -> Self {
+        self.auth_style = auth_style;
+        self
+    }
+
+    /// The request headers: `anthropic-version` always, plus the
+    /// auth header for the configured style (Bearer rides
+    /// verbatim when the key already carries the prefix).
+    pub fn auth_headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+        match self.auth_style {
+            AnthropicAuthStyle::XApiKey => {
+                headers.push(("x-api-key".to_string(), self.api_key.clone()));
+            }
+            AnthropicAuthStyle::Bearer => {
+                if self.api_key.starts_with("Bearer ") {
+                    headers.push(("authorization".to_string(), self.api_key.clone()));
+                } else {
+                    headers.push((
+                        "authorization".to_string(),
+                        format!("Bearer {}", self.api_key),
+                    ));
+                }
+            }
+        }
+        headers
+    }
+
+    /// Overrides the per-request timeout (`None` disables the
+    /// transport watchdog; see [`TimeoutBudgets::from_timeout`]).
+    pub fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+}
+
+/// Builds a provider on the shared process transport (see
+/// [`AnthropicProvider::new`]).
+pub fn new(base_url: String, api_key: String, model: String, max_tokens: i64) -> AnthropicProvider {
+    AnthropicProvider::new(base_url, api_key, model, max_tokens)
+}
+
+/// The Messages endpoint for `base_url`: a trailing `/v1` segment
+/// is stripped once before `/v1/messages` is appended (gateway
+/// bases like `https://opencode.ai/zen/v1` serve Messages at the
+/// single-`/v1` path, mirroring Go's `TrimSuffix(baseURL, "/v1")`
+/// for the opencode gateways), so the composed path carries
+/// exactly one `/v1`.
+pub fn endpoint_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{trimmed}/v1/messages")
+}
+
+/// Applies the effort fields to a Messages body when an effort is
+/// set, mirroring Go's `prepareParams` effort branch
+/// (`liteprovider/anthropic/request.go`): `output_config.effort`
+/// carries the effort verbatim (passed through unchecked, so the
+/// union-valid but Anthropic-odd `none`/`minimal` ride along) and
+/// `thinking` is `thinkingParam(..., adaptive=true)` — always
+/// `{"type": "adaptive"}`, never a `budget_tokens`. The effort
+/// branch precedes the explicit-budget branch in Go, so effort
+/// wins when both are configured. Shared with the Bedrock client,
+/// whose InvokeModel body is the same Messages shape in Go
+/// (`sendBedrock`).
+pub(crate) fn apply_effort_fields(body: &mut Value, model: &str, effort: &Option<String>) {
+    let Some(effort) = effort else { return };
+    body["output_config"] = json!({"effort": effort});
+    let mut thinking = json!({"type": "adaptive"});
+    if defaults_to_summarized_thinking_display(model) {
+        thinking["display"] = json!("summarized");
+    }
+    body["thinking"] = thinking;
+}
+
+/// Whether Go's `resolveThinkingDisplay` defaults the display to
+/// `summarized` for this model (`request.go`): the
+/// `claude-mythos-preview` adaptive default, `claude-opus-4-7` and
+/// later 4.x minors (one or two digits), and the listed 5-family
+/// prefixes, all matched case-insensitively on the trimmed id.
+fn defaults_to_summarized_thinking_display(model: &str) -> bool {
+    let model = model.trim().to_lowercase();
+    if model.contains("claude-mythos-preview") {
+        return true;
+    }
+    if let Some((_, suffix)) = model.split_once("claude-opus-4-") {
+        let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if (1..=2).contains(&digits.len()) && digits.parse::<u32>().is_ok_and(|minor| minor >= 7) {
+            return true;
+        }
+    }
+    [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-mythos-5",
+    ]
+    .iter()
+    .any(|family| model.contains(family))
+}
+
+impl Provider for AnthropicProvider {
+    fn stream<'a>(
+        &'a self,
+        ctx: &'a ProviderCtx,
+        req: ProviderRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>> {
+        let transport = self.transport.clone();
+        let token = ctx.token.clone();
+        let url = endpoint_url(&self.base_url);
+        let headers: Vec<(String, String)> = self.auth_headers();
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "stream": true,
+            "messages": build_messages(&req.messages, &req.prompt),
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = json!(
+                req.tools
+                    .iter()
+                    .map(|tool| json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        apply_effort_fields(&mut body, &self.model, &self.effort);
+        let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
+        Box::pin(async move {
+            let mut sse = transport
+                .post_sse(url, headers, body, &token, budgets)
+                .await?;
+            let stream: ProviderStream = Box::pin(async_stream::stream! {
+                let mut state = EventState::default();
+                while let Some(item) = sse.next().await {
+                    match item {
+                        Err(err) => {
+                            yield ProviderPart::Error(err);
+                            return;
+                        }
+                        Ok(payload) => match state.consume(&payload) {
+                            Consume::Parts(parts) => {
+                                for part in parts {
+                                    yield part;
+                                }
+                            }
+                            Consume::Error(err) => {
+                                yield ProviderPart::Error(err);
+                                return;
+                            }
+                        },
+                    }
+                }
+                // Stream end after `message_stop`: emit the
+                // finish (or the incomplete-stream error) for a
+                // stop whose stop reason arrived only after the
+                // stop event itself. The common path already
+                // emitted at `message_stop` and yields nothing.
+                for part in state.end_parts() {
+                    yield part;
+                }
+            });
+            Ok(stream)
+        })
+    }
+}
+
+/// Builds the wire `messages`: transcript text turns (plain
+/// string content), assistant `tool_use` blocks (the call input
+/// parsed from its JSON string, `{}` when unparsable), and tool
+/// results as `tool_result` blocks in a user turn (from
+/// `ToolResult` parts on `tool` messages or embedded in an
+/// assistant turn; consecutive results group into one user
+/// turn), followed by the current prompt as a final user turn
+/// when non-empty (see the OpenAI builder for the step shape).
+pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_results: Vec<Value> = Vec::new();
+    for message in transcript {
+        let mut text = String::new();
+        let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
+        let mut results: Vec<Value> = Vec::new();
+        let mut reports: Vec<String> = Vec::new();
+        let mut reasoning_blocks: Vec<Value> = Vec::new();
+        for part in &message.parts {
+            match part {
+                ContentPart::Text(text_part) => text.push_str(&text_part.text),
+                ContentPart::ToolCall(call) => calls.push(call),
+                // Thinking blocks replay verbatim (signature string
+                // as persisted; omitted when empty, matching Go's
+                // metadata-driven conversion).
+                ContentPart::Reasoning(reasoning) => {
+                    let mut block = json!({
+                        "type": "thinking",
+                        "thinking": reasoning.thinking,
+                    });
+                    if !reasoning.signature.is_empty() {
+                        block["signature"] = json!(reasoning.signature);
+                    }
+                    reasoning_blocks.push(block);
+                }
+                ContentPart::ToolResult(result) => results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": result.tool_call_id,
+                    "content": result.content,
+                    "is_error": result.is_error,
+                })),
+                // Go `ToAIMessage` (User): reports render into the
+                // text as tagged blocks after the message text.
+                ContentPart::SubAgentReport(report) => reports.push(report.prompt_text()),
+                _ => {}
+            }
+        }
+        if message.role == "user" {
+            for report_text in reports {
+                if text.is_empty() {
+                    text = report_text;
+                } else {
+                    text.push_str("\n\n");
+                    text.push_str(&report_text);
+                }
+            }
+        }
+        match message.role.as_str() {
+            "tool" => pending_results.extend(results),
+            "user" => {
+                flush_tool_results(&mut messages, &mut pending_results);
+                if !results.is_empty() {
+                    pending_results.extend(results);
+                } else if !text.is_empty() {
+                    messages.push(json!({"role": "user", "content": text}));
+                }
+            }
+            "assistant" => {
+                flush_tool_results(&mut messages, &mut pending_results);
+                if !calls.is_empty() || !reasoning_blocks.is_empty() {
+                    let mut blocks: Vec<Value> = reasoning_blocks;
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    for call in calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": tool_use_input(&call.input),
+                        }));
+                    }
+                    messages.push(json!({"role": "assistant", "content": blocks}));
+                } else if !text.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": text}));
+                }
+                pending_results.extend(results);
+            }
+            _ => {}
+        }
+    }
+    flush_tool_results(&mut messages, &mut pending_results);
+    if !prompt.is_empty() {
+        messages.push(json!({"role": "user", "content": prompt}));
+    }
+    messages
+}
+
+/// Emits accumulated tool results as one user turn, in order.
+fn flush_tool_results(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
+    if !pending.is_empty() {
+        let blocks = std::mem::take(pending);
+        messages.push(json!({"role": "user", "content": blocks}));
+    }
+}
+
+/// Parses a persisted tool-call input string into the object
+/// the `tool_use` block carries (`{}` when the input is not a
+/// JSON object).
+fn tool_use_input(input: &str) -> Value {
+    serde_json::from_str::<Value>(input)
+        .ok()
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// One in-flight `tool_use` content block.
+struct AccumulatingBlock {
+    id: String,
+    name: String,
+    input: String,
+}
+
+/// Accumulates one streaming step's usage, tool blocks, and
+/// finish state.
+#[derive(Default)]
+pub(crate) struct EventState {
+    input_tokens: i64,
+    output_tokens: i64,
+    blocks: HashMap<i64, AccumulatingBlock>,
+    /// Latest non-empty `stop_reason` from `message_delta`,
+    /// retained until `message_stop` emits the finish.
+    stop_reason: Option<String>,
+    saw_message_stop: bool,
+    finish_emitted: bool,
+}
+
+pub(crate) enum Consume {
+    Parts(Vec<ProviderPart>),
+    Error(ProviderError),
+}
+
+impl EventState {
+    /// Folds one SSE `data:` payload into parts to emit now.
+    /// Unknown event types, unknown delta types, and malformed
+    /// payloads are skipped silently.
+    pub(crate) fn consume(&mut self, payload: &str) -> Consume {
+        let event: Value = match serde_json::from_str(payload) {
+            Ok(event) => event,
+            Err(_) => return Consume::Parts(Vec::new()),
+        };
+        let mut parts = Vec::new();
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message_start" => {
+                if let Some(input_tokens) = event
+                    .get("message")
+                    .and_then(|message| message.get("usage"))
+                    .and_then(|usage| usage.get("input_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    self.input_tokens = input_tokens;
+                }
+            }
+            "content_block_start" => {
+                let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(block) = event.get("content_block")
+                    && block.get("type").and_then(Value::as_str) == Some("tool_use")
+                {
+                    self.blocks.insert(
+                        index,
+                        AccumulatingBlock {
+                            id: block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            name: block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            input: String::new(),
+                        },
+                    );
+                }
+            }
+            "content_block_delta" => {
+                let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(delta) = event.get("delta") {
+                    match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(text) = delta.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                parts.push(ProviderPart::Text(text.to_string()));
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(block) = self.blocks.get_mut(&index)
+                                && let Some(fragment) =
+                                    delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                block.input.push_str(fragment);
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(text) = delta.get("thinking").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                parts.push(ProviderPart::Reasoning {
+                                    text: text.to_string(),
+                                    signature: None,
+                                });
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                                && !sig.is_empty()
+                            {
+                                parts.push(ProviderPart::Reasoning {
+                                    text: String::new(),
+                                    signature: Some(sig.to_string()),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(block) = self.blocks.remove(&index) {
+                    parts.push(ProviderPart::ToolCall {
+                        id: block.id,
+                        name: block.name,
+                        input: block.input,
+                    });
+                }
+            }
+            "message_delta" => {
+                // Record only: the latest output-token usage and
+                // the stop reason are retained for the finish
+                // `message_stop` emits (Go treats `message_delta`
+                // as unhandled and emits no finish for it).
+                if let Some(output_tokens) = event
+                    .get("usage")
+                    .and_then(|usage| usage.get("output_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    self.output_tokens = output_tokens;
+                }
+                if let Some(stop_reason) = event
+                    .get("delta")
+                    .and_then(|delta| delta.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty())
+                {
+                    self.stop_reason = Some(stop_reason.to_string());
+                }
+            }
+            "message_stop" => {
+                self.saw_message_stop = true;
+                parts.extend(self.take_finish_parts());
+            }
+            "error" => {
+                return Consume::Error(stream_error_part(&event));
+            }
+            // "ping" and every unknown event type are ignored.
+            _ => {}
+        }
+        Consume::Parts(parts)
+    }
+
+    /// The finish parts, emitted once when the stop reason is
+    /// known (at `message_stop` in the normal event order):
+    /// every still-open tool block first (index order — a turn
+    /// stopped at max_tokens may never send `content_block_stop`
+    /// for the block it was writing), then the finish with the
+    /// retained usage. Empty until a stop reason has arrived.
+    fn take_finish_parts(&mut self) -> Vec<ProviderPart> {
+        if self.finish_emitted {
+            return Vec::new();
+        }
+        let Some(stop_reason) = self.stop_reason.clone() else {
+            return Vec::new();
+        };
+        self.finish_emitted = true;
+        let mut indices: Vec<i64> = self.blocks.keys().copied().collect();
+        indices.sort_unstable();
+        let mut parts = Vec::new();
+        for index in indices {
+            if let Some(block) = self.blocks.remove(&index) {
+                parts.push(ProviderPart::ToolCall {
+                    id: block.id,
+                    name: block.name,
+                    input: block.input,
+                });
+            }
+        }
+        parts.push(ProviderPart::Finish {
+            reason: map_stop_reason(&stop_reason),
+            usage: Usage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                total_tokens: self.input_tokens + self.output_tokens,
+            },
+        });
+        parts
+    }
+
+    /// Parts for a stream that ended: the finish for a
+    /// `message_stop` whose stop reason arrived after it, or the
+    /// incomplete-stream error when `message_stop` arrived with
+    /// no stop reason at all (Go's `!sawMessageStop ||
+    /// stopReason == ""` branch, narrowed: a stream with no
+    /// `message_stop` at all still simply ends and the
+    /// supervisor's EOF rule reports it).
+    pub(crate) fn end_parts(&mut self) -> Vec<ProviderPart> {
+        if self.finish_emitted || !self.saw_message_stop {
+            return Vec::new();
+        }
+        let parts = self.take_finish_parts();
+        if !parts.is_empty() {
+            return parts;
+        }
+        vec![ProviderPart::Error(ProviderError::new(
+            "provider stream ended without finish",
+        ))]
+    }
+}
+
+/// Maps an Anthropic `stop_reason` onto the supervisor's finish
+/// vocabulary. `stop_sequence` ends the turn like `end_turn`;
+/// `pause_turn` and every other reason pass through verbatim (the
+/// supervisor owns the remaining mapping and banners).
+fn map_stop_reason(stop_reason: &str) -> String {
+    match stop_reason {
+        "stop_sequence" => "end_turn".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Builds the error part for a mid-stream `error` event,
+/// mirroring Go's `streamErrorPart`: the title maps from the
+/// error type (overloaded and rate-limit failures get their
+/// pinned banners, everything else is a generic stream error),
+/// the message falls back to the error type when empty, and the
+/// fantasy-transient error types are marked retryable (a later
+/// auth-refresh pass still owns 401s; abort never reaches here —
+/// cancellation surfaces as a transport error instead).
+fn stream_error_part(event: &Value) -> ProviderError {
+    let error = event.get("error");
+    let err_type = error
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if message.is_empty() {
+        message = err_type.clone();
+    }
+    let title = match err_type.as_str() {
+        "overloaded_error" => "Provider is overloaded",
+        "rate_limit_error" => "rate limit exceeded",
+        _ => "provider stream error",
+    };
+    ProviderError {
+        title: title.to_string(),
+        message,
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: is_transient_stream_error(&err_type),
+    }
+}
+
+/// The fantasy `TransientStreamErrorTypes` set: provider error
+/// types naming a temporary server-side condition worth retrying.
+fn is_transient_stream_error(err_type: &str) -> bool {
+    matches!(
+        err_type,
+        "server_error" | "internal_error" | "overloaded_error" | "api_error" | "rate_limit_error"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::TextContent;
+
+    #[test]
+    fn build_messages_keeps_text_turns_and_appends_prompt() {
+        let transcript = vec![
+            Message {
+                role: "user".to_string(),
+                parts: vec![ContentPart::Text(TextContent {
+                    text: "q".to_string(),
+                    hidden: false,
+                })],
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".to_string(),
+                parts: vec![ContentPart::Text(TextContent {
+                    text: "a".to_string(),
+                    hidden: false,
+                })],
+                ..Default::default()
+            },
+            Message {
+                role: "system".to_string(),
+                parts: vec![ContentPart::Text(TextContent {
+                    text: "sys".to_string(),
+                    hidden: false,
+                })],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_messages(&transcript, "now"),
+            vec![
+                json!({"role": "user", "content": "q"}),
+                json!({"role": "assistant", "content": "a"}),
+                json!({"role": "user", "content": "now"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_messages_renders_reasoning_blocks_with_signature() {
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::Reasoning(crate::proto::ReasoningContent {
+                    thinking: "plan".to_string(),
+                    signature: "sig-abc".to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "hi".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig-abc"},
+                {"type": "text", "text": "hi"},
+            ]})]
+        );
+        // Unsigned reasoning omits the signature field.
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![ContentPart::Reasoning(crate::proto::ReasoningContent {
+                thinking: "t".to_string(),
+                ..Default::default()
+            })],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+            ]})]
+        );
+    }
+
+    #[test]
+    fn consume_thinking_and_signature_deltas_become_reasoning_parts() {
+        let mut state = EventState::default();
+        let Consume::Parts(parts) = state.consume(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        ) else {
+            panic!("expected parts");
+        };
+        assert!(parts.is_empty());
+        let Consume::Parts(parts) = state.consume(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thin"}}"#,
+        ) else {
+            panic!("expected parts");
+        };
+        assert_eq!(
+            parts,
+            vec![ProviderPart::Reasoning {
+                text: "thin".to_string(),
+                signature: None,
+            }]
+        );
+        let Consume::Parts(parts) = state.consume(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig1"}}"#,
+        ) else {
+            panic!("expected parts");
+        };
+        assert_eq!(
+            parts,
+            vec![ProviderPart::Reasoning {
+                text: String::new(),
+                signature: Some("sig1".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn build_messages_renders_subagent_reports_as_tagged_text() {
+        // Go `ToAIMessage` (User): a report-only message renders as
+        // the `<subagent-report>` block; a report beside text joins
+        // after it with a blank line.
+        let report = crate::proto::SubAgentReport {
+            label: "auth-review".to_string(),
+            output: "two findings".to_string(),
+            ..Default::default()
+        };
+        let transcript = vec![
+            Message {
+                role: "user".to_string(),
+                parts: vec![ContentPart::SubAgentReport(report.clone())],
+                ..Default::default()
+            },
+            Message {
+                role: "user".to_string(),
+                parts: vec![
+                    ContentPart::Text(TextContent {
+                        text: "and also".to_string(),
+                        hidden: false,
+                    }),
+                    ContentPart::SubAgentReport(report),
+                ],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![
+                json!({"role": "user", "content": "<subagent-report label=\"auth-review\">\ntwo findings\n</subagent-report>"}),
+                json!({"role": "user", "content": "and also\n\n<subagent-report label=\"auth-review\">\ntwo findings\n</subagent-report>"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_reason_mapping_matches_the_supervisor_contract() {
+        assert_eq!(map_stop_reason("end_turn"), "end_turn");
+        assert_eq!(map_stop_reason("tool_use"), "tool_use");
+        assert_eq!(map_stop_reason("max_tokens"), "max_tokens");
+        assert_eq!(map_stop_reason("stop_sequence"), "end_turn");
+        assert_eq!(map_stop_reason("pause_turn"), "pause_turn");
+        assert_eq!(map_stop_reason("weird_new_reason"), "weird_new_reason");
+    }
+
+    #[test]
+    fn stream_error_titles_and_transience_follow_the_go_port() {
+        let overloaded = stream_error_part(&json!({
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "Overloaded"},
+        }));
+        assert_eq!(overloaded.title, "Provider is overloaded");
+        assert_eq!(overloaded.message, "Overloaded");
+        assert!(overloaded.transport_retryable);
+        assert_eq!(overloaded.status, 0);
+
+        let rate_limited = stream_error_part(&json!({
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": "slow down"},
+        }));
+        assert_eq!(rate_limited.title, "rate limit exceeded");
+        assert!(rate_limited.transport_retryable);
+
+        let other = stream_error_part(&json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "bad"},
+        }));
+        assert_eq!(other.title, "provider stream error");
+        assert!(!other.transport_retryable);
+
+        let auth = stream_error_part(&json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "no key"},
+        }));
+        assert!(!auth.transport_retryable, "auth failures never retry");
+    }
+
+    fn consume_parts(state: &mut EventState, payload: &str) -> Vec<ProviderPart> {
+        match state.consume(payload) {
+            Consume::Parts(parts) => parts,
+            Consume::Error(err) => panic!("unexpected stream error: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_is_emitted_on_message_stop_not_message_delta() {
+        let mut state = EventState::default();
+        assert!(consume_parts(
+            &mut state,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
+        )
+        .is_empty());
+        // A still-open tool block (no content_block_stop) and two
+        // message_deltas: the latest usage wins, nothing emits.
+        consume_parts(
+            &mut state,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"shell"}}"#,
+        );
+        consume_parts(
+            &mut state,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+        );
+        assert!(consume_parts(
+            &mut state,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+        )
+        .is_empty());
+        assert!(consume_parts(
+            &mut state,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#,
+        )
+        .is_empty());
+        // message_stop flushes the open block, then finishes with
+        // the latest message_delta usage retained.
+        let parts = consume_parts(&mut state, r#"{"type":"message_stop"}"#);
+        assert_eq!(
+            parts,
+            vec![
+                ProviderPart::ToolCall {
+                    id: "t1".to_string(),
+                    name: "shell".to_string(),
+                    input: "{}".to_string(),
+                },
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 7,
+                        output_tokens: 9,
+                        total_tokens: 16,
+                    },
+                },
+            ]
+        );
+        // A second message_stop emits nothing further.
+        assert!(consume_parts(&mut state, r#"{"type":"message_stop"}"#).is_empty());
+        assert!(state.end_parts().is_empty());
+    }
+
+    #[test]
+    fn message_stop_without_a_stop_reason_ends_as_an_error() {
+        let mut state = EventState::default();
+        assert!(consume_parts(&mut state, r#"{"type":"message_stop"}"#).is_empty());
+        assert_eq!(
+            state.end_parts(),
+            vec![ProviderPart::Error(ProviderError::new(
+                "provider stream ended without finish"
+            ))]
+        );
+    }
+
+    #[test]
+    fn endpoint_url_strips_one_trailing_v1_segment() {
+        // Gateway bases ending in /v1 compose a single /v1 (Go
+        // TrimSuffix parity for the opencode gateways).
+        assert_eq!(
+            endpoint_url("https://opencode.ai/zen/v1"),
+            "https://opencode.ai/zen/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://opencode.ai/zen/v1/"),
+            "https://opencode.ai/zen/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // Only one trailing segment is stripped.
+        assert_eq!(
+            endpoint_url("https://example.com/v1/v1"),
+            "https://example.com/v1/v1/messages"
+        );
+    }
+
+    #[test]
+    fn auth_headers_follow_the_configured_style() {
+        let provider = AnthropicProvider::new(
+            "https://api.anthropic.com".to_string(),
+            "key-1".to_string(),
+            "claude-x".to_string(),
+            8192,
+        );
+        assert_eq!(
+            provider.auth_headers(),
+            vec![
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("x-api-key".to_string(), "key-1".to_string()),
+            ]
+        );
+        let bearer = provider.with_auth_style(AnthropicAuthStyle::Bearer);
+        assert_eq!(
+            bearer.auth_headers(),
+            vec![
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("authorization".to_string(), "Bearer key-1".to_string()),
+            ]
+        );
+        // A pre-prefixed key rides verbatim (Go parity).
+        let prefixed = AnthropicProvider::new(
+            "https://api.anthropic.com".to_string(),
+            "Bearer key-2".to_string(),
+            "claude-x".to_string(),
+            8192,
+        )
+        .with_auth_style(AnthropicAuthStyle::Bearer);
+        assert_eq!(
+            prefixed.auth_headers()[1],
+            ("authorization".to_string(), "Bearer key-2".to_string())
+        );
+    }
+
+    #[test]
+    fn stream_error_message_falls_back_to_the_error_type() {
+        let err = stream_error_part(&json!({
+            "type": "error",
+            "error": {"type": "api_error"},
+        }));
+        assert_eq!(err.message, "api_error");
+        assert_eq!(err.title, "provider stream error");
+        assert!(err.transport_retryable);
+    }
+}

@@ -1,0 +1,2768 @@
+//! Provider seam for the run supervisor.
+//!
+//! A [`Provider`] streams one model step as [`ProviderPart`]s. The
+//! supervisor appends text/tool-call parts to the assistant message as
+//! they arrive, but tool dispatch happens only when the step ends with
+//! `Finish{reason == "tool_use"}` (fantasy's tool-calls gate, mirrored
+//! by the liteprovider contract). P2's HTTP+SSE clients implement this
+//! trait; P1 ships [`StubProvider`] for tests and a fail-fast
+//! not-configured provider so a run without provider config errors
+//! immediately instead of hanging.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_core::Stream;
+use serde_json::Value;
+
+use crate::anthropic_provider::{AnthropicAuthStyle, AnthropicProvider};
+use crate::bedrock_provider::{
+    BedrockCredentials, BedrockProvider, resolve_bedrock_region_with_default,
+};
+use crate::config_sync::ConfigSnapshot;
+use crate::google_provider::GoogleProvider;
+use crate::openai_provider::{
+    AuthStyle, OpenAiProvider, azure_responses_base_url, parse_azure_url,
+};
+use crate::proto;
+use crate::responses_provider::ResponsesProvider;
+use crate::supervisor::CancellationToken;
+use crate::transport::{Transport, validate_provider_url};
+
+/// Token usage carried by a [`ProviderPart::Finish`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+}
+
+/// One tool call streamed by a provider step.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: String,
+}
+
+/// One tool offered to the model on a provider step: the wire
+/// definitions the clients serialize as OpenAI `tools[]` function
+/// entries or Anthropic `tools[]` entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// One streamed piece of a provider step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderPart {
+    Text(String),
+    /// Reasoning (thinking) delta. `signature` fragments (Anthropic
+    /// `signature_delta`, Google `thoughtSignature`) accumulate by
+    /// concatenation in the supervisor's merge and must be replayed
+    /// verbatim in later requests or thinking tool loops 400.
+    Reasoning {
+        text: String,
+        signature: Option<String>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        input: String,
+    },
+    Finish {
+        reason: String,
+        usage: Usage,
+    },
+    Error(ProviderError),
+}
+
+impl ProviderPart {
+    /// Builds a finish part with zero usage.
+    pub fn finish(reason: impl Into<String>) -> Self {
+        ProviderPart::Finish {
+            reason: reason.into(),
+            usage: Usage::default(),
+        }
+    }
+}
+
+/// Provider failure. `message` is the wire-facing error string (the
+/// one stamped onto `RunComplete.error`); `title` is the short banner
+/// title recorded on the assistant finish part, mirroring Go's
+/// fantasy `ProviderError` title/message split. `status` is the HTTP
+/// status code, or 0 when the failure carried no HTTP status
+/// (transport or stream error); `headers` holds the response headers
+/// with lowercased names; `transport_retryable` marks failures a
+/// fresh attempt may fix (see the crate's retry policy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderError {
+    pub title: String,
+    pub message: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub transport_retryable: bool,
+}
+
+impl ProviderError {
+    /// Builds an error with no banner title.
+    pub fn new(message: impl Into<String>) -> Self {
+        ProviderError {
+            title: String::new(),
+            message: message.into(),
+            status: 0,
+            headers: Vec::new(),
+            transport_retryable: false,
+        }
+    }
+
+    /// Builds an HTTP failure from its status, title, message, and
+    /// response headers. Header names are stored lowercased.
+    pub fn http(
+        status: u16,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        ProviderError {
+            title: title.into(),
+            message: message.into(),
+            status,
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                .collect(),
+            transport_retryable: false,
+        }
+    }
+
+    /// Looks up a response header by name, case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether this is an authentication failure (HTTP 401).
+    pub fn is_auth(&self) -> bool {
+        self.status == 401
+    }
+
+    /// The error a run produces when no provider is configured
+    /// (mirrors Go's `errModelProviderNotConfigured`).
+    pub fn provider_not_configured() -> Self {
+        ProviderError::provider_not_configured_for("")
+    }
+
+    /// The not-configured error naming `provider_id` when one is
+    /// known, so a run failure says which provider is missing
+    /// instead of only that something is unconfigured.
+    pub fn provider_not_configured_for(provider_id: &str) -> Self {
+        let message = if provider_id.is_empty() {
+            "model provider not configured".to_string()
+        } else {
+            format!("model provider not configured: {provider_id}")
+        };
+        ProviderError {
+            title: "Provider not configured".to_string(),
+            message,
+            status: 0,
+            headers: Vec::new(),
+            transport_retryable: false,
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+/// Per-run provider context: the run's cancellation token (leaf of
+/// the workspace -> session -> run tree), the fresh retry-interrupt
+/// token for this attempt's possible backoff wait, plus addressing
+/// fields.
+#[derive(Debug, Clone)]
+pub struct ProviderCtx {
+    pub token: CancellationToken,
+    pub retry_interrupt: CancellationToken,
+    pub workspace_id: String,
+    pub session_id: String,
+    pub run_id: String,
+}
+
+/// One provider step request. `prompt` is the effective model prompt
+/// (host-context/notes prefix plus the user prompt, with any folded
+/// follow-ups appended); `messages` is the persisted transcript from
+/// before this turn's user message.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderRequest {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub prompt: String,
+    pub messages: Vec<proto::Message>,
+    pub attachments: Vec<proto::Attachment>,
+    /// Tool definitions offered on this step (empty: no tools).
+    pub tools: Vec<ToolDef>,
+}
+
+/// A provider step's part stream.
+pub type ProviderStream = Pin<Box<dyn Stream<Item = ProviderPart> + Send>>;
+
+/// Streams provider steps. The boxed-future return keeps the trait
+/// object-safe (`Arc<dyn Provider>` in the supervisor); P2 clients
+/// implement the same signature.
+pub trait Provider: Send + Sync {
+    fn stream<'a>(
+        &'a self,
+        ctx: &'a ProviderCtx,
+        req: ProviderRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>>;
+}
+
+/// Per-dispatch tool context: addressing fields plus the run's
+/// cancellation token (leaf of the workspace -> session -> run
+/// tree), so a dispatcher can abort work promptly on cancel. The
+/// per-call tool_call_id rides on each `ToolCall` instead.
+/// `session_dir` is the session's working directory (Go
+/// `SessionDir`: the session row's `directory`, falling back to
+/// the workspace base), resolved once per dispatch batch by the
+/// supervisor; an empty path means "workspace base" for callers
+/// that build a context outside a dispatch batch.
+/// `agent_name` names the agent whose effective tool set gates
+/// this batch (the main agent for top-level runs, the subagent
+/// variant for child runs; empty falls back to the supervisor's
+/// main agent). `tool_allow`, when set, replaces the snapshot
+/// resolution with this explicit allowlist (subagent child runs;
+/// the delegation surface is already stripped by the caller).
+#[derive(Debug, Clone)]
+pub struct ToolCtx {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub run_token: CancellationToken,
+    pub session_dir: std::path::PathBuf,
+    pub agent_name: String,
+    pub tool_allow: Option<Vec<String>>,
+    /// Assistant message carrying this batch's tool calls (Go's
+    /// `GetMessageFromContext`); the subagent tool derives its
+    /// deterministic child session id from it.
+    pub message_id: String,
+    /// True for a subagent child run's dispatch batch: PreToolUse
+    /// hooks are suppressed for subagents (Go
+    /// `wrapToolsWithHooks(..., isSubAgent)`); the top-level
+    /// subagent call itself is still hooked from the parent side.
+    pub is_subagent: bool,
+    /// Originating channel server for a channel-originated turn
+    /// (Go `GetChannelFromContext`); empty for normal/local turns.
+    /// Subagent children spawned from a channel turn inherit it,
+    /// so the execution-layer channel refusal in `execute_mcp_tool`
+    /// covers the delegation path too.
+    pub channel_origin: String,
+}
+
+/// Executes tool calls for a step that finished with
+/// `reason == "tool_use"`. The supervisor calls this only behind
+/// that gate; production wires the tools registry (the shell tool)
+/// as its dispatcher in `Supervisor::new`, and
+/// [`ToolDispatcher::tool_defs`] feeds `ProviderRequest.tools` on
+/// every run (the stub provider ignores them). The
+/// boxed-future return keeps the trait object-safe. Results are
+/// expected one per call, in call order with matching
+/// `tool_call_id`s; the supervisor fills any missing entry with
+/// an error result and drops unmatched extras.
+pub trait ToolDispatcher: Send + Sync {
+    fn dispatch<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        calls: &'a [ToolCall],
+    ) -> Pin<Box<dyn Future<Output = Vec<proto::ToolResult>> + Send + 'a>>;
+
+    /// Tool definitions offered to the model while this
+    /// dispatcher is wired (empty by default).
+    fn tool_defs(&self) -> Vec<ToolDef> {
+        Vec::new()
+    }
+
+    /// Permission metadata for one call: the dispatch wrapper
+    /// turns this into a [`crate::gate::PermissionCheckReq`] (the
+    /// wrapper owns session/tool-call identity, the hook-approval
+    /// flag, and the params default from the call input) and runs
+    /// it through the permission broker before dispatch. The
+    /// tool's check fn computes `safe`/`dangerous`/`danger`/
+    /// `grant_key` here (the shell tool's check fn lives in the
+    /// tools registry; file tools follow in Task 4).
+    ///
+    /// `None` (the default) means the dispatcher supplied no check
+    /// metadata. The gate fails closed on it: the call is refused
+    /// with an error result (`no permission check registered for
+    /// tool <name>`) and never dispatched, in every mode. A
+    /// dispatcher that intends ungated execution must return an
+    /// explicit allow — e.g. `safe: true` metadata.
+    fn permission_check(
+        &self,
+        _ctx: &ToolCtx,
+        _call: &ToolCall,
+    ) -> Option<crate::gate::PermissionCheckReq> {
+        None
+    }
+
+    /// Resolves an advertised dynamic MCP tool name
+    /// (`mcp_<server>_<tool>`, Go `mcp-tools.go` naming) to its
+    /// `(server, raw tool name)` route, when this dispatcher
+    /// currently advertises that name. The supervisor's
+    /// effective-set computation uses it for Go's `allowed_mcp`
+    /// admission (per-server tool lists keyed by the raw name),
+    /// which the name alone cannot express when server names
+    /// contain underscores. `None` for every non-MCP name (the
+    /// default).
+    fn mcp_route(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
+}
+
+/// A scripted provider step: parts emitted in order, sleeping
+/// `delay` before each part. Emitting stops immediately when the
+/// run token is cancelled (the sleep is raced against the token).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StubScript {
+    pub parts: Vec<ProviderPart>,
+    pub delay: Duration,
+}
+
+impl Default for StubScript {
+    fn default() -> Self {
+        StubScript {
+            parts: vec![
+                ProviderPart::Text("Hello from the stub provider".to_string()),
+                ProviderPart::finish("end_turn"),
+            ],
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+/// Test provider replaying a [`StubScript`]. The script is mutable so
+/// one supervisor can be re-scripted between runs in a test.
+pub struct StubProvider {
+    script: Mutex<StubScript>,
+    /// When true and no explicit script parts were set from JSON,
+    /// echo the request prompt (the `CRUSH_SUPERVISOR_STUB=1` with no
+    /// script-env default).
+    echo_prompt: bool,
+}
+
+impl StubProvider {
+    /// Builds a stub replaying `script`.
+    pub fn new(script: StubScript) -> Self {
+        StubProvider {
+            script: Mutex::new(script),
+            echo_prompt: false,
+        }
+    }
+
+    /// Builds the stub selected by `CRUSH_SUPERVISOR_STUB=1`: the
+    /// script/delay come from `CRUSH_SUPERVISOR_STUB_SCRIPT` (JSON
+    /// array) and `CRUSH_SUPERVISOR_STUB_DELAY_MS` when set, falling
+    /// back to echoing the prompt.
+    pub fn from_env() -> Self {
+        let delay = stub_delay_from_env();
+        match std::env::var("CRUSH_SUPERVISOR_STUB_SCRIPT") {
+            Ok(raw) if !raw.trim().is_empty() => match parse_script_json(&raw) {
+                Some(parts) => StubProvider {
+                    script: Mutex::new(StubScript { parts, delay }),
+                    echo_prompt: false,
+                },
+                None => {
+                    eprintln!("Ignoring malformed CRUSH_SUPERVISOR_STUB_SCRIPT value");
+                    StubProvider::echoing(delay)
+                }
+            },
+            _ => StubProvider::echoing(delay),
+        }
+    }
+
+    fn echoing(delay: Duration) -> Self {
+        StubProvider {
+            script: Mutex::new(StubScript {
+                parts: Vec::new(),
+                delay,
+            }),
+            echo_prompt: true,
+        }
+    }
+
+    /// Replaces the script replayed by subsequent runs.
+    pub fn set_script(&self, script: StubScript) {
+        *self.script.lock().expect("stub script mutex") = script;
+    }
+}
+
+impl Provider for StubProvider {
+    fn stream<'a>(
+        &'a self,
+        ctx: &'a ProviderCtx,
+        req: ProviderRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>> {
+        let script = self.script.lock().expect("stub script mutex").clone();
+        let echo = self.echo_prompt;
+        let token = ctx.token.clone();
+        Box::pin(async move {
+            let parts = if echo {
+                vec![
+                    ProviderPart::Text(req.prompt.clone()),
+                    ProviderPart::finish("end_turn"),
+                ]
+            } else {
+                script.parts.clone()
+            };
+            let delay = script.delay;
+            let stream: ProviderStream = Box::pin(async_stream::stream! {
+                for part in parts {
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    if delay > Duration::ZERO {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    yield part;
+                }
+            });
+            Ok(stream)
+        })
+    }
+}
+
+/// Provider used when none is configured: every step fails fast with
+/// [`ProviderError::provider_not_configured`] so the supervisor
+/// publishes an errored `RunComplete` instead of hanging a waiter.
+pub struct NotConfiguredProvider;
+
+impl Provider for NotConfiguredProvider {
+    fn stream<'a>(
+        &'a self,
+        _ctx: &'a ProviderCtx,
+        _req: ProviderRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a>> {
+        Box::pin(async move { Err(ProviderError::provider_not_configured()) })
+    }
+}
+
+/// Reports whether `CRUSH_SUPERVISOR_STUB` selects the stub provider
+/// (Go `strconv.ParseBool` spellings of true).
+pub fn stub_enabled_from_env() -> bool {
+    match std::env::var("CRUSH_SUPERVISOR_STUB") {
+        Ok(v) => matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"),
+        Err(_) => false,
+    }
+}
+
+/// Selects the process provider: the stub when
+/// `CRUSH_SUPERVISOR_STUB` is truthy, otherwise the fail-fast
+/// not-configured provider.
+pub fn provider_from_env() -> Arc<dyn Provider> {
+    if stub_enabled_from_env() {
+        Arc::new(StubProvider::from_env())
+    } else {
+        Arc::new(NotConfiguredProvider)
+    }
+}
+
+/// Provider parameters resolved from one workspace config snapshot
+/// entry plus the selected model. [`resolve_provider`] turns this
+/// into a concrete client; tests assert on the parameters directly
+/// because a trait object carries no fields to inspect.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedProviderConfig {
+    /// True for the Anthropic Messages client, false for the
+    /// OpenAI-compatible chat-completions client (unless
+    /// `google` is set).
+    pub anthropic: bool,
+    /// True for the Google AI Studio client (`type: "google"`).
+    pub google: bool,
+    /// True for the Azure OpenAI variant (`type: "azure"`):
+    /// `api-key` auth plus the canonical `/openai/v1` base (see
+    /// `query` for the env-only `api-version`).
+    pub azure: bool,
+    /// Anthropic auth header style: `x-api-key` by default,
+    /// Bearer for the `minimax`/`minimax-china` ids.
+    pub anthropic_auth: AnthropicAuthStyle,
+    /// True for the AWS Bedrock InvokeModel client
+    /// (`type: "bedrock"`): env-only credentials (bearer or
+    /// SigV4), eventstream response (see `bedrock_region`).
+    pub bedrock: bool,
+    /// The resolved Bedrock region (from the base-URL host,
+    /// else `AWS_REGION`/`AWS_DEFAULT_REGION`, else
+    /// `us-east-1`); empty for the other kinds.
+    pub bedrock_region: String,
+    /// True when the OpenAI/Azure kind selects the Responses
+    /// API client instead of chat completions (see
+    /// [`use_responses_api`]).
+    pub responses: bool,
+    /// Extra query parameters for the request URL (Azure's
+    /// `api-version`); empty for the other kinds.
+    pub query: Vec<(String, String)>,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Anthropic only; the OpenAI-compatible client ignores this.
+    pub max_tokens: i64,
+    /// The selected model's own positive `max_tokens`, when it
+    /// carries one. `max_tokens` above falls back to 8192 for
+    /// Anthropic's mandatory field; Google's
+    /// `generationConfig.maxOutputTokens` is only sent when this
+    /// is `Some`.
+    pub selected_max_tokens: Option<i64>,
+    /// The validated reasoning effort for this run: the explicit
+    /// override (a subagent child's `#effort` segment) when given,
+    /// else the selected model's snapshot `reasoning_effort`, else
+    /// `None`. Clients consume it in their per-protocol request
+    /// fields.
+    pub effort: Option<String>,
+    /// Per-request idle timeout from the snapshot's
+    /// `options.request_timeout`: `Some` bounds each request,
+    /// `None` disables the watchdog (configured zero). Unset in
+    /// the snapshot resolves to the 120s Go default, never `None`.
+    pub request_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for ResolvedProviderConfig {
+    /// Manual Debug: the expanded API key is a secret and must
+    /// never be printed (the struct is routinely formatted into
+    /// test failures and logs).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProviderConfig")
+            .field("anthropic", &self.anthropic)
+            .field("anthropic_auth", &self.anthropic_auth)
+            .field("google", &self.google)
+            .field("azure", &self.azure)
+            .field("bedrock", &self.bedrock)
+            .field("bedrock_region", &self.bedrock_region)
+            .field("responses", &self.responses)
+            .field("query", &self.query)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    // Empty stays visibly empty; a set key is
+                    // redacted without leaking its length.
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
+            .field("selected_max_tokens", &self.selected_max_tokens)
+            .field("effort", &self.effort)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
+/// Accepted reasoning-effort values at resolution, exact and
+/// case-sensitive: the Go OpenAI liteprovider enum (`none`,
+/// `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — the union
+/// of the per-protocol sets; Anthropic's own set is the same minus
+/// `none`/`minimal`). Mirrors Go `slices.Contains` matching in
+/// `ValidateReasoningEffort` (`internal/config/config.go`) for the
+/// override layer; the snapshot layer applies the same exact
+/// match leniently (drop, never error), mirroring Go's
+/// `applySelection` normalization (`internal/config/load.go`).
+pub const REASONING_EFFORT_VALUES: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The invalid-effort resolution error, in Go
+/// `ValidateReasoningEffort`'s text shape (`internal/config/
+/// config.go`: `model %q does not support reasoning effort %q,
+/// accepted values: ...`).
+fn invalid_effort_error(model: &str, effort: &str) -> ProviderError {
+    ProviderError::new(format!(
+        "model {model:?} does not support reasoning effort {effort:?}, \
+         accepted values: {}",
+        REASONING_EFFORT_VALUES.join(", ")
+    ))
+}
+
+/// Default Anthropic API base (the client appends `/v1/messages`).
+pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// Default OpenAI API base for the `openai` provider type (the
+/// client appends `/chat/completions`).
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default Google AI Studio API base for the `google` provider
+/// type (the client appends
+/// `/v1beta/models/{model}:streamGenerateContent`).
+pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+/// Default OpenRouter API base for the `openrouter` provider id
+/// (the OpenAI-compatible client appends `/chat/completions`).
+/// Matches Go `liteprovider/openrouter.DefaultURL`.
+pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+/// Default Vercel AI Gateway base for the `vercel` provider id
+/// (the OpenAI-compatible client appends `/chat/completions`).
+/// Matches Go `liteprovider/vercel.DefaultURL`.
+pub const VERCEL_DEFAULT_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
+/// Anthropic `max_tokens` when the selected model carries none (or a
+/// non-positive one).
+pub const DEFAULT_ANTHROPIC_MAX_TOKENS: i64 = 8192;
+
+/// Expands `$VAR`/`${VAR}` references from the process environment.
+/// Unresolved variables expand to the empty string (the server then
+/// rejects the request, e.g. with a 401), matching Go's lenient
+/// expansion. `$(...)` command substitution is never executed: the
+/// dollar sign passes through verbatim, so a key template like
+/// `$(echo hacked)` stays that literal string. A lone `$`, a braced
+/// name with invalid characters, and an unterminated `${` likewise
+/// stay literal.
+pub fn expand_env(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            // Command substitution is deliberately not executed:
+            // keep the '$' literal so `$(...)` survives verbatim.
+            Some('(') => out.push('$'),
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c);
+                }
+                if closed
+                    && !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.push_str(&std::env::var(&name).unwrap_or_default());
+                } else {
+                    out.push_str("${");
+                    out.push_str(&name);
+                    if closed {
+                        out.push('}');
+                    }
+                }
+            }
+            Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                let mut name = String::new();
+                while matches!(chars.peek(), Some(&c) if c.is_ascii_alphanumeric() || c == '_') {
+                    name.push(chars.next().expect("peeked char exists"));
+                }
+                out.push_str(&std::env::var(&name).unwrap_or_default());
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+/// Whether a model id speaks only the Responses API, by the
+/// pinned prefix heuristic: model ids starting with `gpt-5`,
+/// `o1`, `o3`, or `o4` (case-insensitive) select Responses;
+/// everything else selects Chat. This is the fallback signal
+/// for the openai/azure kinds: an explicit
+/// `provider_options.api` and (for the openai kind) the
+/// per-model wire type from the snapshot's `models[].type`
+/// are consulted first (see [`resolve_provider_config`]);
+/// the id prefix decides only when neither is present. A
+/// documented deviation from Go's wider `IsResponsesModel`
+/// id list.
+pub fn is_responses_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.starts_with("gpt-5")
+        || model.starts_with("o1")
+        || model.starts_with("o3")
+        || model.starts_with("o4")
+}
+
+/// Whether the Responses API client is selected for `selected`
+/// (the selected-model object) and `model`: an explicit
+/// `selected.provider_options.api` of `"responses"`/`"chat"`
+/// wins; anything else falls back to the [`is_responses_model`]
+/// prefix heuristic.
+pub fn use_responses_api(selected: &Value, model: &str) -> bool {
+    match selected
+        .get("provider_options")
+        .and_then(|options| options.get("api"))
+        .and_then(Value::as_str)
+    {
+        Some("responses") => true,
+        Some("chat") => false,
+        _ => is_responses_model(model),
+    }
+}
+
+/// The not-configured error for a Bedrock entry with no
+/// credentials in the environment, naming the missing AWS
+/// credentials (and the provider when known).
+fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
+    let missing = "missing AWS credentials: set AWS_BEARER_TOKEN_BEDROCK \
+                   or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY";
+    let message = if provider_id.is_empty() {
+        format!("model provider not configured ({missing})")
+    } else {
+        format!("model provider not configured: {provider_id} ({missing})")
+    };
+    ProviderError {
+        title: "Provider not configured".to_string(),
+        message,
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: false,
+    }
+}
+
+/// The not-configured error for a documented unsupported
+/// provider id (`copilot` token exchange, `hyper`), naming
+/// the provider and the unsupported reason so the failure is
+/// never a silent misroute.
+fn unsupported_provider_error(provider_id: &str, reason: &str) -> ProviderError {
+    ProviderError {
+        title: "Provider not configured".to_string(),
+        message: format!("model provider not configured: {provider_id} ({reason})"),
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: false,
+    }
+}
+
+/// The per-model effective wire type: the `type` of the
+/// snapshot entry's `models[]` row whose `id` matches the
+/// selected model (the snapshot carries it, mirroring Go's
+/// `Model.EffectiveType`), falling back to the entry's own
+/// `type` when the model is unlisted or its row carries no
+/// type.
+fn effective_wire_type(
+    entry: &serde_json::Map<String, Value>,
+    model: &str,
+    entry_type: &str,
+) -> String {
+    if let Some(models) = entry.get("models").and_then(Value::as_array)
+        && let Some(row) = models
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(model))
+        && let Some(model_type) = row
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|model_type| !model_type.is_empty())
+    {
+        return model_type.to_string();
+    }
+    entry_type.to_string()
+}
+
+/// The Azure chat `api-version` query, read at resolution
+/// time: present only when `AZURE_OPENAI_API_VERSION` is set
+/// (non-empty after trimming) in the process environment.
+fn azure_api_version_query() -> Vec<(String, String)> {
+    match std::env::var("AZURE_OPENAI_API_VERSION") {
+        Ok(value) if !value.trim().is_empty() => {
+            vec![("api-version".to_string(), value.trim().to_string())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Client kind selected by [`resolve_provider_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Anthropic,
+    Google,
+    Azure,
+    Bedrock,
+    OpenRouter,
+    Vercel,
+    OpenAi,
+    /// Catwalk `responses` wire type under an unknown id: the
+    /// Responses client over the compat base with Bearer auth.
+    WireResponses,
+    /// Catwalk `completions` wire type under an unknown id (also
+    /// `openai-compat`): OpenAI-compatible chat.
+    WireCompletions,
+    /// Vertex AI (`vertexai` id): deferred, always
+    /// not-configured.
+    VertexDeferred,
+    /// Unrecognized wire type under an unknown id: resolves only
+    /// with an explicit `base_url`, as compat chat.
+    UnknownWire,
+}
+
+/// Selects the client kind ID-first, mirroring Go's
+/// `buildProvider` dispatch (`internal/agent/coordinator_build.go`):
+/// a known provider id decides regardless of `type`; otherwise
+/// legacy client names in `type` alias (hand-written snapshots),
+/// and unknown ids fall back to the catwalk wire type
+/// (`messages`/`responses`/`completions`, already normalized by
+/// Go's loader for real snapshots). An empty `type` keeps the
+/// openai-selection default.
+fn provider_kind(provider_id: &str, entry_id: &str, wire_type: &str) -> ProviderKind {
+    fn by_id(id: &str) -> Option<ProviderKind> {
+        Some(match id {
+            "anthropic" => ProviderKind::Anthropic,
+            // MiniMax rows serve the Anthropic Messages API
+            // (Bearer auth at resolution; Go parity).
+            "minimax" | "minimax-china" => ProviderKind::Anthropic,
+            "gemini" => ProviderKind::Google,
+            "azure" => ProviderKind::Azure,
+            "bedrock" | "bedrock-europe" => ProviderKind::Bedrock,
+            "openrouter" => ProviderKind::OpenRouter,
+            "vercel" => ProviderKind::Vercel,
+            "openai" => ProviderKind::OpenAi,
+            "vertexai" => ProviderKind::VertexDeferred,
+            _ => return None,
+        })
+    }
+    if let Some(kind) = by_id(provider_id) {
+        return kind;
+    }
+    if let Some(kind) = by_id(entry_id) {
+        return kind;
+    }
+    match wire_type {
+        // Legacy client names (hand-written snapshots).
+        "anthropic" => ProviderKind::Anthropic,
+        "google" => ProviderKind::Google,
+        "azure" => ProviderKind::Azure,
+        "bedrock" => ProviderKind::Bedrock,
+        "openai" => ProviderKind::OpenAi,
+        "openrouter" => ProviderKind::OpenRouter,
+        "vercel" => ProviderKind::Vercel,
+        // Catwalk v3 wire types.
+        "messages" => ProviderKind::Anthropic,
+        "responses" => ProviderKind::WireResponses,
+        "completions" | "openai-compat" => ProviderKind::WireCompletions,
+        "" => ProviderKind::OpenAi,
+        _ => ProviderKind::UnknownWire,
+    }
+}
+
+/// The explicit `selected.provider_options.api` choice, when
+/// present.
+fn explicit_api_choice(selected: &Value) -> Option<&str> {
+    selected
+        .get("provider_options")
+        .and_then(|options| options.get("api"))
+        .and_then(Value::as_str)
+}
+
+/// Responses selection for the openai kind: the explicit
+/// `provider_options.api` wins; the `responses` wire type pins
+/// Responses; anything else falls back to the model-id prefix
+/// heuristic ([`is_responses_model`]).
+fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) -> bool {
+    match explicit_api_choice(selected) {
+        Some("responses") => true,
+        Some("chat") => false,
+        _ => wire_type == "responses" || is_responses_model(model),
+    }
+}
+
+/// Resolves provider parameters from the synced config `snapshot`
+/// (`{providers: {<id>: entry}, models: {...}}`) and the selected
+/// model value (`models.large`, `{model, provider, max_tokens?}`).
+///
+/// Every missing piece — empty selected provider, missing entry,
+/// `disable: true`, oauth-only entry (oauth present, no `api_key`
+/// template; deferred), or an unknown provider type with no
+/// `base_url` — is the existing not-configured error, never a hang
+/// or panic. The error names the provider whenever a provider id
+/// is known (only the empty-id case stays generic). An invalid
+/// resolved `base_url` (non-http(s) scheme, userinfo, or control
+/// characters) is a clean non-retryable error. An unresolved
+/// `$VAR` in `api_key` expands to empty and still resolves
+/// (pinned choice: the server's 401 surfaces through the normal
+/// provider error path; resolution never refreshes tokens). The
+/// snapshot's `options.request_timeout` resolves onto the config
+/// (120s default, zero disables). A `google` entry additionally
+/// fails closed as not-configured on a Vertex-shaped base
+/// (contains `projects/`): Vertex OAuth2 is deferred, only the
+/// AI Studio API-key path resolves. An `azure` entry resolves
+/// through the Go `parseAzureURL` canonicalization
+/// (`https://{resource}.openai.azure.com/openai/v1`, `api-key`
+/// auth downstream, deployment-as-model in the body only; an
+/// `api-version` query rides only from the
+/// `AZURE_OPENAI_API_VERSION` environment variable); azure
+/// without a `base_url` is not-configured. Dispatch is ID-first
+/// (Go `buildProvider` parity): known provider ids select the
+/// client regardless of `type`; legacy client names in `type`
+/// alias for hand-written snapshots, and unknown ids fall back
+/// to the catwalk wire type (`messages`/`responses`/
+/// `completions`). The openai/azure kinds select the Responses
+/// client per [`use_responses_api`] (the openai kind also honors
+/// a `responses` wire type); an Azure Responses selection uses
+/// the canonical `/openai/v1` base with no `api-version` query;
+/// Azure chat uses that same canonical base (with the env-only
+/// `api-version` above). A
+/// `vertexai` id is always not-configured (Vertex deferral),
+/// and the `projects/` guard applies to the google kind by id
+/// too. An `openrouter`/`vercel` entry (by provider id or
+/// legacy `type`) with no `base_url` resolves as
+/// OpenAI-compatible chat against its gateway default base
+/// ([`OPENROUTER_DEFAULT_BASE_URL`] / [`VERCEL_DEFAULT_BASE_URL`]);
+/// an unknown id with an unrecognized `type` and no `base_url`
+/// stays not-configured, as does an unknown-id `completions`
+/// entry with no `base_url` (the OpenAI default base serves
+/// only the openai kind and responses-wire cases). The
+/// effective wire type is per-model: the selected model's
+/// `models[].type` row wins over the entry `type`, consulted
+/// for the opencode gateways and custom ids (and the openai
+/// kind's Responses pin); the `minimax`/`minimax-china` ids
+/// resolve as Anthropic with Bearer auth; the `copilot` and
+/// `hyper` ids always fail fast as not-configured naming the
+/// unsupported reason (token exchange / unsupported). A
+/// `bedrock-europe` entry's default region is `eu-west-1`
+/// (a base-host region still wins).
+pub fn resolve_provider_config(
+    snapshot: &Value,
+    selected: &Value,
+) -> Result<ResolvedProviderConfig, ProviderError> {
+    resolve_provider_config_with_effort(snapshot, selected, None)
+}
+
+/// [`resolve_provider_config`] with an explicit reasoning-effort
+/// override (a subagent child's `#effort` segment). Precedence:
+/// the override when given, else the selected model's own
+/// snapshot `reasoning_effort`, else `None`. The layers validate
+/// differently, mirroring their Go counterparts: an override
+/// outside [`REASONING_EFFORT_VALUES`] (exact, case-sensitive
+/// match) fails resolution with the Go `ValidateReasoningEffort`
+/// error text, while a snapshot value outside the enum is
+/// silently dropped to `None` (Go `applySelection` normalization:
+/// keep only exact declared levels, never error). Validation
+/// runs last so every existing not-configured failure keeps its
+/// precedence. An explicit empty override is invalid like any
+/// other value; an empty snapshot value counts as absent.
+pub fn resolve_provider_config_with_effort(
+    snapshot: &Value,
+    selected: &Value,
+    effort_override: Option<&str>,
+) -> Result<ResolvedProviderConfig, ProviderError> {
+    let provider_id = selected
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if provider_id.is_empty() {
+        return Err(ProviderError::provider_not_configured());
+    }
+    // Documented unsupported ids fail fast by name, never a
+    // silent misroute: Copilot needs GitHub token exchange
+    // (no Rust client) and Hyper has no Rust client.
+    match provider_id {
+        "copilot" => {
+            return Err(unsupported_provider_error(
+                provider_id,
+                "GitHub Copilot token-exchange unsupported",
+            ));
+        }
+        "hyper" => {
+            return Err(unsupported_provider_error(provider_id, "unsupported"));
+        }
+        _ => {}
+    }
+    let Some(entry) = snapshot
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get(provider_id))
+        .and_then(Value::as_object)
+    else {
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    };
+    // The entry's own id carries the same fail-fast rule for
+    // entries reached under a custom map key.
+    let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    match entry_id {
+        "copilot" => {
+            return Err(unsupported_provider_error(
+                provider_id,
+                "GitHub Copilot token-exchange unsupported",
+            ));
+        }
+        "hyper" => {
+            return Err(unsupported_provider_error(provider_id, "unsupported"));
+        }
+        _ => {}
+    }
+    if entry.get("disable").and_then(Value::as_bool) == Some(true) {
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    }
+    let raw_api_key = entry
+        .get("api_key")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let oauth_present = entry.get("oauth").is_some_and(|value| !value.is_null());
+    if oauth_present && raw_api_key.is_empty() {
+        // OAuth-only entries are deferred: no token refresh exists
+        // in the supervisor yet, so fail fast as not-configured.
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    }
+    // ID-first dispatch (see [`provider_kind`]): the provider
+    // id selects the client (anthropic -> Messages, gemini ->
+    // AI Studio, azure -> Azure variant, bedrock/
+    // bedrock-europe -> Bedrock InvokeModel with env-only
+    // bearer/SigV4 credentials, openrouter/vercel -> compat
+    // gateways with id default bases and never Responses,
+    // openai -> Chat/Responses selection, vertexai ->
+    // not-configured below); unknown ids fall back to legacy
+    // `type` aliases then catwalk wire types.
+    let model = selected
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // Per-model effective wire type (Go `EffectiveType`): the
+    // selected model's own `models[].type` row wins over the
+    // entry `type`. ID-first dispatch still decides for the
+    // known ids; the effective type drives the gateways
+    // (opencode-zen/opencode-go), custom ids, and the openai
+    // kind's Responses pin below.
+    let entry_type = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let wire_type = effective_wire_type(entry, &model, entry_type);
+    let kind = provider_kind(provider_id, entry_id, &wire_type);
+    if kind == ProviderKind::VertexDeferred {
+        // Vertex OAuth2/service-account auth is deferred: the
+        // vertexai id never resolves a client here.
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    }
+    let anthropic = kind == ProviderKind::Anthropic;
+    // MiniMax rows authenticate Bearer (Go `buildAnthropicProvider`
+    // minimax ids); every other Anthropic row rides x-api-key.
+    let anthropic_auth = if matches!(provider_id, "minimax" | "minimax-china")
+        || matches!(entry_id, "minimax" | "minimax-china")
+    {
+        AnthropicAuthStyle::Bearer
+    } else {
+        AnthropicAuthStyle::XApiKey
+    };
+    let google = kind == ProviderKind::Google;
+    let azure = kind == ProviderKind::Azure;
+    let bedrock = kind == ProviderKind::Bedrock;
+    let responses = match kind {
+        ProviderKind::Azure => use_responses_api(selected, &model),
+        ProviderKind::OpenAi => openai_kind_uses_responses(selected, &model, &wire_type),
+        ProviderKind::WireResponses => explicit_api_choice(selected) != Some("chat"),
+        _ => false,
+    };
+    let explicit_base = entry
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    // Bedrock region: the base-URL host's region when present
+    // (it still wins for bedrock-europe), else
+    // AWS_REGION/AWS_DEFAULT_REGION, else the id default
+    // (eu-west-1 for bedrock-europe, else us-east-1).
+    let bedrock_region = if bedrock {
+        let default_region =
+            if matches!(provider_id, "bedrock-europe") || matches!(entry_id, "bedrock-europe") {
+                "eu-west-1"
+            } else {
+                "us-east-1"
+            };
+        resolve_bedrock_region_with_default(explicit_base, default_region)
+    } else {
+        String::new()
+    };
+    let mut query: Vec<(String, String)> = Vec::new();
+    let base_url = if !explicit_base.is_empty() {
+        if azure && responses {
+            // Azure Responses composition (Go azure wiring): the
+            // canonical `/openai/v1` base with no `api-version`
+            // query; the client appends `/responses` once.
+            azure_responses_base_url(explicit_base)
+        } else if azure {
+            // Azure chat canonicalization (Go parseAzureURL
+            // form, shared with the Responses base): Azure hosts
+            // become https://{resource}.openai.azure.com/openai/v1
+            // and the deployment rides as the body's `model`
+            // only; the `api-version` query is env-only.
+            let (normalized, _) = parse_azure_url(explicit_base, &model);
+            query = azure_api_version_query();
+            normalized
+        } else {
+            explicit_base.to_string()
+        }
+    } else if bedrock {
+        format!("https://bedrock-runtime.{bedrock_region}.amazonaws.com")
+    } else if anthropic {
+        ANTHROPIC_DEFAULT_BASE_URL.to_string()
+    } else if google {
+        GOOGLE_DEFAULT_BASE_URL.to_string()
+    } else if kind == ProviderKind::OpenRouter {
+        OPENROUTER_DEFAULT_BASE_URL.to_string()
+    } else if kind == ProviderKind::Vercel {
+        VERCEL_DEFAULT_BASE_URL.to_string()
+    } else if matches!(kind, ProviderKind::OpenAi | ProviderKind::WireResponses) {
+        // The OpenAI default base serves only the openai kind
+        // and responses-wire cases: an unknown-id completions
+        // entry without a base_url must not silently route to
+        // api.openai.com.
+        OPENAI_DEFAULT_BASE_URL.to_string()
+    } else {
+        // Azure without a base_url cannot name a resource, and
+        // unrecognized wire types (including unknown-id
+        // completions) have no default: both fail fast as
+        // not-configured naming the provider.
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    };
+    if google && base_url.contains("projects/") {
+        // Vertex-shaped base (`.../projects/{project}/locations/...`):
+        // the AI Studio client cannot serve it and Vertex OAuth2
+        // auth is deferred, so fail fast as not-configured.
+        return Err(ProviderError::provider_not_configured_for(provider_id));
+    }
+    // The resolved base URL must be a plain http(s) URL with no
+    // userinfo or control characters: anything else is a clean
+    // non-retryable error here, before any request could be sent
+    // (the transport re-validates the full request URL as well).
+    // Azure bare hosts normalize to https above, so they pass;
+    // a userinfo-bearing azure base still fails here because
+    // normalization preserves the authority verbatim.
+    validate_provider_url(&base_url)?;
+    if bedrock && BedrockCredentials::from_env().is_none() {
+        // Bedrock credentials come only from the environment
+        // (bearer token or SigV4 keys); without them the kind
+        // cannot be served at all, so fail fast as
+        // not-configured naming the missing credentials.
+        return Err(bedrock_credentials_error(provider_id));
+    }
+    let selected_max_tokens = selected
+        .get("max_tokens")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0);
+    let max_tokens = selected_max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+    // The request timeout rides along from the snapshot's
+    // `options.request_timeout` (Go `GetRequestTimeout` semantics
+    // via the config getter): unset is the 120s default, zero
+    // disables. The transport turns the idle value into its
+    // first-byte/idle budgets per request.
+    let configured_timeout = ConfigSnapshot::from_value(snapshot.clone()).get_request_timeout();
+    let request_timeout = if configured_timeout.is_zero() {
+        None
+    } else {
+        Some(configured_timeout)
+    };
+    // The run's reasoning effort, by layer:
+    //
+    // - Explicit override (a subagent child's `#effort`): strict.
+    //   An unknown value fails resolution (the plan-mandated
+    //   deviation from Go's silent catalog fallback on that path).
+    // - Snapshot selected-model value: lenient, mirroring Go's
+    //   `applySelection` normalization (`internal/config/load.go`
+    //   971-980) and `effectiveReasoningEffort` (`internal/agent/
+    //   coordinator.go` 571-587): exact match only (no trim, no
+    //   case fold), a value outside the union enum is dropped to
+    //   `None` — resolution never fails on the snapshot layer, so
+    //   main runs and compaction/titling keep their pre-effort
+    //   behavior for stale or exotic catalog values. (Go falls
+    //   back to the catalog default/first level where Rust
+    //   resolution has no catalog default to fall back to.)
+    //
+    // Both run last, after every existing resolution failure
+    // above has had its say (Go checks provider and model
+    // existence before effort is ever consulted).
+    let effort = match effort_override {
+        Some(value) => {
+            if !REASONING_EFFORT_VALUES.contains(&value) {
+                return Err(invalid_effort_error(&model, value));
+            }
+            Some(value.to_string())
+        }
+        None => selected
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .filter(|value| REASONING_EFFORT_VALUES.contains(value))
+            .map(str::to_string),
+    };
+    Ok(ResolvedProviderConfig {
+        anthropic,
+        anthropic_auth,
+        google,
+        azure,
+        bedrock,
+        bedrock_region,
+        responses,
+        query,
+        base_url,
+        api_key: expand_env(raw_api_key),
+        model,
+        max_tokens,
+        selected_max_tokens,
+        effort,
+        request_timeout,
+    })
+}
+
+/// Resolves the real provider for one run from the workspace config
+/// snapshot and the selected model (see
+/// [`resolve_provider_config`] for the failure rules). The returned
+/// client is built fresh per run on the shared transport.
+pub fn resolve_provider(
+    snapshot: &Value,
+    selected: &Value,
+) -> Result<Arc<dyn Provider>, ProviderError> {
+    resolve_provider_with_effort(snapshot, selected, None)
+}
+
+/// [`resolve_provider`] with an explicit reasoning-effort
+/// override (see [`resolve_provider_config_with_effort`]).
+pub fn resolve_provider_with_effort(
+    snapshot: &Value,
+    selected: &Value,
+    effort_override: Option<&str>,
+) -> Result<Arc<dyn Provider>, ProviderError> {
+    let cfg = resolve_provider_config_with_effort(snapshot, selected, effort_override)?;
+    if cfg.bedrock {
+        // Credentials were verified present during resolution;
+        // they are re-read from the environment here so the
+        // secret material itself never rides the resolved
+        // config (or its Debug output).
+        let credentials =
+            BedrockCredentials::from_env().ok_or_else(|| bedrock_credentials_error(""))?;
+        Ok(Arc::new(
+            BedrockProvider::new(
+                Transport::shared(),
+                cfg.bedrock_region.clone(),
+                cfg.model.clone(),
+                credentials,
+            )
+            .with_base_url(cfg.base_url.clone())
+            .with_max_tokens(cfg.max_tokens)
+            .with_request_timeout(cfg.request_timeout)
+            .with_effort(cfg.effort.clone()),
+        ))
+    } else if cfg.anthropic {
+        Ok(Arc::new(
+            AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
+                .with_auth_style(cfg.anthropic_auth)
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone()),
+        ))
+    } else if cfg.google {
+        Ok(Arc::new(
+            GoogleProvider::new(cfg.base_url, cfg.api_key, cfg.model)
+                .with_max_tokens(cfg.selected_max_tokens.unwrap_or(0))
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone()),
+        ))
+    } else if cfg.responses {
+        // Auth style follows the kind: azure rides `api-key`,
+        // openai rides Bearer (the Responses client defaults).
+        let mut provider =
+            ResponsesProvider::new(Transport::shared(), cfg.base_url, cfg.api_key, cfg.model)
+                .with_query(cfg.query.clone())
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone());
+        if cfg.azure {
+            provider = provider.with_auth(AuthStyle::ApiKey);
+        }
+        Ok(Arc::new(provider))
+    } else {
+        let mut provider = OpenAiProvider::new(cfg.base_url, cfg.api_key, cfg.model)
+            .with_query(cfg.query.clone())
+            .with_request_timeout(cfg.request_timeout)
+            .with_effort(cfg.effort.clone());
+        if cfg.azure {
+            provider = provider.with_auth(AuthStyle::ApiKey);
+        }
+        Ok(Arc::new(provider))
+    }
+}
+
+fn stub_delay_from_env() -> Duration {
+    match std::env::var("CRUSH_SUPERVISOR_STUB_DELAY_MS") {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::ZERO),
+        Err(_) => Duration::ZERO,
+    }
+}
+
+/// Parses a stub script JSON array. Elements are either a plain
+/// string (a text part) or an object: `{"text": ...}`,
+/// `{"finish": "end_turn"}` / `{"reason": ...}` (optionally with
+/// `{"usage": {"input_tokens": N, "output_tokens": N,
+/// "total_tokens": N}}`), `{"tool_call": {"id": ..., "name": ...,
+/// "input": ...}}`, or `{"error": ...}`. Returns `None` when the
+/// value is not a well-formed script.
+pub fn parse_script_json(raw: &str) -> Option<Vec<ProviderPart>> {
+    let Value::Array(items) = serde_json::from_str::<Value>(raw).ok()? else {
+        return None;
+    };
+    let mut parts = Vec::with_capacity(items.len());
+    for item in &items {
+        parts.push(parse_script_part(item)?);
+    }
+    Some(parts)
+}
+
+fn parse_script_part(item: &Value) -> Option<ProviderPart> {
+    if let Some(text) = item.as_str() {
+        return Some(ProviderPart::Text(text.to_string()));
+    }
+    let obj = item.as_object()?;
+    if let Some(text) = obj.get("text").and_then(Value::as_str) {
+        return Some(ProviderPart::Text(text.to_string()));
+    }
+    if let Some(error) = obj.get("error").and_then(Value::as_str) {
+        return Some(ProviderPart::Error(ProviderError::new(error.to_string())));
+    }
+    if let Some(error) = obj.get("error").and_then(Value::as_object) {
+        let status = error.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let title = error
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let headers = error
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.clone(), value.as_str().unwrap_or_default().to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(ProviderPart::Error(ProviderError::http(
+            status, title, message, headers,
+        )));
+    }
+    if let Some(call) = obj.get("tool_call") {
+        return Some(ProviderPart::ToolCall {
+            id: call.get("id").and_then(Value::as_str)?.to_string(),
+            name: call.get("name").and_then(Value::as_str)?.to_string(),
+            input: call
+                .get("input")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    let reason = obj
+        .get("finish")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("reason").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("finish")
+                .and_then(Value::as_object)
+                .and_then(|f| f.get("reason").and_then(Value::as_str))
+        });
+    if let Some(reasoning) = obj.get("reasoning") {
+        if let Some(text) = reasoning.as_str() {
+            return Some(ProviderPart::Reasoning {
+                text: text.to_string(),
+                signature: None,
+            });
+        }
+        if let Some(map) = reasoning.as_object() {
+            return Some(ProviderPart::Reasoning {
+                text: map
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                signature: map
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+        return None;
+    }
+    if let Some(reason) = reason {
+        let usage = obj.get("usage").and_then(script_usage).unwrap_or_default();
+        return Some(ProviderPart::Finish {
+            reason: reason.to_string(),
+            usage,
+        });
+    }
+    None
+}
+
+fn script_usage(value: &Value) -> Option<Usage> {
+    Some(Usage {
+        input_tokens: value
+            .get("input_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        output_tokens: value
+            .get("output_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        total_tokens: value
+            .get("total_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_json_parses_text_finish_tool_and_error_parts() {
+        let parts = parse_script_json(
+            r#"["Hel","lo",{"finish":"end_turn","usage":{"input_tokens":3,"output_tokens":2}},{"tool_call":{"id":"c1","name":"shell","input":"{}"}},{"error":"boom"}]"#,
+        )
+        .expect("script parses");
+        assert_eq!(parts[0], ProviderPart::Text("Hel".to_string()));
+        assert_eq!(parts[1], ProviderPart::Text("lo".to_string()));
+        assert_eq!(
+            parts[2],
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    total_tokens: 0,
+                },
+            }
+        );
+        assert_eq!(
+            parts[3],
+            ProviderPart::ToolCall {
+                id: "c1".to_string(),
+                name: "shell".to_string(),
+                input: "{}".to_string(),
+            }
+        );
+        assert_eq!(parts[4], ProviderPart::Error(ProviderError::new("boom")));
+    }
+
+    #[test]
+    fn script_json_parses_object_error_with_status_and_headers() {
+        let parts = parse_script_json(
+            r#"[{"error":{"status":429,"message":"rate limited","headers":{"retry-after-ms":"1"}}}]"#,
+        )
+        .expect("script parses");
+        assert_eq!(
+            parts[0],
+            ProviderPart::Error(ProviderError::http(
+                429,
+                "",
+                "rate limited",
+                vec![("retry-after-ms".to_string(), "1".to_string())],
+            ))
+        );
+    }
+
+    #[test]
+    fn script_json_rejects_malformed_values() {
+        assert!(parse_script_json("not json").is_none());
+        assert!(parse_script_json(r#"{"text":"x"}"#).is_none());
+        assert!(parse_script_json(r#"[{"weird":1}]"#).is_none());
+    }
+
+    #[test]
+    fn not_configured_error_names_the_missing_provider() {
+        let err = ProviderError::provider_not_configured();
+        assert_eq!(err.message, "model provider not configured");
+        assert!(err.message.contains("provider not configured"));
+        // With a known provider id the message names it; the
+        // empty-id form stays generic.
+        let named = ProviderError::provider_not_configured_for("ghost");
+        assert_eq!(named.title, "Provider not configured");
+        assert_eq!(named.message, "model provider not configured: ghost");
+        assert!(!named.transport_retryable);
+        assert_eq!(
+            ProviderError::provider_not_configured_for(""),
+            ProviderError::provider_not_configured()
+        );
+    }
+
+    #[test]
+    fn resolved_config_debug_redacts_the_api_key() {
+        let cfg = ResolvedProviderConfig {
+            anthropic: false,
+            anthropic_auth: AnthropicAuthStyle::XApiKey,
+            google: false,
+            azure: false,
+            bedrock: false,
+            bedrock_region: String::new(),
+            responses: false,
+            query: Vec::new(),
+            base_url: "http://localhost:9/v1".to_string(),
+            api_key: "super-secret-key".to_string(),
+            model: "m".to_string(),
+            max_tokens: 8192,
+            selected_max_tokens: None,
+            effort: None,
+            request_timeout: Some(Duration::from_secs(120)),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("super-secret-key"),
+            "expanded key must never print: {rendered}"
+        );
+        assert!(
+            rendered.contains("[redacted]"),
+            "redaction marker expected: {rendered}"
+        );
+    }
+
+    #[test]
+    fn effort_override_wins_over_snapshot_reasoning_effort() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, Some("high"))
+            .expect("openai entry resolves");
+        assert_eq!(
+            cfg.effort,
+            Some("high".to_string()),
+            "the explicit #effort override wins over the snapshot value"
+        );
+    }
+
+    #[test]
+    fn effort_invalid_override_errors_with_go_text() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let sel = selected("openai", "gpt-x");
+        let err = resolve_provider_config_with_effort(&snap, &sel, Some("ultra"))
+            .expect_err("an effort outside the Go enum must error");
+        assert_eq!(
+            err.message,
+            "model \"gpt-x\" does not support reasoning effort \"ultra\", \
+             accepted values: none, minimal, low, medium, high, xhigh, max"
+        );
+        assert!(!err.transport_retryable);
+    }
+
+    #[test]
+    fn effort_values_are_case_sensitive() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let sel = selected("openai", "gpt-x");
+        let err = resolve_provider_config_with_effort(&snap, &sel, Some("HIGH"))
+            .expect_err("effort matching is exact, like Go slices.Contains");
+        assert_eq!(
+            err.message,
+            "model \"gpt-x\" does not support reasoning effort \"HIGH\", \
+             accepted values: none, minimal, low, medium, high, xhigh, max"
+        );
+    }
+
+    #[test]
+    fn effort_absent_override_uses_snapshot_reasoning_effort() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("medium");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(
+            cfg.effort,
+            Some("medium".to_string()),
+            "no override falls back to the snapshot selected-model value"
+        );
+        // The pre-existing two-arg entry point carries the same value
+        // (main-run call sites pass no override).
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_invalid_snapshot_reasoning_effort_is_none_not_error() {
+        // Go's snapshot path silently normalizes: `applySelection`
+        // keeps the selected effort only when it exactly matches a
+        // declared level (`internal/config/load.go:971-980`), else
+        // a declared default/first level or "" — never an error.
+        // Rust resolution mirrors the lenient half: a snapshot
+        // value outside the union enum resolves Ok with effort
+        // None, so main runs and compaction/titling never fail on
+        // a stale/exotic snapshot value (pre-T1 behavior).
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("ultra");
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None)
+            .expect("invalid snapshot effort must not fail resolution");
+        assert_eq!(cfg.effort, None);
+        // The pre-existing main-run entry point agrees.
+        let cfg = resolve_provider_config(&snap, &sel).expect("main-run style resolution succeeds");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_snapshot_value_is_not_trimmed_or_case_folded() {
+        // Go does no trim/case normalization anywhere on this path
+        // (exact `slices.Contains`, `internal/config/load.go:978`
+        // and `internal/agent/coordinator.go:577`): "HIGH" and
+        // " high" simply do not match a declared level and are
+        // dropped. The snapshot layer mirrors that: no match ->
+        // None, still Ok.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        for value in ["HIGH", " high", "high ", "High"] {
+            let mut sel = selected("openai", "gpt-x");
+            sel["reasoning_effort"] = serde_json::json!(value);
+            let cfg = resolve_provider_config_with_effort(&snap, &sel, None)
+                .expect("snapshot effort variants never fail resolution");
+            assert_eq!(cfg.effort, None, "{value:?} is not an exact enum match");
+        }
+    }
+
+    #[test]
+    fn effort_override_wins_over_invalid_snapshot_reasoning_effort() {
+        // With an explicit override the snapshot layer is ignored
+        // entirely: a valid override resolves Ok even when the
+        // snapshot value would not validate.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("ultra");
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, Some("high"))
+            .expect("valid override ignores invalid snapshot value");
+        assert_eq!(cfg.effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn effort_absent_everywhere_is_none() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let sel = selected("openai", "gpt-x");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(
+            cfg.effort, None,
+            "no override and no snapshot value -> None"
+        );
+        // An empty snapshot reasoning_effort is absent, not invalid.
+        let mut sel = sel;
+        sel["reasoning_effort"] = serde_json::json!("");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(cfg.effort, None);
+    }
+
+    fn snapshot(providers: serde_json::Value) -> Value {
+        serde_json::json!({ "providers": providers })
+    }
+
+    fn selected(provider: &str, model: &str) -> Value {
+        serde_json::json!({ "model": model, "provider": provider })
+    }
+
+    #[test]
+    fn resolve_provider_anthropic_expands_env_key_and_defaults_base() {
+        unsafe { std::env::set_var("CRUSH_SUP_TEST_ANTH_KEY", "anth-secret") }
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "$CRUSH_SUP_TEST_ANTH_KEY"}
+        }));
+        let sel = selected("anth", "claude-x");
+        let cfg = resolve_provider_config(&snap, &sel).expect("anthropic entry resolves");
+        assert!(
+            cfg.anthropic,
+            "type anthropic must pick the Anthropic client"
+        );
+        assert_eq!(cfg.api_key, "anth-secret", "$VAR expands from process env");
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.model, "claude-x");
+        assert_eq!(
+            cfg.max_tokens, 8192,
+            "default max_tokens when selected omits it"
+        );
+        assert!(
+            resolve_provider(&snap, &sel).is_ok(),
+            "public constructor succeeds for a full entry"
+        );
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_ANTH_KEY") }
+    }
+
+    #[test]
+    fn resolve_provider_openai_literal_key_defaults_base() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
+            .expect("openai entry resolves");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.api_key, "lit-key");
+        assert_eq!(cfg.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn resolve_provider_google_defaults_base_and_carries_selected_max_tokens() {
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        let cfg = resolve_provider_config(&snap, &sel).expect("google entry resolves");
+        assert!(cfg.google, "type google must pick the Google client");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+        assert_eq!(cfg.model, "gemini-x");
+        assert_eq!(
+            cfg.selected_max_tokens, None,
+            "no max_tokens on the selected model -> no generationConfig"
+        );
+        assert!(resolve_provider(&snap, &sel).is_ok());
+
+        sel["max_tokens"] = serde_json::json!(4096);
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert_eq!(cfg.selected_max_tokens, Some(4096));
+        assert_eq!(cfg.max_tokens, 4096);
+
+        // An explicit base wins over the AI Studio default.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key",
+                       "base_url": "http://localhost:9"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("explicit google base resolves");
+        assert!(cfg.google);
+        assert_eq!(cfg.base_url, "http://localhost:9");
+    }
+
+    #[test]
+    fn resolve_provider_google_vertex_shaped_base_is_not_configured() {
+        // Vertex is deferred: a projects/-shaped base can never be
+        // served by the AI Studio client.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key",
+                "base_url": "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect_err("vertex-shaped google base must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+        assert!(resolve_provider(&snap, &selected("gemini", "gemini-x")).is_err());
+    }
+
+    #[test]
+    fn resolve_provider_google_oauth_only_is_not_configured_but_key_resolves() {
+        // Vertex deferral: oauth present with no api_key is
+        // not-configured, even for the google kind.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "oauth": {"access_token": "tok"}}
+        }));
+        let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect_err("google oauth-only entry is deferred");
+        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+
+        // OAuth present alongside an api_key resolves through the
+        // key against the AI Studio default base.
+        unsafe { std::env::set_var("CRUSH_SUP_TEST_GOOGLE_KEY", "google-key") }
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "oauth": {"access_token": "tok"},
+                       "api_key": "$CRUSH_SUP_TEST_GOOGLE_KEY"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("google oauth + api_key template resolves via the key");
+        assert!(cfg.google);
+        assert_eq!(cfg.api_key, "google-key");
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_GOOGLE_KEY") }
+    }
+
+    #[test]
+    fn resolve_provider_openai_compat_custom_base_wins() {
+        let snap = snapshot(serde_json::json!({
+            "local": {"type": "openai", "api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg =
+            resolve_provider_config(&snap, &selected("local", "m")).expect("custom base resolves");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+
+        // Missing type defaults to openai-compat (Go ProviderConfig.Type
+        // default), still honoring an explicit base_url.
+        let snap = snapshot(serde_json::json!({
+            "local": {"api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("local", "m"))
+            .expect("typeless entry resolves as openai-compat");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+    }
+
+    #[test]
+    fn resolve_provider_missing_entry_and_empty_provider_are_not_configured() {
+        let snap = snapshot(serde_json::json!({}));
+        let err = resolve_provider_config(&snap, &selected("ghost", "m"))
+            .expect_err("missing provider entry must fail");
+        assert_eq!(err, ProviderError::provider_not_configured_for("ghost"));
+        let err = resolve_provider_config(&snap, &selected("", "m"))
+            .expect_err("empty selected provider must fail");
+        assert_eq!(err, ProviderError::provider_not_configured());
+        match resolve_provider(&snap, &selected("ghost", "m")) {
+            Ok(_) => panic!("public fn must fail for a missing entry"),
+            Err(err) => {
+                assert_eq!(err, ProviderError::provider_not_configured_for("ghost"))
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_provider_disabled_entry_is_not_configured() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k", "disable": true}
+        }));
+        let err = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
+            .expect_err("disabled provider must fail");
+        assert_eq!(err, ProviderError::provider_not_configured_for("openai"));
+    }
+
+    #[test]
+    fn resolve_provider_missing_env_var_yields_empty_key_but_still_constructs() {
+        // Pinned choice: an unresolved $VAR expands to "" and resolution
+        // succeeds; the server then answers 401 through the normal
+        // provider error path.
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_MISSING_9F3KEY") }
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "$CRUSH_SUP_TEST_MISSING_9F3KEY"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-x"))
+            .expect("missing env var still constructs");
+        assert_eq!(cfg.api_key, "", "unresolved var expands to empty");
+        assert!(resolve_provider(&snap, &selected("openai", "gpt-x")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_oauth_only_entry_is_not_configured() {
+        // Generic oauth-only entries defer (no token refresh in
+        // the supervisor). The copilot id is covered separately:
+        // it always fails fast as token-exchange unsupported,
+        // even with an api_key (see the fail-fast test below).
+        let snap = snapshot(serde_json::json!({
+            "my-oauth": {"type": "openai", "oauth": {"access_token": "tok"}}
+        }));
+        let err = resolve_provider_config(&snap, &selected("my-oauth", "gpt-x"))
+            .expect_err("oauth-only entry is deferred");
+        assert_eq!(err, ProviderError::provider_not_configured_for("my-oauth"));
+
+        // An oauth entry that also carries an api_key template resolves
+        // through the key (the raw template is non-empty).
+        unsafe { std::env::set_var("CRUSH_SUP_TEST_OAUTH_KEY", "oauth-key") }
+        let snap = snapshot(serde_json::json!({
+            "my-oauth": {"type": "openai", "oauth": {"access_token": "tok"},
+                        "api_key": "$CRUSH_SUP_TEST_OAUTH_KEY"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("my-oauth", "gpt-x"))
+            .expect("oauth + api_key template resolves via the key");
+        assert_eq!(cfg.api_key, "oauth-key");
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_OAUTH_KEY") }
+    }
+
+    #[test]
+    fn resolve_provider_copilot_and_hyper_fail_fast_unsupported() {
+        // Copilot: GitHub token exchange has no Rust client, so
+        // resolution fails fast naming it — with or without a
+        // key, never a silent misroute to a compat client.
+        for entry in [
+            serde_json::json!({"id": "copilot", "type": "completions", "api_key": "k"}),
+            serde_json::json!({"id": "copilot", "type": "completions", "oauth": {"access_token": "tok"}}),
+        ] {
+            let snap = snapshot(serde_json::json!({"copilot": entry}));
+            let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+                .expect_err("copilot id must not resolve");
+            assert_eq!(err.title, "Provider not configured");
+            assert!(
+                err.message.contains("copilot"),
+                "error names the provider: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("token-exchange"),
+                "error names token-exchange unsupported: {}",
+                err.message
+            );
+            assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_err());
+        }
+
+        // Hyper: unsupported, fails fast by name.
+        let snap = snapshot(serde_json::json!({
+            "hyper": {"id": "hyper", "type": "completions", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("hyper", "m"))
+            .expect_err("hyper id must not resolve");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("hyper"),
+            "error names the provider: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("unsupported"),
+            "error names unsupported: {}",
+            err.message
+        );
+        assert!(resolve_provider(&snap, &selected("hyper", "m")).is_err());
+    }
+
+    #[test]
+    fn resolve_provider_minimax_ids_use_anthropic_bearer_auth() {
+        // Go buildAnthropicProvider: minimax/minimax-china rows
+        // ride Authorization: Bearer, not x-api-key.
+        for id in ["minimax", "minimax-china"] {
+            let snap = snapshot(serde_json::json!({
+                id: {"id": id, "type": "messages", "api_key": "k"}
+            }));
+            let cfg = resolve_provider_config(&snap, &selected(id, "MiniMax-M2"))
+                .expect("minimax row resolves");
+            assert!(cfg.anthropic, "{id} must pick the Anthropic client");
+            assert_eq!(
+                cfg.anthropic_auth,
+                AnthropicAuthStyle::Bearer,
+                "{id} bearer"
+            );
+            assert!(resolve_provider(&snap, &selected(id, "MiniMax-M2")).is_ok());
+        }
+        // Non-minimax anthropic rows keep the x-api-key default.
+        let snap = snapshot(serde_json::json!({
+            "anthropic": {"id": "anthropic", "type": "messages", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("anthropic", "claude-x"))
+            .expect("anthropic row resolves");
+        assert_eq!(cfg.anthropic_auth, AnthropicAuthStyle::XApiKey);
+    }
+
+    #[test]
+    fn resolve_provider_per_model_wire_type_routes_mixed_gateway() {
+        // Mixed-model gateway fixture: the entry type is
+        // completions, but each model's own models[].type row
+        // routes it (Go EffectiveType parity for the opencode
+        // gateways and custom ids).
+        let snap = snapshot(serde_json::json!({
+            "opencode-zen": {
+                "id": "opencode-zen", "type": "completions", "api_key": "k",
+                "base_url": "https://opencode.ai/zen/v1",
+                "models": [
+                    {"id": "claude-x", "type": "messages"},
+                    {"id": "gpt-5", "type": "responses"},
+                    {"id": "llama-x", "type": "completions"},
+                    {"id": "bare-x"}
+                ]
+            }
+        }));
+        // messages model -> Anthropic client.
+        let cfg = resolve_provider_config(&snap, &selected("opencode-zen", "claude-x"))
+            .expect("messages model resolves");
+        assert!(
+            cfg.anthropic && !cfg.responses,
+            "messages model takes Anthropic"
+        );
+        assert_eq!(cfg.base_url, "https://opencode.ai/zen/v1");
+        assert!(resolve_provider(&snap, &selected("opencode-zen", "claude-x")).is_ok());
+        // responses model -> Responses client.
+        let cfg = resolve_provider_config(&snap, &selected("opencode-zen", "gpt-5"))
+            .expect("responses model resolves");
+        assert!(
+            cfg.responses && !cfg.anthropic,
+            "responses model takes Responses"
+        );
+        assert_eq!(cfg.base_url, "https://opencode.ai/zen/v1");
+        assert!(resolve_provider(&snap, &selected("opencode-zen", "gpt-5")).is_ok());
+        // completions model -> Chat client.
+        let cfg = resolve_provider_config(&snap, &selected("opencode-zen", "llama-x"))
+            .expect("completions model resolves");
+        assert!(
+            !cfg.anthropic && !cfg.responses,
+            "completions model takes Chat"
+        );
+        assert_eq!(cfg.base_url, "https://opencode.ai/zen/v1");
+        // A typeless model row and an unlisted model both fall
+        // back to the entry type (completions -> Chat here).
+        for model in ["bare-x", "unlisted-x"] {
+            let cfg = resolve_provider_config(&snap, &selected("opencode-zen", model))
+                .expect("fallback model resolves");
+            assert!(
+                !cfg.anthropic && !cfg.responses,
+                "{model} falls back to the entry completions type"
+            );
+        }
+
+        // The same per-model routing applies under a custom id.
+        let snap = snapshot(serde_json::json!({
+            "custom-gw": {
+                "id": "custom-gw", "type": "completions", "api_key": "k",
+                "base_url": "http://localhost:9/v1",
+                "models": [{"id": "m1", "type": "messages"}]
+            }
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom-gw", "m1"))
+            .expect("custom per-model messages row resolves");
+        assert!(cfg.anthropic, "custom messages model takes Anthropic");
+    }
+
+    #[test]
+    fn resolve_provider_unknown_kind_needs_explicit_base_and_names_provider() {
+        let snap = snapshot(serde_json::json!({
+            "custom": {"type": "azure-custom", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("custom", "m"))
+            .expect_err("unknown kind without base_url must fail");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("custom"),
+            "error names the provider: {}",
+            err.message
+        );
+
+        let snap = snapshot(serde_json::json!({
+            "custom": {"type": "azure-custom", "api_key": "k",
+                       "base_url": "http://localhost:9/v2"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom", "m"))
+            .expect("unknown kind with base_url resolves as openai-compat");
+        assert!(!cfg.anthropic);
+        assert_eq!(cfg.base_url, "http://localhost:9/v2");
+    }
+
+    #[test]
+    fn resolve_provider_max_tokens_comes_from_selected_when_positive() {
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "k"}
+        }));
+        let mut sel = selected("anth", "claude-x");
+        sel["max_tokens"] = serde_json::json!(4096);
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert_eq!(cfg.max_tokens, 4096);
+
+        for bad in [0, -12] {
+            sel["max_tokens"] = serde_json::json!(bad);
+            let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+            assert_eq!(
+                cfg.max_tokens, 8192,
+                "non-positive {bad} falls back to 8192"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_provider_rejects_invalid_base_urls_without_resolving() {
+        // Userinfo (credential retargeting), non-http(s) schemes,
+        // and control characters are clean non-retryable errors at
+        // resolution time — before any request could be sent.
+        for bad in [
+            "http://user:pass@localhost:9/v1",
+            "http://user@localhost:9/v1",
+            "ftp://localhost:9/v1",
+            "ws://localhost:9/v1",
+            "http://local\thost:9/v1",
+        ] {
+            let snap = snapshot(serde_json::json!({
+                "p": {"type": "openai", "api_key": "k", "base_url": bad}
+            }));
+            let err = resolve_provider_config(&snap, &selected("p", "m"))
+                .expect_err("invalid base_url must fail resolution");
+            assert!(
+                !err.transport_retryable,
+                "invalid base_url {bad:?} must not retry"
+            );
+            assert!(
+                err.message.contains("base_url"),
+                "message must name the field: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("pass"),
+                "userinfo must not be echoed: {}",
+                err.message
+            );
+            assert!(resolve_provider(&snap, &selected("p", "m")).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_provider_carries_the_snapshot_request_timeout() {
+        // Unset resolves to the 120s Go default.
+        let snap = snapshot(serde_json::json!({
+            "p": {"type": "openai", "api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("p", "m")).expect("resolves");
+        assert_eq!(cfg.request_timeout, Some(Duration::from_secs(120)));
+
+        // options.request_timeout overrides; zero disables.
+        let snap = serde_json::json!({
+            "providers": {
+                "p": {"type": "openai", "api_key": "k",
+                      "base_url": "http://localhost:9/v1"}
+            },
+            "options": {"request_timeout": 300}
+        });
+        let cfg = resolve_provider_config(&snap, &selected("p", "m")).expect("resolves");
+        assert_eq!(cfg.request_timeout, Some(Duration::from_secs(300)));
+
+        let snap = serde_json::json!({
+            "providers": {
+                "p": {"type": "openai", "api_key": "k",
+                      "base_url": "http://localhost:9/v1"}
+            },
+            "options": {"request_timeout": 0}
+        });
+        let cfg = resolve_provider_config(&snap, &selected("p", "m")).expect("resolves");
+        assert_eq!(cfg.request_timeout, None, "zero disables the watchdog");
+    }
+
+    #[test]
+    fn expand_env_expands_dollar_vars_and_never_runs_commands() {
+        unsafe {
+            std::env::set_var("CRUSH_SUP_TEST_EXPAND", "expanded");
+            std::env::remove_var("CRUSH_SUP_TEST_EXPAND_MISSING");
+        }
+        assert_eq!(expand_env("$CRUSH_SUP_TEST_EXPAND"), "expanded");
+        assert_eq!(expand_env("${CRUSH_SUP_TEST_EXPAND}"), "expanded");
+        assert_eq!(
+            expand_env("pre-${CRUSH_SUP_TEST_EXPAND}-post"),
+            "pre-expanded-post"
+        );
+        assert_eq!(
+            expand_env("pre-$CRUSH_SUP_TEST_EXPAND-post"),
+            "pre-expanded-post"
+        );
+        assert_eq!(expand_env("$CRUSH_SUP_TEST_EXPAND_MISSING"), "");
+        assert_eq!(expand_env("${CRUSH_SUP_TEST_EXPAND_MISSING}"), "");
+        assert_eq!(expand_env("plain literal"), "plain literal");
+        // Command substitution is never executed (security): the
+        // template passes through verbatim instead of running.
+        assert_eq!(expand_env("$(echo hacked)"), "$(echo hacked)");
+        assert_eq!(expand_env("$"), "$");
+        assert_eq!(
+            expand_env("${CRUSH_SUP_TEST_EXPAND"),
+            "${CRUSH_SUP_TEST_EXPAND"
+        );
+        assert_eq!(expand_env("${}"), "${}");
+        unsafe { std::env::remove_var("CRUSH_SUP_TEST_EXPAND") }
+    }
+
+    #[test]
+    fn responses_selection_prefix_heuristic_and_provider_options_override() {
+        // Prefix heuristic (Global Constraints): gpt-5/o1/o3/o4 ->
+        // Responses, everything else -> Chat.
+        for model in ["gpt-5", "gpt-5-mini", "o1", "o1-mini", "o3", "o4-mini"] {
+            assert!(is_responses_model(model), "{model} must select Responses");
+        }
+        for model in ["gpt-4o", "gpt-4o-mini", "claude-x", "gemini-x", ""] {
+            assert!(!is_responses_model(model), "{model} must select Chat");
+        }
+        // selected.provider_options.api wins over the heuristic.
+        let sel = serde_json::json!({"model": "gpt-5", "provider_options": {"api": "chat"}});
+        assert!(!use_responses_api(&sel, "gpt-5"));
+        let sel = serde_json::json!({"model": "gpt-4o", "provider_options": {"api": "responses"}});
+        assert!(use_responses_api(&sel, "gpt-4o"));
+        // Unknown api values fall back to the heuristic.
+        let sel = serde_json::json!({"model": "gpt-5", "provider_options": {"api": "bogus"}});
+        assert!(use_responses_api(&sel, "gpt-5"));
+    }
+
+    #[test]
+    fn resolve_provider_openai_kind_selects_responses_for_gpt5() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
+            .expect("openai entry resolves");
+        assert!(cfg.responses, "gpt-5 on openai kind selects Responses");
+        assert!(!cfg.azure);
+        assert!(resolve_provider(&snap, &selected("openai", "gpt-5")).is_ok());
+
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+            .expect("openai entry resolves");
+        assert!(!cfg.responses, "gpt-4o-mini stays on Chat");
+
+        // provider_options.api override rides through resolution.
+        let mut sel = selected("openai", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert!(!cfg.responses, "provider_options.api=chat wins over gpt-5");
+    }
+
+    #[test]
+    fn resolve_provider_azure_kind_normalizes_base_and_marks_variant() {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        // Bare resource host -> Go parseAzureURL canonical base
+        // https://{resource}.openai.azure.com/openai/v1 (the
+        // deployment rides as the body's model only) with NO
+        // api-version query while the env var is unset.
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure bare-host entry resolves");
+        assert!(cfg.azure);
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure chat carries no api-version without the env var: {:?}",
+            cfg.query
+        );
+        assert!(resolve_provider(&snap, &selected("az", "gpt-4o-mini")).is_ok());
+
+        // A full deployment URL canonicalizes the same way (the
+        // path's deployment segment is dropped; the selected
+        // model is the deployment in the body).
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k",
+                   "base_url": "https://myres.openai.azure.com/openai/deployments/dep1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure deployment entry resolves");
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert_eq!(cfg.model, "gpt-4o-mini");
+
+        // Azure without any base_url cannot name a resource:
+        // not-configured naming the provider.
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect_err("azure without base_url must fail");
+        assert_eq!(err, ProviderError::provider_not_configured_for("az"));
+    }
+
+    #[test]
+    fn resolve_provider_azure_chat_api_version_comes_from_env_only() {
+        let _azure_env_guard = lock_azure_env();
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        // Env set at resolution -> api-version=<value> on chat.
+        unsafe { std::env::set_var("AZURE_OPENAI_API_VERSION", "2024-10-21") }
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+            .expect("azure chat entry resolves");
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert_eq!(
+            cfg.query,
+            vec![("api-version".to_string(), "2024-10-21".to_string())]
+        );
+        // The Responses composition is unchanged by the env var:
+        // canonical base, no api-version query.
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-5"))
+            .expect("azure responses entry resolves");
+        assert!(cfg.azure && cfg.responses);
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure Responses carries no api-version query: {:?}",
+            cfg.query
+        );
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+    }
+
+    /// Serializes the tests that read/mutate the
+    /// `AZURE_OPENAI_API_VERSION` process environment so their
+    /// env windows cannot interleave.
+    static AZURE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_azure_env() -> std::sync::MutexGuard<'static, ()> {
+        AZURE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Serializes the tests that mutate the shared AWS_* process
+    /// environment (the kind-matrix bedrock row and the region
+    /// precedence test) so their env windows cannot interleave.
+    static BEDROCK_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_bedrock_env() -> std::sync::MutexGuard<'static, ()> {
+        BEDROCK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn resolve_provider_bedrock_region_precedence_and_default_base() {
+        let _bedrock_env_guard = lock_bedrock_env();
+        // One sequential test owns the AWS_* env mutations:
+        // region precedence is base host > AWS_REGION >
+        // AWS_DEFAULT_REGION > us-east-1, and a bearer token in
+        // the environment satisfies the credentials gate.
+        let aws_vars = [
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+        ];
+        for name in aws_vars {
+            unsafe { std::env::remove_var(name) }
+        }
+        unsafe { std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1") }
+
+        // Region from the base-URL host wins over the env.
+        unsafe { std::env::set_var("AWS_REGION", "ap-ne-1") }
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock",
+                   "base_url": "https://bedrock-runtime.eu-west-1.amazonaws.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert!(cfg.bedrock);
+        assert_eq!(cfg.bedrock_region, "eu-west-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+        assert!(resolve_provider(&snap, &selected("bd", "claude-x")).is_ok());
+
+        // No explicit base: AWS_REGION names the default host.
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert_eq!(cfg.bedrock_region, "ap-ne-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.ap-ne-1.amazonaws.com"
+        );
+
+        // AWS_DEFAULT_REGION is the next fallback.
+        unsafe {
+            std::env::remove_var("AWS_REGION");
+            std::env::set_var("AWS_DEFAULT_REGION", "sa-east-1");
+        }
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert_eq!(cfg.bedrock_region, "sa-east-1");
+
+        // Neither env var: us-east-1.
+        unsafe { std::env::remove_var("AWS_DEFAULT_REGION") }
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("bedrock entry resolves");
+        assert_eq!(cfg.bedrock_region, "us-east-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+
+        for name in aws_vars {
+            unsafe { std::env::remove_var(name) }
+        }
+    }
+
+    #[test]
+    fn resolve_provider_bedrock_europe_defaults_to_eu_west_1_without_base() {
+        let _bedrock_env_guard = lock_bedrock_env();
+        // No-base case: the bedrock-europe id defaults to
+        // eu-west-1 (no region env set), naming the default host.
+        unsafe {
+            std::env::remove_var("AWS_REGION");
+            std::env::remove_var("AWS_DEFAULT_REGION");
+            std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1");
+        }
+        let snap = snapshot(serde_json::json!({
+            "bedrock-europe": {"id": "bedrock-europe", "type": "completions"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bedrock-europe", "claude-x"))
+            .expect("bedrock-europe entry resolves");
+        assert!(cfg.bedrock);
+        assert_eq!(cfg.bedrock_region, "eu-west-1");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+
+        // A base-host region still wins over the id default.
+        let snap = snapshot(serde_json::json!({
+            "bedrock-europe": {"id": "bedrock-europe", "type": "completions",
+                               "base_url": "https://bedrock-runtime.us-west-2.amazonaws.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bedrock-europe", "claude-x"))
+            .expect("bedrock-europe entry resolves");
+        assert_eq!(cfg.bedrock_region, "us-west-2");
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.us-west-2.amazonaws.com"
+        );
+        unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
+    }
+
+    #[test]
+    fn resolve_provider_kind_matrix_covers_every_kind() {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        // Real snapshot fixtures: the provider ID selects the client
+        // first (Go `buildProvider` dispatch order); `type` carries
+        // the catwalk v3 wire type and must not misroute known ids.
+        //
+        // anthropic + messages -> Anthropic client, default base.
+        let snap = snapshot(serde_json::json!({
+            "anthropic": {"id": "anthropic", "type": "messages", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("anthropic", "claude-x"))
+            .expect("anthropic row resolves");
+        assert!(cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert!(resolve_provider(&snap, &selected("anthropic", "claude-x")).is_ok());
+
+        // gemini + completions -> Google client (API key), AI Studio
+        // default base; the completions wire type must not misroute.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"id": "gemini", "type": "completions", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("gemini row resolves");
+        assert!(cfg.google && !cfg.anthropic && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+        assert!(resolve_provider(&snap, &selected("gemini", "gemini-x")).is_ok());
+
+        // Contradictory id+type: the ID wins (Go parity).
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"id": "gemini", "type": "anthropic", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("contradictory gemini row resolves");
+        assert!(
+            cfg.google && !cfg.anthropic,
+            "gemini id beats anthropic type"
+        );
+
+        // gemini oauth-only -> not-configured (Vertex auth deferred).
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"id": "gemini", "type": "completions", "oauth": {"access_token": "tok"}}
+        }));
+        let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect_err("gemini oauth-only row must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+
+        // vertexai -> not-configured with or without a Vertex-shaped
+        // base (Vertex OAuth2 deferred, by-id guard).
+        for entry in [
+            serde_json::json!({"id": "vertexai", "type": "completions", "api_key": "k"}),
+            serde_json::json!({
+                "id": "vertexai", "type": "completions", "api_key": "k",
+                "base_url": "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x"
+            }),
+        ] {
+            let snap = snapshot(serde_json::json!({"vertexai": entry}));
+            let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+                .expect_err("vertexai id must not resolve");
+            assert_eq!(err, ProviderError::provider_not_configured_for("vertexai"));
+        }
+
+        // azure + completions -> Azure OpenAI chat variant for a chat
+        // model: Go canonical /openai/v1 base (deployment-as-model
+        // in the body only) and no api-version query (env unset
+        // under the azure env lock; the env case is pinned by
+        // resolve_provider_azure_chat_api_version_comes_from_env_only).
+        let snap = snapshot(serde_json::json!({
+            "azure": {"id": "azure", "type": "completions", "api_key": "k",
+                      "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("azure", "gpt-4o-mini"))
+            .expect("azure chat row resolves");
+        assert!(cfg.azure && !cfg.responses && !cfg.anthropic && !cfg.google && !cfg.bedrock);
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure chat carries no api-version without the env var: {:?}",
+            cfg.query
+        );
+        assert!(resolve_provider(&snap, &selected("azure", "gpt-4o-mini")).is_ok());
+
+        // azure + Responses selection -> Go parseAzureURL canonical
+        // base (`/openai/v1` on the resource host) with NO api-version
+        // query; the Responses client appends `/responses` exactly
+        // once downstream.
+        let cfg = resolve_provider_config(&snap, &selected("azure", "gpt-5"))
+            .expect("azure responses row resolves");
+        assert!(cfg.azure && cfg.responses);
+        assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
+        assert!(
+            cfg.query.is_empty(),
+            "azure Responses carries no api-version query: {:?}",
+            cfg.query
+        );
+        assert!(resolve_provider(&snap, &selected("azure", "gpt-5")).is_ok());
+
+        // openai + responses -> Responses client (wire type pins the
+        // selection even for a chat-named model).
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "type": "responses", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+            .expect("openai responses row resolves");
+        assert!(cfg.responses && !cfg.azure && !cfg.anthropic);
+        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
+        assert!(resolve_provider(&snap, &selected("openai", "gpt-4o-mini")).is_ok());
+
+        // openai legacy type -> Chat for gpt-4o-mini, Responses for
+        // gpt-5 (heuristic; dedicated tests pin the override matrix).
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+            .expect("openai chat row resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
+            .expect("openai legacy responses row resolves");
+        assert!(cfg.responses, "gpt-5 on the openai kind selects Responses");
+
+        // bedrock + completions -> Bedrock client (env-only
+        // credentials; the default base names the us-east-1 host with
+        // no region env), and bedrock-europe by id.
+        {
+            let _bedrock_env_guard = lock_bedrock_env();
+            unsafe {
+                std::env::remove_var("AWS_REGION");
+                std::env::remove_var("AWS_DEFAULT_REGION");
+                std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1");
+            }
+            let snap = snapshot(serde_json::json!({
+                "bedrock": {"id": "bedrock", "type": "completions"}
+            }));
+            let cfg = resolve_provider_config(&snap, &selected("bedrock", "claude-x"))
+                .expect("bedrock row resolves");
+            assert!(cfg.bedrock && !cfg.anthropic && !cfg.google && !cfg.azure && !cfg.responses);
+            assert_eq!(cfg.bedrock_region, "us-east-1");
+            assert_eq!(
+                cfg.base_url,
+                "https://bedrock-runtime.us-east-1.amazonaws.com"
+            );
+            assert!(resolve_provider(&snap, &selected("bedrock", "claude-x")).is_ok());
+
+            let snap = snapshot(serde_json::json!({
+                "bedrock-europe": {"id": "bedrock-europe", "type": "completions",
+                                   "base_url": "https://bedrock-runtime.eu-west-1.amazonaws.com"}
+            }));
+            let cfg = resolve_provider_config(&snap, &selected("bedrock-europe", "claude-x"))
+                .expect("bedrock-europe row resolves");
+            assert!(cfg.bedrock);
+            assert_eq!(cfg.bedrock_region, "eu-west-1");
+            unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
+        }
+
+        // openrouter + completions -> OpenAI-compat chat with the
+        // OpenRouter default base; even a gpt-5 model stays on chat
+        // completions (gateways never select Responses).
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"id": "openrouter", "type": "completions", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openrouter", "gpt-5"))
+            .expect("openrouter row resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+        assert!(resolve_provider(&snap, &selected("openrouter", "gpt-5")).is_ok());
+
+        // vercel + completions -> OpenAI-compat chat with the Vercel
+        // default base.
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"id": "vercel", "type": "completions", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vercel", "gpt-5"))
+            .expect("vercel row resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
+        assert_eq!(cfg.base_url, "https://ai-gateway.vercel.sh/v1");
+        assert!(resolve_provider(&snap, &selected("vercel", "gpt-5")).is_ok());
+
+        // Legacy client names in `type` under unknown ids keep
+        // working as aliases (hand-written snapshots).
+        let snap = snapshot(serde_json::json!({
+            "legacy-g": {"type": "google", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("legacy-g", "gemini-x"))
+            .expect("legacy google alias resolves");
+        assert!(cfg.google);
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
+
+        // Wire-type fallback for unknown ids: messages -> Anthropic,
+        // responses -> Responses (compat base, Bearer downstream),
+        // completions -> OpenAI-compat chat.
+        let snap = snapshot(serde_json::json!({
+            "custom-a": {"type": "messages", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom-a", "claude-x"))
+            .expect("wire messages row resolves");
+        assert!(cfg.anthropic && !cfg.responses);
+        assert_eq!(cfg.base_url, ANTHROPIC_DEFAULT_BASE_URL.to_string());
+
+        let snap = snapshot(serde_json::json!({
+            "custom-r": {"type": "responses", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom-r", "gpt-4o-mini"))
+            .expect("wire responses row resolves");
+        assert!(cfg.responses && !cfg.azure && !cfg.anthropic);
+        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
+
+        let snap = snapshot(serde_json::json!({
+            "custom-c": {"type": "completions", "api_key": "k",
+                         "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("custom-c", "m"))
+            .expect("wire completions row resolves");
+        assert!(!cfg.responses && !cfg.anthropic && !cfg.azure);
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+
+        // Unknown-id completions without a base_url must NOT
+        // silently route to the OpenAI default base (M1): the
+        // OpenAI default serves only the openai kind and
+        // responses-wire cases, so this fails fast by name.
+        let snap = snapshot(serde_json::json!({
+            "custom-c2": {"type": "completions", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("custom-c2", "gpt-5"))
+            .expect_err("wire completions without a base must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("custom-c2"));
+
+        // unknown id with no base_url -> not-configured naming it.
+        let snap = snapshot(serde_json::json!({
+            "mystery": {"type": "mystery-kind", "api_key": "k"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("mystery", "m"))
+            .expect_err("unknown id without a base must not resolve");
+        assert_eq!(err, ProviderError::provider_not_configured_for("mystery"));
+    }
+
+    #[test]
+    fn resolve_provider_openrouter_vercel_defaults_by_id_or_type() {
+        // By provider id alone (no type): the id defaults apply.
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openrouter", "anthropic/claude-x"))
+            .expect("id-only openrouter resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vercel", "anthropic/claude-x"))
+            .expect("id-only vercel resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://ai-gateway.vercel.sh/v1");
+
+        // By type under a custom id (legacy snapshots carry the
+        // gateway name in `type`): the same defaults apply.
+        let snap = snapshot(serde_json::json!({
+            "my-or": {"type": "openrouter", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("my-or", "gpt-5"))
+            .expect("type-carried openrouter resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+
+        let snap = snapshot(serde_json::json!({
+            "my-vc": {"type": "vercel", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("my-vc", "gpt-5"))
+            .expect("type-carried vercel resolves");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://ai-gateway.vercel.sh/v1");
+
+        // An explicit base_url wins over every default.
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"type": "openrouter", "api_key": "k",
+                           "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openrouter", "gpt-5"))
+            .expect("explicit openrouter base resolves");
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"api_key": "k", "base_url": "http://localhost:9/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vercel", "gpt-5"))
+            .expect("explicit vercel base resolves");
+        assert_eq!(cfg.base_url, "http://localhost:9/v1");
+        assert!(!cfg.responses, "vercel by id stays on chat completions");
+    }
+
+    #[test]
+    fn resolve_provider_responses_selection_override_matrix() {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        // provider_options.api wins over the prefix heuristic in
+        // both directions, at resolution time.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "k"}
+        }));
+        let mut sel = selected("openai", "gpt-4o-mini");
+        sel["provider_options"] = serde_json::json!({"api": "responses"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert!(cfg.responses, "api=responses wins over a chat model id");
+
+        let mut sel = selected("openai", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert!(!cfg.responses, "api=chat wins over the gpt-5 heuristic");
+
+        // The responses wire type under the openai id selects
+        // Responses even for a chat-named model, but an explicit
+        // provider_options.api=chat still wins over the wire type.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "type": "responses", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+            .expect("openai wire-responses entry resolves");
+        assert!(cfg.responses, "wire responses pins Responses");
+        let mut sel = selected("openai", "gpt-4o-mini");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert!(!cfg.responses, "api=chat wins over the responses wire type");
+
+        // The azure kind follows the same selection.
+        let snap = snapshot(serde_json::json!({
+            "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg =
+            resolve_provider_config(&snap, &selected("az", "gpt-5")).expect("azure entry resolves");
+        assert!(cfg.azure && cfg.responses, "azure gpt-5 selects Responses");
+
+        let mut sel = selected("az", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        assert!(
+            cfg.azure && !cfg.responses,
+            "azure api=chat wins over gpt-5"
+        );
+
+        let mut sel = selected("az", "gpt-4o-mini");
+        sel["provider_options"] = serde_json::json!({"api": "responses"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("azure entry resolves");
+        assert!(
+            cfg.azure && cfg.responses,
+            "azure api=responses wins over chat id"
+        );
+    }
+}

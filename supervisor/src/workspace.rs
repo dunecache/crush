@@ -1,0 +1,2512 @@
+//! In-memory workspace registry and lifecycle.
+//!
+//! Mirrors the execution-subset semantics of Go's `internal/backend`:
+//! workspaces are first-wins on duplicate create (keyed by resolved
+//! path), clients hold claims on the workspaces they created, and the
+//! server only shuts down when idle (no live workspaces and no
+//! creates in flight). Agent runs do not exist yet; the teardown path
+//! already runs the per-workspace cancel hook later tasks will wire
+//! runs into, and closes the workspace's DB handle.
+//!
+//! Each workspace's DB lives in its own resolved data directory
+//! (see `resolve_data_dir`), and workspaces that resolve to the
+//! same directory share one pooled, flock-locked connection via
+//! [`crate::db::DbPool`] — mirroring Go's per-workspace
+//! `db.Connect(..., WithDataDirLock(true))` over its refcounted
+//! pool. The server-level data directory carried by the registry
+//! is never a workspace DB fallback.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::config_sync::ConfigSnapshot;
+use crate::db::{self, Db, DbPool};
+use crate::proto;
+
+/// How long a client has to open its first SSE stream after creating
+/// a workspace before the creation hold expires (Go
+/// `DefaultCreateGrace`).
+pub const DEFAULT_CREATE_GRACE: Duration = Duration::from_secs(30);
+/// How long a claim survives after its last SSE stream drops without
+/// an explicit release (Go `DefaultDetachGrace`; overridable via
+/// `CRUSH_SERVER_DETACH_GRACE` seconds).
+pub const DEFAULT_DETACH_GRACE: Duration = Duration::from_secs(10);
+/// How long the server lingers after its last workspace closes before
+/// shutting itself down (Go `DefaultIdleShutdownDelay`; overridable
+/// via `CRUSH_SERVER_IDLE_TIMEOUT` seconds).
+pub const DEFAULT_IDLE_SHUTDOWN_DELAY: Duration = Duration::from_secs(60);
+
+/// Reads a whole-seconds duration from env var `name`, mirroring
+/// Go's `durationFromEnv`: unset, unparseable, or negative falls
+/// back to `def`; zero is accepted (it disables the window).
+fn duration_from_env_secs(name: &str, def: Duration) -> Duration {
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => match v.parse::<i64>() {
+            Ok(secs) if secs >= 0 => Duration::from_secs(secs as u64),
+            _ => def,
+        },
+        _ => def,
+    }
+}
+
+/// Why a registry operation failed. `Display` strings mirror the Go
+/// backend error texts so HTTP handlers can forward them verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryError {
+    /// Create refused because the server is shutting down.
+    Closing,
+    /// `path` was empty on create.
+    PathRequired,
+    /// Client id empty or not a UUID.
+    InvalidClientId,
+    /// Client previously retired via `DELETE /v1/clients/{id}`.
+    ClientRetired,
+    /// A duplicate create disagrees on channels.
+    ChannelMismatch,
+    /// A duplicate create disagrees on prompts.
+    PromptMismatch,
+    /// No workspace with that id.
+    NotFound,
+    /// No session with that id.
+    SessionNotFound,
+    /// The client holds no live stream claim on the workspace.
+    ClientNotAttached,
+    /// Opening the workspace DB failed.
+    Db(String),
+    /// A synced-config mutation failed validation (currently: an
+    /// invalid hook matcher regex, mirroring Go `ValidateHooks`).
+    /// The string names the bad pattern; the mutation is not
+    /// persisted.
+    InvalidConfig(String),
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RegistryError::Closing => write!(f, "server is shutting down"),
+            RegistryError::PathRequired => write!(f, "path is required"),
+            RegistryError::InvalidClientId => write!(f, "invalid client_id"),
+            RegistryError::ClientRetired => write!(f, "client has been retired"),
+            RegistryError::ChannelMismatch => write!(
+                f,
+                "requested channels differ from the existing workspace; channels are an explicit opt-in and are not shared across duplicate creates"
+            ),
+            RegistryError::PromptMismatch => write!(
+                f,
+                "another Crush session already has this directory open with different prompts; --prompt only applies to the session that opens it, so close the others and try again"
+            ),
+            RegistryError::NotFound => write!(f, "workspace not found"),
+            RegistryError::SessionNotFound => write!(f, "session not found"),
+            RegistryError::ClientNotAttached => write!(f, "client not attached"),
+            RegistryError::Db(msg) => write!(f, "{msg}"),
+            RegistryError::InvalidConfig(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+impl From<db::DbError> for RegistryError {
+    fn from(e: db::DbError) -> Self {
+        RegistryError::Db(e.to_string())
+    }
+}
+
+/// One client's claim on a workspace.
+#[derive(Debug, Clone, Default)]
+struct ClientState {
+    /// Live SSE streams. SSE arrives in Task 6; until then creates
+    /// register a hold with `streams == 0` and `attach_client` (called
+    /// by the streams endpoint) bumps it.
+    streams: i64,
+    /// Session this client is viewing; empty means none selected.
+    current_session_id: String,
+    /// Whether the client ever reported a current session.
+    session_reported: bool,
+    /// The client gave up its claim explicitly (`DELETE` workspace)
+    /// while streams were still open. Mirrors Go's `released`: the
+    /// workspace survives until the final stream detaches, which then
+    /// forgets the entry immediately (skipping the detach grace).
+    released: bool,
+    /// Present while the claim is timer-held (creation hold before
+    /// the first stream, or detach grace), mirroring Go's
+    /// `holdTimer != nil`. Armed and cancelled together with
+    /// `hold_gen`.
+    hold: bool,
+    /// Generation of the currently armed hold timer. Every arm and
+    /// every cancel bumps it, so a timer task spawned for an older
+    /// arm finds a mismatched generation on expiry and no-ops —
+    /// the Rust analogue of Go's timer-identity check in
+    /// `expireHold` (a re-armed claim installs a fresh state rather
+    /// than resetting the old timer).
+    hold_gen: u64,
+}
+
+/// One armed hold-timer expiry to spawn after the registry lock is
+/// released (never while holding it: the task sleeps first, then
+/// takes the lock to expire).
+struct HoldTimerArm {
+    workspace_id: String,
+    client_id: String,
+    generation: u64,
+    delay: Duration,
+}
+
+/// A hosted workspace: its wire description plus runtime state.
+pub struct Workspace {
+    /// Wire representation handed to clients.
+    proto: proto::Workspace,
+    /// Resolved absolute path; the dedup key.
+    resolved_path: String,
+    /// Synced config snapshot (the `config` wire value, mutable).
+    config: ConfigSnapshot,
+    /// Per-client claims.
+    clients: HashMap<String, ClientState>,
+    /// Host context set by the hosting application.
+    host_context: proto::HostContext,
+    /// Host theme name set via the theme endpoints (Task 6 scope; the
+    /// value is stored so later tasks can serve it). Empty when unset.
+    pub host_theme: String,
+    /// Pool key of this workspace's resolved data directory; the
+    /// shared pooled connection is released (last ref closes it
+    /// and drops the directory lock) when the workspace shuts down.
+    db_dir: Option<PathBuf>,
+    /// The registry's DB pool, held so `shutdown` can release this
+    /// workspace's reference without registry access.
+    db_pool: Option<Arc<DbPool>>,
+    /// Cancel hooks for runs hosted by this workspace. Runs arrive in
+    /// Task 8; delete fires every hook before closing the DB handle.
+    pub run_cancels: Vec<Box<dyn FnOnce() + Send>>,
+    /// Claim-ended hooks fired (after the registry lock is dropped)
+    /// when a departed client's viewed session became unwatched
+    /// while the workspace survives (Go `cancelUnwatchedRun`). A vec
+    /// like `run_cancels`: a racing loser registers on its orphaned
+    /// supervisor, whose cancel is a harmless no-op.
+    claim_ended_hooks: Vec<ClaimEndedHook>,
+    /// Sessions whose permission requests are granted without
+    /// prompting (`POST .../sessions/{sid}/auto-approve`). The
+    /// permission service that consults this set lands with the P4
+    /// tool port; the flag is recorded now so `crush run` attach
+    /// matches the Go server contract.
+    auto_approved_sessions: HashSet<String>,
+}
+
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workspace")
+            .field("id", &self.proto.id)
+            .field("path", &self.proto.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Workspace {
+    /// Registers (or refreshes) a client's hold claim without a stream.
+    /// A duplicate create from a timer-held claim re-arms it (fresh
+    /// generation, full create grace) and supersedes any earlier
+    /// explicit release: the client is coming back. Live stream
+    /// counts are left alone and arm nothing. Returns the timer to
+    /// spawn after the registry lock is released, when armed.
+    fn register_client(&mut self, client_id: &str, create_grace: Duration) -> Option<HoldTimerArm> {
+        let workspace_id = self.proto.id.clone();
+        let entry = self.clients.entry(client_id.to_string()).or_default();
+        entry.released = false;
+        if entry.streams > 0 {
+            return None;
+        }
+        entry.hold = true;
+        entry.hold_gen += 1;
+        Some(HoldTimerArm {
+            workspace_id,
+            client_id: client_id.to_string(),
+            generation: entry.hold_gen,
+            delay: create_grace,
+        })
+    }
+
+    /// Forgets a client's claim entry entirely (mirrors Go's
+    /// `forgetClient` minus the SSE publish, which is Task 6).
+    fn forget_client(&mut self, client_id: &str) {
+        self.clients.remove(client_id);
+    }
+
+    /// Number of clients with at least one live stream viewing
+    /// `session_id` (creation holds do not count), as in Go's
+    /// `AttachedClientsForSession`.
+    pub fn attached_clients_for_session(&self, session_id: &str) -> i64 {
+        self.clients
+            .values()
+            .filter(|c| c.streams > 0 && c.current_session_id == session_id)
+            .count() as i64
+    }
+
+    /// Cancels hosted runs and releases this workspace's pooled DB
+    /// reference. Called once when the workspace leaves the
+    /// registry; the last release for a data directory closes the
+    /// shared connection and releases its lock.
+    pub fn shutdown(&mut self) {
+        let cancels: Vec<Box<dyn FnOnce() + Send>> = std::mem::take(&mut self.run_cancels);
+        for cancel in cancels {
+            cancel();
+        }
+        if let Some(key) = self.db_dir.take()
+            && let Some(pool) = self.db_pool.take()
+        {
+            pool.release(&key);
+        }
+    }
+
+    /// Returns the workspace's proto view, with the synced config
+    /// snapshot reflected into the `config` field. The creator's
+    /// `env` is stripped (Go parity: proto responses must not leak
+    /// workspace Env); the internal copy is kept for first-wins
+    /// mismatch logging on duplicate creates.
+    pub fn to_proto(&self) -> proto::Workspace {
+        let mut out = self.proto.clone();
+        out.env.clear();
+        let snapshot_nonempty = match self.config.as_value() {
+            Value::Object(map) => !map.is_empty(),
+            Value::Null => false,
+            _ => true,
+        };
+        if out.config.is_some() || snapshot_nonempty {
+            out.config = Some(self.config.as_value().clone());
+        }
+        out
+    }
+}
+
+struct RegistryInner {
+    workspaces: HashMap<String, Workspace>,
+    /// Resolved path -> workspace id, for first-wins dedup.
+    path_index: HashMap<String, String>,
+    /// Retired client ids; never pruned (see Go's Backend).
+    retired: HashMap<String, ()>,
+    /// Creates committed to the slow path but not yet registered.
+    pending: usize,
+    /// Latched once shutdown is committed.
+    closing: bool,
+    /// False on an explicitly started server (`crush server`): idle
+    /// shutdown is refused outright, mirroring Go's `idleShutdown`.
+    /// Spawned servers keep the default true.
+    idle_shutdown: bool,
+    /// False on an explicitly started server: claims ending do not
+    /// tear workspaces down (headless work continues). Mirrors Go's
+    /// `autoClose`.
+    auto_close: bool,
+    /// Creation-hold window (Go `createGrace`).
+    create_grace: Duration,
+    /// Detach-grace window (Go `detachGrace`).
+    detach_grace: Duration,
+    /// Idle-shutdown linger (Go `lingerDelay`).
+    idle_shutdown_delay: Duration,
+    /// Generation of the armed idle-shutdown timer; bumped on every
+    /// arm and cancel so stale expiries no-op (Go stops the timer).
+    idle_gen: u64,
+    /// Whether an idle-shutdown timer task is currently armed.
+    idle_armed: bool,
+}
+
+/// What scheduling the idle shutdown decided, to act on after the
+/// registry lock is released.
+enum IdleAction {
+    None,
+    Arm { generation: u64, delay: Duration },
+    FireNow,
+}
+
+/// The graceful-shutdown callback the idle timer invokes.
+type ShutdownCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Claim-ended hook: called with the session id a departed client
+/// was viewing once no remaining client views it.
+type ClaimEndedHook = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Thread-safe workspace registry shared by the HTTP server.
+#[derive(Clone)]
+pub struct Registry {
+    inner: Arc<Mutex<RegistryInner>>,
+    /// Server-level data directory from `--data-dir`. Retained for
+    /// constructor compatibility only: workspace DBs resolve their
+    /// directory per workspace (see `resolve_data_dir`), never
+    /// from this value.
+    data_dir: PathBuf,
+    /// Refcounted pool of locked, shared DB connections keyed by
+    /// resolved per-workspace data directory.
+    db_pool: Arc<DbPool>,
+    /// Busy-session probe set: `(workspace_id, session_id)` pairs a
+    /// run supervisor currently reports busy (active or accepted).
+    /// A leaf lock: it is never held while acquiring another lock,
+    /// so supervisors may mirror into it under their own lock.
+    session_busy: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Graceful-shutdown callback invoked when the idle timer fires
+    /// (Go `shutdownFn`); `None` disables idle scheduling entirely,
+    /// as in Go. Set by the server at startup; a leaf lock, never
+    /// held while acquiring the registry lock.
+    shutdown_fn: Arc<Mutex<Option<ShutdownCallback>>>,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry").finish_non_exhaustive()
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
+impl Registry {
+    /// Creates an empty registry. `data_dir` is the server-level
+    /// directory (kept for compatibility); workspace DBs resolve
+    /// per workspace at create time.
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self::for_data_dir(data_dir, true, true)
+    }
+
+    /// Creates a registry for an explicitly started server: idle
+    /// shutdown refused and workspace auto-close disabled, mirroring
+    /// Go's `DisableIdleShutdown`/`DisableWorkspaceAutoClose`.
+    pub fn explicit(data_dir: PathBuf) -> Self {
+        Self::for_data_dir(data_dir, false, false)
+    }
+
+    fn for_data_dir(data_dir: PathBuf, idle_shutdown: bool, auto_close: bool) -> Self {
+        Registry {
+            inner: Arc::new(Mutex::new(RegistryInner {
+                workspaces: HashMap::new(),
+                path_index: HashMap::new(),
+                retired: HashMap::new(),
+                pending: 0,
+                closing: false,
+                idle_shutdown,
+                auto_close,
+                create_grace: DEFAULT_CREATE_GRACE,
+                detach_grace: duration_from_env_secs(
+                    "CRUSH_SERVER_DETACH_GRACE",
+                    DEFAULT_DETACH_GRACE,
+                ),
+                idle_shutdown_delay: duration_from_env_secs(
+                    "CRUSH_SERVER_IDLE_TIMEOUT",
+                    DEFAULT_IDLE_SHUTDOWN_DELAY,
+                ),
+                idle_gen: 0,
+                idle_armed: false,
+            })),
+            data_dir,
+            db_pool: Arc::new(DbPool::new()),
+            session_busy: Arc::new(Mutex::new(HashSet::new())),
+            shutdown_fn: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner.lock().expect("registry mutex poisoned")
+    }
+
+    fn admit_locked(inner: &RegistryInner, client_id: &str) -> Result<(), RegistryError> {
+        if inner.closing {
+            return Err(RegistryError::Closing);
+        }
+        if inner.retired.contains_key(client_id) {
+            return Err(RegistryError::ClientRetired);
+        }
+        Ok(())
+    }
+
+    /// The registered graceful-shutdown callback, if any.
+    fn shutdown_fn(&self) -> Option<ShutdownCallback> {
+        self.shutdown_fn
+            .lock()
+            .expect("shutdown callback mutex poisoned")
+            .clone()
+    }
+
+    fn has_shutdown_fn(&self) -> bool {
+        self.shutdown_fn().is_some()
+    }
+
+    /// Registers the graceful-shutdown callback the idle timer
+    /// invokes on expiry (Go `shutdownFn`). The server wires this to
+    /// the same signal the control `shutdown` command fires.
+    pub fn set_idle_shutdown_callback<F>(&self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self
+            .shutdown_fn
+            .lock()
+            .expect("shutdown callback mutex poisoned") = Some(Arc::new(callback));
+    }
+
+    /// Overrides the creation-hold window (tests).
+    pub fn set_create_grace(&self, grace: Duration) {
+        self.lock().create_grace = grace;
+    }
+
+    /// Overrides the detach-grace window (tests). Zero restores
+    /// tear-down-immediately on the last stream drop.
+    pub fn set_detach_grace(&self, grace: Duration) {
+        self.lock().detach_grace = grace;
+    }
+
+    /// Overrides the idle-shutdown linger (tests). Zero restores
+    /// shut-down-immediately when the registry goes idle.
+    pub fn set_idle_shutdown_delay(&self, delay: Duration) {
+        self.lock().idle_shutdown_delay = delay;
+    }
+
+    /// The creation-hold window.
+    pub fn create_grace(&self) -> Duration {
+        self.lock().create_grace
+    }
+
+    /// The detach-grace window.
+    pub fn detach_grace(&self) -> Duration {
+        self.lock().detach_grace
+    }
+
+    /// The idle-shutdown linger.
+    pub fn idle_shutdown_delay(&self) -> Duration {
+        self.lock().idle_shutdown_delay
+    }
+
+    /// Cancels any armed idle-shutdown timer (generation bump; the
+    /// spawned task no-ops when it wakes). Caller holds the lock.
+    fn cancel_idle_locked(inner: &mut RegistryInner) {
+        inner.idle_gen += 1;
+        inner.idle_armed = false;
+    }
+
+    /// Decides the idle shutdown after the registry may have gone
+    /// idle, mirroring Go's `scheduleShutdownIfIdleLocked`: nothing
+    /// when disabled, closing, already armed, unhosted callback-less,
+    /// or not idle; fire-now (latching closing) when lingering is
+    /// disabled; otherwise arm one timer. Caller holds the lock.
+    fn schedule_idle_locked(inner: &mut RegistryInner, has_shutdown_fn: bool) -> IdleAction {
+        if !inner.idle_shutdown
+            || inner.closing
+            || inner.idle_armed
+            || !has_shutdown_fn
+            || !inner.workspaces.is_empty()
+            || inner.pending > 0
+        {
+            return IdleAction::None;
+        }
+        if inner.idle_shutdown_delay.is_zero() {
+            inner.closing = true;
+            return IdleAction::FireNow;
+        }
+        inner.idle_gen += 1;
+        inner.idle_armed = true;
+        IdleAction::Arm {
+            generation: inner.idle_gen,
+            delay: inner.idle_shutdown_delay,
+        }
+    }
+
+    /// Spawns one hold-timer expiry task. Returns false when no
+    /// tokio runtime is current (synchronous embedders): the arm is
+    /// dropped and the hold simply never expires on its own.
+    fn spawn_hold_timer(&self, arm: HoldTimerArm) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let registry = self.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(arm.delay).await;
+            registry.expire_hold(&arm.workspace_id, &arm.client_id, arm.generation);
+        });
+        true
+    }
+
+    fn spawn_hold_arms(&self, arms: Vec<HoldTimerArm>) {
+        for arm in arms {
+            self.spawn_hold_timer(arm);
+        }
+    }
+
+    /// Spawns one idle-timer expiry task; false without a runtime.
+    fn spawn_idle_timer(&self, generation: u64, delay: Duration) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let registry = self.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            registry.idle_timer_expired(generation);
+        });
+        true
+    }
+
+    /// Acts on an [`IdleAction`] decided under the lock, now that it
+    /// is released.
+    fn apply_idle_action(&self, action: IdleAction) {
+        match action {
+            IdleAction::None => {}
+            IdleAction::Arm { generation, delay } => {
+                self.spawn_idle_timer(generation, delay);
+            }
+            IdleAction::FireNow => {
+                if let Some(callback) = self.shutdown_fn() {
+                    callback();
+                }
+            }
+        }
+    }
+
+    /// Body of a hold-timer expiry (Go `expireHold`): valid only
+    /// while the claim is still timer-held at the armed generation
+    /// with no live streams; forgets that claim, and tears the
+    /// workspace down when it was the last claim and auto-close is
+    /// on. Stale fires (re-armed, attached, released) no-op.
+    fn expire_hold(&self, workspace_id: &str, client_id: &str, generation: u64) {
+        let mut removed: Option<Workspace> = None;
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
+        let mut action = IdleAction::None;
+        {
+            let mut inner = self.lock();
+            let valid = inner.workspaces.get(workspace_id).is_some_and(|ws| {
+                ws.clients.get(client_id).is_some_and(|entry| {
+                    entry.hold && entry.hold_gen == generation && entry.streams == 0
+                })
+            });
+            if !valid {
+                return;
+            }
+            let auto_close = inner.auto_close;
+            let key = inner
+                .workspaces
+                .get_mut(workspace_id)
+                .expect("checked above")
+                .resolved_path
+                .clone();
+            let ws = inner
+                .workspaces
+                .get_mut(workspace_id)
+                .expect("checked above");
+            let viewing = ws
+                .clients
+                .get(client_id)
+                .map(|entry| entry.current_session_id.clone())
+                .unwrap_or_default();
+            ws.forget_client(client_id);
+            let last_claim = auto_close && ws.clients.is_empty();
+            if last_claim && let Some(ws) = inner.workspaces.remove(workspace_id) {
+                if inner.path_index.get(&key).map(|v| v.as_str()) == Some(workspace_id) {
+                    inner.path_index.remove(&key);
+                }
+                removed = Some(ws);
+            }
+            if removed.is_some() {
+                action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+            } else if auto_close {
+                // Go `claimEnded`: auto-close on and the workspace
+                // survives — cancel the run the departed client was
+                // viewing if nobody else views it now.
+                if let Some(ws) = inner.workspaces.get(workspace_id) {
+                    claim_ended = Self::unwatched_claim_hooks(ws, &viewing);
+                }
+            }
+        }
+        Self::fire_claim_ended_hooks(claim_ended);
+        if let Some(mut ws) = removed {
+            ws.shutdown();
+        }
+        self.apply_idle_action(action);
+    }
+
+    /// Body of the idle-shutdown timer (Go `maybeShutdown`):
+    /// shuts down only if still idle at expiry, latching closing
+    /// under the lock so a racing create is refused.
+    fn idle_timer_expired(&self, generation: u64) {
+        let fire = {
+            let mut inner = self.lock();
+            if generation != inner.idle_gen || !inner.idle_armed {
+                return;
+            }
+            inner.idle_armed = false;
+            if inner.closing
+                || !inner.idle_shutdown
+                || !inner.workspaces.is_empty()
+                || inner.pending > 0
+            {
+                return;
+            }
+            inner.closing = true;
+            true
+        };
+        if fire && let Some(callback) = self.shutdown_fn() {
+            callback();
+        }
+    }
+
+    /// Starts the idle-shutdown timer on a registry hosting nothing
+    /// yet (Go `ArmIdleShutdown`, called by the server once its
+    /// listener is bound). With lingering disabled the create grace
+    /// stands in, so a fresh server cannot exit before its client
+    /// creates anything. No-op on explicit servers, when closing,
+    /// already armed, busy, or callback-less.
+    pub fn arm_idle_shutdown(&self) {
+        let action = {
+            let mut inner = self.lock();
+            if !inner.idle_shutdown
+                || inner.closing
+                || inner.idle_armed
+                || !self.has_shutdown_fn()
+                || !inner.workspaces.is_empty()
+                || inner.pending > 0
+            {
+                IdleAction::None
+            } else {
+                let delay = if inner.idle_shutdown_delay.is_zero() {
+                    inner.create_grace
+                } else {
+                    inner.idle_shutdown_delay
+                };
+                inner.idle_gen += 1;
+                inner.idle_armed = true;
+                IdleAction::Arm {
+                    generation: inner.idle_gen,
+                    delay,
+                }
+            }
+        };
+        self.apply_idle_action(action);
+    }
+
+    /// Creates a workspace from `args`, or returns the existing one
+    /// for the same resolved path (first-wins: the new request's
+    /// flags are logged and ignored, except that channel or prompt
+    /// disagreements are refused outright, as in Go).
+    ///
+    /// `args.id` is ignored: the server mints the id, again as in Go.
+    pub fn create(&self, args: proto::Workspace) -> Result<proto::Workspace, RegistryError> {
+        if args.path.is_empty() {
+            return Err(RegistryError::PathRequired);
+        }
+        let client_id = validate_client_id(&args.client_id)?;
+        let key = resolve_key(&args.path);
+
+        // The carried config snapshot is validated before the
+        // duplicate-create first-wins join below, mirroring Go's
+        // load-time `ValidateHooks` (`internal/config/load.go:287`):
+        // a duplicate create carrying a different snapshot with an
+        // invalid hook matcher regex fails loudly with the same
+        // `InvalidConfig` error as a fresh create (which revalidates
+        // the same snapshot in `create_slow` — same function, so the
+        // two checks cannot disagree) instead of silently joining
+        // and discarding the bad snapshot. Bounded impact noted in
+        // review: the discarded snapshot was never stored or fired,
+        // the Go client pre-validates, and the gate's runtime
+        // skip-with-warning is the backstop — but loud admission
+        // beats a silent 200. Valid duplicates still join
+        // first-wins unchanged, snapshot discarded as before.
+        let carried = ConfigSnapshot::new(args.config.clone());
+        if let Err(msg) = crate::gate::validate_hook_matchers(carried.as_value()) {
+            return Err(RegistryError::InvalidConfig(msg));
+        }
+
+        let mut arms: Vec<HoldTimerArm> = Vec::new();
+        {
+            let mut inner = self.lock();
+            Self::admit_locked(&inner, &client_id)?;
+            // A client is arriving: cancel any pending idle shutdown
+            // so we never hand back a workspace on a server that is
+            // about to tear itself down (Go `cancelShutdownLocked`).
+            Self::cancel_idle_locked(&mut inner);
+            if let Some(existing_id) = inner.path_index.get(&key).cloned() {
+                let grace = inner.create_grace;
+                let existing = inner
+                    .workspaces
+                    .get_mut(&existing_id)
+                    .expect("path index points at a live workspace");
+                join_mismatch(&existing.proto, &args)?;
+                log_first_wins_mismatch(&existing.proto, &args);
+                if let Some(arm) = existing.register_client(&client_id, grace) {
+                    arms.push(arm);
+                }
+                let out = existing.to_proto();
+                drop(inner);
+                self.spawn_hold_arms(arms);
+                return Ok(out);
+            }
+            inner.pending += 1;
+        }
+
+        // Slow path: open the DB outside the lock. A teardown racing
+        // this create observes `pending > 0` and declines to reap the
+        // server out from under the workspace being born.
+        let (outcome, slow_arms) = self.create_slow(&args, &client_id, &key);
+        arms.extend(slow_arms);
+
+        let action = {
+            let mut inner = self.lock();
+            inner.pending = inner.pending.saturating_sub(1);
+            // Go's deferred settle: schedule unconditionally — it
+            // no-ops unless the registry is now genuinely idle. This
+            // covers a create that failed, and one that deduped onto
+            // a workspace retired/deleted while this create was
+            // pending (that teardown's own scheduling was declined
+            // with `pending > 0`, so only the settle can re-arm).
+            Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn())
+        };
+        self.spawn_hold_arms(arms);
+        self.apply_idle_action(action);
+        outcome
+    }
+
+    fn create_slow(
+        &self,
+        args: &proto::Workspace,
+        client_id: &str,
+        key: &str,
+    ) -> (Result<proto::Workspace, RegistryError>, Vec<HoldTimerArm>) {
+        // The carried config snapshot is validated before anything
+        // is admitted, mirroring Go's load-time `ValidateHooks`
+        // (`internal/config/load.go:287`): an invalid hook matcher
+        // regex fails the create loudly, naming the bad pattern,
+        // rather than reaching the gate. The Go client pre-validates
+        // its own config; this guards direct proto entry.
+        let config = ConfigSnapshot::new(args.config.clone());
+        if let Err(msg) = crate::gate::validate_hook_matchers(config.as_value()) {
+            return (Err(RegistryError::InvalidConfig(msg)), Vec::new());
+        }
+        // Per-workspace data directory (Go parity: `config.Init`
+        // resolves it from the workspace path, the client's
+        // `--data-dir`, and the config snapshot). Opening goes
+        // through the refcounted pool, which takes the directory
+        // flock on first use — a `DataDirLocked` failure (with the
+        // owner pid) surfaces verbatim as the create error.
+        let resolved_dir = resolve_data_dir(args, key);
+        let db_key = match self.db_pool.acquire(&resolved_dir) {
+            Ok(key) => key,
+            Err(e) => return (Err(RegistryError::Db(e.to_string())), Vec::new()),
+        };
+        let id = new_uuid();
+        let mut proto_ws = args.clone();
+        proto_ws.id = id.clone();
+        proto_ws.data_dir = resolved_dir.display().to_string();
+        if proto_ws.version.is_empty() {
+            proto_ws.version = env!("CARGO_PKG_VERSION").to_string();
+        }
+        // The snapshot is the source of truth for later config reads;
+        // keep an explicit config value on the wire view only when the
+        // client sent one (or later mutations create one).
+        let ws = Workspace {
+            proto: proto_ws,
+            resolved_path: key.to_string(),
+            config,
+            clients: HashMap::new(),
+            host_context: proto::HostContext::default(),
+            host_theme: String::new(),
+            db_dir: Some(db_key),
+            db_pool: Some(self.db_pool.clone()),
+            run_cancels: Vec::new(),
+            claim_ended_hooks: Vec::new(),
+            auto_approved_sessions: HashSet::new(),
+        };
+
+        let mut inner = self.lock();
+        // Re-check admission and the index: the client may have
+        // retired, or a concurrent create may have won, while the DB
+        // was opening above.
+        if let Err(e) = Self::admit_locked(&inner, client_id) {
+            drop(inner);
+            let mut ws = ws;
+            ws.shutdown();
+            return (Err(e), Vec::new());
+        }
+        if let Some(existing_id) = inner.path_index.get(key).cloned() {
+            let grace = inner.create_grace;
+            let existing = inner
+                .workspaces
+                .get_mut(&existing_id)
+                .expect("path index points at a live workspace");
+            let mismatch = join_mismatch(&existing.proto, args);
+            match mismatch {
+                Ok(()) => {
+                    log_first_wins_mismatch(&existing.proto, args);
+                    let arm = existing.register_client(client_id, grace);
+                    let out = existing.to_proto();
+                    drop(inner);
+                    let mut ws = ws;
+                    ws.shutdown();
+                    return (Ok(out), arm.into_iter().collect());
+                }
+                Err(e) => {
+                    drop(inner);
+                    let mut ws = ws;
+                    ws.shutdown();
+                    return (Err(e), Vec::new());
+                }
+            }
+        }
+        let grace = inner.create_grace;
+        let mut ws = ws;
+        let arm = ws.register_client(client_id, grace);
+        let out = ws.to_proto();
+        inner.path_index.insert(key.to_string(), out.id.clone());
+        inner.workspaces.insert(out.id.clone(), ws);
+        (Ok(out), arm.into_iter().collect())
+    }
+
+    /// Returns the proto view of workspace `id`.
+    pub fn get(&self, id: &str) -> Result<proto::Workspace, RegistryError> {
+        let inner = self.lock();
+        match inner.workspaces.get(id) {
+            Some(ws) => Ok(ws.to_proto()),
+            None => Err(RegistryError::NotFound),
+        }
+    }
+
+    /// Returns every live workspace's proto view.
+    pub fn list(&self) -> Vec<proto::Workspace> {
+        let inner = self.lock();
+        inner.workspaces.values().map(Workspace::to_proto).collect()
+    }
+
+    /// Deletes workspace `id` on behalf of `client_id`, mirroring
+    /// Go's `DeleteWorkspace`/`releaseHoldLocked`: a hold-only claim
+    /// is forgotten (tearing the workspace down if it was the last
+    /// claim); a client with live streams is merely marked released
+    /// and the workspace survives until its streams drain. With
+    /// auto-close disabled, a delete against an unclaimed workspace
+    /// tears it down.
+    pub fn delete(&self, id: &str, client_id: &str) -> Result<(), RegistryError> {
+        validate_client_id(client_id)?;
+        let mut removed: Option<Workspace> = None;
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
+        let mut action = IdleAction::None;
+        let mut survives = false;
+        {
+            let mut inner = self.lock();
+            let auto_close = inner.auto_close;
+            let Some(ws) = inner.workspaces.get_mut(id) else {
+                return Ok(());
+            };
+            match ws.clients.get(client_id) {
+                None => {
+                    if auto_close || !ws.clients.is_empty() {
+                        return Ok(());
+                    }
+                }
+                Some(entry) if entry.streams > 0 => {
+                    // Explicit release while streams are live: stop
+                    // any hold timer and remember the release so the
+                    // final detach tears down immediately, skipping
+                    // the detach grace (Go `releaseHoldLocked`).
+                    let entry = ws.clients.get_mut(client_id).expect("just read");
+                    entry.released = true;
+                    entry.hold_gen += 1;
+                    return Ok(());
+                }
+                Some(_) => {
+                    // Hold-only (or detach-grace) claim: forget it
+                    // now — explicit release skips every grace.
+                    let viewing = ws
+                        .clients
+                        .get(client_id)
+                        .map(|entry| entry.current_session_id.clone())
+                        .unwrap_or_default();
+                    ws.forget_client(client_id);
+                    if !ws.clients.is_empty() {
+                        // Go `releaseHoldLocked` cancels the unwatched
+                        // run unconditionally on this path (no
+                        // auto-close gate, unlike `claimEnded`).
+                        claim_ended = Self::unwatched_claim_hooks(ws, &viewing);
+                        survives = true;
+                    }
+                }
+            }
+            if !survives {
+                let key = ws.resolved_path.clone();
+                if let Some(ws) = inner.workspaces.remove(id) {
+                    if inner.path_index.get(&key).map(|v| v.as_str()) == Some(id) {
+                        inner.path_index.remove(&key);
+                    }
+                    removed = Some(ws);
+                }
+                if removed.is_some() {
+                    action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+                }
+            }
+        }
+        Self::fire_claim_ended_hooks(claim_ended);
+        if let Some(mut ws) = removed {
+            ws.shutdown();
+        }
+        self.apply_idle_action(action);
+        Ok(())
+    }
+
+    /// Registers one live stream for `client_id` on workspace `id`,
+    /// converting a creation hold into a stream claim. Used by the
+    /// events endpoint (Task 6).
+    pub fn attach_client(&self, workspace_id: &str, client_id: &str) -> Result<(), RegistryError> {
+        validate_client_id(client_id)?;
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let entry = ws.clients.entry(client_id.to_string()).or_default();
+        // First (or reconnecting) stream cancels any armed hold
+        // timer: generation bump makes its expiry a no-op.
+        entry.hold = false;
+        entry.hold_gen += 1;
+        entry.streams += 1;
+        Ok(())
+    }
+
+    /// Releases one live stream for `client_id`, mirroring Go's
+    /// `detachStream`: when the last stream drops and no hold is
+    /// pending, an unreleased claim enters the detach grace (a
+    /// momentary drop must not lose the workspace); a released
+    /// claim, a zero grace, or a runtime-less caller forgets the
+    /// claim immediately. A workspace left with no claims is torn
+    /// down unless auto-close is disabled.
+    pub fn detach_client(&self, workspace_id: &str, client_id: &str) {
+        let mut removed: Option<Workspace> = None;
+        let mut arm: Option<HoldTimerArm> = None;
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
+        let mut action = IdleAction::None;
+        {
+            let mut inner = self.lock();
+            let auto_close = inner.auto_close;
+            let grace = inner.detach_grace;
+            let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+            let Some(ws) = inner.workspaces.get_mut(workspace_id) else {
+                return;
+            };
+            let mut forget = false;
+            let mut viewing = String::new();
+            if let Some(entry) = ws.clients.get_mut(client_id) {
+                if entry.streams > 0 {
+                    entry.streams -= 1;
+                }
+                if entry.streams == 0 && !entry.hold {
+                    if !grace.is_zero() && !entry.released && has_runtime {
+                        entry.hold = true;
+                        entry.hold_gen += 1;
+                        arm = Some(HoldTimerArm {
+                            workspace_id: workspace_id.to_string(),
+                            client_id: client_id.to_string(),
+                            generation: entry.hold_gen,
+                            delay: grace,
+                        });
+                    } else {
+                        forget = true;
+                        viewing = entry.current_session_id.clone();
+                    }
+                }
+            }
+            if forget {
+                ws.forget_client(client_id);
+                if auto_close && ws.clients.is_empty() {
+                    let key = ws.resolved_path.clone();
+                    if let Some(ws) = inner.workspaces.remove(workspace_id) {
+                        if inner.path_index.get(&key).map(|v| v.as_str()) == Some(workspace_id) {
+                            inner.path_index.remove(&key);
+                        }
+                        removed = Some(ws);
+                    }
+                }
+            }
+            if removed.is_some() {
+                action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+            } else if forget && auto_close {
+                // Go `claimEnded` (forget path only; an armed detach
+                // grace keeps the claim — and its viewer — alive).
+                if let Some(ws) = inner.workspaces.get(workspace_id) {
+                    claim_ended = Self::unwatched_claim_hooks(ws, &viewing);
+                }
+            }
+        }
+        Self::fire_claim_ended_hooks(claim_ended);
+        if let Some(arm) = arm {
+            self.spawn_hold_timer(arm);
+        }
+        if let Some(mut ws) = removed {
+            ws.shutdown();
+        }
+        self.apply_idle_action(action);
+    }
+
+    /// Records the session `client_id` is viewing in workspace
+    /// `workspace_id`. The client must hold a live stream claim.
+    pub fn set_current_session(
+        &self,
+        workspace_id: &str,
+        client_id: &str,
+        session_id: &str,
+    ) -> Result<(), RegistryError> {
+        validate_client_id(client_id)?;
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let entry = ws
+            .clients
+            .get_mut(client_id)
+            .filter(|c| c.streams > 0)
+            .ok_or(RegistryError::ClientNotAttached)?;
+        entry.current_session_id = session_id.to_string();
+        entry.session_reported = true;
+        Ok(())
+    }
+
+    /// Returns the session `client_id` is viewing, plus whether it
+    /// ever reported one. Unknown clients report `(None, false)`.
+    pub fn client_current_session(
+        &self,
+        workspace_id: &str,
+        client_id: &str,
+    ) -> (Option<String>, bool) {
+        let inner = self.lock();
+        let Some(ws) = inner.workspaces.get(workspace_id) else {
+            return (None, false);
+        };
+        match ws.clients.get(client_id) {
+            Some(entry) => (
+                Some(entry.current_session_id.clone()),
+                entry.session_reported,
+            ),
+            None => (None, false),
+        }
+    }
+
+    /// Distinct sessions currently being viewed by attached
+    /// clients with at least one live stream, sorted for
+    /// determinism (Go backend `viewedSessions`): hold-only
+    /// clients and clients on the landing screen (no reported
+    /// session) do not contribute.
+    pub fn viewed_sessions(&self, workspace_id: &str) -> Vec<String> {
+        let inner = self.lock();
+        let Some(ws) = inner.workspaces.get(workspace_id) else {
+            return Vec::new();
+        };
+        let mut set = std::collections::BTreeSet::new();
+        for entry in ws.clients.values() {
+            if entry.streams > 0 && !entry.current_session_id.is_empty() {
+                set.insert(entry.current_session_id.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Resolves the root (topmost) session id for `session_id` by
+    /// walking `parent_session_id` links in the workspace DB. The
+    /// walk is capped at 4 hops (Go `maxSessionAncestryDepth`), and a
+    /// missing session anywhere in the chain is an error so callers
+    /// fail open, mirroring Go's `RootSessionID` error arm.
+    pub fn root_session_id(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<String, RegistryError> {
+        const MAX_SESSION_ANCESTRY_DEPTH: usize = 4;
+        if session_id.is_empty() {
+            return Ok(session_id.to_string());
+        }
+        self.with_db(workspace_id, |db| {
+            let mut cur = session_id.to_string();
+            for _ in 0..MAX_SESSION_ANCESTRY_DEPTH {
+                let sess = db
+                    .get_session(&cur)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .ok_or(RegistryError::SessionNotFound)?;
+                match sess.parent_session_id {
+                    Some(parent) if !parent.is_empty() && parent != cur => {
+                        cur = parent;
+                    }
+                    _ => return Ok(cur),
+                }
+            }
+            Ok(cur)
+        })
+    }
+
+    /// Runs `f` with workspace `workspace_id`'s pooled DB handle.
+    /// The registry lock is held first, then the pool lock, so
+    /// lock ordering is always registry -> pool.
+    pub fn with_db<R>(
+        &self,
+        workspace_id: &str,
+        f: impl FnOnce(&Db) -> Result<R, RegistryError>,
+    ) -> Result<R, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let key = ws.db_dir.as_ref().ok_or(RegistryError::NotFound)?;
+        self.db_pool
+            .with_db(key, f)
+            .ok_or(RegistryError::NotFound)?
+    }
+
+    /// The workspace's resolved absolute path (its dedup key): the
+    /// working directory shell commands run in.
+    pub fn workspace_path(&self, workspace_id: &str) -> Result<PathBuf, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(PathBuf::from(&ws.resolved_path))
+    }
+
+    /// The workspace's resolved data directory (the DB pool key):
+    /// oversized shell output spills under it.
+    pub fn workspace_data_dir(&self, workspace_id: &str) -> Result<PathBuf, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.db_dir.clone().ok_or(RegistryError::NotFound)
+    }
+
+    /// The workspace's stored creator env entries parsed as
+    /// `(key, value)` pairs (entries without `=` or with an empty
+    /// key are skipped), for shell commands — Go appends
+    /// `ws.Env` over the inherited environment. Unknown workspaces
+    /// report no entries. The internal copy is read directly;
+    /// [`Workspace::to_proto`] stripping never applies here.
+    pub fn workspace_env(&self, workspace_id: &str) -> Vec<(String, String)> {
+        let inner = self.lock();
+        let Some(ws) = inner.workspaces.get(workspace_id) else {
+            return Vec::new();
+        };
+        ws.proto
+            .env
+            .iter()
+            .filter_map(|entry| {
+                let (key, value) = entry.split_once('=')?;
+                if key.is_empty() {
+                    return None;
+                }
+                Some((key.to_string(), value.to_string()))
+            })
+            .collect()
+    }
+
+    /// Applies a `config/set` mutation to the workspace snapshot.
+    /// The mutated snapshot is validated the way Go revalidates on
+    /// reload (`internal/config/store.go:1506`): an invalid hook
+    /// matcher regex rejects the set loudly, naming the bad
+    /// pattern, and the previous snapshot stays in place.
+    pub fn config_apply_set(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let previous = ws.config.clone();
+        ws.config.apply_set(key, value);
+        if let Err(msg) = crate::gate::validate_hook_matchers(ws.config.as_value()) {
+            ws.config = previous;
+            return Err(RegistryError::InvalidConfig(msg));
+        }
+        Ok(())
+    }
+
+    /// Marks `session_id` auto-approved: every permission request it
+    /// raises is granted without prompting, mirroring Go's
+    /// `Backend.AutoApproveSession`.
+    pub fn auto_approve_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.auto_approved_sessions.insert(session_id.to_string());
+        Ok(())
+    }
+
+    /// Sets the workspace's reported permission mode (the wire
+    /// `permission_mode` field), keeping `GET workspace` in step
+    /// with the enforced mode the permission broker holds.
+    pub fn set_permission_mode(&self, workspace_id: &str, mode: &str) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.proto.permission_mode = mode.to_string();
+        Ok(())
+    }
+
+    /// Reports whether `session_id` was auto-approved for
+    /// `workspace_id`. Unknown workspaces report false.
+    pub fn is_session_auto_approved(&self, workspace_id: &str, session_id: &str) -> bool {
+        let inner = self.lock();
+        inner
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|ws| ws.auto_approved_sessions.contains(session_id))
+    }
+
+    /// Applies a `config/remove` mutation to the workspace snapshot.
+    pub fn config_apply_remove(&self, workspace_id: &str, key: &str) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.config.apply_remove(key);
+        Ok(())
+    }
+
+    /// Applies a `config/model` mutation to the workspace snapshot at
+    /// `models.<model_type>`.
+    pub fn config_apply_model(
+        &self,
+        workspace_id: &str,
+        model_type: &str,
+        model: &Value,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.config.apply_model(model_type, model);
+        Ok(())
+    }
+
+    /// Lists the workspace's repository-scoped disabled MCP
+    /// servers (Go `MCPDisabledServers`), ordered by name.
+    pub fn mcp_disabled_servers(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_mcp_disabled_servers()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Lists the workspace's repository-scoped enabled-override
+    /// MCP servers (Go `MCPServersEnabled`), ordered by name.
+    pub fn mcp_enabled_servers(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_mcp_enabled_servers()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Applies a repository-scoped MCP override to the workspace
+    /// DB (Go `session.SetMCPServerDisabled`): disabling inserts
+    /// into the disabled set and drops any enabled override;
+    /// enabling drops the disabled entry and records an enabled
+    /// override unconditionally.
+    pub fn set_mcp_server_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        disabled: bool,
+    ) -> Result<(), RegistryError> {
+        self.with_db(workspace_id, |db| {
+            if disabled {
+                db.insert_mcp_disabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                db.delete_mcp_enabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+            } else {
+                db.delete_mcp_disabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                db.insert_mcp_enabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reports whether `name` has a repository-scoped MCP
+    /// override (disabled or enabled), which takes precedence
+    /// over the config entry (Go `session.HasMCPOverride`).
+    pub fn has_mcp_override(&self, workspace_id: &str, name: &str) -> Result<bool, RegistryError> {
+        let disabled = self.mcp_disabled_servers(workspace_id)?;
+        if disabled.iter().any(|n| n == name) {
+            return Ok(true);
+        }
+        let enabled = self.mcp_enabled_servers(workspace_id)?;
+        Ok(enabled.iter().any(|n| n == name))
+    }
+
+    /// Returns the workspace's host context.
+    pub fn host_context(&self, workspace_id: &str) -> Result<proto::HostContext, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.host_context.clone())
+    }
+
+    /// Replaces the workspace's host context.
+    pub fn set_host_context(
+        &self,
+        workspace_id: &str,
+        ctx: proto::HostContext,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.host_context = ctx;
+        Ok(())
+    }
+
+    /// Mirrors one session's busy state into the probe set. Called
+    /// by the workspace's run supervisor whenever its active or
+    /// accepted counts change; a no-op for unknown workspaces.
+    pub fn set_session_busy(&self, workspace_id: &str, session_id: &str, busy: bool) {
+        let mut set = self.session_busy.lock().expect("busy probe mutex poisoned");
+        if busy {
+            set.insert((workspace_id.to_string(), session_id.to_string()));
+        } else {
+            set.remove(&(workspace_id.to_string(), session_id.to_string()));
+        }
+    }
+
+    /// Reports whether the busy probe marks the session busy
+    /// (active or accepted run), mirroring `IsSessionBusy`.
+    pub fn is_session_busy(&self, workspace_id: &str, session_id: &str) -> bool {
+        self.session_busy
+            .lock()
+            .expect("busy probe mutex poisoned")
+            .contains(&(workspace_id.to_string(), session_id.to_string()))
+    }
+
+    /// Registers a cancel hook fired when the workspace is torn
+    /// down (its `run_cancels` list). Used to cancel a workspace's
+    /// runs on shutdown.
+    pub fn register_run_cancel(
+        &self,
+        workspace_id: &str,
+        hook: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.run_cancels.push(hook);
+        Ok(())
+    }
+
+    /// Registers a claim-ended hook fired when a departed client's
+    /// viewed session becomes unwatched while this workspace
+    /// survives (Go `cancelUnwatchedRun`): the server wires the
+    /// workspace supervisor's session cancel here so a run nobody
+    /// views does not wait headless on permission/question prompts
+    /// only viewers can answer. Hooks are invoked after the registry
+    /// lock is dropped.
+    pub fn register_claim_ended_hook(
+        &self,
+        workspace_id: &str,
+        hook: ClaimEndedHook,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.claim_ended_hooks.push(hook);
+        Ok(())
+    }
+
+    /// Decides the claim-ended hooks for a just-forgotten claim whose
+    /// client was viewing `viewing`: fires only when no remaining
+    /// client views that session (a client inside its detach grace
+    /// still counts as a viewer, Go parity). Caller holds the lock;
+    /// the returned hooks are invoked after it is dropped.
+    fn unwatched_claim_hooks(ws: &Workspace, viewing: &str) -> Vec<(ClaimEndedHook, String)> {
+        if viewing.is_empty() || ws.clients.values().any(|c| c.current_session_id == viewing) {
+            return Vec::new();
+        }
+        ws.claim_ended_hooks
+            .iter()
+            .map(|hook| (hook.clone(), viewing.to_string()))
+            .collect()
+    }
+
+    /// Fires collected claim-ended hooks (never under the registry
+    /// lock: a hook cancels a supervisor session, which mirrors busy
+    /// state back through the registry's leaf probe lock).
+    fn fire_claim_ended_hooks(hooks: Vec<(ClaimEndedHook, String)>) {
+        for (hook, session_id) in hooks {
+            hook(session_id);
+        }
+    }
+
+    /// Computes `is_busy`/`attached_clients` for a session read, as
+    /// in Go: busy comes from the supervisor's probe set (active or
+    /// accepted run) and attached counts live-stream viewers.
+    /// Returns (is_busy, attached_clients).
+    pub fn session_flags(&self, workspace_id: &str, session_id: &str) -> (bool, i64) {
+        let busy = self.is_session_busy(workspace_id, session_id);
+        let inner = self.lock();
+        match inner.workspaces.get(workspace_id) {
+            Some(ws) => (busy, ws.attached_clients_for_session(session_id)),
+            None => (false, 0),
+        }
+    }
+
+    /// Retires `client_id`: releases every claim it holds across all
+    /// workspaces and refuses later creates from it. Workspaces left
+    /// with no clients are removed. Idempotent.
+    pub fn retire_client(&self, client_id: &str) -> Result<(), RegistryError> {
+        validate_client_id(client_id)?;
+        let mut removed: Vec<Workspace> = Vec::new();
+        let mut claim_ended: Vec<(ClaimEndedHook, String)> = Vec::new();
+        let mut action = IdleAction::None;
+        {
+            let mut inner = self.lock();
+            inner.retired.insert(client_id.to_string(), ());
+            let auto_close = inner.auto_close;
+            let ids: Vec<String> = inner.workspaces.keys().cloned().collect();
+            for id in ids {
+                let mut drop_ws = false;
+                if let Some(ws) = inner.workspaces.get_mut(&id) {
+                    let viewing = ws
+                        .clients
+                        .get(client_id)
+                        .map(|entry| entry.current_session_id.clone())
+                        .unwrap_or_default();
+                    // Forgetting the entry also invalidates any armed
+                    // hold timer for it (expiry finds no claim).
+                    ws.forget_client(client_id);
+                    drop_ws = auto_close && ws.clients.is_empty();
+                    // Go `RetireClient`: with auto-close on, a
+                    // surviving workspace cancels the retired
+                    // client's unwatched run; with it off, headless
+                    // work carries on untouched.
+                    if auto_close && !drop_ws {
+                        claim_ended.extend(Self::unwatched_claim_hooks(ws, &viewing));
+                    }
+                }
+                if drop_ws && let Some(ws) = inner.workspaces.remove(&id) {
+                    let key = ws.resolved_path.clone();
+                    if inner.path_index.get(&key).map(|v| v.as_str()) == Some(id.as_str()) {
+                        inner.path_index.remove(&key);
+                    }
+                    removed.push(ws);
+                }
+            }
+            if !removed.is_empty() {
+                action = Self::schedule_idle_locked(&mut inner, self.has_shutdown_fn());
+            }
+        }
+        Self::fire_claim_ended_hooks(claim_ended);
+        for mut ws in removed {
+            ws.shutdown();
+        }
+        self.apply_idle_action(action);
+        Ok(())
+    }
+
+    /// Tears down every hosted workspace and latches closing.
+    /// Internal: only process-exit paths (explicit server stop) call
+    /// this; the control endpoint routes both spellings through
+    /// [`Registry::shutdown_if_idle`] as Go does.
+    pub fn shutdown_all(&self) {
+        let owned: Vec<Workspace> = {
+            let mut inner = self.lock();
+            inner.closing = true;
+            Self::cancel_idle_locked(&mut inner);
+            inner.path_index.clear();
+            inner.workspaces.drain().map(|(_, ws)| ws).collect()
+        };
+        for mut ws in owned {
+            ws.shutdown();
+        }
+    }
+
+    /// Whether the server may shut down: no live workspaces and no
+    /// creates in flight. Granting it latches closing so later
+    /// creates are refused, mirroring Go's `ShutdownIfIdle`.
+    pub fn shutdown_if_idle(&self) -> bool {
+        let mut inner = self.lock();
+        if !inner.idle_shutdown {
+            eprintln!("Refusing shutdown request: the server was started explicitly");
+            return false;
+        }
+        if !inner.workspaces.is_empty() || inner.pending > 0 {
+            eprintln!(
+                "Refusing shutdown request: server is not idle workspaces={} pending_creates={}",
+                inner.workspaces.len(),
+                inner.pending
+            );
+            return false;
+        }
+        Self::cancel_idle_locked(&mut inner);
+        inner.closing = true;
+        true
+    }
+
+    /// Whether idle shutdown is enabled (false on an explicitly
+    /// started server).
+    pub fn idle_shutdown_enabled(&self) -> bool {
+        self.lock().idle_shutdown
+    }
+
+    /// Whether shutdown has been committed.
+    pub fn closing(&self) -> bool {
+        self.lock().closing
+    }
+
+    /// Latches closing without tearing anything down.
+    pub fn latch_closing(&self) {
+        self.lock().closing = true;
+    }
+
+    /// Number of live workspaces.
+    pub fn len(&self) -> usize {
+        self.lock().workspaces.len()
+    }
+
+    /// Whether no workspace is hosted.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Server-level data directory carried by the registry. Not
+    /// used to open workspace DBs (those resolve per workspace).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+}
+
+/// Validates a client id the way Go's `validateClientID` does: it
+/// must be a parseable UUID. Returns the trimmed id.
+pub fn validate_client_id(id: &str) -> Result<String, RegistryError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || !looks_like_uuid(trimmed) {
+        return Err(RegistryError::InvalidClientId);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Reports whether `s` has UUID shape: 8-4-4-4-12 hex digits with
+/// dashes, optionally braced or URN-prefixed as Go's `uuid.Parse`
+/// accepts.
+fn looks_like_uuid(s: &str) -> bool {
+    let text = s
+        .strip_prefix("urn:uuid:")
+        .map(|r| r.to_lowercase())
+        .unwrap_or_else(|| s.trim_matches(['{', '}']).to_string());
+    let text = text.to_ascii_lowercase();
+    let parts: Vec<&str> = text.split('-').collect();
+    let expected = [8usize, 4, 4, 4, 12];
+    if parts.len() != expected.len() {
+        return false;
+    }
+    parts
+        .iter()
+        .zip(expected.iter())
+        .all(|(part, len)| part.len() == *len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Mints an RFC 4122 version-4 UUID from OS randomness.
+pub fn new_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format_uuid(&bytes)
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn fill_random(buf: &mut [u8]) {
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(buf).is_ok()
+    {
+        return;
+    }
+    // Fallback: time + pid mixing. Only reached where /dev/urandom is
+    // unavailable; uniqueness is best-effort there.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut seed = now ^ (std::process::id() as u64) << 32;
+    for b in buf.iter_mut() {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (seed >> 56) as u8;
+    }
+}
+
+/// Resolves a workspace path to its dedup key: absolute, with
+/// symlinks evaluated when the path exists (Go's `resolveWorkspaceKey`).
+pub fn resolve_key(path: &str) -> String {
+    let abs = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    match std::fs::canonicalize(&abs) {
+        Ok(resolved) => resolved.display().to_string(),
+        Err(_) => clean_lexically(&abs).display().to_string(),
+    }
+}
+
+fn clean_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.as_os_str() != "/" && !out.as_os_str().is_empty() {
+                    out.pop();
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Mirrors Go's `filepathext.SmartJoin`: an absolute second path
+/// wins as-is; a relative one is joined onto the first. The result
+/// is lexically cleaned, as Go's `filepath.Clean(SmartJoin(...))`.
+fn smart_join(one: &Path, two: &str) -> PathBuf {
+    let two_path = Path::new(two);
+    if two_path.is_absolute() {
+        clean_lexically(two_path)
+    } else {
+        clean_lexically(&one.join(two_path))
+    }
+}
+
+/// Resolves a workspace's DB directory the way Go does
+/// (`config.Init(args.Path, args.DataDir)` then
+/// `Clean(SmartJoin(workingDir, dataDir))`): the client snapshot's
+/// `options.data_directory` when present (the Go client sends it
+/// already resolved absolute), else `SmartJoin(path, args.data_dir)`
+/// when the client passed one, else `<path>/.crush`. `key` is the
+/// resolved absolute workspace path used as the join base.
+fn resolve_data_dir(args: &proto::Workspace, key: &str) -> PathBuf {
+    let base = Path::new(key);
+    let snapshot_dir = args
+        .config
+        .as_ref()
+        .and_then(|cfg| cfg.get("options"))
+        .and_then(|opts| opts.get("data_directory"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(dir) = snapshot_dir {
+        return smart_join(base, dir);
+    }
+    if !args.data_dir.trim().is_empty() {
+        return smart_join(base, &args.data_dir);
+    }
+    base.join(".crush")
+}
+
+/// Reports why a duplicate create may not join `existing`: channels
+/// must match exactly, and prompts must match when the caller asked
+/// for some. Mirrors Go's `joinMismatch`.
+fn join_mismatch(
+    existing: &proto::Workspace,
+    args: &proto::Workspace,
+) -> Result<(), RegistryError> {
+    if existing.channels != args.channels {
+        return Err(RegistryError::ChannelMismatch);
+    }
+    if !args.prompts.is_empty() && existing.prompts != args.prompts {
+        return Err(RegistryError::PromptMismatch);
+    }
+    Ok(())
+}
+
+/// Logs (stderr) when a duplicate create's flags differ from the
+/// existing workspace's: first wins, the incoming flags are ignored.
+fn log_first_wins_mismatch(existing: &proto::Workspace, args: &proto::Workspace) {
+    let differs = existing.permission_mode != args.permission_mode
+        || existing.debug != args.debug
+        || existing.data_dir != args.data_dir
+        || existing.env != args.env
+        || existing.channels != args.channels
+        || existing.prompts != args.prompts;
+    if differs {
+        eprintln!(
+            "Workspace flag mismatch on duplicate create; first wins workspace_id={} path={}",
+            existing.id, existing.path
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_validation_matches_go_shape() {
+        assert!(validate_client_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        assert!(validate_client_id("{550e8400-e29b-41d4-a716-446655440000}").is_ok());
+        assert!(validate_client_id("nope").is_err());
+        assert!(validate_client_id("").is_err());
+        assert!(validate_client_id("550e8400e29b41d4a716446655440000").is_err());
+    }
+
+    #[test]
+    fn resolve_key_absolutizes() {
+        let key = resolve_key("relative/dir");
+        assert!(Path::new(&key).is_absolute(), "key must be absolute: {key}");
+        assert!(!key.contains(".."), "key must be clean: {key}");
+    }
+
+    #[test]
+    fn resolve_data_dir_precedence_matches_go() {
+        let base = "/proj";
+        // Snapshot absolute wins over args.data_dir.
+        let args = proto::Workspace {
+            config: Some(serde_json::json!({"options": {"data_directory": "/abs/state"}})),
+            data_dir: "custom".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_data_dir(&args, base), PathBuf::from("/abs/state"));
+        // Snapshot relative joins onto the workspace path.
+        let args = proto::Workspace {
+            config: Some(serde_json::json!({"options": {"data_directory": "state"}})),
+            data_dir: "custom".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_data_dir(&args, base), PathBuf::from("/proj/state"));
+        // Empty snapshot value falls through to args.data_dir.
+        let args = proto::Workspace {
+            config: Some(serde_json::json!({"options": {"data_directory": ""}})),
+            data_dir: "custom".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_data_dir(&args, base), PathBuf::from("/proj/custom"));
+        // Absolute args.data_dir is used as-is (SmartJoin).
+        let args = proto::Workspace {
+            data_dir: "/elsewhere/data".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_data_dir(&args, base),
+            PathBuf::from("/elsewhere/data")
+        );
+        // Neither: <path>/.crush.
+        let args = proto::Workspace::default();
+        assert_eq!(resolve_data_dir(&args, base), PathBuf::from("/proj/.crush"));
+        // Non-string snapshot value is ignored.
+        let args = proto::Workspace {
+            config: Some(serde_json::json!({"options": {"data_directory": 42}})),
+            ..Default::default()
+        };
+        assert_eq!(resolve_data_dir(&args, base), PathBuf::from("/proj/.crush"));
+    }
+
+    #[test]
+    fn to_proto_strips_creator_env_but_keeps_internal_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-envstrip-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let registry = Registry::new(PathBuf::new());
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+        let created = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                env: vec!["SECRET=hunter2".to_string()],
+                ..Default::default()
+            })
+            .expect("create workspace");
+        assert!(
+            created.env.is_empty(),
+            "create response must not leak creator Env: {:?}",
+            created.env
+        );
+        let got = registry.get(&created.id).expect("get workspace");
+        assert!(got.env.is_empty(), "get must not leak Env: {:?}", got.env);
+        for listed in registry.list() {
+            assert!(listed.env.is_empty(), "list must not leak Env");
+        }
+        // The internal copy survives for mismatch logging: a
+        // duplicate create joins first-wins and still strips.
+        let dup = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                env: vec!["OTHER=1".to_string()],
+                ..Default::default()
+            })
+            .expect("duplicate create joins");
+        assert_eq!(dup.id, created.id);
+        assert!(dup.env.is_empty());
+        let inner = registry.lock();
+        let ws = inner.workspaces.get(&created.id).expect("live workspace");
+        assert_eq!(ws.proto.env, vec!["SECRET=hunter2".to_string()]);
+        drop(inner);
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_matcher_invalid_pattern_rejected_at_create_and_config_set() {
+        // Go ValidateHooks parity: an invalid hook matcher fails
+        // loudly at ingestion (workspace create carrying a config
+        // snapshot, and `config/set`), naming the bad pattern,
+        // instead of being stored silently to fail (or skip) at
+        // gate time.
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-hookmatcher-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let registry = Registry::new(PathBuf::new());
+        let client_id = "550e8400-e29b-41d4-a716-446655440002";
+        let bad_hooks = serde_json::json!({
+            "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
+        });
+        let create_err = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(bad_hooks),
+                ..Default::default()
+            })
+            .expect_err("invalid matcher must fail workspace create");
+        assert!(
+            create_err.to_string().contains('['),
+            "error names the bad pattern: {create_err}"
+        );
+
+        let created = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
+                })),
+                ..Default::default()
+            })
+            .expect("valid matcher creates");
+        let set_err = registry
+            .config_apply_set(
+                &created.id,
+                "hooks.PreToolUse",
+                serde_json::json!([{"command": "echo x", "matcher": "["}]),
+            )
+            .expect_err("invalid matcher must fail config/set");
+        assert!(
+            set_err.to_string().contains('['),
+            "error names the bad pattern: {set_err}"
+        );
+        // The rejected set must not persist: the snapshot still
+        // holds the previously valid hook.
+        let got = registry.get(&created.id).expect("get workspace");
+        let cfg = got.config.expect("config present");
+        assert_eq!(cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$");
+        // A valid set still applies.
+        registry
+            .config_apply_set(
+                &created.id,
+                "hooks.PreToolUse",
+                serde_json::json!([{"command": "echo y", "matcher": "(?i)SHELL"}]),
+            )
+            .expect("valid matcher set applies");
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_matcher_duplicate_create_validates_before_join() {
+        // The duplicate-create first-wins join must not bypass
+        // hook-matcher validation: a duplicate create carrying a
+        // different snapshot with an invalid matcher fails loudly
+        // with the same InvalidConfig shape as a fresh create, and
+        // the existing workspace is untouched. A duplicate create
+        // with a valid (even different) snapshot still joins
+        // first-wins unchanged.
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-hookmatcherdup-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let registry = Registry::new(PathBuf::new());
+        let client_id = "550e8400-e29b-41d4-a716-446655440003";
+        let created = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
+                })),
+                ..Default::default()
+            })
+            .expect("valid matcher creates");
+
+        // Duplicate create with an invalid matcher: refused before
+        // the join, naming the bad pattern.
+        let dup_err = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
+                })),
+                ..Default::default()
+            })
+            .expect_err("duplicate create with invalid matcher must fail");
+        assert!(
+            matches!(&dup_err, RegistryError::InvalidConfig(_)),
+            "expected InvalidConfig, got {dup_err}"
+        );
+        assert!(
+            dup_err.to_string().contains('['),
+            "error names the bad pattern: {dup_err}"
+        );
+        // The existing workspace is untouched: still the only
+        // workspace, still holding the original valid hook.
+        assert_eq!(registry.list().len(), 1, "no duplicate workspace");
+        let got = registry.get(&created.id).expect("get workspace");
+        let cfg = got.config.expect("config present");
+        assert_eq!(cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$");
+
+        // Duplicate create with a valid but different snapshot
+        // still joins first-wins: same id, original config kept.
+        let dup = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo y", "matcher": "(?i)SHELL"}]}
+                })),
+                ..Default::default()
+            })
+            .expect("valid duplicate create joins");
+        assert_eq!(dup.id, created.id);
+        let cfg = dup.config.expect("config present");
+        assert_eq!(
+            cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$",
+            "first-wins snapshot is kept"
+        );
+        assert_eq!(registry.list().len(), 1, "no duplicate workspace");
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Lifecycle timer tests (Task 2 / P5) -------------------------------
+
+    const LIFECYCLE_CLIENT: &str = "550e8400-e29b-41d4-a716-446655440001";
+
+    fn lifecycle_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-lifecycle-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create lifecycle temp workspace");
+        dir
+    }
+
+    /// Registry with 50ms grace windows, a 60ms idle delay, and a
+    /// counting idle-shutdown callback.
+    fn lifecycle_registry(
+        explicit: bool,
+    ) -> (Registry, PathBuf, Arc<std::sync::atomic::AtomicUsize>) {
+        let dir = lifecycle_dir();
+        let registry = if explicit {
+            Registry::explicit(PathBuf::new())
+        } else {
+            Registry::new(PathBuf::new())
+        };
+        registry.set_create_grace(std::time::Duration::from_millis(50));
+        registry.set_detach_grace(std::time::Duration::from_millis(50));
+        registry.set_idle_shutdown_delay(std::time::Duration::from_millis(60));
+        let fires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = fires.clone();
+        registry.set_idle_shutdown_callback(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        (registry, dir, fires)
+    }
+
+    fn lifecycle_create(registry: &Registry, dir: &Path) -> proto::Workspace {
+        registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: LIFECYCLE_CLIENT.to_string(),
+                ..Default::default()
+            })
+            .expect("create lifecycle workspace")
+    }
+
+    async fn lifecycle_wait_until(what: &str, mut pred: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !pred() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn lifecycle_cleanup(registry: &Registry, dir: &Path) {
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_create_grace_expires_without_attach() {
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        let ws = lifecycle_create(&registry, &dir);
+        assert!(registry.get(&ws.id).is_ok(), "workspace live before grace");
+        lifecycle_wait_until("create-grace teardown", || registry.get(&ws.id).is_err()).await;
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_attach_within_create_grace_survives() {
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        registry.set_create_grace(std::time::Duration::from_millis(80));
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach within grace");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            registry.get(&ws.id).is_ok(),
+            "attached workspace must survive past the create-grace deadline"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_detach_grace_expires_after_stream_drop() {
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach");
+        registry.detach_client(&ws.id, LIFECYCLE_CLIENT);
+        assert!(
+            registry.get(&ws.id).is_ok(),
+            "workspace survives immediately after detach (grace window)"
+        );
+        lifecycle_wait_until("detach-grace teardown", || registry.get(&ws.id).is_err()).await;
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_reattach_within_detach_grace_survives() {
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        registry.set_detach_grace(std::time::Duration::from_millis(80));
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach");
+        registry.detach_client(&ws.id, LIFECYCLE_CLIENT);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("reattach within grace");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            registry.get(&ws.id).is_ok(),
+            "reattached workspace must survive past the detach-grace deadline"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_explicit_release_skips_detach_grace() {
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach");
+        registry
+            .delete(&ws.id, LIFECYCLE_CLIENT)
+            .expect("explicit release");
+        registry.detach_client(&ws.id, LIFECYCLE_CLIENT);
+        assert!(
+            registry.get(&ws.id).is_err(),
+            "explicitly released claim tears down immediately on final detach"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_retire_client_tears_down_immediately() {
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach");
+        registry.detach_client(&ws.id, LIFECYCLE_CLIENT);
+        assert!(
+            registry.get(&ws.id).is_ok(),
+            "in detach grace before retire"
+        );
+        registry
+            .retire_client(LIFECYCLE_CLIENT)
+            .expect("retire client");
+        assert!(
+            registry.get(&ws.id).is_err(),
+            "retired client's workspace is gone immediately, no grace wait"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_idle_shutdown_fires_after_last_workspace_closes() {
+        let (registry, dir, fires) = lifecycle_registry(false);
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .delete(&ws.id, LIFECYCLE_CLIENT)
+            .expect("delete hold-only workspace");
+        assert!(
+            registry.get(&ws.id).is_err(),
+            "workspace torn down by delete"
+        );
+        lifecycle_wait_until("idle shutdown callback", || {
+            fires.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(
+            fires.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "idle callback fires exactly once"
+        );
+        assert!(registry.closing(), "idle expiry latches closing");
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_idle_shutdown_disarmed_by_new_workspace() {
+        let (registry, dir, fires) = lifecycle_registry(false);
+        registry.set_idle_shutdown_delay(std::time::Duration::from_millis(120));
+        let ws1 = lifecycle_create(&registry, &dir);
+        registry
+            .delete(&ws1.id, LIFECYCLE_CLIENT)
+            .expect("delete first workspace");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let ws2 = lifecycle_create(&registry, &dir);
+        registry
+            .attach_client(&ws2.id, LIFECYCLE_CLIENT)
+            .expect("attach second workspace");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            fires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "new workspace disarms the pending idle shutdown"
+        );
+        assert!(registry.get(&ws2.id).is_ok(), "second workspace still live");
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_arm_idle_shutdown_on_empty_registry_fires() {
+        let (registry, dir, fires) = lifecycle_registry(false);
+        registry.arm_idle_shutdown();
+        lifecycle_wait_until("armed idle shutdown", || {
+            fires.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_idle_shutdown_never_fires_on_explicit_registry() {
+        let (registry, dir, fires) = lifecycle_registry(true);
+        registry.arm_idle_shutdown();
+        let ws = lifecycle_create(&registry, &dir);
+        registry
+            .delete(&ws.id, LIFECYCLE_CLIENT)
+            .expect("delete hold-only workspace");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(
+            fires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "explicit-mode registry never arms idle shutdown"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_explicit_create_grace_keeps_workspace_hosted() {
+        let (registry, dir, _fires) = lifecycle_registry(true);
+        let ws = lifecycle_create(&registry, &dir);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            registry.get(&ws.id).is_ok(),
+            "explicit server keeps workspaces hosted past the create grace"
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    /// I1 (deterministic): the pending-decrement settle re-arms idle
+    /// shutdown unconditionally (Go's deferred
+    /// `scheduleShutdownIfIdleLocked`, backend.go:500-515), covering
+    /// a slow create that dedupes onto a workspace which then goes
+    /// away while the create is still pending: the teardown's own
+    /// scheduling was declined (`pending > 0`) and only the settle
+    /// can re-arm. An err-only settle leaks the empty server and
+    /// this test times out.
+    ///
+    /// Staging (condition gates, no retry loop): a spawned create
+    /// runs on a fresh directory (its DB open + migrations keep
+    /// `pending == 1` observable); while it is pending, a workspace
+    /// X holding client A's detach-grace claim is inserted directly
+    /// (white-box: X needs no live DB handle for the registry paths
+    /// under test). The create's re-check then dedups onto X and
+    /// registers client B. The test spin-polls the registry lock
+    /// until B's registration is observable and KEEPS the lock —
+    /// the create's settle needs the same lock, so the settle is
+    /// now gated. Under the held lock the test performs exactly
+    /// what X's timer expiries would serialize to (`expire_hold`'s
+    /// forget + removal + `schedule_idle_locked`, which must
+    /// decline while pending), then releases the lock: the real
+    /// settle runs next, with no further workspace removals to arm
+    /// idle through any other path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lifecycle_idle_rearm_after_deduped_create_settle() {
+        const CLIENT_B: &str = "550e8400-e29b-41d4-a716-446655440002";
+        let (registry, dir, fires) = lifecycle_registry(false);
+        registry.set_create_grace(std::time::Duration::from_secs(30));
+        registry.set_idle_shutdown_delay(std::time::Duration::from_millis(60));
+        let key = resolve_key(&dir.to_string_lossy());
+        let x_id = new_uuid();
+
+        // Slow create for the same path on a fresh directory: its
+        // DB open + migrations keep `pending == 1` observable.
+        let reg_b = registry.clone();
+        let dir_b = dir.clone();
+        let create_b = tokio::spawn(async move {
+            reg_b.create(proto::Workspace {
+                path: dir_b.display().to_string(),
+                client_id: CLIENT_B.to_string(),
+                ..Default::default()
+            })
+        });
+
+        // Gate 1: wait until the create is admitted and pending.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let inner = registry.lock();
+                if inner.pending == 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "slow create never became pending"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        // Insert X (client A's detach-grace claim) — the workspace
+        // the pending create will dedup onto at its re-check.
+        {
+            let mut inner = registry.lock();
+            assert!(
+                inner.path_index.is_empty(),
+                "staging missed the pending window: create already registered"
+            );
+            let mut proto_ws = proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: LIFECYCLE_CLIENT.to_string(),
+                ..Default::default()
+            };
+            proto_ws.id = x_id.clone();
+            let mut clients = HashMap::new();
+            clients.insert(
+                LIFECYCLE_CLIENT.to_string(),
+                ClientState {
+                    streams: 0,
+                    current_session_id: "s1".to_string(),
+                    session_reported: true,
+                    released: false,
+                    hold: true,
+                    hold_gen: 7,
+                },
+            );
+            let ws = Workspace {
+                proto: proto_ws,
+                resolved_path: key.clone(),
+                config: ConfigSnapshot::new(None),
+                clients,
+                host_context: proto::HostContext::default(),
+                host_theme: String::new(),
+                db_dir: None,
+                db_pool: None,
+                run_cancels: Vec::new(),
+                claim_ended_hooks: Vec::new(),
+                auto_approved_sessions: HashSet::new(),
+            };
+            inner.path_index.insert(key.clone(), x_id.clone());
+            inner.workspaces.insert(x_id.clone(), ws);
+        }
+
+        // Gate 2: spin-poll until B's dedup registration on X is
+        // observable, keeping the lock from that moment — the
+        // create's settle cannot proceed until we release it.
+        let has_fn = registry.has_shutdown_fn();
+        assert!(has_fn, "lifecycle registry registers a callback");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Scoped block: the registry guard ends before any await.
+        {
+            let mut inner = loop {
+                let guard = registry.lock();
+                let registered = guard
+                    .workspaces
+                    .get(&x_id)
+                    .is_some_and(|ws| ws.clients.contains_key(CLIENT_B));
+                if registered {
+                    break guard;
+                }
+                drop(guard);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pending create never deduped onto the staged workspace"
+                );
+                std::thread::yield_now();
+            };
+
+            // Staged expiries under the held lock: both claims end, X is
+            // removed, and idle scheduling must decline (pending > 0) —
+            // exactly `expire_hold`'s serialized effect.
+            assert_eq!(
+                inner.pending, 1,
+                "staging window missed: create settled before expiries staged"
+            );
+            {
+                let ws = inner.workspaces.get_mut(&x_id).expect("staged workspace");
+                ws.forget_client(LIFECYCLE_CLIENT);
+                ws.forget_client(CLIENT_B);
+                assert!(ws.clients.is_empty());
+            }
+            let removed = inner.workspaces.remove(&x_id).expect("staged workspace");
+            assert_eq!(
+                inner.path_index.get(&key).map(|v| v.as_str()),
+                Some(x_id.as_str())
+            );
+            inner.path_index.remove(&key);
+            drop(removed);
+            let declined = Registry::schedule_idle_locked(&mut inner, has_fn);
+            assert!(
+                matches!(declined, IdleAction::None),
+                "expiry-time scheduling must decline while a create is pending"
+            );
+            assert_eq!(
+                fires.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "idle callback must not have fired before the settle"
+            );
+        }
+
+        // The real settle runs now: Ok (deduped), pending -> 0, and
+        // the unconditional schedule must arm idle shutdown. No
+        // further removals occur after this point.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), create_b)
+            .await
+            .expect("deduped create settles")
+            .expect("create task joins");
+        let deduped = outcome.expect("create dedups Ok");
+        assert_eq!(deduped.id, x_id, "create returned the deduped workspace");
+
+        lifecycle_wait_until("idle shutdown after deduped settle", || {
+            fires.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            fires.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "idle callback fires exactly once, armed by the settle"
+        );
+        assert!(registry.is_empty(), "no workspace remains");
+        assert!(registry.closing(), "idle expiry latches closing");
+        lifecycle_cleanup(&registry, &dir);
+    }
+
+    /// I5 (registry decision): a claim ending while another client
+    /// still views the same session must NOT fire the claim-ended
+    /// hook (Go `cancelUnwatchedRun` viewer check).
+    #[tokio::test]
+    async fn lifecycle_claim_ended_hook_skips_still_viewed_session() {
+        const CLIENT_B: &str = "550e8400-e29b-41d4-a716-446655440002";
+        let (registry, dir, _fires) = lifecycle_registry(false);
+        registry.set_create_grace(std::time::Duration::from_secs(30));
+        registry.set_detach_grace(std::time::Duration::from_millis(50));
+        let ws = lifecycle_create(&registry, &dir);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_hook = seen.clone();
+        registry
+            .register_claim_ended_hook(
+                &ws.id,
+                Arc::new(move |session_id: String| {
+                    seen_hook.lock().expect("seen mutex").push(session_id);
+                }),
+            )
+            .expect("register claim-ended hook");
+        registry
+            .attach_client(&ws.id, LIFECYCLE_CLIENT)
+            .expect("attach a");
+        registry
+            .set_current_session(&ws.id, LIFECYCLE_CLIENT, "s1")
+            .expect("a views s1");
+        registry.attach_client(&ws.id, CLIENT_B).expect("attach b");
+        registry
+            .set_current_session(&ws.id, CLIENT_B, "s1")
+            .expect("b views s1");
+        registry.detach_client(&ws.id, LIFECYCLE_CLIENT);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            seen.lock().expect("seen mutex").is_empty(),
+            "hook must not fire while another client still views s1: {:?}",
+            seen.lock().expect("seen mutex")
+        );
+        lifecycle_cleanup(&registry, &dir);
+    }
+}

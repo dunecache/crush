@@ -1,0 +1,39 @@
+[package]
+name = "crush-supervisor"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "crush-supervisor"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["tokio"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+futures-core = "0.3"
+futures-util = "0.3"
+bytes = "1"
+async-stream = "0.3"
+httpdate = "1.0.3"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+regex = "1"
+sha2 = "0.11"
+hmac = "0.13"
+base64 = "0.22"
+
+[dev-dependencies]
+libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+
+# rquickjs ships pre-generated bindings for common desktop targets but not
+# for aarch64-linux-android; generate them with bindgen there (needs libclang).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rquickjs = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.15", features = ["bindgen"] }
