@@ -948,6 +948,7 @@ fn registry_err_response(err: RegistryError) -> Response {
         }
         RegistryError::ClientNotAttached => (StatusCode::CONFLICT, err.to_string()),
         RegistryError::Db(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
+        RegistryError::InvalidConfig(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
     };
     error_response(status, &message)
 }

@@ -77,6 +77,11 @@ pub enum RegistryError {
     ClientNotAttached,
     /// Opening the workspace DB failed.
     Db(String),
+    /// A synced-config mutation failed validation (currently: an
+    /// invalid hook matcher regex, mirroring Go `ValidateHooks`).
+    /// The string names the bad pattern; the mutation is not
+    /// persisted.
+    InvalidConfig(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -98,6 +103,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::SessionNotFound => write!(f, "session not found"),
             RegistryError::ClientNotAttached => write!(f, "client not attached"),
             RegistryError::Db(msg) => write!(f, "{msg}"),
+            RegistryError::InvalidConfig(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -743,6 +749,16 @@ impl Registry {
         client_id: &str,
         key: &str,
     ) -> (Result<proto::Workspace, RegistryError>, Vec<HoldTimerArm>) {
+        // The carried config snapshot is validated before anything
+        // is admitted, mirroring Go's load-time `ValidateHooks`
+        // (`internal/config/load.go:287`): an invalid hook matcher
+        // regex fails the create loudly, naming the bad pattern,
+        // rather than reaching the gate. The Go client pre-validates
+        // its own config; this guards direct proto entry.
+        let config = ConfigSnapshot::new(args.config.clone());
+        if let Err(msg) = crate::gate::validate_hook_matchers(config.as_value()) {
+            return (Err(RegistryError::InvalidConfig(msg)), Vec::new());
+        }
         // Per-workspace data directory (Go parity: `config.Init`
         // resolves it from the workspace path, the client's
         // `--data-dir`, and the config snapshot). Opening goes
@@ -755,7 +771,6 @@ impl Registry {
             Err(e) => return (Err(RegistryError::Db(e.to_string())), Vec::new()),
         };
         let id = new_uuid();
-        let config = ConfigSnapshot::new(args.config.clone());
         let mut proto_ws = args.clone();
         proto_ws.id = id.clone();
         proto_ws.data_dir = resolved_dir.display().to_string();
@@ -1166,6 +1181,10 @@ impl Registry {
     }
 
     /// Applies a `config/set` mutation to the workspace snapshot.
+    /// The mutated snapshot is validated the way Go revalidates on
+    /// reload (`internal/config/store.go:1506`): an invalid hook
+    /// matcher regex rejects the set loudly, naming the bad
+    /// pattern, and the previous snapshot stays in place.
     pub fn config_apply_set(
         &self,
         workspace_id: &str,
@@ -1177,7 +1196,12 @@ impl Registry {
             .workspaces
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
+        let previous = ws.config.clone();
         ws.config.apply_set(key, value);
+        if let Err(msg) = crate::gate::validate_hook_matchers(ws.config.as_value()) {
+            ws.config = previous;
+            return Err(RegistryError::InvalidConfig(msg));
+        }
         Ok(())
     }
 
@@ -1838,6 +1862,75 @@ mod tests {
         let ws = inner.workspaces.get(&created.id).expect("live workspace");
         assert_eq!(ws.proto.env, vec!["SECRET=hunter2".to_string()]);
         drop(inner);
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_matcher_invalid_pattern_rejected_at_create_and_config_set() {
+        // Go ValidateHooks parity: an invalid hook matcher fails
+        // loudly at ingestion (workspace create carrying a config
+        // snapshot, and `config/set`), naming the bad pattern,
+        // instead of being stored silently to fail (or skip) at
+        // gate time.
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-hookmatcher-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let registry = Registry::new(PathBuf::new());
+        let client_id = "550e8400-e29b-41d4-a716-446655440002";
+        let bad_hooks = serde_json::json!({
+            "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
+        });
+        let create_err = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(bad_hooks),
+                ..Default::default()
+            })
+            .expect_err("invalid matcher must fail workspace create");
+        assert!(
+            create_err.to_string().contains('['),
+            "error names the bad pattern: {create_err}"
+        );
+
+        let created = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
+                })),
+                ..Default::default()
+            })
+            .expect("valid matcher creates");
+        let set_err = registry
+            .config_apply_set(
+                &created.id,
+                "hooks.PreToolUse",
+                serde_json::json!([{"command": "echo x", "matcher": "["}]),
+            )
+            .expect_err("invalid matcher must fail config/set");
+        assert!(
+            set_err.to_string().contains('['),
+            "error names the bad pattern: {set_err}"
+        );
+        // The rejected set must not persist: the snapshot still
+        // holds the previously valid hook.
+        let got = registry.get(&created.id).expect("get workspace");
+        let cfg = got.config.expect("config present");
+        assert_eq!(cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$");
+        // A valid set still applies.
+        registry
+            .config_apply_set(
+                &created.id,
+                "hooks.PreToolUse",
+                serde_json::json!([{"command": "echo y", "matcher": "(?i)SHELL"}]),
+            )
+            .expect("valid matcher set applies");
         registry.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -43,7 +43,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -203,8 +203,10 @@ impl HookRunner {
 
     /// Matching hooks for `tool_name`: matcher-filtered and
     /// deduplicated by command, first occurrence wins (Go
-    /// `matchingHooks`). A matcher that fails to compile skips its
-    /// hook rather than matching everything.
+    /// `matchingHooks`, `runner.go:162-179`): a hook whose matcher
+    /// does not compile is skipped without marking its command
+    /// seen, so a later identical command with a working matcher
+    /// still fires.
     fn matching_hooks(&self, tool_name: &str) -> Vec<&HookConfig> {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut matched = Vec::new();
@@ -212,7 +214,9 @@ impl HookRunner {
             if seen.contains(hook.command.as_str()) {
                 continue;
             }
-            if !hook.matcher.is_empty() && !matcher_matches(&hook.matcher, tool_name) {
+            if !hook.matcher.is_empty()
+                && !hook_matcher_matches(&hook.matcher, &hook.command, tool_name)
+            {
                 continue;
             }
             seen.insert(hook.command.as_str());
@@ -1647,515 +1651,109 @@ fn shallow_merge_patch(base: &Value, patch: &Value) -> Option<Value> {
     Some(Value::Object(merged))
 }
 
-// --- Hook matcher: a Thompson-NFA subset of RE2 -------------------
+// --- Hook matcher: regex crate (RE2 parity) ----------------------------
 //
-// The supervisor carries no regex crate dep, so matcher patterns
-// compile to a small NFA program supporting the constructs hook
-// configs use: literals, `.`, anchors, character classes (ranges
-// and negation), `\d\w\s\D\W\S` escapes, groups, alternation, and
-// `*`/`+`/`?`/`{m,n}` repetition. Anything outside that subset
-// (or malformed) fails to compile and the hook is skipped, which
-// is Go's behavior for a matcher that does not compile.
+// Go compiles hook matchers with `regexp.Compile` (RE2 syntax) and
+// caches them lazily per pattern for the runner's life
+// (`internal/hooks/runner.go:54-55,183-201`); a pattern that fails
+// to compile caches nil, logs a warning naming the matcher and
+// command, and `matchingHooks` skips that hook (never
+// match-everything, never panics — `runner.go:88-91,169-173`). The
+// `regex` crate is the Rust RE2-class engine (linear time, no
+// backreferences or lookaround), so hook patterns port onto it
+// directly. Load-time loudness is [`validate_hook_matchers`]
+// (Go `ValidateHooks`, `internal/config/hooks.go:38-40`), applied
+// at workspace-create and `config/set` ingestion in
+// `workspace.rs`; this runtime cache is the defense-in-depth
+// mirror of Go's runner.
 
-/// Whether `pattern` matches `text` (unanchored search, Go
-/// `Regexp.MatchString`); an empty pattern matches everything.
-/// Returns false when the pattern does not compile.
-fn matcher_matches(pattern: &str, text: &str) -> bool {
+/// Process-life matcher cache: pattern -> compiled regex, or None
+/// when the pattern did not compile (Go's
+/// `map[string]*regexp.Regexp` with nil values, `runner.go:55`).
+static MATCHER_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<regex::Regex>>>>> = OnceLock::new();
+
+fn matcher_cache() -> &'static Mutex<HashMap<String, Option<Arc<regex::Regex>>>> {
+    MATCHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The compiled matcher for `pattern`, compiling and caching on
+/// first use; None mirrors Go's nil matcher (the pattern did not
+/// compile). The failure warning fires once, at compile time,
+/// naming the matcher, the hook command, and the error (Go's
+/// `slog.Warn` at `runner.go:191-196`).
+fn compiled_matcher(pattern: &str, command: &str) -> Option<Arc<regex::Regex>> {
+    let mut cache = matcher_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.get(pattern) {
+        return cached.clone();
+    }
+    let compiled = match regex::Regex::new(pattern) {
+        Ok(re) => Some(Arc::new(re)),
+        Err(err) => {
+            eprintln!(
+                "Hook matcher failed to compile; skipping hook: matcher={pattern:?} command={command:?} error={err}"
+            );
+            None
+        }
+    };
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
+/// Whether a hook with matcher `pattern` (from `command`, named
+/// in the compile-failure warning) accepts `text`: unanchored
+/// search, Go `Regexp.MatchString` parity. An empty pattern
+/// matches everything; a pattern that does not compile matches
+/// nothing (its hook is skipped).
+fn hook_matcher_matches(pattern: &str, command: &str, text: &str) -> bool {
     if pattern.is_empty() {
         return true;
     }
-    regex_is_match(pattern, text).unwrap_or_default()
+    compiled_matcher(pattern, command).is_some_and(|re| re.is_match(text))
 }
 
-/// Compiles `pattern` and reports whether it matches `text`
-/// anywhere; `None` when the pattern does not compile under the
-/// supported subset.
-fn regex_is_match(pattern: &str, text: &str) -> Option<bool> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut parser = ReParser { chars, pos: 0 };
-    let node = parser.parse_alt().ok()?;
-    if parser.pos != parser.chars.len() {
-        return None;
-    }
-    let mut compiler = ReCompiler { prog: Vec::new() };
-    compiler.emit(&node);
-    compiler.prog.push(ReInst::Match);
-    let text_chars: Vec<char> = text.chars().collect();
-    Some(re_vm(&compiler.prog, &text_chars))
+/// Whether `pattern` matches `text` — [`hook_matcher_matches`]
+/// without a hook command for the warning. Test-only: production
+/// matching goes through `matching_hooks`, which names the hook's
+/// command in the compile-failure warning.
+#[cfg(test)]
+fn matcher_matches(pattern: &str, text: &str) -> bool {
+    hook_matcher_matches(pattern, "", text)
 }
 
-#[derive(Debug, Clone)]
-enum ReNode {
-    Empty,
-    Char(char),
-    AnyChar,
-    Class(ReClass),
-    BeginText,
-    EndText,
-    Concat(Vec<ReNode>),
-    Alt(Vec<ReNode>),
-    Star(Box<ReNode>),
-    Plus(Box<ReNode>),
-    Quest(Box<ReNode>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReKind {
-    Digit,
-    Word,
-    Space,
-}
-
-#[derive(Debug, Clone)]
-struct ReClass {
-    negated: bool,
-    ranges: Vec<(char, char)>,
-    /// `(negated, kind)` predicates such as `\d` or `\D`.
-    kinds: Vec<(bool, ReKind)>,
-}
-
-impl ReClass {
-    fn single_kind(negated: bool, kind: ReKind) -> Self {
-        ReClass {
-            negated: false,
-            ranges: Vec::new(),
-            kinds: vec![(negated, kind)],
-        }
-    }
-
-    fn matches(&self, c: char) -> bool {
-        let mut hit = self.ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
-        if !hit {
-            for (negated, kind) in &self.kinds {
-                let kind_hit = match kind {
-                    ReKind::Digit => c.is_ascii_digit(),
-                    ReKind::Word => c.is_ascii_alphanumeric() || c == '_',
-                    ReKind::Space => c.is_whitespace(),
-                };
-                if kind_hit != *negated {
-                    hit = true;
-                    break;
-                }
-            }
-        }
-        hit != self.negated
-    }
-}
-
-struct ReParser {
-    chars: Vec<char>,
-    pos: usize,
-}
-
-impl ReParser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let c = self.peek()?;
-        self.pos += 1;
-        Some(c)
-    }
-
-    fn parse_alt(&mut self) -> Result<ReNode, ()> {
-        let mut branches = vec![self.parse_concat()?];
-        while self.peek() == Some('|') {
-            self.bump();
-            branches.push(self.parse_concat()?);
-        }
-        if branches.len() == 1 {
-            Ok(branches.pop().expect("one branch"))
-        } else {
-            Ok(ReNode::Alt(branches))
-        }
-    }
-
-    fn parse_concat(&mut self) -> Result<ReNode, ()> {
-        let mut nodes = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
-            }
-            nodes.push(self.parse_repeat()?);
-        }
-        Ok(match nodes.len() {
-            0 => ReNode::Empty,
-            1 => nodes.pop().expect("one node"),
-            _ => ReNode::Concat(nodes),
-        })
-    }
-
-    fn parse_repeat(&mut self) -> Result<ReNode, ()> {
-        let mut node = self.parse_atom()?;
-        loop {
-            match self.peek() {
-                Some('*') => {
-                    self.bump();
-                    self.skip_lazy();
-                    node = ReNode::Star(Box::new(node));
-                }
-                Some('+') => {
-                    self.bump();
-                    self.skip_lazy();
-                    node = ReNode::Plus(Box::new(node));
-                }
-                Some('?') => {
-                    self.bump();
-                    self.skip_lazy();
-                    node = ReNode::Quest(Box::new(node));
-                }
-                Some('{') => {
-                    let saved = self.pos;
-                    match self.parse_bounds() {
-                        Ok((min, max)) => {
-                            self.skip_lazy();
-                            node = expand_repeat(node, min, max)?;
-                        }
-                        Err(()) => {
-                            // Not a valid quantifier: `{` is a
-                            // literal in RE2 when it does not form
-                            // a counted repetition.
-                            self.pos = saved;
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-        Ok(node)
-    }
-
-    /// Consumes a lazy suffix (`*?`, `+?`, `??`): greediness is
-    /// irrelevant to an existence match.
-    fn skip_lazy(&mut self) {
-        if self.peek() == Some('?') {
-            self.bump();
-        }
-    }
-
-    fn parse_bounds(&mut self) -> Result<(usize, Option<usize>), ()> {
-        // At '{'.
-        self.bump();
-        let min = self.parse_number()?;
-        if self.peek() == Some('}') {
-            self.bump();
-            return Ok((min, Some(min)));
-        }
-        if self.bump() != Some(',') {
-            return Err(());
-        }
-        if self.peek() == Some('}') {
-            self.bump();
-            return Ok((min, None));
-        }
-        let max = self.parse_number()?;
-        if self.bump() != Some('}') || max < min {
-            return Err(());
-        }
-        Ok((min, Some(max)))
-    }
-
-    fn parse_number(&mut self) -> Result<usize, ()> {
-        let start = self.pos;
-        let mut value: usize = 0;
-        while let Some(c) = self.peek() {
-            if !c.is_ascii_digit() {
-                break;
-            }
-            value = value
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(c as usize - '0' as usize))
-                .ok_or(())?;
-            self.pos += 1;
-        }
-        if self.pos == start {
-            Err(())
-        } else {
-            Ok(value)
-        }
-    }
-
-    fn parse_atom(&mut self) -> Result<ReNode, ()> {
-        match self.bump().ok_or(())? {
-            '(' => {
-                // `(?:...` non-capturing; named/flag groups are
-                // outside the subset.
-                if self.peek() == Some('?') {
-                    self.bump();
-                    if self.bump() != Some(':') {
-                        return Err(());
-                    }
-                }
-                let node = self.parse_alt()?;
-                if self.bump() != Some(')') {
-                    return Err(());
-                }
-                Ok(node)
-            }
-            '[' => self.parse_class().map(ReNode::Class),
-            '.' => Ok(ReNode::AnyChar),
-            '^' => Ok(ReNode::BeginText),
-            '$' => Ok(ReNode::EndText),
-            '\\' => self.parse_escape(),
-            c => Ok(ReNode::Char(c)),
-        }
-    }
-
-    fn parse_escape(&mut self) -> Result<ReNode, ()> {
-        match self.bump().ok_or(())? {
-            'd' => Ok(ReNode::Class(ReClass::single_kind(false, ReKind::Digit))),
-            'D' => Ok(ReNode::Class(ReClass::single_kind(true, ReKind::Digit))),
-            'w' => Ok(ReNode::Class(ReClass::single_kind(false, ReKind::Word))),
-            'W' => Ok(ReNode::Class(ReClass::single_kind(true, ReKind::Word))),
-            's' => Ok(ReNode::Class(ReClass::single_kind(false, ReKind::Space))),
-            'S' => Ok(ReNode::Class(ReClass::single_kind(true, ReKind::Space))),
-            'n' => Ok(ReNode::Char('\n')),
-            't' => Ok(ReNode::Char('\t')),
-            'r' => Ok(ReNode::Char('\r')),
-            c => Ok(ReNode::Char(c)),
-        }
-    }
-
-    fn parse_class(&mut self) -> Result<ReClass, ()> {
-        let mut negated = false;
-        if self.peek() == Some('^') {
-            self.bump();
-            negated = true;
-        }
-        let mut ranges = Vec::new();
-        let mut kinds = Vec::new();
-        let mut first = true;
-        loop {
-            let c = self.bump().ok_or(())?;
-            if c == ']' && !first {
-                break;
-            }
-            first = false;
-            if c == '\\' {
-                match self.bump().ok_or(())? {
-                    'd' => kinds.push((false, ReKind::Digit)),
-                    'D' => kinds.push((true, ReKind::Digit)),
-                    'w' => kinds.push((false, ReKind::Word)),
-                    'W' => kinds.push((true, ReKind::Word)),
-                    's' => kinds.push((false, ReKind::Space)),
-                    'S' => kinds.push((true, ReKind::Space)),
-                    'n' => ranges.push(('\n', '\n')),
-                    't' => ranges.push(('\t', '\t')),
-                    'r' => ranges.push(('\r', '\r')),
-                    other => ranges.push((other, other)),
-                }
+/// Validates that every hook matcher in a config snapshot
+/// compiles, mirroring Go `ValidateHooks`' matcher check
+/// (`internal/config/hooks.go:38-40`): the error names the event,
+/// index, and bad pattern (`hook PreToolUse[0]: invalid matcher
+/// regex "[": ...`). Empty matchers are skipped, as in Go.
+/// Called at snapshot ingestion (workspace create and
+/// `config/set` in `workspace.rs`) so an invalid pattern fails
+/// loudly at load/report time instead of silently at gate time.
+pub(crate) fn validate_hook_matchers(snapshot: &Value) -> Result<(), String> {
+    let Some(hooks) = snapshot.get("hooks").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (event, list) in hooks {
+        let Some(list) = list.as_array() else {
+            continue;
+        };
+        for (index, item) in list.iter().enumerate() {
+            let Some(matcher) = item.get("matcher").and_then(Value::as_str) else {
+                continue;
+            };
+            if matcher.is_empty() {
                 continue;
             }
-            // Range when '-' follows and is not the closer.
-            if self.peek() == Some('-')
-                && self
-                    .chars
-                    .get(self.pos + 1)
-                    .is_some_and(|next| *next != ']')
-            {
-                self.bump();
-                let hi = self.bump().ok_or(())?;
-                let hi = if hi == '\\' {
-                    match self.bump().ok_or(())? {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        other => other,
-                    }
-                } else {
-                    hi
-                };
-                if hi < c {
-                    return Err(());
-                }
-                ranges.push((c, hi));
-            } else {
-                ranges.push((c, c));
-            }
-        }
-        Ok(ReClass {
-            negated,
-            ranges,
-            kinds,
-        })
-    }
-}
-
-/// Expands `{min,max}` repetition into copies (existence
-/// semantics make sequential optional copies equivalent). Counts
-/// are capped so a hostile pattern cannot blow up compilation.
-fn expand_repeat(node: ReNode, min: usize, max: Option<usize>) -> Result<ReNode, ()> {
-    const MAX_EXPANDED: usize = 200;
-    if min > MAX_EXPANDED || max.is_some_and(|m| m > MAX_EXPANDED) {
-        return Err(());
-    }
-    let mut nodes: Vec<ReNode> = Vec::new();
-    for _ in 0..min {
-        nodes.push(node.clone());
-    }
-    match max {
-        None => nodes.push(ReNode::Star(Box::new(node))),
-        Some(limit) => {
-            for _ in min..limit {
-                nodes.push(ReNode::Quest(Box::new(node.clone())));
+            if let Err(err) = regex::Regex::new(matcher) {
+                return Err(format!(
+                    "hook {event}[{index}]: invalid matcher regex {}: {err}",
+                    go_quote(matcher)
+                ));
             }
         }
     }
-    Ok(match nodes.len() {
-        0 => ReNode::Empty,
-        1 => nodes.pop().expect("one node"),
-        _ => ReNode::Concat(nodes),
-    })
-}
-
-#[derive(Debug, Clone)]
-enum ReInst {
-    Char(char),
-    AnyChar,
-    Class(ReClass),
-    BeginText,
-    EndText,
-    Split(usize, usize),
-    Jmp(usize),
-    Match,
-}
-
-struct ReCompiler {
-    prog: Vec<ReInst>,
-}
-
-impl ReCompiler {
-    fn emit(&mut self, node: &ReNode) {
-        match node {
-            ReNode::Empty => {}
-            ReNode::Char(c) => self.prog.push(ReInst::Char(*c)),
-            ReNode::AnyChar => self.prog.push(ReInst::AnyChar),
-            ReNode::Class(class) => self.prog.push(ReInst::Class(class.clone())),
-            ReNode::BeginText => self.prog.push(ReInst::BeginText),
-            ReNode::EndText => self.prog.push(ReInst::EndText),
-            ReNode::Concat(nodes) => {
-                for node in nodes {
-                    self.emit(node);
-                }
-            }
-            ReNode::Alt(branches) => {
-                // Chain of splits with jumps over later branches.
-                let mut jmp_slots = Vec::new();
-                for (i, branch) in branches.iter().enumerate() {
-                    if i + 1 == branches.len() {
-                        self.emit(branch);
-                    } else {
-                        let split_pos = self.prog.len();
-                        self.prog.push(ReInst::Split(split_pos + 1, usize::MAX));
-                        self.emit(branch);
-                        let jmp_pos = self.prog.len();
-                        self.prog.push(ReInst::Jmp(usize::MAX));
-                        jmp_slots.push(jmp_pos);
-                        let next_branch = self.prog.len();
-                        self.prog[split_pos] = ReInst::Split(split_pos + 1, next_branch);
-                    }
-                }
-                let end = self.prog.len();
-                for slot in jmp_slots {
-                    self.prog[slot] = ReInst::Jmp(end);
-                }
-            }
-            ReNode::Star(inner) => {
-                let split_pos = self.prog.len();
-                self.prog.push(ReInst::Split(split_pos + 1, usize::MAX));
-                self.emit(inner);
-                self.prog.push(ReInst::Jmp(split_pos));
-                let end = self.prog.len();
-                self.prog[split_pos] = ReInst::Split(split_pos + 1, end);
-            }
-            ReNode::Plus(inner) => {
-                let body = self.prog.len();
-                self.emit(inner);
-                self.prog.push(ReInst::Split(body, self.prog.len() + 1));
-            }
-            ReNode::Quest(inner) => {
-                let split_pos = self.prog.len();
-                self.prog.push(ReInst::Split(split_pos + 1, usize::MAX));
-                self.emit(inner);
-                let end = self.prog.len();
-                self.prog[split_pos] = ReInst::Split(split_pos + 1, end);
-            }
-        }
-    }
-}
-
-/// Thompson NFA simulation (Russ Cox's algorithm): unanchored
-/// search by seeding the start state at every position.
-fn re_vm(prog: &[ReInst], text: &[char]) -> bool {
-    fn add_state(
-        prog: &[ReInst],
-        pc: usize,
-        pos: usize,
-        text_len: usize,
-        list: &mut Vec<usize>,
-        visited: &mut HashSet<usize>,
-    ) {
-        if !visited.insert(pc) {
-            return;
-        }
-        match &prog[pc] {
-            ReInst::Split(a, b) => {
-                add_state(prog, *a, pos, text_len, list, visited);
-                add_state(prog, *b, pos, text_len, list, visited);
-            }
-            ReInst::Jmp(target) => add_state(prog, *target, pos, text_len, list, visited),
-            ReInst::BeginText => {
-                if pos == 0 {
-                    add_state(prog, pc + 1, pos, text_len, list, visited);
-                }
-            }
-            ReInst::EndText => {
-                if pos == text_len {
-                    add_state(prog, pc + 1, pos, text_len, list, visited);
-                }
-            }
-            _ => list.push(pc),
-        }
-    }
-
-    let mut clist: Vec<usize> = Vec::new();
-    let mut visited: HashSet<usize> = HashSet::new();
-    for pos in 0..=text.len() {
-        // Seed a fresh start state at each position (unanchored).
-        let mut seed: Vec<usize> = Vec::new();
-        let mut seed_visited: HashSet<usize> = HashSet::new();
-        add_state(prog, 0, pos, text.len(), &mut seed, &mut seed_visited);
-        for pc in seed {
-            if visited.insert(pc) {
-                clist.push(pc);
-            }
-        }
-        if clist.iter().any(|pc| matches!(prog[*pc], ReInst::Match)) {
-            return true;
-        }
-        if pos == text.len() {
-            break;
-        }
-        let c = text[pos];
-        let mut nlist: Vec<usize> = Vec::new();
-        let mut nvisited: HashSet<usize> = HashSet::new();
-        for pc in std::mem::take(&mut clist) {
-            let matched = match &prog[pc] {
-                ReInst::Char(want) => *want == c,
-                ReInst::AnyChar => c != '\n',
-                ReInst::Class(class) => class.matches(c),
-                _ => false,
-            };
-            if matched {
-                add_state(prog, pc + 1, pos + 1, text.len(), &mut nlist, &mut nvisited);
-            }
-        }
-        clist = nlist;
-        visited = nvisited;
-    }
-    false
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2394,6 +1992,95 @@ mod tests {
         );
         assert!(dir.join("shell.txt").exists(), "shell hook ran");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_matcher_re2_constructs() {
+        // (?i) case-insensitive flag group (RE2; unsupported by the
+        // old subset parser, which rejected flag groups).
+        assert!(matcher_matches("(?i)SHELL", "shell"));
+        assert!(matcher_matches("(?i)SHELL", "Shell"));
+        assert!(!matcher_matches("(?i)SHELL", "read"));
+        // \b word boundary (the old parser read \b as a literal 'b').
+        assert!(matcher_matches(r"\bwrite\b", "write"));
+        assert!(!matcher_matches(r"\bwrite\b", "write_file"));
+        assert!(!matcher_matches(r"\bwrite\b", "overwrite"));
+        // POSIX character class (the old parser read [[:alpha:]]
+        // as a literal char set plus a trailing ']' atom).
+        assert!(matcher_matches("[[:alpha:]]+", "abc123"));
+        assert!(!matcher_matches("[[:alpha:]]+", "123"));
+        // Counted repetition.
+        assert!(matcher_matches("a{2,200}", "aa"));
+        assert!(!matcher_matches("a{2,200}", "a"));
+        assert!(matcher_matches("a{2,200}", &"a".repeat(150)));
+        // Anchors hold, and search is unanchored (Go MatchString).
+        assert!(matcher_matches("^shell$", "shell"));
+        assert!(!matcher_matches("^shell$", "she"));
+        assert!(!matcher_matches("^shell$", "xshell"));
+        assert!(matcher_matches("shell", "xshellx"));
+        assert!(!matcher_matches("shell", "she"));
+        // Alternation.
+        assert!(matcher_matches("read|write", "read"));
+        assert!(matcher_matches("read|write", "write"));
+        assert!(!matcher_matches("read|write", "edit"));
+    }
+
+    #[test]
+    fn hook_matcher_retained_subset_and_invalid() {
+        // Patterns the old subset parser accepted keep matching.
+        assert!(matcher_matches("^mcp_", "mcp_github_get_me"));
+        assert!(matcher_matches(r"\d+", "tool2"));
+        assert!(matcher_matches("sh.ll", "shell"));
+        assert!(matcher_matches("[a-z]+", "shell"));
+        assert!(matcher_matches("[^a]", "b"));
+        assert!(!matcher_matches("[^a]", "a"));
+        assert!(matcher_matches("(?:read|write)", "write"));
+        assert!(matcher_matches("a{2,3}", "aa"));
+        assert!(!matcher_matches("a{2,3}", "a"));
+        assert!(matcher_matches("shell.*", "shellx"));
+        // Empty pattern matches everything (Go matchingHooks only
+        // filters on a non-empty matcher).
+        assert!(matcher_matches("", "shell"));
+        assert!(matcher_matches("", ""));
+        // Invalid patterns never match and never panic (Go nil
+        // matcher: the hook is skipped).
+        assert!(!matcher_matches("[", "shell"));
+        assert!(!matcher_matches("[invalid", "shell"));
+        assert!(!matcher_matches("(", "shell"));
+    }
+
+    #[test]
+    fn hook_matcher_invalid_skips_hook_not_match_all() {
+        // Go matchingHooks (runner.go): a nil matcher (compile
+        // failure) skips its hook and does not mark the command
+        // seen, so a later hook with the same command and a valid
+        // matcher still fires; dedup by command is otherwise kept.
+        let runner = HookRunner::new(vec![
+            HookConfig {
+                name: String::new(),
+                matcher: "[invalid".to_string(),
+                command: "echo bad".to_string(),
+                timeout_secs: 0,
+            },
+            HookConfig {
+                name: String::new(),
+                matcher: "^shell$".to_string(),
+                command: "echo bad".to_string(),
+                timeout_secs: 0,
+            },
+            HookConfig {
+                name: String::new(),
+                matcher: String::new(),
+                command: "echo ok".to_string(),
+                timeout_secs: 0,
+            },
+        ]);
+        let matched: Vec<&str> = runner
+            .matching_hooks("shell")
+            .iter()
+            .map(|hook| hook.command.as_str())
+            .collect();
+        assert_eq!(matched, vec!["echo bad", "echo ok"]);
     }
 
     #[cfg(unix)]
