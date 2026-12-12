@@ -16,6 +16,18 @@ import time
 MODE = os.environ.get("MOCK_MCP_MODE", "normal")
 LOG = os.environ.get("MOCK_MCP_LOG", "")
 PIDFILE = os.environ.get("MOCK_MCP_PIDFILE", "")
+SPAWNS = os.environ.get("MOCK_MCP_SPAWNS", "")
+
+# 1-based index of this process among spawns sharing MOCK_MCP_SPAWNS.
+SPAWN_INDEX = 1
+if SPAWNS:
+    try:
+        with open(SPAWNS, encoding="utf-8") as fh:
+            SPAWN_INDEX = len(fh.read().splitlines()) + 1
+    except FileNotFoundError:
+        SPAWN_INDEX = 1
+    with open(SPAWNS, "a", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()) + "\n")
 
 
 def log(obj):
@@ -70,7 +82,16 @@ def main():
                 },
             )
         elif method == "ping":
-            result(req_id, {})
+            if MODE == "ping-fail-first" and SPAWN_INDEX == 1:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "ping refused"},
+                    }
+                )
+            else:
+                result(req_id, {})
         elif method == "tools/list":
             result(
                 req_id,
@@ -100,6 +121,29 @@ def main():
                             "description": "Send a notification, then answer",
                             "inputSchema": {"type": "object", "properties": {}},
                         },
+                        {
+                            "name": "envprobe",
+                            "description": "Report selected env vars",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "keys": {"type": "array", "items": {"type": "string"}}
+                                },
+                            },
+                        },
+                        {
+                            "name": "slow",
+                            "description": "Sleep then answer",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
+                        {
+                            "name": "flood",
+                            "description": "Echo a large text argument",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"text": {"type": "string"}},
+                            },
+                        },
                     ]
                 },
             )
@@ -110,7 +154,23 @@ def main():
                 sys.stdout.flush()
                 sys.stderr.flush()
                 os._exit(3)
-            if name == "picture":
+            if name == "slow":
+                time.sleep(float(os.environ.get("MOCK_SLOW_SECS", "1.6")))
+                result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": "slow-done"}],
+                        "isError": False,
+                    },
+                )
+            elif name == "envprobe":
+                keys = arguments.get("keys") or []
+                text = "\n".join(f"{k}={os.environ.get(k, '<unset>')}" for k in keys)
+                result(
+                    req_id,
+                    {"content": [{"type": "text", "text": text}], "isError": False},
+                )
+            elif name == "picture":
                 result(
                     req_id,
                     {
@@ -200,6 +260,10 @@ def main():
                     ]
                 },
             )
+            if MODE == "stop-after-init":
+                # Never read stdin again: writes from the client
+                # block once the pipe buffer fills.
+                time.sleep(3600)
         elif method == "prompts/get":
             who = (params.get("arguments") or {}).get("who", "world")
             result(

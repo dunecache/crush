@@ -39,11 +39,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::config_sync::ConfigSnapshot;
 use crate::supervisor::CancellationToken;
@@ -54,6 +55,12 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 #[cfg(unix)]
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Bounded queue between request writers and the single stdout
+/// writer task. Cancellation while queued or mid-write tears the
+/// transport down (see `request`), so framing is never left
+/// half-written into a live pipe.
+pub const WRITER_QUEUE_CAPACITY: usize = 64;
 
 /// Protocol version sent in `initialize`: the Go SDK (v1.8.0)
 /// legacy-fallback version, used after its 2026-07-28
@@ -600,6 +607,9 @@ pub struct McpServerState {
     pub resource_count: usize,
     /// Child pid when a stdio process is (or was) spawned.
     pub pid: Option<u32>,
+    /// Anchored init deadline for the current/last connect episode
+    /// (arm time + init budget); all init waiters share it.
+    pub connect_deadline: Option<Instant>,
 }
 
 struct SessionInner {
@@ -617,6 +627,7 @@ struct SessionInner {
     pid: Option<u32>,
     exited: bool,
     shutdown: bool,
+    connect_deadline: Option<Instant>,
     stderr_tail: VecDeque<String>,
 }
 
@@ -637,6 +648,7 @@ impl SessionInner {
             pid: None,
             exited: false,
             shutdown: false,
+            connect_deadline: None,
             stderr_tail: VecDeque::new(),
         }
     }
@@ -646,8 +658,11 @@ struct ServerSession {
     name: String,
     config: McpServerConfig,
     inner: Mutex<SessionInner>,
-    #[cfg(unix)]
-    writer: AsyncMutex<Option<ChildStdin>>,
+    /// Queue to the writer task that owns the child's stdin.
+    writer: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
+    /// True while the writer task is inside write_all/flush for a
+    /// message; a cancel in that window tears the transport down.
+    writer_busy: AtomicBool,
     #[cfg(unix)]
     child: AsyncMutex<Option<Arc<AsyncMutex<Child>>>>,
     renew_lock: AsyncMutex<()>,
@@ -665,8 +680,8 @@ impl ServerSession {
             name,
             config,
             inner: Mutex::new(SessionInner::new()),
-            #[cfg(unix)]
             writer: AsyncMutex::new(None),
+            writer_busy: AtomicBool::new(false),
             #[cfg(unix)]
             child: AsyncMutex::new(None),
             renew_lock: AsyncMutex::new(()),
@@ -699,6 +714,7 @@ impl ServerSession {
             prompt_count: inner.prompts.len(),
             resource_count: inner.resources.len(),
             pid: inner.pid,
+            connect_deadline: inner.connect_deadline,
         }
     }
 }
@@ -868,49 +884,59 @@ async fn terminate_transport(
     session.exit_notify.notify_waiters();
 }
 
-#[cfg(unix)]
-async fn write_line(session: &ServerSession, value: &Value) -> Result<(), McpError> {
+/// Queues one framed message for the writer task, racing queue
+/// acquisition/send against the caller token (biased: cancellation
+/// wins ties). A cancelled queueing returns [`McpError::Cancelled`]
+/// and the caller (`request`) tears the transport down, since the
+/// frame may be queued or partly written by the writer task and
+/// framing must never be left corrupt in a live pipe.
+async fn write_line(
+    session: &ServerSession,
+    value: &Value,
+    token: Option<&CancellationToken>,
+) -> Result<(), McpError> {
     let mut line = serde_json::to_string(value)
         .map_err(|e| McpError::Protocol(format!("failed to serialize message: {e}")))?;
     line.push('\n');
-    let mut writer = session.writer.lock().await;
-    let Some(stdin) = writer.as_mut() else {
-        return Err(McpError::Transport(format!(
-            "mcp server '{}' stdin is closed",
-            session.name
-        )));
+    let bytes = line.into_bytes();
+    let name = session.name.clone();
+    let send = async move {
+        let sender = session.writer.lock().await.clone();
+        match sender {
+            Some(sender) => sender
+                .send(bytes)
+                .await
+                .map_err(|_| McpError::Transport(format!("mcp server '{name}' stdin is closed"))),
+            None => Err(McpError::Transport(format!(
+                "mcp server '{name}' stdin is closed"
+            ))),
+        }
     };
-    stdin.write_all(line.as_bytes()).await.map_err(|e| {
-        McpError::Transport(format!(
-            "failed to write to mcp server '{}': {e}",
-            session.name
-        ))
-    })?;
-    stdin.flush().await.map_err(|e| {
-        McpError::Transport(format!(
-            "failed to write to mcp server '{}': {e}",
-            session.name
-        ))
-    })?;
-    Ok(())
+    tokio::select! {
+        biased;
+        _ = async {
+            match token {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(McpError::Cancelled),
+        sent = send => sent,
+    }
 }
 
-#[cfg(not(unix))]
-async fn write_line(_session: &ServerSession, _value: &Value) -> Result<(), McpError> {
-    Err(McpError::Transport(
-        "stdio transport unavailable on this platform".to_string(),
-    ))
-}
-
-/// Sends one JSON-RPC request and awaits the correlated response,
-/// bounded by `timeout` and the optional caller token. Used for
-/// the handshake too (session in Connecting state).
+/// Sends one JSON-RPC request and awaits the correlated response.
+/// `timeout` bounds only handshake/connect and ping traffic (Go
+/// `mcpTimeout` scoping); user-facing calls pass `None` and are
+/// bounded solely by the caller token. Cancellation racing the
+/// write — or arriving while the writer task is mid-write —
+/// tears the transport down so a half-written frame cannot
+/// corrupt the session.
 async fn request(
     session: &Arc<ServerSession>,
     method: &str,
     params: Value,
     token: Option<&CancellationToken>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Value, McpError> {
     if let Some(token) = token
         && token.is_cancelled()
@@ -933,8 +959,17 @@ async fn request(
         (id, rx)
     };
     let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    if let Err(err) = write_line(session, &message).await {
+    if let Err(err) = write_line(session, &message, token).await {
         lock(&session.inner).pending.remove(&id);
+        if matches!(err, McpError::Cancelled) {
+            // The frame may be queued or partly written: kill the
+            // transport rather than leave corrupt framing live.
+            session.set_state(
+                McpState::Failed,
+                Some("call cancelled mid-write; transport torn down".to_string()),
+            );
+            terminate_transport(session, Duration::from_secs(1), true, "write cancelled").await;
+        }
         return Err(err);
     }
     let response = tokio::select! {
@@ -946,13 +981,35 @@ async fn request(
             }
         } => {
             lock(&session.inner).pending.remove(&id);
+            if session.writer_busy.load(Ordering::SeqCst) {
+                // Writer is mid-frame (e.g. blocked on a full pipe
+                // to a server that stopped reading): tear the
+                // transport down instead of leaving a partial
+                // frame queued in the live pipe.
+                session.set_state(
+                    McpState::Failed,
+                    Some("call cancelled mid-write; transport torn down".to_string()),
+                );
+                terminate_transport(
+                    session,
+                    Duration::from_secs(1),
+                    true,
+                    "call cancelled mid-write",
+                )
+                .await;
+            }
             return Err(McpError::Cancelled);
         }
-        _ = tokio::time::sleep(timeout) => {
+        _ = async {
+            match timeout {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
             lock(&session.inner).pending.remove(&id);
             return Err(McpError::Timeout {
                 server: session.name.clone(),
-                timeout,
+                timeout: timeout.expect("timeout branch only fires when set"),
             });
         }
         _ = session.exit_notify.notified() => {
@@ -1015,6 +1072,15 @@ struct InitState {
 struct ManagerInner {
     sessions: Mutex<HashMap<String, Arc<ServerSession>>>,
     init: Mutex<InitState>,
+    /// Init-wait budget in milliseconds (seam for tests; default
+    /// [`INIT_WAIT_BUDGET`]). One budget anchors every waiter.
+    init_budget_ms: AtomicU64,
+    /// Serializes start_all passes (single-flight, Go
+    /// `Reinitialize`): concurrent callers wait, then re-run only
+    /// if their configs differ from the completed pass.
+    start_lock: AsyncMutex<()>,
+    /// Configs of the last completed start_all pass.
+    last_started: Mutex<Option<BTreeMap<String, McpServerConfig>>>,
 }
 
 /// Per-workspace MCP manager: owns every server session spawned
@@ -1051,6 +1117,9 @@ impl McpManager {
                     done,
                     _done_template: done_template,
                 }),
+                init_budget_ms: AtomicU64::new(INIT_WAIT_BUDGET.as_millis() as u64),
+                start_lock: AsyncMutex::new(()),
+                last_started: Mutex::new(None),
             }),
         }
     }
@@ -1161,6 +1230,37 @@ impl McpManager {
         }
     }
 
+    /// Overrides the init-wait budget for this manager (seam for
+    /// tests; production default is [`INIT_WAIT_BUDGET`]). The
+    /// budget anchors one shared deadline per connect episode —
+    /// arming/connect time plus this budget — for every waiter.
+    pub fn set_init_budget(&self, budget: Duration) {
+        self.inner.init_budget_ms.store(
+            budget.as_millis().min(u128::from(u64::MAX)) as u64,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Current init-wait budget.
+    pub fn init_budget(&self) -> Duration {
+        Duration::from_millis(self.inner.init_budget_ms.load(Ordering::SeqCst))
+    }
+
+    /// The single anchored deadline for the current connect
+    /// episode: armed-at (or now, if never armed) + init budget.
+    /// `wait_for_init_budget` with the manager budget and every
+    /// session's `connect_deadline` derive from this same anchor,
+    /// so sequential waiters share one deadline instead of
+    /// stacking fresh budgets (Go `WaitForInitBudget` anchoring).
+    fn episode_deadline(&self) -> Instant {
+        let budget = self.init_budget();
+        let armed_at = {
+            let init = lock(&self.inner.init);
+            if init.started { init.armed_at } else { None }
+        };
+        armed_at.unwrap_or_else(Instant::now) + budget
+    }
+
     /// Waits for in-flight initialization, bounded by `budget`
     /// measured from arming (Go `WaitForInitBudget`): returns Ok
     /// when init completes, when it was never armed, or when the
@@ -1225,8 +1325,49 @@ impl McpManager {
     }
 
     /// [`McpManager::start_all`] from pre-parsed configs.
+    ///
+    /// Single-flighted (Go `Reinitialize` in `lifecycle.go`): an
+    /// async lock serializes passes, so a concurrent caller waits
+    /// for the running pass; it then re-runs only if its configs
+    /// differ from the completed pass (or a session is not in its
+    /// expected terminal state). Identical concurrent starts
+    /// coalesce into one spawn per server.
     pub async fn start_all_with_configs(&self, configs: &BTreeMap<String, McpServerConfig>) {
+        let _guard = self.inner.start_lock.lock().await;
+        let already = lock(&self.inner.last_started).as_ref() == Some(configs);
+        if already && self.all_sessions_satisfied(configs) {
+            return;
+        }
+        self.start_all_inner(configs).await;
+        *lock(&self.inner.last_started) = Some(configs.clone());
+    }
+
+    /// True when every configured server is in the state a
+    /// completed start pass would leave it in (Ready for stdio,
+    /// Disabled for disabled, Failed for unsupported transports).
+    fn all_sessions_satisfied(&self, configs: &BTreeMap<String, McpServerConfig>) -> bool {
+        for (name, config) in configs {
+            let Some(session) = self.session(name) else {
+                return false;
+            };
+            let state = session.state_info().0;
+            let satisfied = if config.disabled {
+                state == McpState::Disabled
+            } else if config.is_stdio() {
+                state == McpState::Ready
+            } else {
+                state == McpState::Failed
+            };
+            if !satisfied {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn start_all_inner(&self, configs: &BTreeMap<String, McpServerConfig>) {
         self.begin_init();
+        let episode_deadline = self.episode_deadline();
         let manager = self.clone();
 
         // Tear down sessions whose server vanished from config.
@@ -1305,7 +1446,7 @@ impl McpManager {
             let dir = manager.workspace_dir.clone();
             handles.push(tokio::spawn(async move {
                 let token = CancellationToken::new();
-                if let Err(err) = connect(&connect_session, &dir, &token).await {
+                if let Err(err) = connect(&connect_session, &dir, &token, episode_deadline).await {
                     eprintln!(
                         "MCP server {} failed to initialize: {err}",
                         connect_session.name
@@ -1348,6 +1489,7 @@ impl McpManager {
         for handle in handles {
             let _ = handle.await;
         }
+        *lock(&self.inner.last_started) = None;
         let mut init = lock(&self.inner.init);
         init.started = false;
         let _ = init.done.send(true);
@@ -1360,22 +1502,36 @@ impl McpManager {
         name: &str,
         token: &CancellationToken,
     ) -> Result<Arc<ServerSession>, McpError> {
-        self.wait_for_init_budget(token, INIT_WAIT_BUDGET).await?;
+        // One anchored deadline for this whole wait: the init
+        // budget measured from arming/connect start, never a fresh
+        // budget per stage (generation/I2).
+        self.wait_for_init_budget(token, self.init_budget()).await?;
         let Some(session) = self.session(name) else {
             return Err(McpError::UnknownServer(name.to_string()));
         };
-        // Connecting: wait (bounded) for the handshake to settle.
-        let deadline = Instant::now() + INIT_WAIT_BUDGET;
+        let entry_generation = lock(&session.inner).generation;
         loop {
             let (state, error) = session.state_info();
             match state {
-                McpState::Ready => return Ok(session),
+                McpState::Ready => {
+                    // Fast path (Go getOrRenewClient): ping the
+                    // live session bounded by mcpTimeout; a failed
+                    // ping falls through to the single renew below.
+                    match ping_session(&session, token).await {
+                        Ok(()) => return Ok(session),
+                        Err(_) if token.is_cancelled() => return Err(McpError::Cancelled),
+                        Err(_) => break,
+                    }
+                }
                 McpState::Disabled => return Err(McpError::Disabled(name.to_string())),
                 McpState::Closed => return Err(McpError::NotAvailable(name.to_string())),
                 McpState::Connecting => {
                     if token.is_cancelled() {
                         return Err(McpError::Cancelled);
                     }
+                    let deadline = lock(&session.inner)
+                        .connect_deadline
+                        .unwrap_or_else(|| Instant::now() + self.init_budget());
                     if Instant::now() >= deadline {
                         return Err(McpError::NotReady {
                             server: name.to_string(),
@@ -1388,8 +1544,9 @@ impl McpManager {
                 McpState::Failed => break,
             }
         }
-        // Failed: lazy renew once (Go getOrRenewClient), serialized
-        // per server so concurrent callers cannot race a rebuild.
+        // Renew once (Go getOrRenewClient), serialized per server
+        // so concurrent callers cannot race a rebuild. Lock
+        // acquisition races the caller token.
         if !session.config.is_stdio() || session.config.disabled {
             let (state, error) = session.state_info();
             return Err(McpError::NotReady {
@@ -1398,14 +1555,56 @@ impl McpManager {
                 error,
             });
         }
-        let _guard = session.renew_lock.lock().await;
-        match session.state_info().0 {
-            McpState::Ready => return Ok(Arc::clone(&session)),
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                return Err(McpError::Cancelled);
+            }
+            guard = session.renew_lock.lock() => guard,
+        };
+        // Recheck under the lock: another caller may have renewed
+        // (new generation, healthy ping) while we waited.
+        let state = session.state_info().0;
+        match state {
             McpState::Disabled => return Err(McpError::Disabled(name.to_string())),
             McpState::Closed => return Err(McpError::NotAvailable(name.to_string())),
+            McpState::Ready if lock(&session.inner).generation != entry_generation => {
+                match ping_session(&session, token).await {
+                    Ok(()) => return Ok(Arc::clone(&session)),
+                    Err(_) if token.is_cancelled() => return Err(McpError::Cancelled),
+                    Err(_) => {}
+                }
+            }
+            McpState::Connecting => {
+                // A connect we do not own (start_all) is in flight:
+                // wait it out under its anchored deadline, then
+                // fall through to renew if it did not land Ready.
+                let deadline = lock(&session.inner)
+                    .connect_deadline
+                    .unwrap_or_else(|| Instant::now() + self.init_budget());
+                while session.state_info().0 == McpState::Connecting
+                    && Instant::now() < deadline
+                    && !token.is_cancelled()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if token.is_cancelled() {
+                    return Err(McpError::Cancelled);
+                }
+                if session.state_info().0 == McpState::Ready
+                    && matches!(ping_session(&session, token).await, Ok(()))
+                {
+                    return Ok(Arc::clone(&session));
+                }
+            }
             _ => {}
         }
-        connect(&session, &self.workspace_dir, token).await?;
+        // Replace the transport: kill the old process group first
+        // (a wedged-but-alive server must not survive the renew),
+        // then reconnect under a fresh anchored deadline.
+        terminate_transport(&session, Duration::from_secs(1), true, "session renew").await;
+        let deadline = Instant::now() + self.init_budget();
+        connect(&session, &self.workspace_dir, token, deadline).await?;
         let (state, error) = session.state_info();
         if state == McpState::Ready {
             Ok(Arc::clone(&session))
@@ -1442,14 +1641,7 @@ impl McpManager {
             }
         };
         let params = json!({"name": tool, "arguments": arguments});
-        let result = request(
-            &session,
-            "tools/call",
-            params,
-            Some(token),
-            session.config.timeout_duration(),
-        )
-        .await?;
+        let result = request(&session, "tools/call", params, Some(token), None).await?;
         Ok(tool_result_from_call(&result))
     }
 
@@ -1461,14 +1653,7 @@ impl McpManager {
         token: &CancellationToken,
     ) -> Result<Vec<McpToolDef>, McpError> {
         let session = self.ready_session(server, token).await?;
-        let result = request(
-            &session,
-            "tools/list",
-            json!({}),
-            Some(token),
-            session.config.timeout_duration(),
-        )
-        .await?;
+        let result = request(&session, "tools/list", json!({}), Some(token), None).await?;
         let tools = parse_defs(&result, "tools")?;
         let tools = filter_tools(&session.config, tools);
         lock(&session.inner).tools = tools.clone();
@@ -1487,15 +1672,7 @@ impl McpManager {
         if lock(&session.inner).capabilities.get("resources").is_none() {
             return Ok(Vec::new());
         }
-        let result = match request(
-            &session,
-            "resources/list",
-            json!({}),
-            Some(token),
-            session.config.timeout_duration(),
-        )
-        .await
-        {
+        let result = match request(&session, "resources/list", json!({}), Some(token), None).await {
             Ok(v) => v,
             Err(e) if e.is_method_not_found() => {
                 eprintln!("MCP server {server} does not support resources/list: {e}");
@@ -1521,7 +1698,7 @@ impl McpManager {
             "resources/read",
             json!({"uri": uri}),
             Some(token),
-            session.config.timeout_duration(),
+            None,
         )
         .await?;
         parse_array(&result, "contents")
@@ -1538,14 +1715,7 @@ impl McpManager {
         if lock(&session.inner).capabilities.get("prompts").is_none() {
             return Ok(Vec::new());
         }
-        let result = request(
-            &session,
-            "prompts/list",
-            json!({}),
-            Some(token),
-            session.config.timeout_duration(),
-        )
-        .await?;
+        let result = request(&session, "prompts/list", json!({}), Some(token), None).await?;
         let prompts = parse_array(&result, "prompts")?;
         lock(&session.inner).prompts = prompts.clone();
         Ok(prompts)
@@ -1574,7 +1744,7 @@ impl McpManager {
             "prompts/get",
             json!({"name": prompt, "arguments": arguments}),
             Some(token),
-            session.config.timeout_duration(),
+            None,
         )
         .await?;
         Ok(McpPromptResult {
@@ -1660,18 +1830,218 @@ fn nul_error(command: &str, args: &[String], env: &BTreeMap<String, String>) -> 
     None
 }
 
+/// Expands `$VAR`/`${VAR}` references from the process
+/// environment for a spawn field (command, an arg, an env value),
+/// mirroring Go's shell variable resolver
+/// (`internal/config/resolve.go`) for the resolvable subset:
+///
+/// - `$VAR` and `${VAR}` expand from the process env; unresolved
+///   variables expand to the empty string (lenient nounset).
+/// - `${VAR:-word}`/`${VAR-word}` use `word` (itself expanded)
+///   when unset (or empty for `:-`); `${VAR:+word}`/`${VAR+word}`
+///   use `word` when set (non-empty for `:+`).
+/// - `${VAR:?msg}` (and `${VAR?msg}`) fail with an
+///   [`McpError::InvalidConfig`] mentioning `msg` when the
+///   variable is unset (or empty for `:?`) — Go's opt-in
+///   strictness for required credentials.
+/// - `$(...)` command substitution is **not executed**: the `$`
+///   passes through literally, so `$(echo x)` reaches the child
+///   verbatim. This deliberately diverges from Go's shell
+///   resolver, which would run the command; it matches the
+///   supervisor's pinned `provider::expand_env` choice (never
+///   execute config text as a command). A lone `$`, an invalid
+///   braced name, and an unterminated `${` likewise stay literal.
+pub fn expand_value(template: &str) -> Result<String, McpError> {
+    expand_value_inner(template)
+}
+
+fn env_lookup(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+fn expand_value_inner(template: &str) -> Result<String, McpError> {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            // Command substitution is deliberately not executed.
+            Some('(') => out.push('$'),
+            Some('{') => {
+                chars.next();
+                let mut content = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    content.push(c);
+                }
+                if !closed {
+                    out.push_str("${");
+                    out.push_str(&content);
+                    continue;
+                }
+                match expand_braced(&content, template)? {
+                    Some(expanded) => out.push_str(&expanded),
+                    None => {
+                        out.push_str("${");
+                        out.push_str(&content);
+                        out.push('}');
+                    }
+                }
+            }
+            Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                let mut name = String::new();
+                while matches!(chars.peek(), Some(&c) if c.is_ascii_alphanumeric() || c == '_') {
+                    name.push(chars.next().expect("peeked char exists"));
+                }
+                out.push_str(&env_lookup(&name).unwrap_or_default());
+            }
+            _ => out.push('$'),
+        }
+    }
+    Ok(out)
+}
+
+/// Expands one `${...}` body. Returns None for a body that is not
+/// a valid variable reference (the caller then keeps it literal).
+fn expand_braced(content: &str, template: &str) -> Result<Option<String>, McpError> {
+    // Split name from operator: the name is the leading run of
+    // [A-Za-z0-9_]; what follows is '', ':-', '-', ':+', '+',
+    // ':?', '?', ':=', or '=' plus a word.
+    let name_len = content
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(content.len());
+    let (name, rest) = content.split_at(name_len);
+    let valid_start = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if name.is_empty() || !valid_start {
+        return Ok(None);
+    }
+    let (op, word): (&str, String) = if let Some(w) = rest.strip_prefix(":-") {
+        (":-", w.to_string())
+    } else if let Some(w) = rest.strip_prefix(":+") {
+        (":+", w.to_string())
+    } else if let Some(w) = rest.strip_prefix(":?") {
+        (":?", w.to_string())
+    } else if let Some(w) = rest.strip_prefix(":=") {
+        (":=", w.to_string())
+    } else if let Some(w) = rest.strip_prefix('-') {
+        ("-", w.to_string())
+    } else if let Some(w) = rest.strip_prefix('+') {
+        ("+", w.to_string())
+    } else if let Some(w) = rest.strip_prefix('?') {
+        signed_word(w)
+    } else if let Some(w) = rest.strip_prefix('=') {
+        ("=", w.to_string())
+    } else if rest.is_empty() {
+        ("", String::new())
+    } else {
+        return Ok(None);
+    };
+    let value = env_lookup(name);
+    let is_set = value.is_some();
+    let non_empty = value.as_deref().is_some_and(|v| !v.is_empty());
+    let expanded = match op {
+        "" => value.unwrap_or_default(),
+        ":-" | ":=" => {
+            if non_empty {
+                value.expect("set and non-empty")
+            } else {
+                expand_value_inner(&word)?
+            }
+        }
+        "-" | "=" => {
+            if is_set {
+                value.expect("set")
+            } else {
+                expand_value_inner(&word)?
+            }
+        }
+        ":+" => {
+            if non_empty {
+                expand_value_inner(&word)?
+            } else {
+                String::new()
+            }
+        }
+        "+" => {
+            if is_set {
+                expand_value_inner(&word)?
+            } else {
+                String::new()
+            }
+        }
+        ":?" => {
+            if non_empty {
+                value.expect("set and non-empty")
+            } else {
+                return Err(strict_var_error(template, name, &word));
+            }
+        }
+        "?" => {
+            if is_set {
+                value.expect("set")
+            } else {
+                return Err(strict_var_error(template, name, &word));
+            }
+        }
+        _ => unreachable!("operator set is exhaustive above"),
+    };
+    Ok(Some(expanded))
+}
+
+fn signed_word(w: &str) -> (&'static str, String) {
+    ("?", w.to_string())
+}
+
+fn strict_var_error(template: &str, name: &str, msg: &str) -> McpError {
+    // Go sanitizes resolver errors as `resolving "<template>": …`
+    // with the inner shell error carrying the :? message.
+    let detail = if msg.is_empty() {
+        format!("{name}: parameter not set")
+    } else {
+        format!("{name}: {msg}")
+    };
+    McpError::InvalidConfig(format!("resolving {template:?}: {detail}"))
+}
+
 #[cfg(unix)]
 async fn spawn_transport(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
 ) -> Result<(), McpError> {
     let config = &session.config;
-    if let Some(err) = nul_error(&config.command, &config.args, &config.env) {
+    // Go resolves command/args/env through the shell resolver at
+    // spawn (createTransport/ResolvedArgs/ResolvedEnv); mirror its
+    // error prefixes so failures identify the offending field.
+    let command = expand_value(&config.command)
+        .map_err(|e| McpError::InvalidConfig(format!("invalid mcp command: {e}")))?;
+    let mut args = Vec::with_capacity(config.args.len());
+    for (index, arg) in config.args.iter().enumerate() {
+        args.push(
+            expand_value(arg).map_err(|e| McpError::InvalidConfig(format!("arg {index}: {e}")))?,
+        );
+    }
+    let mut env = BTreeMap::new();
+    for (key, value) in &config.env {
+        let expanded =
+            expand_value(value).map_err(|e| McpError::InvalidConfig(format!("env {key}: {e}")))?;
+        env.insert(key.clone(), expanded);
+    }
+    if let Some(err) = nul_error(&command, &args, &env) {
         return Err(McpError::InvalidConfig(err));
     }
-    let mut cmd = Command::new(expand_tilde(&config.command));
-    cmd.args(&config.args)
-        .envs(&config.env)
+    let mut cmd = Command::new(expand_tilde(&command));
+    cmd.args(&args)
+        .envs(&env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1719,13 +2089,48 @@ async fn spawn_transport(
         inner.pid = pid;
         inner.generation
     };
-    *session.writer.lock().await = Some(stdin);
+    let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
+    *session.writer.lock().await = Some(writer_tx);
     *session.child.lock().await = Some(Arc::clone(&child_arc));
 
+    spawn_writer(Arc::clone(session), generation, stdin, writer_rx);
     spawn_stderr_pump(Arc::clone(session), stderr);
     spawn_reader(Arc::clone(session), generation, stdout);
     spawn_waiter(Arc::clone(session), generation, child_arc);
     Ok(())
+}
+
+/// Single writer task owning the child's stdin: every frame
+/// (requests, notifications, server-request replies) goes through
+/// this queue, so a blocked pipe write never stalls the reader
+/// and cancellation can be raced against queueing.
+#[cfg(unix)]
+fn spawn_writer(
+    session: Arc<ServerSession>,
+    generation: u64,
+    mut stdin: ChildStdin,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            session.writer_busy.store(true, Ordering::SeqCst);
+            let result = stdin.write_all(&bytes).await;
+            let result = match result {
+                Ok(()) => stdin.flush().await,
+                Err(e) => Err(e),
+            };
+            session.writer_busy.store(false, Ordering::SeqCst);
+            if let Err(e) = result {
+                mark_exited(
+                    &session,
+                    generation,
+                    format!("failed to write to mcp server '{}': {e}", session.name),
+                );
+                break;
+            }
+        }
+        session.writer_busy.store(false, Ordering::SeqCst);
+    });
 }
 
 #[cfg(not(unix))]
@@ -1788,7 +2193,7 @@ fn spawn_reader(session: Arc<ServerSession>, generation: u64, stdout: ChildStdou
                             }
                         })
                     };
-                    let _ = write_line(&session, &response).await;
+                    let _ = write_line(&session, &response, None).await;
                 } else {
                     // Server notification: forward to subscribers
                     // (list-changed, logging, channel pushes land
@@ -1827,7 +2232,12 @@ fn spawn_waiter(session: Arc<ServerSession>, generation: u64, child: Arc<AsyncMu
                 }
             };
             if let Some(reason) = exited {
-                lock(&session.inner).exited = true;
+                // Only the current generation may flag the session
+                // exited: a stale waiter reaping the previous
+                // process must not poison a fresh transport.
+                if lock(&session.inner).generation == generation {
+                    lock(&session.inner).exited = true;
+                }
                 mark_exited(&session, generation, reason);
                 return;
             }
@@ -1840,6 +2250,28 @@ fn spawn_waiter(session: Arc<ServerSession>, generation: u64, child: Arc<AsyncMu
     });
 }
 
+/// Pings a session bounded by mcpTimeout (Go `pingSession`):
+/// method-not-found means the server answered and just lacks
+/// `ping`, which counts as healthy.
+async fn ping_session(
+    session: &Arc<ServerSession>,
+    token: &CancellationToken,
+) -> Result<(), McpError> {
+    match request(
+        session,
+        "ping",
+        json!({}),
+        Some(token),
+        Some(session.config.timeout_duration()),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_method_not_found() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Spawns the transport and runs the initialize handshake, then
 /// populates the tools/prompts caches and marks the session Ready.
 /// Any failure kills the process group (Go cancel parity), lands
@@ -1848,8 +2280,17 @@ async fn connect(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
     token: &CancellationToken,
+    deadline: Instant,
 ) -> Result<(), McpError> {
-    session.set_state(McpState::Connecting, None);
+    {
+        // Record the single anchored deadline for this episode:
+        // every init waiter (wait_for_init_budget with the manager
+        // budget, ready_session's Connecting loop) shares it.
+        let mut inner = lock(&session.inner);
+        inner.state = McpState::Connecting;
+        inner.error = None;
+        inner.connect_deadline = Some(deadline);
+    }
     match connect_inner(session, workspace_dir, token).await {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -1883,7 +2324,7 @@ async fn connect_inner(
             "version": env!("CARGO_PKG_VERSION"),
         },
     });
-    let init = request(session, "initialize", params, Some(token), timeout).await?;
+    let init = request(session, "initialize", params, Some(token), Some(timeout)).await?;
 
     let protocol_version = init
         .get("protocolVersion")
@@ -1905,18 +2346,26 @@ async fn connect_inner(
     write_line(
         session,
         &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        Some(token),
     )
     .await?;
 
     // tools/list always (Go registerSessionTools), filtered.
-    let tools_result = request(session, "tools/list", json!({}), Some(token), timeout).await?;
+    let tools_result =
+        request(session, "tools/list", json!({}), Some(token), Some(timeout)).await?;
     let tools = filter_tools(&session.config, parse_defs(&tools_result, "tools")?);
     lock(&session.inner).tools = tools;
 
     // prompts/list only when advertised (Go getPrompts gate).
     if lock(&session.inner).capabilities.get("prompts").is_some() {
-        let prompts_result =
-            request(session, "prompts/list", json!({}), Some(token), timeout).await?;
+        let prompts_result = request(
+            session,
+            "prompts/list",
+            json!({}),
+            Some(token),
+            Some(timeout),
+        )
+        .await?;
         lock(&session.inner).prompts = parse_array(&prompts_result, "prompts")?;
     }
 
@@ -2007,6 +2456,52 @@ mod tests {
         let out = filter_tools(&cfg, vec![mk("a"), mk("b"), mk("c")]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "a");
+    }
+
+    #[test]
+    fn expand_value_matches_resolver_subset() {
+        // SAFETY: unique var names; other tests do not depend on them.
+        unsafe { std::env::set_var("CRUSH_MCP_UNIT_EXPAND", "unit-val") };
+        assert_eq!(
+            expand_value("$CRUSH_MCP_UNIT_EXPAND").expect("bare var"),
+            "unit-val"
+        );
+        assert_eq!(
+            expand_value("pre-${CRUSH_MCP_UNIT_EXPAND}-post").expect("braced var"),
+            "pre-unit-val-post"
+        );
+        assert_eq!(
+            expand_value("$CRUSH_MCP_UNIT_MISSING_X").expect("unresolved"),
+            ""
+        );
+        assert_eq!(
+            expand_value("${CRUSH_MCP_UNIT_MISSING_X:-fallback}").expect("default"),
+            "fallback"
+        );
+        assert_eq!(
+            expand_value("${CRUSH_MCP_UNIT_EXPAND:-fallback}").expect("set wins"),
+            "unit-val"
+        );
+        // $(cmd) is never executed: stays literal (documented
+        // divergence from Go's shell resolver).
+        assert_eq!(
+            expand_value("$(echo hacked)").expect("literal substitution"),
+            "$(echo hacked)"
+        );
+        let err = expand_value("${CRUSH_MCP_UNIT_MISSING_X:?need it unit}")
+            .expect_err(":? must error on missing var");
+        assert!(
+            err.to_string().contains("need it unit"),
+            "strict error mentions msg: {err}"
+        );
+        // Set-but-empty also fails :? (bash semantics).
+        unsafe { std::env::set_var("CRUSH_MCP_UNIT_EMPTY", "") };
+        assert!(
+            expand_value("${CRUSH_MCP_UNIT_EMPTY:?empty msg}").is_err(),
+            ":? rejects empty values"
+        );
+        unsafe { std::env::remove_var("CRUSH_MCP_UNIT_EXPAND") };
+        unsafe { std::env::remove_var("CRUSH_MCP_UNIT_EMPTY") };
     }
 
     #[test]

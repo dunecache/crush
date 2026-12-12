@@ -26,6 +26,15 @@ fn python3_available() -> bool {
 }
 
 fn snapshot(mode: &str, tag: &str, timeout: i64) -> (ConfigSnapshot, PathBuf, PathBuf) {
+    snapshot_with_env(mode, tag, timeout, &[])
+}
+
+fn snapshot_with_env(
+    mode: &str,
+    tag: &str,
+    timeout: i64,
+    extra_env: &[(&str, &str)],
+) -> (ConfigSnapshot, PathBuf, PathBuf) {
     let base = std::env::temp_dir().join(format!(
         "crush-sup-mcp-mock-{}-{tag}-{}",
         std::process::id(),
@@ -37,17 +46,27 @@ fn snapshot(mode: &str, tag: &str, timeout: i64) -> (ConfigSnapshot, PathBuf, Pa
     std::fs::create_dir_all(&base).expect("create temp dir");
     let log = base.join("requests.jsonl");
     let pidfile = base.join("server.pid");
+    let mut env = serde_json::Map::new();
+    env.insert("MOCK_MCP_MODE".into(), json!(mode));
+    env.insert("MOCK_MCP_LOG".into(), json!(log.display().to_string()));
+    env.insert(
+        "MOCK_MCP_PIDFILE".into(),
+        json!(pidfile.display().to_string()),
+    );
+    env.insert(
+        "MOCK_MCP_SPAWNS".into(),
+        json!(base.join("spawns.log").display().to_string()),
+    );
+    for (key, value) in extra_env {
+        env.insert((*key).to_string(), json!(value));
+    }
     let snap = ConfigSnapshot::from_value(json!({
         "mcp": {
             "mock": {
                 "type": "stdio",
                 "command": "python3",
                 "args": [mock_script()],
-                "env": {
-                    "MOCK_MCP_MODE": mode,
-                    "MOCK_MCP_LOG": log.display().to_string(),
-                    "MOCK_MCP_PIDFILE": pidfile.display().to_string(),
-                },
+                "env": env,
                 "timeout": timeout,
             }
         }
@@ -73,7 +92,14 @@ async fn wait_pid_gone(pid: i32, timeout: Duration) -> bool {
     }
 }
 
-fn read_log(path: &PathBuf) -> Vec<Value> {
+fn spawn_count(log: &std::path::Path) -> usize {
+    let spawns = log.with_file_name("spawns.log");
+    std::fs::read_to_string(spawns)
+        .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+fn read_log(path: &std::path::Path) -> Vec<Value> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     text.lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -126,7 +152,12 @@ async fn handshake_tools_call_and_resources_round_trip() {
     // tools/list defs are cached with inputSchema verbatim.
     let tools = manager.tools("mock");
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, vec!["echo", "boom", "picture", "notify"]);
+    assert_eq!(
+        names,
+        vec![
+            "echo", "boom", "picture", "notify", "envprobe", "slow", "flood"
+        ]
+    );
     let echo = &tools[0];
     assert_eq!(echo.description.as_deref(), Some("Echo text back"));
     assert_eq!(echo.input_schema["properties"]["text"]["type"], "string");
@@ -388,5 +419,250 @@ async fn hanging_handshake_fails_with_timeout_state() {
         error.contains("timed out after"),
         "timeout error text: {error}"
     );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn env_expansion_at_spawn_and_strict_missing_var() {
+    if !python3_available() {
+        return;
+    }
+    // SAFETY: unique var name; other tests do not depend on it.
+    unsafe { std::env::set_var("CRUSH_MCP_TEST_EXPAND", "expanded-42") };
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "mock": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [mock_script()],
+                "env": {
+                    "KEY": "${CRUSH_MCP_TEST_EXPAND}",
+                    "BARE": "$CRUSH_MCP_TEST_EXPAND",
+                    "LIT": "$(echo x)",
+                    "MISSING": "$CRUSH_MCP_NOPE_XYZ",
+                },
+                "timeout": 5,
+            },
+            "strict": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [mock_script()],
+                "env": {"BAD": "${CRUSH_MCP_NOPE_XYZ:?need it set}"},
+                "timeout": 5,
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    let token = CancellationToken::new();
+
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    let probe = manager
+        .call_tool(
+            "mock",
+            "envprobe",
+            &json!({"keys": ["KEY", "BARE", "LIT", "MISSING"]}),
+            &token,
+        )
+        .await
+        .expect("envprobe call");
+    assert!(
+        probe.content.contains("KEY=expanded-42"),
+        "expanded ${{VAR}}: {}",
+        probe.content
+    );
+    assert!(
+        probe.content.contains("BARE=expanded-42"),
+        "expanded $VAR: {}",
+        probe.content
+    );
+    // Documented divergence: $(cmd) is NOT executed (provider.rs
+    // pinned choice); it reaches the child literally.
+    assert!(
+        probe.content.contains("LIT=$(echo x)"),
+        "literal $(...): {}",
+        probe.content
+    );
+    assert!(
+        probe.content.contains("MISSING=\n") || probe.content.ends_with("MISSING="),
+        "unresolved $VAR expands empty: {}",
+        probe.content
+    );
+
+    // ${VAR:?msg} on a missing var fails the spawn with msg shown.
+    assert_eq!(manager.state("strict"), Some(McpState::Failed));
+    let error = manager
+        .server_state("strict")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(error.contains("need it set"), "strict error: {error}");
+    assert_eq!(manager.pid("strict"), None);
+
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn init_deadline_is_single_anchored_not_stacked() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, _log, _pidfile) = snapshot("slow-init", "deadline", 5);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_init_budget(Duration::from_millis(300));
+    let started_manager = manager.clone();
+    let handle = tokio::spawn(async move {
+        started_manager.start_all(&snap).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The session's connect deadline is anchored at connect start.
+    let deadline = manager
+        .server_state("mock")
+        .and_then(|s| s.connect_deadline);
+    assert!(deadline.is_some(), "connect deadline recorded");
+
+    let token = CancellationToken::new();
+    let call_started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        manager.call_tool("mock", "echo", &json!({"text": "x"}), &token),
+    )
+    .await
+    .expect("ready wait must not hang");
+    let elapsed = call_started.elapsed();
+    let err = result.expect_err("init exceeds the anchored budget");
+    assert!(matches!(err, McpError::NotReady { .. }), "got {err:?}");
+    // Anchored: fails at ~budget from arming (~250ms after the call
+    // began at +50ms), not at ~2x budget from stacked waits.
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "stacked budgets would take ~550ms+, took {elapsed:?}"
+    );
+    handle.await.expect("start_all task");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn slow_tool_call_is_not_bounded_by_mcp_timeout() {
+    if !python3_available() {
+        return;
+    }
+    // Server timeout is 1s; the slow tool takes 1.6s. Handshake and
+    // ping are bounded by mcpTimeout, tool calls by the token only.
+    let (snap, _log, _pidfile) =
+        snapshot_with_env("normal", "slowtool", 1, &[("MOCK_SLOW_SECS", "1.6")]);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    let token = CancellationToken::new();
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(6),
+        manager.call_tool("mock", "slow", &json!({}), &token),
+    )
+    .await
+    .expect("slow call must complete");
+    let result = result.expect("slow call succeeds past mcpTimeout");
+    assert_eq!(result.content, "slow-done");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "call respected the slow server (not cut at 1s): {:?}",
+        started.elapsed()
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn ping_failure_renews_session_with_fresh_process() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) = snapshot("ping-fail-first", "pingfail", 2);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert_eq!(spawn_count(&log), 1);
+    let first_pid = manager.pid("mock").expect("first pid");
+
+    // First spawn refuses ping (generic RPC error): the call must
+    // transparently renew onto a fresh process and succeed.
+    let token = CancellationToken::new();
+    let result = manager
+        .call_tool("mock", "echo", &json!({"text": "after renew"}), &token)
+        .await
+        .expect("call succeeds after ping-triggered renew");
+    assert_eq!(result.content, "after renew");
+    assert_eq!(spawn_count(&log), 2, "renew spawned a fresh instance");
+    let second_pid = manager.pid("mock").expect("second pid");
+    assert_ne!(first_pid, second_pid);
+    assert!(
+        wait_pid_gone(first_pid as i32, Duration::from_secs(3)).await,
+        "old (ping-refusing) process reaped on renew"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn cancelled_flood_write_kills_process_promptly() {
+    if !python3_available() {
+        return;
+    }
+    // Mock stops reading stdin after init, so a 1MiB tools/call
+    // blocks the writer mid-frame once the pipe fills.
+    let (snap, _log, _pidfile) = snapshot("stop-after-init", "flood", 1);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+
+    let token = CancellationToken::new();
+    let flood_manager = manager.clone();
+    let flood_token = token.clone();
+    let handle = tokio::spawn(async move {
+        flood_manager
+            .call_tool(
+                "mock",
+                "flood",
+                &json!({"text": "x".repeat(1 << 20)}),
+                &flood_token,
+            )
+            .await
+    });
+    // Give the ping timeout (1s) + renew + blocked write time to set up.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let pid = manager.pid("mock").expect("flood session pid");
+    let cancelled_at = Instant::now();
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("cancelled flood call must return promptly");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(2),
+        "cancel took {:?}",
+        cancelled_at.elapsed()
+    );
+    let err = result
+        .expect("flood call task panicked")
+        .expect_err("flood call cancelled");
+    assert!(matches!(err, McpError::Cancelled), "got {err:?}");
+    assert!(
+        wait_pid_gone(pid as i32, Duration::from_secs(3)).await,
+        "flood process {pid} killed after cancelled mid-write call"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn concurrent_start_all_single_flights_one_spawn() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) = snapshot("slow-init", "singleflight", 5);
+    let manager = McpManager::new(std::env::temp_dir());
+    let a = manager.clone();
+    let snap_a = snap.clone();
+    let b = manager.clone();
+    let run_a = async move { a.start_all(&snap_a).await };
+    let run_b = async move { b.start_all(&snap).await };
+    tokio::join!(run_a, run_b);
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert_eq!(spawn_count(&log), 1, "coalesced start_all spawns once");
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
