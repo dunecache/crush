@@ -4,7 +4,10 @@ Status: **P5 implemented + CI/packaging polish done (default flipped;
 Go fallback retained one release)**. Subagents/lifecycle/compaction
 landed; the `execute` Code Mode tool landed (#113, rquickjs sandbox
 with gated catalog calls and decision-B uncatchable gate stops;
-turtle remains an explicit non-port); providers landed except
+turtle remains an explicit non-port); the first-party `search`
+tool landed (#114, DuckDuckGo Lite over the shared transport
+client; provider-defined `web_search` forwarding remains a
+follow-on); providers landed except
 Vertex auth, Copilot token-exchange, and Hyper (the
 `copilot`/`hyper` ids fail fast as unsupported) —
 Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
@@ -124,9 +127,15 @@ Known limitations / follow-ons (honest status):
   caps apply, so programs can reach any URL the host process can
   — SSRF note), and its HTTP client is built per Execute
   (connections pool across one program's fetches, not across
-  programs). Limitations: `search`
-  (#114)/MCP (#115) tools are deferred (tracked as follow-up
-  issues); LSP was removed
+  programs). The `search` tool (#114) has landed: a first-party
+  DuckDuckGo Lite tool (randomized browser headers, anomaly/202
+  rate-limit detection never parsed as empty results, global
+  throttle pacing raced against the run token) over the shared
+  transport client, classified safe (network read-only: never
+  prompts in normal mode). Provider-defined `web_search`
+  forwarding (Anthropic/OpenAI server tools) remains a follow-on.
+  Limitations: the MCP (#115) tool is deferred (tracked as a
+  follow-up issue); LSP was removed
   from main by design (no port planned): a call naming one (or a tool filtered out for the main
   agent, e.g. `write` under `plan`) returns a clear tool error
   result and the turn continues so the model can adapt (never a
@@ -502,8 +511,10 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   `execute` landed after this matrix was drawn (JS sandbox on
   rquickjs with gated catalog calls and decision-B uncatchable
   stops; turtle/jq not ported — real OS shell via the shell tool
-  covers that need). Deferred with a clear tool error (never
-  silent stub): `search` (DDG scrape), LSP helpers (need live LSP
+  covers that need). `search` landed after this matrix was drawn
+  (first-party DuckDuckGo Lite tool; provider-defined `web_search`
+  forwarding remains a follow-on). Deferred with a clear tool
+  error (never silent stub): LSP helpers (need live LSP
   manager), MCP tools/resources/prompts (need MCP host). Hooks run
   in Rust before permission checks using synced hook config; hook
   *execution* is local (shell commands), no cross-process blocking.
