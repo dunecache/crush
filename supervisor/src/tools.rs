@@ -48,6 +48,15 @@
 //! handle the subagent/watch paths use, and maps decision-B gate
 //! stops onto error results carrying an internal stop marker the
 //! supervisor's gate translates into halt/stop-turn terminals.
+//!
+//! The `search` tool wraps the DuckDuckGo Lite client
+//! (`search.rs`, ported from Go's `search.go` library — Go main
+//! registers no search wrapper, so the params `{query,
+//! max_results?}` and the empty result metadata are defined
+//! here). Like `question`/`skill` it registers an always-safe
+//! permission check: it is network read-only, reading no local
+//! state and mutating nothing, so it never prompts in normal
+//! mode.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -91,6 +100,9 @@ pub const QUESTION_TOOL_NAME: &str = "question";
 pub const SKILL_TOOL_NAME: &str = "skill";
 /// Go `ExecuteToolName`.
 pub const EXECUTE_TOOL_NAME: &str = "execute";
+/// First-party DuckDuckGo search tool name (no Go wrapper exists;
+/// see the module docs).
+pub const SEARCH_TOOL_NAME: &str = "search";
 /// Go `MaxViewSize` (200KB): read content-section cap.
 const MAX_VIEW_SIZE: usize = 200 * 1024;
 /// Go `DefaultReadLimit`.
@@ -341,6 +353,35 @@ fn parse_glob_params(input: &str) -> Result<GlobParams, String> {
     })
 }
 
+/// Parsed `search` parameters. Go main has no registered search
+/// tool wrapper (`search.go` is the DDG client library only), so
+/// this defines the shape: `query` required, `max_results`
+/// optional (absent or <= 0 resolves to the client's default of
+/// 10). The camelCase `maxResults` spelling is accepted as an
+/// alias when `max_results` is absent (models commonly emit it).
+#[derive(Debug, Clone)]
+struct SearchParams {
+    query: String,
+    max_results: usize,
+}
+
+fn parse_search_params(input: &str) -> Result<SearchParams, String> {
+    let obj = parse_file_object(SEARCH_TOOL_NAME, input)?;
+    let max_results = if obj.contains_key("max_results") {
+        file_int(SEARCH_TOOL_NAME, &obj, "max_results", 0)?
+    } else {
+        file_int(SEARCH_TOOL_NAME, &obj, "maxResults", 0)?
+    };
+    Ok(SearchParams {
+        query: file_string(SEARCH_TOOL_NAME, &obj, "query")?.unwrap_or_default(),
+        max_results: if max_results <= 0 {
+            0
+        } else {
+            max_results as usize
+        },
+    })
+}
+
 /// One `question` tool option (Go `QuestionChoice` tool input).
 #[derive(Debug, Clone)]
 struct QuestionToolChoice {
@@ -486,6 +527,10 @@ pub struct ToolRegistry {
     /// Subagent dispatch state shared with the supervisor (entry
     /// registry + the supervisor handle child runs go through).
     subagent: Arc<crate::subagent::SubagentRuntime>,
+    /// DuckDuckGo Lite base URL for the `search` tool (production
+    /// default [`crate::search::DDG_LITE_ENDPOINT`]; tests point it
+    /// at a loopback stub through the `cfg(test)` setter).
+    search_base_url: String,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -516,7 +561,15 @@ impl ToolRegistry {
             question_broker,
             reads: Arc::new(Mutex::new(HashMap::new())),
             subagent,
+            search_base_url: crate::search::DDG_LITE_ENDPOINT.to_string(),
         }
+    }
+
+    /// Test seam: point the `search` tool at a loopback stub
+    /// instead of the production DuckDuckGo Lite endpoint.
+    #[cfg(test)]
+    fn set_search_base_url(&mut self, base_url: &str) {
+        self.search_base_url = base_url.to_string();
     }
 
     fn record_read(&self, session_id: &str, path: &Path) {
@@ -618,6 +671,7 @@ impl ToolRegistry {
                 return self.execute_subagent(ctx, call).await;
             }
             EXECUTE_TOOL_NAME => return self.execute_execute(ctx, call).await,
+            SEARCH_TOOL_NAME => return self.execute_search(ctx, call).await,
             SHELL_TOOL_NAME => {}
             _ => return error_result(call, &format!("unknown tool: {}", call.name)),
         }
@@ -1367,6 +1421,43 @@ impl ToolRegistry {
         meta.insert("number_of_files".to_string(), Value::from(files.len()));
         meta.insert("truncated".to_string(), Value::Bool(truncated));
         text_result(call, output, metadata_string(meta))
+    }
+
+    /// Runs one `search` call through the DuckDuckGo Lite client
+    /// (`crate::search`, ported from Go's `search.go` library — Go
+    /// has no registered wrapper, so there is no Go metadata shape
+    /// and the result metadata stays empty). Failures are error
+    /// results, never run errors: client errors (including the
+    /// rate-limit text) pass through verbatim, and a run-token
+    /// cancellation — during the client's throttle delay or the
+    /// request itself — maps to the interrupted-result text like
+    /// Go's cancelled tools.
+    async fn execute_search(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+        let params = match parse_search_params(&call.input) {
+            Ok(params) => params,
+            Err(err) => return error_result(call, &err),
+        };
+        if params.query.trim().is_empty() {
+            return error_result(call, "query is required");
+        }
+        let transport = crate::transport::Transport::shared();
+        let outcome = crate::search::search_duckduckgo(
+            &transport.client,
+            &self.search_base_url,
+            &params.query,
+            params.max_results,
+            &ctx.run_token,
+        )
+        .await;
+        match outcome {
+            Ok(results) => {
+                text_result(call, crate::search::format_results(&results), String::new())
+            }
+            Err(_) if ctx.run_token.is_cancelled() => {
+                error_result(call, INTERRUPTED_TOOL_CALL_RESULT)
+            }
+            Err(err) => error_result(call, &err),
+        }
     }
 
     /// Filetracker freshness verdict for write/edit (Go
@@ -3956,6 +4047,7 @@ impl ToolDispatcher for ToolRegistry {
             edit_tool_def(),
             grep_tool_def(),
             glob_tool_def(),
+            search_tool_def(),
             question_tool_def(),
             skill_tool_def(),
             crate::subagent::subagent_tool_def(),
@@ -4004,6 +4096,27 @@ impl ToolDispatcher for ToolRegistry {
                     tool_name: call.name.clone(),
                     description,
                     action: action.to_string(),
+                    params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
+                    path: String::new(),
+                    danger: String::new(),
+                    grant_key: String::new(),
+                    safe: true,
+                    dangerous: false,
+                    hook_approved: false,
+                });
+            }
+            // Go registers no permission prompt for a search
+            // wrapper (none exists on Go main; `search.go` is a
+            // library). The tool is network read-only — it reads
+            // no local state and mutates nothing — so it is safe
+            // in normal mode, like the question/skill arms above.
+            SEARCH_TOOL_NAME => {
+                return Some(PermissionCheckReq {
+                    session_id: ctx.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    description: "Search the web".to_string(),
+                    action: "search".to_string(),
                     params: serde_json::from_str(&call.input).unwrap_or(Value::Null),
                     path: String::new(),
                     danger: String::new(),
@@ -4506,6 +4619,32 @@ fn glob_tool_def() -> ToolDef {
                 }
             },
             "required": ["pattern"]
+        }),
+    }
+}
+
+/// The `search` entry's model-facing definition. Go main has no
+/// registered search wrapper to mirror (`search.go` is the DDG
+/// client library only), so the schema is defined here: `query`
+/// required, `max_results` optional with the client's default of
+/// 10 (the parser also accepts the `maxResults` spelling).
+fn search_tool_def() -> ToolDef {
+    ToolDef {
+        name: SEARCH_TOOL_NAME.to_string(),
+        description: "Search the web with DuckDuckGo Lite: returns formatted results (title, URL, summary) for `query`, at most `max_results` results (default 10). Use it to find current information; when it reports rate-limiting, do not retry or rephrase — fetch known URLs directly instead.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query"
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of results to return (default: 10)"
+                }
+            },
+            "required": ["query"]
         }),
     }
 }
@@ -8632,7 +8771,7 @@ mod tests {
         let defs = h.dispatcher.tool_defs();
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for expected in [
-            "shell", "read", "write", "edit", "grep", "glob", "question", "skill",
+            "shell", "read", "write", "edit", "grep", "glob", "search", "question", "skill",
         ] {
             assert!(
                 names.contains(&expected),
@@ -9072,6 +9211,213 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} must register a permission check"));
             assert!(check.safe && !check.dangerous, "{name}: {check:?}");
         }
+    }
+
+    // --- search tool (DuckDuckGo) ----------------------------------------------
+
+    /// Loopback stub answering every search request with the given
+    /// status/body (mirrors the `search.rs` test stub); returns the
+    /// search base URL (`.../lite/?q=`).
+    async fn spawn_search_stub(status: u16, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind search stub listener");
+        let addr = listener.local_addr().expect("search stub addr");
+        let body = body.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let reason = match status {
+                        200 => "OK",
+                        202 => "Accepted",
+                        _ => "X",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/html\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}/lite/?q=")
+    }
+
+    const SEARCH_TWO_RESULTS_PAGE: &str = concat!(
+        "<html><body><table>",
+        "<tr><td><a class=\"result-link\" ",
+        "href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpost&amp;rut=x\">",
+        "Example <span>Post</span></a></td></tr>",
+        "<tr><td class=\"result-snippet\">A snippet about the example post.</td></tr>",
+        "<tr><td><a class=\"result-link\" href=\"https://example.org/direct\">",
+        "Direct</a></td></tr>",
+        "<tr><td class=\"result-snippet\">Second summary.</td></tr>",
+        "</table></body></html>",
+    );
+
+    fn search_harness(tag: &str, base_url: &str) -> Harness {
+        let mut h = harness(tag);
+        h.dispatcher.set_search_base_url(base_url);
+        h
+    }
+
+    #[test]
+    fn search_tool_def_and_safe_permission_check() {
+        let h = harness("searchdef");
+        let defs = h.dispatcher.tool_defs();
+        let def = defs
+            .iter()
+            .find(|d| d.name == "search")
+            .expect("search def registered");
+        assert_eq!(def.input_schema["required"], serde_json::json!(["query"]));
+        assert_eq!(
+            def.input_schema["properties"]["query"]["type"],
+            serde_json::json!("string")
+        );
+        assert_eq!(
+            def.input_schema["properties"]["max_results"]["type"],
+            serde_json::json!("integer")
+        );
+        assert!(
+            def.description.contains("DuckDuckGo"),
+            "{}",
+            def.description
+        );
+        // Network read-only: safe in normal mode, never prompts.
+        let check = tool_check(&h, "search", serde_json::json!({"query": "rust"}));
+        assert!(check.safe && !check.dangerous, "{check:?}");
+        assert_eq!(check.tool_name, "search");
+    }
+
+    #[tokio::test]
+    async fn search_tool_dispatch_returns_formatted_results() {
+        let base = spawn_search_stub(200, SEARCH_TWO_RESULTS_PAGE).await;
+        let h = search_harness("searchok", &base);
+        let result = dispatch_tool(
+            &h,
+            "search",
+            serde_json::json!({"query": "hello world", "max_results": 10}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result.content.contains("Found 2 search results:"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("1. Example Post"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("URL: https://example.com/post"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("Summary: A snippet about the example post."),
+            "{}",
+            result.content
+        );
+        // The camelCase `maxResults` spelling is accepted as well.
+        let aliased = dispatch_tool(
+            &h,
+            "search",
+            serde_json::json!({"query": "hello", "maxResults": 1}),
+        )
+        .await;
+        assert!(!aliased.is_error, "{aliased:?}");
+        assert!(
+            aliased.content.contains("Found 1 search results:"),
+            "{}",
+            aliased.content
+        );
+    }
+
+    #[tokio::test]
+    async fn search_tool_rate_limited_is_error_result() {
+        let base = spawn_search_stub(202, "<html><body>challenge</body></html>").await;
+        let h = search_harness("searchrl", &base);
+        let result = dispatch_tool(&h, "search", serde_json::json!({"query": "anything"})).await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, crate::search::RATE_LIMITED_TEXT);
+    }
+
+    #[tokio::test]
+    async fn search_tool_empty_query_is_param_error() {
+        let h = harness("searchempty");
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({"query": ""}),
+            serde_json::json!({"query": "  "}),
+        ] {
+            let result = dispatch_tool(&h, "search", input).await;
+            assert!(result.is_error, "{result:?}");
+            assert_eq!(result.content, "query is required", "{result:?}");
+        }
+        let bad = dispatch_tool(&h, "search", serde_json::json!({"query": 123})).await;
+        assert!(bad.is_error, "{bad:?}");
+        assert_eq!(
+            bad.content,
+            "invalid search parameter: query must be a string"
+        );
+        let bad_max = dispatch_tool(
+            &h,
+            "search",
+            serde_json::json!({"query": "x", "max_results": "ten"}),
+        )
+        .await;
+        assert!(bad_max.is_error, "{bad_max:?}");
+        assert_eq!(
+            bad_max.content,
+            "invalid search parameter: max_results must be an integer"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_tool_cancel_during_throttle_is_prompt_interrupted_result() {
+        let base = spawn_search_stub(200, SEARCH_TWO_RESULTS_PAGE).await;
+        let h = search_harness("searchcancel", &base);
+        // Primer: a completed search reserves the global throttle
+        // slot, so the next dispatch waits out the randomized gap
+        // (500-2000ms) unless its run token fires first.
+        let primer = dispatch_tool(&h, "search", serde_json::json!({"query": "primer"})).await;
+        assert!(!primer.is_error, "{primer:?}");
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            canceller.cancel();
+        });
+        let mut run_ctx = ctx(&h);
+        run_ctx.run_token = token;
+        let start = Instant::now();
+        let calls = [file_call(
+            "search",
+            "c1",
+            serde_json::json!({"query": "second"}),
+        )];
+        let dispatch = h.dispatcher.dispatch(&run_ctx, &calls);
+        let results = tokio::time::timeout(Duration::from_secs(5), dispatch)
+            .await
+            .expect("cancelled search returns promptly");
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "cancel took {elapsed:?}");
+        assert_eq!(results.len(), 1, "{results:?}");
+        let result = &results[0];
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(result.content, INTERRUPTED_TOOL_CALL_RESULT);
     }
 
     /// Writes a SKILL.md fixture under a fresh temp dir; returns

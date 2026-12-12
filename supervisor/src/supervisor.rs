@@ -2011,7 +2011,7 @@ impl Supervisor {
     ) -> GateOutcome {
         // Agent tool filtering: a name the main agent may not
         // use (filtered out) or that no dispatcher registers
-        // (deferred `search`/MCP surfaces) never
+        // (deferred MCP surfaces) never
         // reaches hooks, the broker, or execution — an error
         // result the model can adapt to, without stopping the
         // turn. Registered tools missing a permission check
@@ -10398,7 +10398,7 @@ mod tests {
         let provider = StepProvider::new(
             vec![
                 vec![
-                    tool_part("c1", "search", "{}"),
+                    tool_part("c1", "frobnicate", "{}"),
                     ProviderPart::finish("tool_use"),
                 ],
                 vec![text("done"), ProviderPart::finish("end_turn")],
@@ -10678,6 +10678,7 @@ mod tests {
                 "edit".to_string(),
                 "grep".to_string(),
                 "glob".to_string(),
+                "search".to_string(),
                 "question".to_string(),
                 "skill".to_string(),
                 "subagent".to_string(),
