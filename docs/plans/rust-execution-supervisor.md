@@ -168,16 +168,30 @@ Known limitations / follow-ons (honest status):
   auto compaction + summarization + small-model session titling in
   the run loop. The default supervisor is now Rust off Windows
   (`CRUSH_SUPERVISOR` unset); `CRUSH_SUPERVISOR=go` retains the Go
-  server as fallback for one release. Limitations: the subagent
-  `model` override's `#effort` segment is applied during child
-  model resolution (strict enum validation — an unknown effort
-  fails the tool call) and emitted per protocol per the Go
-  liteprovider mappings, as is the snapshot selected model's
-  `reasoning_effort` (lenient: unknown values dropped); the Go
-  `provider_options` effort layer is not mirrored in Rust
-  (pre-existing), and a resumed subagent must re-supply
-  `params.model` to retain its override (pre-existing
-  model-override behavior); TCP bearer-token
+  server as fallback for one release. Limitations: reasoning
+  effort resolves by layer — the subagent `model` override's
+  `#effort` segment first (strict enum validation — an unknown
+  effort fails the tool call), then the snapshot
+  `provider_options` layers (model layer over provider layer,
+  each read by the serving kind's own key: flat
+  `effort`/`reasoning_effort`, or nested
+  `thinking_config.thinking_level` / `reasoning.effort`), then
+  the selected model's snapshot `reasoning_effort` field
+  (lenient: unknown values dropped) — and is emitted per
+  protocol per the Go liteprovider mappings; a present but
+  invalid `provider_options` effort drops effort entirely and
+  blocks every lower layer, with no resolution error (Go
+  presence-blocks-fill + parse-drop parity); Google's
+  `thinking_level` alone is accepted case-insensitively and
+  normalized to the canonical union form; the Go
+  catwalk-defaults layer beneath the provider layer is absent
+  from the Rust snapshot (residual), and the numeric Google
+  `thinking_budget` provider option remains unread
+  (residual); a same-process resume without `params.model`
+  retains the previous dispatch's provider/model/effort
+  override, but a resume after supervisor restart must
+  re-supply `params.model` to retain them (restart
+  persistence deferred to #120); TCP bearer-token
   authentication is available (trust-model bullet below — token
   configured via env/file is required on TCP, loopback included);
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
