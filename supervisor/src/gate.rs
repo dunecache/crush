@@ -419,6 +419,12 @@ impl PermissionMode {
             PermissionMode::Sysadmin => "sysadmin",
         }
     }
+
+    /// Whether the mode answers requests without asking (Go
+    /// `PermissionMode.SkipsPrompts`): yolo and sysadmin.
+    pub fn skips_prompts(&self) -> bool {
+        matches!(self, PermissionMode::Yolo | PermissionMode::Sysadmin)
+    }
 }
 
 /// One permission check handed to the broker by the dispatch wrapper.

@@ -48,9 +48,17 @@ def result(req_id, value):
 CHANGED = False
 LIST_CALLS = 0
 
+# Channel mode (Task 4): MOCK_MCP_CHANNEL=1 declares the
+# claude/channel experimental capability and advertises two
+# send tools; MOCK_MCP_CHANNEL_PUSH=1 pushes one
+# notifications/claude/channel right after notifications/initialized
+# (params from MOCK_MCP_CHANNEL_PARAMS JSON, or a default DM push).
+CHANNEL = os.environ.get("MOCK_MCP_CHANNEL") == "1"
+CHANNEL_PUSHED = False
+
 
 def main():
-    global CHANGED, LIST_CALLS
+    global CHANGED, LIST_CALLS, CHANNEL_PUSHED
     if PIDFILE:
         with open(PIDFILE, "w", encoding="utf-8") as fh:
             fh.write(str(os.getpid()))
@@ -82,6 +90,11 @@ def main():
                         "tools": {"listChanged": True},
                         "prompts": {},
                         "resources": {},
+                        **(
+                            {"experimental": {"claude/channel": {}}}
+                            if CHANNEL
+                            else {}
+                        ),
                     },
                     "serverInfo": {"name": "mock", "version": "1.0.0"},
                 },
@@ -164,6 +177,35 @@ def main():
                         "description": "Appears after list_changed",
                         "inputSchema": {"type": "object", "properties": {}},
                     }
+                )
+            if CHANNEL:
+                tools.extend(
+                    [
+                        {
+                            "name": "send_message_to_user",
+                            "description": "Send a direct message",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "user_id": {"type": "string"},
+                                    "message": {"type": "string"},
+                                },
+                                "required": ["user_id", "message"],
+                            },
+                        },
+                        {
+                            "name": "send_message_to_group",
+                            "description": "Send a group message",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "group_id": {"type": "string"},
+                                    "message": {"type": "string"},
+                                },
+                                "required": ["group_id", "message"],
+                            },
+                        },
+                    ]
                 )
             result(req_id, {"tools": tools})
         elif method == "tools/call":
@@ -320,6 +362,29 @@ def main():
             )
         elif req_id is None:
             # Notification (e.g. notifications/initialized): no response.
+            if (
+                method == "notifications/initialized"
+                and not CHANNEL_PUSHED
+                and os.environ.get("MOCK_MCP_CHANNEL_PUSH") == "1"
+            ):
+                CHANNEL_PUSHED = True
+                raw = os.environ.get("MOCK_MCP_CHANNEL_PARAMS", "")
+                params = (
+                    json.loads(raw)
+                    if raw
+                    else {
+                        "content": "hello from channel",
+                        "meta": {"sender": "+15551234567"},
+                    }
+                )
+                msg = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/claude/channel",
+                    "params": params,
+                }
+                if os.environ.get("MOCK_MCP_CHANNEL_PUSH_ID"):
+                    msg["id"] = 999
+                send(msg)
             continue
         else:
             send(

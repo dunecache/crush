@@ -69,9 +69,11 @@ pub const ERR_WORKSPACE_CLOSING: &str = "workspace closing";
 /// Message carried by a rejected unauthenticated TCP request.
 pub const ERR_UNAUTHORIZED: &str = "unauthorized";
 
-/// Message carried by the deferred OAuth flow (501). The flow
-/// itself lands with the channel/OAuth task; unknown-server and
-/// non-OAuth validation still mirror Go's errors at 500.
+/// Message carried by the deferred OAuth flow (501). Deferral
+/// rationale (recorded in `mcp.rs` module docs): Go's flow needs
+/// the streamable-HTTP transport, which is itself unported, so
+/// there is no bounded subset. Unknown-server and non-OAuth
+/// validation still mirror Go's errors at 500.
 pub const ERR_MCP_OAUTH_NOT_IMPLEMENTED: &str = "oauth flow not implemented in rust supervisor";
 
 /// Bounds the wait for another process binding the same socket path,
@@ -2091,8 +2093,8 @@ async fn mcp_pending_auth(
 }
 
 /// `GET .../mcp/auth-url?name=`: the in-progress OAuth URL, or
-/// `{}` when no flow is running (always, until Task 4). Go does
-/// not 404 unknown workspaces here.
+/// `{}` when no flow is running (always, while the flow is
+/// deferred). Go does not 404 unknown workspaces here.
 async fn mcp_auth_url(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2113,7 +2115,7 @@ async fn mcp_auth_url(
 
 /// `POST .../mcp/auth`: Go validation parity (unknown server /
 /// non-OAuth server at 500); the OAuth flow itself is deferred
-/// to Task 4 and answers an explicit 501.
+/// (see the `mcp.rs` module docs) and answers an explicit 501.
 async fn mcp_auth(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,

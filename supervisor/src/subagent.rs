@@ -1418,6 +1418,7 @@ pub async fn execute_subagent(
         provider_override,
         is_subagent: true,
         report_part: None,
+        channel: None,
     };
     entry.set_run_opts(opts.clone());
 

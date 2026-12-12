@@ -1049,6 +1049,25 @@ impl Registry {
         }
     }
 
+    /// Distinct sessions currently being viewed by attached
+    /// clients with at least one live stream, sorted for
+    /// determinism (Go backend `viewedSessions`): hold-only
+    /// clients and clients on the landing screen (no reported
+    /// session) do not contribute.
+    pub fn viewed_sessions(&self, workspace_id: &str) -> Vec<String> {
+        let inner = self.lock();
+        let Some(ws) = inner.workspaces.get(workspace_id) else {
+            return Vec::new();
+        };
+        let mut set = std::collections::BTreeSet::new();
+        for entry in ws.clients.values() {
+            if entry.streams > 0 && !entry.current_session_id.is_empty() {
+                set.insert(entry.current_session_id.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
     /// Resolves the root (topmost) session id for `session_id` by
     /// walking `parent_session_id` links in the workspace DB. The
     /// walk is capped at 4 hops (Go `maxSessionAncestryDepth`), and a
