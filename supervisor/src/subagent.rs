@@ -1334,7 +1334,7 @@ pub async fn execute_subagent(
     // validation — is skipped, as before).
     let mut provider_override: Option<Arc<dyn Provider>> = None;
     let mut effort_override: Option<String> = None;
-    let model_display = if params.model.is_empty() {
+    let mut model_display = if params.model.is_empty() {
         supervisor.selected_model_display()
     } else {
         match parse_model_ref(&params.model) {
@@ -1365,8 +1365,13 @@ pub async fn execute_subagent(
 
     // Child session: resume the named session when it links back to
     // this parent, else create a fresh linked session titled from
-    // the description in the parent session's directory.
-    let entry = if !params.session_id.is_empty() {
+    // the description in the parent session's directory. The
+    // existing-entry lookup runs first (linkage errors still surface
+    // after model resolution, as before) so the reuse below can read
+    // the resumed entry's stored run options before the opts
+    // construction; fresh entries then seed from the (possibly
+    // reused) locals.
+    let resumed_entry = if !params.session_id.is_empty() {
         let linked = supervisor
             .child_session(&params.session_id)
             .is_some_and(|session| {
@@ -1378,51 +1383,80 @@ pub async fn execute_subagent(
                 &format!("unknown subagent session {:?}", params.session_id),
             );
         }
-        match runtime.entry_by_session(&ctx.session_id, &params.session_id) {
-            Some(entry) => entry,
-            None => {
-                let entry = Arc::new(DispatchedEntry::new(
-                    runtime.dispatch_label(&call.id),
-                    params.session_id.clone(),
-                    ctx.session_id.clone(),
-                    resolved.access.clone(),
-                    model_display.clone(),
-                    supervisor.workspace_token(),
-                ));
-                runtime.register(entry.clone());
-                entry
-            }
-        }
+        runtime.entry_by_session(&ctx.session_id, &params.session_id)
     } else {
-        let directory = supervisor.session_directory_for(&ctx.session_id);
-        let directory_string = directory.display().to_string();
-        // Deterministic child id from the parent assistant message
-        // + this tool call (Go `CreateAgentToolSessionID`), so a
-        // resume after restart re-derives the same session.
-        let child_id = if ctx.message_id.is_empty() {
-            crate::workspace::new_uuid()
-        } else {
-            agent_tool_session_id(&ctx.message_id, &call.id)
-        };
-        let child = match supervisor.create_child_session(
-            &child_id,
-            &ctx.session_id,
-            &resolved.title,
-            Some(&directory_string),
-        ) {
-            Ok(child) => child,
-            Err(err) => return error_result(call, &format!("create session: {err}")),
-        };
-        let entry = Arc::new(DispatchedEntry::new(
-            runtime.dispatch_label(&call.id),
-            child.id.clone(),
-            ctx.session_id.clone(),
-            resolved.access.clone(),
-            model_display.clone(),
-            supervisor.workspace_token(),
-        ));
-        runtime.register(entry.clone());
-        entry
+        None
+    };
+
+    // Resume reuse: with no new model supplied, a resumed entry's
+    // stored run options still carry the previous dispatch's
+    // provider/effort overrides. Reuse each stored field only where
+    // it is `Some` — a stored `None` stays `None`, so the run's own
+    // resolution fallback handles it exactly as a first dispatch
+    // would — and reuse the entry's stored model display. An
+    // explicit `params.model` always wins (the override block above
+    // already resolved it); variant/permissions/tool-allow
+    // derivation is untouched. The `set_run_opts` overwrite after
+    // the opts construction keeps the slot current for the next
+    // resume.
+    if params.model.is_empty()
+        && let Some(entry) = &resumed_entry
+        && let Some(stored) = entry.run_opts()
+    {
+        if let Some(stored_provider) = stored.provider_override.clone() {
+            provider_override = Some(stored_provider);
+        }
+        if let Some(stored_effort) = stored.effort_override.clone() {
+            effort_override = Some(stored_effort);
+        }
+        model_display = entry.model_display.clone();
+    }
+
+    let entry = match resumed_entry {
+        Some(entry) => entry,
+        None if !params.session_id.is_empty() => {
+            let entry = Arc::new(DispatchedEntry::new(
+                runtime.dispatch_label(&call.id),
+                params.session_id.clone(),
+                ctx.session_id.clone(),
+                resolved.access.clone(),
+                model_display.clone(),
+                supervisor.workspace_token(),
+            ));
+            runtime.register(entry.clone());
+            entry
+        }
+        None => {
+            let directory = supervisor.session_directory_for(&ctx.session_id);
+            let directory_string = directory.display().to_string();
+            // Deterministic child id from the parent assistant message
+            // + this tool call (Go `CreateAgentToolSessionID`), so a
+            // resume after restart re-derives the same session.
+            let child_id = if ctx.message_id.is_empty() {
+                crate::workspace::new_uuid()
+            } else {
+                agent_tool_session_id(&ctx.message_id, &call.id)
+            };
+            let child = match supervisor.create_child_session(
+                &child_id,
+                &ctx.session_id,
+                &resolved.title,
+                Some(&directory_string),
+            ) {
+                Ok(child) => child,
+                Err(err) => return error_result(call, &format!("create session: {err}")),
+            };
+            let entry = Arc::new(DispatchedEntry::new(
+                runtime.dispatch_label(&call.id),
+                child.id.clone(),
+                ctx.session_id.clone(),
+                resolved.access.clone(),
+                model_display.clone(),
+                supervisor.workspace_token(),
+            ));
+            runtime.register(entry.clone());
+            entry
+        }
     };
 
     let opts = crate::supervisor::RunOptions {
@@ -1573,7 +1607,8 @@ mod tests {
     use crate::broker::Broker;
     use crate::db::{CreateSessionParams, Db};
     use crate::provider::{
-        Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream,
+        NotConfiguredProvider, Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest,
+        ProviderStream,
     };
     use crate::supervisor::Supervisor;
     use crate::workspace::Registry;
@@ -2871,6 +2906,349 @@ mod tests {
             .find(|r| r["tool_call_id"] == "c2")
             .expect("second result");
         assert_eq!(second_result["content"], "child text", "{second_result}");
+    }
+
+    // --- Stored model/effort override reuse on resume -----------------------
+    //
+    // Direct `execute_subagent` drives over real snapshot resolution
+    // against a loopback capture server. The fabricated `ToolCtx`
+    // message id makes the child session id deterministic upfront
+    // (`agent_tool_session_id("msg-effort", "call-1")`), so the resume
+    // call can name it without a scripted parent turn. The snapshot's
+    // selected model deliberately carries NO `reasoning_effort`, so
+    // effort on a captured child wire request can only come from the
+    // `#effort` override (first dispatch) or its stored reuse
+    // (resume). Captures are child requests only: a direct drive
+    // issues no parent provider call, so every captured body is a
+    // child request in dispatch order.
+
+    struct EffortResumeDrive {
+        runtime: Arc<SubagentRuntime>,
+        ws_id: String,
+        data_dir: std::path::PathBuf,
+        parent_session: String,
+        captured: Arc<Mutex<Vec<Value>>>,
+    }
+
+    /// Loopback server answering every request with one SSE text
+    /// reply, capturing each request body in arrival order.
+    async fn spawn_child_capture_server() -> (String, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind capture listener");
+        let addr = listener.local_addr().expect("capture addr");
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break buf.len(),
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf
+                                .windows(4)
+                                .position(|window| window == b"\r\n\r\n")
+                                .map(|pos| pos + 4)
+                            {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+                let mut content_length = 0usize;
+                for line in head.lines() {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                while buf.len() < head_end.min(buf.len()) + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let parsed: Value =
+                    serde_json::from_slice(&buf[head_end.min(buf.len())..]).unwrap_or(Value::Null);
+                cap.lock().expect("capture mutex").push(parsed);
+                let payload = serde_json::json!({
+                    "choices": [{"delta": {"content": "child answer"}, "finish_reason": "stop"}]
+                });
+                let body = format!("data: {payload}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    async fn effort_resume_drive(tag: &str) -> EffortResumeDrive {
+        // Real resolution only: the stub env would pin steps to the
+        // injected provider and skip resolution (and its effort
+        // validation).
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let (base, captured) = spawn_child_capture_server().await;
+        let config = serde_json::json!({
+            "providers": {
+                "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
+            },
+            "models": {
+                "large": {"model": "parent-model", "provider": "openai"}
+            },
+        });
+        assert!(
+            config["models"]["large"].get("reasoning_effort").is_none(),
+            "parent snapshot selected model carries no reasoning_effort: {config}"
+        );
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let data_dir = std::env::temp_dir().join(format!(
+            "crush-sup-effort-resume-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(config),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let parent_session = "parent-1".to_string();
+        registry
+            .with_db(&ws.id, |db: &Db| {
+                let mut params = CreateSessionParams::new(parent_session.clone(), "Parent");
+                params.directory = Some(data_dir.display().to_string());
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed parent session");
+        // No `with_fixed_provider`: child steps resolve a real client
+        // from the snapshot (or the stored provider override); the
+        // injected provider fails fast if it is ever used.
+        let injected: Arc<dyn Provider> = Arc::new(NotConfiguredProvider);
+        let supervisor = Supervisor::new(ws.id.clone(), registry, Broker::new(), injected);
+        // Non-interactive: a dispatch blocks to settlement, so the
+        // drive returns only after the child run finished.
+        supervisor.set_interactive(false);
+        let runtime = Arc::new(SubagentRuntime::new());
+        runtime.attach(supervisor);
+        EffortResumeDrive {
+            runtime,
+            ws_id: ws.id,
+            data_dir,
+            parent_session,
+            captured,
+        }
+    }
+
+    async fn drive_effort_call(
+        h: &EffortResumeDrive,
+        call_id: &str,
+        input: Value,
+    ) -> proto::ToolResult {
+        let ctx = ToolCtx {
+            workspace_id: h.ws_id.clone(),
+            session_id: h.parent_session.clone(),
+            run_token: CancellationToken::new(),
+            session_dir: h.data_dir.clone(),
+            agent_name: String::new(),
+            tool_allow: None,
+            message_id: "msg-effort".to_string(),
+            is_subagent: false,
+            channel_origin: String::new(),
+        };
+        let call = ToolCall {
+            id: call_id.to_string(),
+            name: "subagent".to_string(),
+            input: input.to_string(),
+        };
+        let defs: Vec<String> = Vec::new();
+        let dynamic: HashSet<String> = HashSet::new();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_subagent(&h.runtime, &defs, &dynamic, &ctx, &call),
+        )
+        .await
+        .expect("subagent call completes within bound")
+    }
+
+    #[tokio::test]
+    async fn resume_without_model_reuses_stored_effort_and_model_override() {
+        let h = effort_resume_drive("reuse").await;
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+
+        let first = drive_effort_call(
+            &h,
+            "call-1",
+            serde_json::json!({
+                "description": "effort child",
+                "prompt": "inspect the workspace",
+                "model": "openai/child-model#high",
+            }),
+        )
+        .await;
+        assert!(!first.is_error, "first dispatch ok: {first:?}");
+        assert!(first.content.contains("child answer"), "{first:?}");
+
+        let second = drive_effort_call(
+            &h,
+            "call-2",
+            serde_json::json!({
+                "description": "follow up",
+                "prompt": "continue the inspection",
+                "sessionID": child_id,
+            }),
+        )
+        .await;
+        assert!(!second.is_error, "resume ok: {second:?}");
+        assert!(second.content.contains("child answer"), "{second:?}");
+
+        let captured = h.captured.lock().expect("capture mutex").clone();
+        assert_eq!(
+            captured.len(),
+            2,
+            "one child request per dispatch: {captured:?}"
+        );
+        // First dispatch: override model + effort on the wire.
+        assert_eq!(captured[0]["model"], "child-model", "{}", captured[0]);
+        assert_eq!(
+            captured[0]["reasoning_effort"], "high",
+            "first child body carries the override effort: {}",
+            captured[0]
+        );
+        // Resume with no model: the stored override model and effort
+        // are reused instead of falling back to the snapshot default.
+        assert_eq!(
+            captured[1]["model"], "child-model",
+            "resume reuses the override model: {}",
+            captured[1]
+        );
+        assert_eq!(
+            captured[1]["reasoning_effort"], "high",
+            "resume reuses the stored effort: {}",
+            captured[1]
+        );
+        // Identity: the second request went to the SAME child session
+        // (its transcript replays the first prompt and carries the
+        // new one), not a freshly created session.
+        let resumed = captured[1]["messages"].to_string();
+        assert!(
+            resumed.contains("inspect the workspace")
+                && resumed.contains("continue the inspection"),
+            "resume ran in the same child transcript: {resumed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_with_model_effort_override_wins_over_stored() {
+        let h = effort_resume_drive("explicit-wins").await;
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+
+        let first = drive_effort_call(
+            &h,
+            "call-1",
+            serde_json::json!({
+                "description": "effort child",
+                "prompt": "inspect the workspace",
+                "model": "openai/child-model#high",
+            }),
+        )
+        .await;
+        assert!(!first.is_error, "first dispatch ok: {first:?}");
+
+        let second = drive_effort_call(
+            &h,
+            "call-2",
+            serde_json::json!({
+                "description": "follow up",
+                "prompt": "continue differently",
+                "sessionID": child_id,
+                "model": "openai/other-model#low",
+            }),
+        )
+        .await;
+        assert!(!second.is_error, "resume ok: {second:?}");
+
+        let captured = h.captured.lock().expect("capture mutex").clone();
+        assert_eq!(
+            captured.len(),
+            2,
+            "one child request per dispatch: {captured:?}"
+        );
+        assert_eq!(captured[0]["model"], "child-model", "{}", captured[0]);
+        assert_eq!(captured[0]["reasoning_effort"], "high", "{}", captured[0]);
+        // Explicit resume model always wins over the stored override.
+        assert_eq!(
+            captured[1]["model"], "other-model",
+            "explicit resume model wins: {}",
+            captured[1]
+        );
+        assert_eq!(
+            captured[1]["reasoning_effort"], "low",
+            "explicit resume effort wins: {}",
+            captured[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_without_model_after_default_dispatch_has_no_effort() {
+        let h = effort_resume_drive("default").await;
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+
+        let first = drive_effort_call(
+            &h,
+            "call-1",
+            serde_json::json!({
+                "description": "plain child",
+                "prompt": "inspect the workspace",
+            }),
+        )
+        .await;
+        assert!(!first.is_error, "first dispatch ok: {first:?}");
+
+        let second = drive_effort_call(
+            &h,
+            "call-2",
+            serde_json::json!({
+                "description": "follow up",
+                "prompt": "continue the inspection",
+                "sessionID": child_id,
+            }),
+        )
+        .await;
+        assert!(!second.is_error, "resume ok: {second:?}");
+
+        let captured = h.captured.lock().expect("capture mutex").clone();
+        assert_eq!(
+            captured.len(),
+            2,
+            "one child request per dispatch: {captured:?}"
+        );
+        for (index, body) in captured.iter().enumerate() {
+            assert_eq!(
+                body["model"], "parent-model",
+                "dispatch {index} uses the snapshot default model: {body}"
+            );
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "dispatch {index} carries no effort (no spurious reuse): {body}"
+            );
+        }
     }
 
     #[tokio::test]
