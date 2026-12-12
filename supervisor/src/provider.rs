@@ -885,12 +885,16 @@ fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) ->
 /// snapshot-field fill (openai `:120-123`, azure `:144-147`,
 /// anthropic/bedrock `:166`/`:188`, openrouter `:200-206`,
 /// vercel `:213-219`, compat `:231`), and a present value
-/// that yields no union effort is dropped with the fill
-/// blocked (Go discards parsed options on `ParseOptions`
-/// error behind `if err == nil` guards, e.g. `:134-137` and
-/// `:194-197`). Wrong-kind keys never appear here: each kind
-/// looks up only its own key, so absence is absence and the
-/// lower layers still apply.
+/// that yields no union effort blocks the fill with effort
+/// `None`. That outcome is the binding ruling here, not a Go
+/// parse refusal: Go's liteprovider `ParseOptions` is plain
+/// unmarshal, so type-invalid values error and the parsed
+/// options are discarded behind `if err == nil` guards
+/// (`:134-137`, `:194-197`), while out-of-union strings
+/// parse cleanly and forward to the provider downstream.
+/// Wrong-kind keys never appear here: each kind looks up
+/// only its own key, so absence is absence and the lower
+/// layers still apply.
 enum ProviderOptionsEffort {
     /// The kind's key is absent in this layer.
     Absent,
@@ -900,7 +904,8 @@ enum ProviderOptionsEffort {
     /// `thinking_config`/`reasoning` object without its
     /// effort subkey. Blocks every lower layer.
     Invalid,
-    /// A valid union effort, verbatim.
+    /// A valid union effort: verbatim, except the google
+    /// layer, which lowercases to the canonical union form.
     Valid(String),
 }
 
@@ -919,7 +924,15 @@ enum ProviderOptionsEffort {
 /// openrouter/vercel read `reasoning.effort` with presence
 /// at the `reasoning` key (`coordinator_options.go:200`,
 /// `:213`); the snapshot maps carry both objects verbatim
-/// (`internal/config/config.go:101`, `:150`).
+/// (`internal/config/config.go:101`, `:150`). The google
+/// layer alone accepts case-insensitively (no trim): the
+/// canonical liteprovider constants are uppercase
+/// `LOW`/`MEDIUM`/`HIGH`/`MINIMAL` (`internal/agent/
+/// liteprovider/google/provider_options.go:35-38`) and Go
+/// forwards the level verbatim (`request.go:198-200`), so
+/// `"HIGH"`/`"High"` normalize to the lowercase canonical
+/// union form here — the same representation the
+/// snapshot-field path produces.
 fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> ProviderOptionsEffort {
     fn verdict(value: &Value) -> ProviderOptionsEffort {
         value
@@ -928,6 +941,21 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
             .map_or(ProviderOptionsEffort::Invalid, |value| {
                 ProviderOptionsEffort::Valid(value.to_string())
             })
+    }
+    fn verdict_google(value: &Value) -> ProviderOptionsEffort {
+        // Case-insensitive against the union, never trimmed:
+        // " HIGH" lowercases to " high", still out of union.
+        match value.as_str() {
+            Some(raw) => {
+                let lowered = raw.to_ascii_lowercase();
+                if REASONING_EFFORT_VALUES.contains(&lowered.as_str()) {
+                    ProviderOptionsEffort::Valid(lowered)
+                } else {
+                    ProviderOptionsEffort::Invalid
+                }
+            }
+            None => ProviderOptionsEffort::Invalid,
+        }
     }
     let flat_key = match kind {
         ProviderKind::Anthropic | ProviderKind::Bedrock => Some("effort"),
@@ -945,18 +973,22 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
         };
     }
     let nested = match kind {
-        ProviderKind::Google => ("thinking_config", "thinking_level"),
-        ProviderKind::OpenRouter | ProviderKind::Vercel => ("reasoning", "effort"),
+        ProviderKind::Google => Some(("thinking_config", "thinking_level", true)),
+        ProviderKind::OpenRouter | ProviderKind::Vercel => Some(("reasoning", "effort", false)),
         // VertexDeferred returns before the effort block; any
         // other kind reaches here only via the flat-key miss.
-        _ => return ProviderOptionsEffort::Absent,
+        _ => None,
     };
-    match options.and_then(|options| options.get(nested.0)) {
+    let Some((container, subkey, google)) = nested else {
+        return ProviderOptionsEffort::Absent;
+    };
+    match options.and_then(|options| options.get(container)) {
         None => ProviderOptionsEffort::Absent,
         // The container key's presence decides the layer: a
         // missing or invalid effort subkey is Invalid (blocks
         // the field fill), never Absent.
-        Some(object) => match object.get(nested.1) {
+        Some(object) => match object.get(subkey) {
+            Some(value) if google => verdict_google(value),
             Some(value) => verdict(value),
             None => ProviderOptionsEffort::Invalid,
         },
@@ -1040,7 +1072,10 @@ pub fn resolve_provider_config(
 /// keep only exact declared levels, never error). Validation
 /// runs last so every existing not-configured failure keeps its
 /// precedence. An explicit empty override is invalid like any
-/// other value; an empty snapshot value counts as absent.
+/// other value; an empty snapshot *field* value counts as
+/// absent at that layer, while a present empty
+/// `provider_options` value is present-invalid and blocks
+/// the field fill.
 pub fn resolve_provider_config_with_effort(
     snapshot: &Value,
     selected: &Value,
@@ -1262,18 +1297,34 @@ pub fn resolve_provider_config_with_effort(
     //   (`selected.provider_options`) over provider layer (the
     //   `providers.<id>` entry's own `provider_options`), per
     //   serving kind ([`provider_options_effort`]): a valid
-    //   union value wins verbatim; a present key with no valid
-    //   union value resolves `None` and blocks every lower
-    //   layer, with no resolution error — Go's merge order
+    //   union value wins (verbatim, except the google
+    //   `thinking_level`, which accepts any case — canonical
+    //   constants are uppercase, `internal/agent/liteprovider/
+    //   google/provider_options.go:35-38` — and normalizes
+    //   to lowercase); a present key with no valid union
+    //   value resolves `None` and blocks every lower layer,
+    //   with no resolution error — Go's merge order
     //   catwalk < provider < model (`internal/agent/
     //   coordinator_options.go:92-98`) with the catwalk layer
     //   absent from the Rust snapshot (documented residual),
     //   presence-blocks-fill (`:120-123` openai, `:144-147`
     //   azure, `:166`/`:188` anthropic/bedrock, `:200-206`
     //   openrouter, `:213-219` vercel, `:231` compat;
-    //   `internal/agent/provider_google.go:52-66` google), and
-    //   parse-drop (`if err == nil` guards,
-    //   `coordinator_options.go:134-137`, `:194-197`).
+    //   `internal/agent/provider_google.go:52-66` google).
+    //   The blocked-`None` outcome for present out-of-union
+    //   values is the binding ruling, not Go parse behavior:
+    //   liteprovider `ParseOptions` is plain unmarshal —
+    //   type-invalid values error and are dropped behind
+    //   `if err == nil` guards (`coordinator_options.go:
+    //   134-137`, `:194-197`), out-of-union strings parse
+    //   and forward downstream in Go. Deep-merge corner
+    //   (accepted residual): Go's `jsons.Merge` deep-combines
+    //   nested objects across layers, so a model-layer
+    //   `thinking_config` without `thinking_level` over a
+    //   provider-layer `thinking_level` combines in Go;
+    //   Rust checks layers sequentially by kind key, so the
+    //   highest layer carrying the container key decides
+    //   and such cross-layer nested combos resolve blocked.
     //   The numeric google `thinking_budget` provider option
     //   stays unread (residual): a `thinking_config` carrying
     //   only a budget blocks the field fill and yields `None`.
@@ -1904,6 +1955,24 @@ mod tests {
     }
 
     #[test]
+    fn effort_provider_options_empty_string_value_blocks_field() {
+        // A present empty provider-options value is
+        // present-invalid: "" is outside the union enum, so
+        // it blocks the snapshot field like any other invalid
+        // present value. (The snapshot *field* layer treats
+        // "" as absent — see `effort_absent_everywhere_is_none`.)
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": ""});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("resolves Ok, no error");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
     fn effort_provider_options_anthropic_reads_effort_key() {
         // Anthropic/bedrock serving kind reads the flat `effort`
         // key (`coordinator_options.go:166`, fill at `:188`).
@@ -2033,6 +2102,68 @@ mod tests {
         sel["provider_options"] = serde_json::json!({"reasoning_effort": "low"});
         let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
         assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_google_thinking_level_case_normalized() {
+        // Google-only case-insensitive acceptance: the
+        // canonical liteprovider constants are uppercase
+        // (`LOW`/`MEDIUM`/`HIGH`/`MINIMAL`,
+        // `internal/agent/liteprovider/google/
+        // provider_options.go:35-38`) and Go forwards the
+        // value verbatim (`request.go:198-200`). The google
+        // provider-options layer accepts any case and
+        // normalizes to the lowercase canonical union form
+        // the snapshot-field path produces. Every other kind
+        // stays case-sensitive exact.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        for value in ["HIGH", "High", "high"] {
+            let mut sel = selected("gemini", "gemini-x");
+            sel["reasoning_effort"] = serde_json::json!("low");
+            sel["provider_options"] =
+                serde_json::json!({"thinking_config": {"thinking_level": value}});
+            let cfg =
+                resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
+            assert_eq!(
+                cfg.effort,
+                Some("high".to_string()),
+                "{value:?} normalizes to the canonical lowercase union form"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_provider_options_google_thinking_level_out_of_union_blocks_field() {
+        // Case-insensitivity is not leniency about the union
+        // itself: an out-of-union level (any case) is
+        // present-invalid and blocks the snapshot field.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] =
+            serde_json::json!({"thinking_config": {"thinking_level": "ULTRA"}});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_provider_options_google_thinking_level_whitespace_not_trimmed() {
+        // No trimming on the google layer either: " HIGH"
+        // does not case-fold to a union member and stays
+        // present-invalid (blocked None).
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] =
+            serde_json::json!({"thinking_config": {"thinking_level": " HIGH"}});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
+        assert_eq!(cfg.effort, None);
     }
 
     #[test]
