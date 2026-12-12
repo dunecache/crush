@@ -193,6 +193,9 @@ pub struct FetchRequest {
 
 /// Captured fetch response handed back to the JS thread; `text()` and
 /// `json()` read from `text` synchronously (Go pre-reads the body).
+/// `truncated` is decided by the fetcher from the raw byte count
+/// (body exceeded the cap before any lossy conversion), so the
+/// marker decision never re-derives from the decoded string length.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchResponseData {
     pub status: u16,
@@ -201,6 +204,7 @@ pub struct FetchResponseData {
     pub redirected: bool,
     pub headers: Vec<(String, String)>,
     pub text: String,
+    pub truncated: bool,
 }
 
 /// Synchronous fetch implementation invoked on the JS thread.
@@ -390,6 +394,7 @@ pub fn execute_bridged(
                 &interrupt,
                 deadline,
                 opts.max_response_bytes,
+                opts.max_output,
                 &unhandled_rejections,
                 &state,
             )
@@ -441,11 +446,13 @@ fn run_program(
     interrupt: &Arc<AtomicBool>,
     deadline: Instant,
     max_response_bytes: usize,
+    max_output: usize,
     unhandled_rejections: &UnhandledRejections,
     state: &Rc<RefCell<BridgeState>>,
 ) -> Result<String, String> {
-    let opts_output_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    install_console(ctx, &opts_output_lines).map_err(|e| format!("codemode: {e}"))?;
+    let console_capture: Rc<RefCell<ConsoleCapture>> =
+        Rc::new(RefCell::new(ConsoleCapture::new(max_output)));
+    install_console(ctx, &console_capture).map_err(|e| format!("codemode: {e}"))?;
     install_tools(ctx, catalog, state, interrupt, deadline)
         .map_err(|e| format!("codemode: {e}"))?;
     install_fetch(ctx, fetch, interrupt, deadline, max_response_bytes)
@@ -491,7 +498,7 @@ fn run_program(
         }
     };
 
-    let console_out = opts_output_lines.borrow().join("\n");
+    let console_out = console_capture.borrow().text();
     // Untruncated joined text; execute() applies the MaxOutput cap.
     Ok(join_output(&console_out, &result_out))
 }
@@ -570,15 +577,62 @@ fn caught_text(caught: &CaughtError<'_>) -> String {
     }
 }
 
+/// Console line capture with a byte budget: once `max_output`
+/// bytes of lines are stored, further lines are skipped silently
+/// (argument formatting included). The joined output is truncated
+/// to the same cap downstream, so observable output is unchanged;
+/// a program logging unboundedly cannot grow host memory.
+#[derive(Debug)]
+struct ConsoleCapture {
+    lines: Vec<String>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl ConsoleCapture {
+    fn new(max_bytes: usize) -> Self {
+        ConsoleCapture {
+            lines: Vec::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Whether the budget is spent (no further lines stored).
+    fn exhausted(&self) -> bool {
+        self.bytes >= self.max_bytes
+    }
+
+    /// Stores `line` unless the budget is exhausted; returns
+    /// whether the line was stored.
+    fn push(&mut self, line: String) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        self.bytes += line.len() + 1;
+        self.lines.push(line);
+        true
+    }
+
+    fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+}
+
 /// Install the `console` global capturing lines into `lines`.
 fn install_console<'js>(
     ctx: &rquickjs::Ctx<'js>,
-    lines: &Rc<RefCell<Vec<String>>>,
+    lines: &Rc<RefCell<ConsoleCapture>>,
 ) -> rquickjs::Result<()> {
     let console = Object::new(ctx.clone())?;
     for name in ["log", "info", "warn", "error", "debug"] {
         let lines = Rc::clone(lines);
         let logger = Func::from(move |args: Rest<Value<'js>>| {
+            // Skip formatting entirely once the budget is spent:
+            // the line could never survive downstream truncation.
+            if lines.borrow().exhausted() {
+                return;
+            }
             let parts: Vec<String> = args.0.iter().map(format_console_arg).collect();
             lines.borrow_mut().push(parts.join(" "));
         });
@@ -787,7 +841,7 @@ fn build_fetch_response<'js>(
     data: FetchResponseData,
     max_response_bytes: usize,
 ) -> Result<Value<'js>, rquickjs::Error> {
-    let text = cap_fetch_text(data.text.as_bytes(), max_response_bytes);
+    let text = cap_fetch_text(data.text.as_bytes(), max_response_bytes, data.truncated);
     let response = Object::new(ctx.clone())?;
     response.set("ok", (200..300).contains(&data.status))?;
     response.set("status", data.status)?;
@@ -923,13 +977,41 @@ fn js_string(v: &Value<'_>) -> String {
     value_display(v, 0, &mut FormatState::new())
 }
 
+/// JS `String(bigint)` so full decimal digits render instead of
+/// a placeholder. The value is parked on a temporary global for
+/// the duration of one `String(...)` eval (removed immediately
+/// after; the conversion runs no user code for bigint primitives,
+/// and the engine is single-threaded here), because rquickjs has
+/// no bigint-string conversion and `BigInt.prototype` is the
+/// primitive `0n`, not an object to borrow `toString` from.
+fn bigint_js_string(v: &Value<'_>) -> String {
+    let ctx = v.ctx();
+    let globals = ctx.globals();
+    const KEY: &str = "__crushBigintTmp";
+    if globals.set(KEY, v.clone()).is_err() {
+        let _ = ctx.catch();
+        return "0".to_string();
+    }
+    let converted = ctx.eval::<String, _>(format!("String(globalThis.{KEY})"));
+    let _ = ctx.eval::<Value<'_>, _>(format!("delete globalThis.{KEY}"));
+    match converted {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = ctx.catch();
+            "0".to_string()
+        }
+    }
+}
+
 const TRUNCATED_RESPONSE_MARKER: &str = "\n\n[response truncated]";
 
-/// Cap a fetch body at `max` bytes with the Go truncated marker,
-/// trimming to a valid UTF-8 boundary (Go `runFetch` tail + `trimUTF8`).
-pub(crate) fn cap_fetch_text(data: &[u8], max: usize) -> String {
-    let truncated = data.len() > max;
-    let slice = if truncated { &data[..max] } else { data };
+/// Cap a fetch body at `max` bytes, trimming to a valid UTF-8
+/// boundary and appending the Go truncated marker iff the fetcher
+/// reported the body exceeded the cap (`truncated`, decided from
+/// the raw byte count before lossy conversion — Go `runFetch` tail
+/// + `trimUTF8`).
+pub(crate) fn cap_fetch_text(data: &[u8], max: usize, truncated: bool) -> String {
+    let slice = if data.len() > max { &data[..max] } else { data };
     let mut text = trim_utf8(slice);
     if truncated {
         text.push_str(TRUNCATED_RESPONSE_MARKER);
@@ -1053,9 +1135,11 @@ fn value_to_json(v: &Value<'_>, depth: usize, state: &mut FormatState) -> Result
             Some(s) => Ok(JsonConv::Value(serde_json::Value::String(s))),
             None => Err(()),
         },
-        Type::BigInt => match v.as_big_int().and_then(|b| b.clone().to_i64().ok()) {
-            Some(n) => Ok(JsonConv::Value(serde_json::Value::Number(n.into()))),
-            None => Err(()),
+        // `BigInt::to_i64` wraps modulo 2^64 instead of failing, so
+        // fit is decided by parsing the exact JS decimal string.
+        Type::BigInt => match bigint_js_string(v).parse::<i64>() {
+            Ok(n) => Ok(JsonConv::Value(serde_json::Value::Number(n.into()))),
+            Err(_) => Err(()),
         },
         Type::Symbol | Type::Function | Type::Constructor => Ok(JsonConv::Omit),
         Type::Array => {
@@ -1130,11 +1214,9 @@ fn value_display(v: &Value<'_>, depth: usize, state: &mut FormatState) -> String
         Type::Int => v.as_int().unwrap_or(0).to_string(),
         Type::Float => format_js_number(v.as_number().unwrap_or(f64::NAN)),
         Type::String => string_value(v).unwrap_or_default(),
-        Type::BigInt => v
-            .as_big_int()
-            .and_then(|b| b.clone().to_i64().ok())
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "0".to_string()),
+        // Always the exact JS conversion: `to_i64` would wrap
+        // values past `i64` modulo 2^64.
+        Type::BigInt => bigint_js_string(v),
         Type::Symbol => match v.as_symbol().and_then(|s| s.description().ok()) {
             Some(desc) => match string_value(&desc) {
                 Some(d) => format!("Symbol({d})"),
@@ -1640,6 +1722,71 @@ mod tests {
     }
 
     #[test]
+    fn console_capture_stops_storing_past_budget() {
+        let mut capture = ConsoleCapture::new(10);
+        assert!(capture.push("12345".to_string()));
+        assert!(capture.push("12345".to_string()));
+        assert!(!capture.push("overflow".to_string()));
+        assert!(!capture.push("still overflow".to_string()));
+        assert_eq!(capture.lines.len(), 2);
+        assert_eq!(capture.text(), "12345\n12345");
+    }
+
+    #[test]
+    fn console_heavy_logging_stays_bounded() {
+        let start = Instant::now();
+        let heavy = ExecuteOptions {
+            timeout: Duration::from_secs(15),
+            ..ExecuteOptions::default()
+        };
+        let exec = execute(
+            r#"for (let i = 0; i < 1000; i++) { console.log("x".repeat(10000)); } return "done";"#,
+            &heavy,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("execution should succeed");
+        assert!(
+            exec.output.len() <= DEFAULT_MAX_OUTPUT,
+            "output bounded: {} bytes",
+            exec.output.len()
+        );
+        assert!(exec.output.contains("[output truncated]"), "{exec:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "heavy logging must stay cheap: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn bigint_renders_via_js_string() {
+        assert_eq!(run_ok("42n"), "42");
+        assert_eq!(
+            run_ok("123456789012345678901234567890n"),
+            "123456789012345678901234567890"
+        );
+        let out = run_ok("console.log(123456789012345678901234567890n);");
+        assert!(
+            out.contains("123456789012345678901234567890"),
+            "console bigint renders full digits: {out:?}"
+        );
+    }
+
+    #[test]
+    fn memory_limit_exhaustion_errors_and_subsequent_execute_works() {
+        let start = Instant::now();
+        let err = run(r#"const a = []; while (true) { a.push("x".repeat(1024 * 1024)); }"#)
+            .expect_err("allocation past the memory limit must error, not abort");
+        assert!(err.starts_with("codemode:"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "OOM surfaces promptly: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(run_ok("40 + 2"), "42", "engine survives an OOM program");
+    }
+
+    #[test]
     fn sandbox_probes_undefined() {
         assert_eq!(run_ok("typeof process"), "undefined");
         assert_eq!(run_ok("typeof require"), "undefined");
@@ -1706,6 +1853,7 @@ mod tests {
             redirected: false,
             headers: vec![("X-Test".to_string(), "yes".to_string())],
             text: text.to_string(),
+            truncated: false,
         }
     }
 
@@ -1992,15 +2140,18 @@ mod tests {
 
     #[test]
     fn fetch_response_cap_truncates_with_marker() {
-        let capped = cap_fetch_text(&[b'a'; 100], 10);
+        let capped = cap_fetch_text(&[b'a'; 100], 10, true);
         assert!(capped.starts_with("aaaaaaaaaa"), "{capped:?}");
         assert!(capped.contains("[response truncated]"), "{capped:?}");
         assert!(capped.len() < 100, "{capped:?}");
         // Under the cap the text passes through untouched.
-        assert_eq!(cap_fetch_text(b"hello", 10), "hello");
-        // A cap landing mid-codepoint trims to a UTF-8 boundary.
-        let capped = cap_fetch_text("ééé".as_bytes(), 3);
+        assert_eq!(cap_fetch_text(b"hello", 10, false), "hello");
+        // The marker follows the fetcher's flag, not the length: a
+        // body trimmed to exactly the cap still carries it...
+        let capped = cap_fetch_text("ééé".as_bytes(), 3, true);
         assert!(capped.contains("[response truncated]"), "{capped:?}");
         assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
+        // ...and an over-cap string without the flag gets no marker.
+        assert_eq!(cap_fetch_text(&[b'a'; 100], 10, false), "aaaaaaaaaa");
     }
 }

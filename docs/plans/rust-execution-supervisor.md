@@ -118,7 +118,13 @@ Known limitations / follow-ons (honest status):
   the turn exactly as a direct call would, instead of throwing a
   catchable JS error the program could swallow (plain hook/yolo
   denies stay catchable); turtle/jq semantics are not ported (the
-  shell tool runs the OS `bash -lc`). Limitations: `search`
+  shell tool runs the OS `bash -lc`). Sandbox `fetch` is ungated
+  by design (Go parity — catalog calls pass the
+  hooks→permissions gate, program HTTP does not; only size/time
+  caps apply, so programs can reach any URL the host process can
+  — SSRF note), and its HTTP client is built per Execute
+  (connections pool across one program's fetches, not across
+  programs). Limitations: `search`
   (#114)/MCP (#115) tools are deferred (tracked as follow-up
   issues); LSP was removed
   from main by design (no port planned): a call naming one (or a tool filtered out for the main

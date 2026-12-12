@@ -2444,12 +2444,15 @@ impl Supervisor {
     /// Runs one codemode (`execute`) program on a dedicated JS thread,
     /// bridging catalog calls to the gated dispatch (hooks →
     /// permissions → dispatch, decision-B uncatchable stops) and
-    /// fetches to the shared reqwest transport in a tokio worker,
+    /// fetches to a per-Execute reqwest client in a tokio worker,
     /// under a deadline child token so prompt waits count toward the
     /// execution deadline and in-flight work cancels at expiry. The
     /// JS thread blocks on each reply (polling the interrupt flag);
     /// gate stops abort the program uncatchably and surface in the
-    /// outcome's execution for terminal mapping by the caller.
+    /// outcome's execution for terminal mapping by the caller. The
+    /// thread handle is raced against the deadline and run token
+    /// (detached on expiry) so a wedged engine cannot outlive the
+    /// call; watcher and worker are aborted on every exit path.
     pub async fn run_codemode(
         &self,
         ctx: &ToolCtx,
@@ -2458,17 +2461,7 @@ impl Supervisor {
         opts: &crate::codemode::ExecuteOptions,
     ) -> CodemodeOutcome {
         let Some(dispatcher) = self.tool_dispatcher.clone() else {
-            return CodemodeOutcome {
-                execution: crate::codemode::Execution {
-                    output: String::new(),
-                    tool_calls: Vec::new(),
-                    files: Vec::new(),
-                    metadata: Value::Null,
-                    stop_reason: None,
-                    stop_kind: None,
-                },
-                error: Some("codemode: no tool dispatcher configured".to_string()),
-            };
+            return codemode_stopped_outcome("codemode: no tool dispatcher configured");
         };
         let timeout = if opts.timeout.is_zero() {
             crate::codemode::DEFAULT_TIMEOUT
@@ -2517,7 +2510,7 @@ impl Supervisor {
 
         let interrupt = Arc::new(AtomicBool::new(false));
         let child = ctx.run_token.child();
-        {
+        let watcher_handle = {
             let flag = Arc::clone(&interrupt);
             let child_watch = child.clone();
             let run_token = ctx.run_token.clone();
@@ -2533,11 +2526,36 @@ impl Supervisor {
                     }
                     _ = child_watch.cancelled() => {}
                 }
+            })
+        };
+
+        // One reqwest client per Execute: connections pool across
+        // this program's fetches. The redirect-recording flag is
+        // shared with the client policy; fetches are strictly
+        // sequential (the JS thread blocks on each reply before
+        // issuing the next), so resetting the flag per fetch is
+        // race-free.
+        let fetch_redirected = Arc::new(AtomicBool::new(false));
+        let fetch_client = {
+            let recorded = Arc::clone(&fetch_redirected);
+            let policy = reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() > 10 {
+                    attempt.stop()
+                } else {
+                    if !attempt.previous().is_empty() {
+                        recorded.store(true, Ordering::SeqCst);
+                    }
+                    attempt.follow()
+                }
             });
-        }
+            reqwest::Client::builder()
+                .redirect(policy)
+                .build()
+                .map_err(|e| e.to_string())
+        };
 
         let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<BridgeRequest>();
-        {
+        let mut worker_handle = {
             let supervisor = self.clone();
             let worker_ctx = ctx.clone();
             let worker_child = child.clone();
@@ -2602,13 +2620,25 @@ impl Supervisor {
                             }
                         }
                         BridgeRequest::Fetch { request, reply } => {
-                            let fetched = codemode_fetch(
-                                request,
-                                max_response_bytes,
-                                deadline,
-                                &worker_child,
-                            )
-                            .await;
+                            let fetched = match &fetch_client {
+                                Ok(client) => {
+                                    // Sequential fetches (see the
+                                    // per-Execute client above): the
+                                    // shared redirect flag is reset
+                                    // here, before this fetch runs.
+                                    fetch_redirected.store(false, Ordering::SeqCst);
+                                    codemode_fetch(
+                                        request,
+                                        max_response_bytes,
+                                        deadline,
+                                        &worker_child,
+                                        client,
+                                        &fetch_redirected,
+                                    )
+                                    .await
+                                }
+                                Err(err) => Err(err.clone()),
+                            };
                             if worker_child.is_cancelled() {
                                 worker_interrupt.store(true, Ordering::SeqCst);
                                 let _ = reply.send(Err(
@@ -2620,8 +2650,8 @@ impl Supervisor {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         let catalog: Vec<crate::codemode::CatalogTool> = catalog_names
             .into_iter()
@@ -2658,29 +2688,67 @@ impl Supervisor {
 
         let code_owned = code.to_string();
         let opts_owned = *opts;
-        let handle = tokio::task::spawn_blocking(move || {
+        let interrupt_flag = Arc::clone(&interrupt);
+        let mut handle = tokio::task::spawn_blocking(move || {
             crate::codemode::execute_bridged(
                 &code_owned,
                 &opts_owned,
-                interrupt,
+                interrupt_flag,
                 catalog,
                 Some(fetch_fn),
             )
         });
-        match handle.await {
-            Ok((execution, error)) => CodemodeOutcome { execution, error },
-            Err(_) => CodemodeOutcome {
-                execution: crate::codemode::Execution {
-                    output: String::new(),
-                    tool_calls: Vec::new(),
-                    files: Vec::new(),
-                    metadata: Value::Null,
-                    stop_reason: None,
-                    stop_kind: None,
-                },
-                error: Some("codemode: execution interrupted: worker panicked".to_string()),
-            },
+        // Raced backstop (design: engine lifecycle): the JS thread
+        // is awaited against the remaining deadline and the run
+        // token, so a wedged engine cannot outlive the call. On
+        // expiry the interrupt flag and deadline child token fire
+        // (in-flight gate/fetch work cancels, the detached JS
+        // thread's bridge calls fail fast once the worker below is
+        // aborted) and a stopped outcome returns immediately —
+        // partial execution is lost with the detached thread, which
+        // the design accepts. On every path the watcher and bridge
+        // worker are aborted instead of lingering.
+        let (outcome, expired) = tokio::select! {
+            biased;
+            result = &mut handle => {
+                let outcome = match result {
+                    Ok((execution, error)) => CodemodeOutcome { execution, error },
+                    Err(_) => codemode_stopped_outcome(
+                        "codemode: execution interrupted: worker panicked",
+                    ),
+                };
+                (outcome, false)
+            }
+            _ = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())) => {
+                interrupt.store(true, Ordering::SeqCst);
+                child.cancel();
+                (
+                    codemode_stopped_outcome("codemode: execution stopped: deadline exceeded"),
+                    true,
+                )
+            }
+            _ = ctx.run_token.cancelled() => {
+                interrupt.store(true, Ordering::SeqCst);
+                child.cancel();
+                (
+                    codemode_stopped_outcome("codemode: execution stopped: interrupted"),
+                    true,
+                )
+            }
+        };
+        watcher_handle.abort();
+        if expired {
+            // Grace: let the worker observe the child-token cancel
+            // and unwind its in-flight gate/dispatch (pending
+            // prompts resolve, running shells die via the token
+            // cascade) before aborting it; a worker wedged past
+            // the grace is aborted regardless. Aborting without
+            // the grace would drop the in-flight future before it
+            // ever polls the cancelled token.
+            let _ = tokio::time::timeout(Duration::from_millis(250), &mut worker_handle).await;
         }
+        worker_handle.abort();
+        outcome
     }
 
     /// Resolves the session working directory for `session_id`
@@ -6429,6 +6497,23 @@ pub struct CodemodeOutcome {
     pub error: Option<String>,
 }
 
+/// Builds a stopped codemode outcome with an empty execution (no
+/// dispatcher, JS-thread panic, or raced-backstop expiry — the
+/// detached thread's partial execution is lost by design).
+fn codemode_stopped_outcome(error: &str) -> CodemodeOutcome {
+    CodemodeOutcome {
+        execution: crate::codemode::Execution {
+            output: String::new(),
+            tool_calls: Vec::new(),
+            files: Vec::new(),
+            metadata: Value::Null,
+            stop_reason: None,
+            stop_kind: None,
+        },
+        error: Some(error.to_string()),
+    }
+}
+
 /// One bridged catalog/fetch request from the JS thread to the tokio
 /// worker (see [`Supervisor::run_codemode`]); replies ride a std
 /// channel because the JS thread blocks synchronously awaiting them.
@@ -6513,7 +6598,10 @@ fn apply_execute_stop_marker(
         meta.to_string()
     };
     match kind.as_str() {
-        "halt" => {
+        "denyStop" => *stop_turn = true,
+        // "halt" and any unknown marker fail closed as a halt: a
+        // garbled stop signal must never silently continue the turn.
+        _ => {
             *halt_turn = true;
             *halt_text = if reason.is_empty() {
                 result.content.clone()
@@ -6521,8 +6609,6 @@ fn apply_execute_stop_marker(
                 reason
             };
         }
-        "denyStop" => *stop_turn = true,
-        _ => {}
     }
 }
 
@@ -6600,36 +6686,26 @@ fn files_from_metadata(metadata: &Value) -> Vec<String> {
     files
 }
 
-/// Executes one bridged fetch on a dedicated reqwest client whose
-/// redirect policy records whether any redirect was followed (Go
-/// `resp.Request.Response != nil` parity — a final-URL string compare
-/// misses redirect-back-to-origin chains and bare-host
-/// normalization). The request races the deadline child token and
-/// the remaining deadline timeout; the body read stops just past the
-/// cap, raw bytes are capped and tail-trimmed before any lossy
-/// conversion, and the codemode layer applies the truncation marker.
+/// Executes one bridged fetch on the per-Execute reqwest client
+/// (built once per `run_codemode` in its redirect policy records
+/// whether any redirect was followed into `redirected_flag` — Go
+/// `resp.Request.Response != nil` parity: a final-URL string
+/// compare misses redirect-back-to-origin chains and bare-host
+/// normalization). The caller resets the flag before each fetch;
+/// fetches are sequential (the JS thread blocks on each reply),
+/// so the shared flag is race-free. The request races the deadline
+/// child token and the remaining deadline timeout; the body read
+/// stops just past the cap, raw bytes are capped and tail-trimmed
+/// before any lossy conversion, the raw over-cap decision rides
+/// back as `truncated`, and the codemode layer applies the marker.
 async fn codemode_fetch(
     request: crate::codemode::FetchRequest,
     max_response_bytes: usize,
     deadline: Instant,
     token: &CancellationToken,
+    client: &reqwest::Client,
+    redirected_flag: &AtomicBool,
 ) -> Result<crate::codemode::FetchResponseData, String> {
-    let redirected_flag = Arc::new(AtomicBool::new(false));
-    let recorded = Arc::clone(&redirected_flag);
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > 10 {
-            attempt.stop()
-        } else {
-            if !attempt.previous().is_empty() {
-                recorded.store(true, Ordering::SeqCst);
-            }
-            attempt.follow()
-        }
-    });
-    let client = reqwest::Client::builder()
-        .redirect(policy)
-        .build()
-        .map_err(|e| e.to_string())?;
     let method_str = if request.method.is_empty() {
         "GET"
     } else {
@@ -6686,6 +6762,9 @@ async fn codemode_fetch(
             None => break,
         }
     }
+    // The truncation decision rides the raw byte count, before any
+    // capping/trimming/lossy conversion can mask it.
+    let truncated = bytes.len() > max_response_bytes;
     // Cap raw bytes before lossy conversion: keep at most cap+1 bytes,
     // trim only an incomplete UTF-8 tail (a split codepoint at the
     // cut), then lossy-decode what remains.
@@ -6705,6 +6784,7 @@ async fn codemode_fetch(
         redirected,
         headers,
         text: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        truncated,
     })
 }
 
@@ -9490,6 +9570,52 @@ mod tests {
             "in-flight dispatch observes the deadline cancel"
         );
         assert_eq!(dispatcher.seen.lock().expect("seen mutex").len(), 1);
+        assert!(outcome.execution.stop_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn codemode_bridge_backstop_releases_wedged_program() {
+        // Raced backstop: a program wedged in catastrophic regex
+        // backtracking must release `run_codemode` promptly at its
+        // deadline (engine interrupt and/or the raced handle —
+        // either mechanism returns the same stopped outcome well
+        // inside the bound; partial-execution preservation depends
+        // on which wins and is spec-accepted either way). The regex
+        // would take far longer than the bound left alone.
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("codemodebackstop", provider, None, "sysadmin");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(CodemodeTestDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let ctx = codemode_test_ctx(&h);
+        let opts = crate::codemode::ExecuteOptions {
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let outcome = supervisor
+            .run_codemode(
+                &ctx,
+                "s1",
+                r#"tools.shell({command: "echo hi"}); /(a+)+$/.test("a".repeat(30) + "b"); return "done";"#,
+                &opts,
+            )
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "wedged program must release promptly: {:?}",
+            start.elapsed()
+        );
+        let err = outcome.error.expect("wedged program must stop");
+        assert!(err.contains("execution stopped"), "unexpected error: {err}");
+        assert!(
+            outcome.execution.tool_calls.len() <= 1,
+            "at most the one catalog call records: {:?}",
+            outcome.execution.tool_calls
+        );
         assert!(outcome.execution.stop_reason.is_none());
     }
 
