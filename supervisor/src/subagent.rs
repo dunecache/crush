@@ -127,8 +127,10 @@ pub fn parse_subagent_params(input: &str) -> Result<SubAgentParams, String> {
 /// Parses a `provider/model#effort` reference (Go
 /// `config.ParseModelRef`): provider and model split on the first
 /// slash, effort splits from the model on the first hash, empty
-/// segments are errors with Go's exact texts. The effort is parsed
-/// but ignored in P5 (noted at the call site).
+/// segments are errors with Go's exact texts. Like Go, parsing
+/// does not validate the effort against any enum; the parsed
+/// effort rides into child provider resolution (see
+/// `execute_subagent`).
 pub fn parse_model_ref(s: &str) -> Result<(String, String, String), String> {
     let Some((provider, rest)) = s.split_once('/') else {
         return Err(format!(
@@ -1324,22 +1326,33 @@ pub async fn execute_subagent(
         Err(text) => return error_result(call, &text),
     };
 
-    // Model override: `provider/model#effort` (effort parsed and
-    // ignored in P5). With a fixed/stub provider the override only
-    // changes the reported display model.
+    // Model override: `provider/model#effort`. The parsed effort
+    // rides into child resolution as the effort override (and onto
+    // the child's `RunOptions`); resolution validates it against
+    // the Go enum. With a fixed/stub provider the override only
+    // changes the reported display model (resolution — and its
+    // validation — is skipped, as before).
     let mut provider_override: Option<Arc<dyn Provider>> = None;
+    let mut effort_override: Option<String> = None;
     let model_display = if params.model.is_empty() {
         supervisor.selected_model_display()
     } else {
         match parse_model_ref(&params.model) {
-            Ok((provider, model, _effort)) => {
+            Ok((provider, model, effort)) => {
+                if !effort.is_empty() {
+                    effort_override = Some(effort.clone());
+                }
                 let display = format!("{provider}/{model}");
                 if supervisor.fixed_or_stub_provider().is_none() {
                     let selected = serde_json::json!({
                         "provider": provider,
                         "model": model,
                     });
-                    match crate::provider::resolve_provider(&snapshot, &selected) {
+                    match crate::provider::resolve_provider_with_effort(
+                        &snapshot,
+                        &selected,
+                        effort_override.as_deref(),
+                    ) {
                         Ok(resolved_provider) => provider_override = Some(resolved_provider),
                         Err(err) => return error_result(call, &err.message),
                     }
@@ -1416,6 +1429,7 @@ pub async fn execute_subagent(
         tool_allow: Some(resolved.allow.clone()),
         agent_label: resolved.agent_label.clone(),
         provider_override,
+        effort_override,
         is_subagent: true,
         report_part: None,
         channel: None,

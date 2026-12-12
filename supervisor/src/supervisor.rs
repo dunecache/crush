@@ -42,7 +42,8 @@ use crate::gate::{
 use crate::proto;
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
-    ToolDef, ToolDispatcher, Usage, resolve_provider, stub_enabled_from_env,
+    ToolDef, ToolDispatcher, Usage, resolve_provider, resolve_provider_with_effort,
+    stub_enabled_from_env,
 };
 use crate::retry::{RetryPolicy, RetryStatus, is_context_overflow, retry_reason};
 use crate::workspace::{Registry, RegistryError, new_uuid};
@@ -1124,6 +1125,13 @@ pub struct RunOptions {
     pub tool_allow: Option<Vec<String>>,
     pub agent_label: String,
     pub provider_override: Option<Arc<dyn Provider>>,
+    /// Explicit reasoning-effort override for this run (a
+    /// subagent child's `#effort` segment); `None` for top-level
+    /// runs and children without one. The child path's provider
+    /// is normally pre-resolved with it (see `provider_override`);
+    /// it also rides here so the run's own resolution fallback
+    /// carries the same override.
+    pub effort_override: Option<String>,
     /// True for a subagent child run: PreToolUse hooks are
     /// suppressed for the child's own tool calls (Go
     /// `wrapToolsWithHooks(..., isSubAgent=true)`).
@@ -1153,6 +1161,7 @@ impl std::fmt::Debug for RunOptions {
             .field("tool_allow", &self.tool_allow)
             .field("agent_label", &self.agent_label)
             .field("provider_override", &self.provider_override.is_some())
+            .field("effort_override", &self.effort_override)
             .field("is_subagent", &self.is_subagent)
             .field("report_part", &self.report_part.is_some())
             .field("channel", &self.channel.as_ref().map(|c| &c.server))
@@ -5148,6 +5157,7 @@ impl Supervisor {
             tool_allow: None,
             agent_label: self.main_agent(),
             provider_override: None,
+            effort_override: None,
             is_subagent: false,
             // A wake turn (or a queued report successor) carries
             // its report part; ordinary turns carry none.
@@ -5501,7 +5511,7 @@ impl Supervisor {
         // recorded shape matches the old single-step path.
         let step_provider = match &opts.provider_override {
             Some(provider) => Ok(provider.clone()),
-            None => self.step_provider(),
+            None => self.step_provider(opts.effort_override.as_deref()),
         };
         let step_provider = match step_provider {
             Ok(provider) => provider,
@@ -6619,11 +6629,18 @@ impl Supervisor {
     /// unchanged) or a fixed provider was supplied, otherwise a real
     /// provider resolved per run from the config snapshot. A
     /// resolution failure is the caller's not-configured error path.
-    fn step_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
+    fn step_provider(
+        &self,
+        effort_override: Option<&str>,
+    ) -> Result<Arc<dyn Provider>, ProviderError> {
         if self.provider_fixed.load(Ordering::SeqCst) || stub_enabled_from_env() {
             return Ok(self.provider.clone());
         }
-        resolve_provider(&self.config_snapshot_value(), &self.selected_model_value())
+        resolve_provider_with_effort(
+            &self.config_snapshot_value(),
+            &self.selected_model_value(),
+            effort_override,
+        )
     }
 
     /// The provider for a compaction/titling model value: the

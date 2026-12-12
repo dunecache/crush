@@ -528,6 +528,12 @@ pub struct ResolvedProviderConfig {
     /// `generationConfig.maxOutputTokens` is only sent when this
     /// is `Some`.
     pub selected_max_tokens: Option<i64>,
+    /// The validated reasoning effort for this run: the explicit
+    /// override (a subagent child's `#effort` segment) when given,
+    /// else the selected model's snapshot `reasoning_effort`, else
+    /// `None`. Clients consume it in their per-protocol request
+    /// fields.
+    pub effort: Option<String>,
     /// Per-request idle timeout from the snapshot's
     /// `options.request_timeout`: `Some` bounds each request,
     /// `None` disables the watchdog (configured zero). Unset in
@@ -563,9 +569,31 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             .field("model", &self.model)
             .field("max_tokens", &self.max_tokens)
             .field("selected_max_tokens", &self.selected_max_tokens)
+            .field("effort", &self.effort)
             .field("request_timeout", &self.request_timeout)
             .finish()
     }
+}
+
+/// Accepted reasoning-effort values at resolution, exact and
+/// case-sensitive: the Go OpenAI liteprovider enum (`none`,
+/// `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — the union
+/// of the per-protocol sets; Anthropic's own set is the same minus
+/// `none`/`minimal`). Mirrors Go `slices.Contains` matching in
+/// `ValidateReasoningEffort` (`internal/config/config.go`).
+pub const REASONING_EFFORT_VALUES: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The invalid-effort resolution error, in Go
+/// `ValidateReasoningEffort`'s text shape (`internal/config/
+/// config.go`: `model %q does not support reasoning effort %q,
+/// accepted values: ...`).
+fn invalid_effort_error(model: &str, effort: &str) -> ProviderError {
+    ProviderError::new(format!(
+        "model {model:?} does not support reasoning effort {effort:?}, \
+         accepted values: {}",
+        REASONING_EFFORT_VALUES.join(", ")
+    ))
 }
 
 /// Default Anthropic API base (the client appends `/v1/messages`).
@@ -906,6 +934,24 @@ pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
 ) -> Result<ResolvedProviderConfig, ProviderError> {
+    resolve_provider_config_with_effort(snapshot, selected, None)
+}
+
+/// [`resolve_provider_config`] with an explicit reasoning-effort
+/// override (a subagent child's `#effort` segment). Precedence:
+/// the override when given, else the selected model's own
+/// snapshot `reasoning_effort`, else `None`. A chosen effort
+/// outside [`REASONING_EFFORT_VALUES`] (exact, case-sensitive
+/// match) fails resolution with the Go `ValidateReasoningEffort`
+/// error text; validation runs last so every existing
+/// not-configured failure keeps its precedence. An
+/// empty-string snapshot value counts as absent; an explicit
+/// empty override is invalid like any other value.
+pub fn resolve_provider_config_with_effort(
+    snapshot: &Value,
+    selected: &Value,
+    effort_override: Option<&str>,
+) -> Result<ResolvedProviderConfig, ProviderError> {
     let provider_id = selected
         .get("provider")
         .and_then(Value::as_str)
@@ -1113,6 +1159,24 @@ pub fn resolve_provider_config(
     } else {
         Some(configured_timeout)
     };
+    // The run's reasoning effort: the explicit override wins, the
+    // selected model's snapshot value is next, absence is `None`
+    // (no behavior change). Validated last, after every existing
+    // resolution failure above has had its say (Go checks provider
+    // and model existence before effort is ever consulted).
+    let effort = match effort_override {
+        Some(value) => Some(value.to_string()),
+        None => selected
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    };
+    if let Some(value) = &effort
+        && !REASONING_EFFORT_VALUES.contains(&value.as_str())
+    {
+        return Err(invalid_effort_error(&model, value));
+    }
     Ok(ResolvedProviderConfig {
         anthropic,
         anthropic_auth,
@@ -1127,6 +1191,7 @@ pub fn resolve_provider_config(
         model,
         max_tokens,
         selected_max_tokens,
+        effort,
         request_timeout,
     })
 }
@@ -1139,7 +1204,17 @@ pub fn resolve_provider(
     snapshot: &Value,
     selected: &Value,
 ) -> Result<Arc<dyn Provider>, ProviderError> {
-    let cfg = resolve_provider_config(snapshot, selected)?;
+    resolve_provider_with_effort(snapshot, selected, None)
+}
+
+/// [`resolve_provider`] with an explicit reasoning-effort
+/// override (see [`resolve_provider_config_with_effort`]).
+pub fn resolve_provider_with_effort(
+    snapshot: &Value,
+    selected: &Value,
+    effort_override: Option<&str>,
+) -> Result<Arc<dyn Provider>, ProviderError> {
+    let cfg = resolve_provider_config_with_effort(snapshot, selected, effort_override)?;
     if cfg.bedrock {
         // Credentials were verified present during resolution;
         // they are re-read from the environment here so the
@@ -1420,6 +1495,7 @@ mod tests {
             model: "m".to_string(),
             max_tokens: 8192,
             selected_max_tokens: None,
+            effort: None,
             request_timeout: Some(Duration::from_secs(120)),
         };
         let rendered = format!("{cfg:?}");
@@ -1431,6 +1507,109 @@ mod tests {
             rendered.contains("[redacted]"),
             "redaction marker expected: {rendered}"
         );
+    }
+
+    #[test]
+    fn effort_override_wins_over_snapshot_reasoning_effort() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, Some("high"))
+            .expect("openai entry resolves");
+        assert_eq!(
+            cfg.effort,
+            Some("high".to_string()),
+            "the explicit #effort override wins over the snapshot value"
+        );
+    }
+
+    #[test]
+    fn effort_invalid_override_errors_with_go_text() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let sel = selected("openai", "gpt-x");
+        let err = resolve_provider_config_with_effort(&snap, &sel, Some("ultra"))
+            .expect_err("an effort outside the Go enum must error");
+        assert_eq!(
+            err.message,
+            "model \"gpt-x\" does not support reasoning effort \"ultra\", \
+             accepted values: none, minimal, low, medium, high, xhigh, max"
+        );
+        assert!(!err.transport_retryable);
+    }
+
+    #[test]
+    fn effort_values_are_case_sensitive() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let sel = selected("openai", "gpt-x");
+        let err = resolve_provider_config_with_effort(&snap, &sel, Some("HIGH"))
+            .expect_err("effort matching is exact, like Go slices.Contains");
+        assert_eq!(
+            err.message,
+            "model \"gpt-x\" does not support reasoning effort \"HIGH\", \
+             accepted values: none, minimal, low, medium, high, xhigh, max"
+        );
+    }
+
+    #[test]
+    fn effort_absent_override_uses_snapshot_reasoning_effort() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("medium");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(
+            cfg.effort,
+            Some("medium".to_string()),
+            "no override falls back to the snapshot selected-model value"
+        );
+        // The pre-existing two-arg entry point carries the same value
+        // (main-run call sites pass no override).
+        let cfg = resolve_provider_config(&snap, &sel).expect("openai entry resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_invalid_snapshot_reasoning_effort_errors() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("ultra");
+        let err = resolve_provider_config_with_effort(&snap, &sel, None)
+            .expect_err("an invalid snapshot effort must error, not propagate");
+        assert_eq!(
+            err.message,
+            "model \"gpt-x\" does not support reasoning effort \"ultra\", \
+             accepted values: none, minimal, low, medium, high, xhigh, max"
+        );
+    }
+
+    #[test]
+    fn effort_absent_everywhere_is_none() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let sel = selected("openai", "gpt-x");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(
+            cfg.effort, None,
+            "no override and no snapshot value -> None"
+        );
+        // An empty snapshot reasoning_effort is absent, not invalid.
+        let mut sel = sel;
+        sel["reasoning_effort"] = serde_json::json!("");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(cfg.effort, None);
     }
 
     fn snapshot(providers: serde_json::Value) -> Value {
