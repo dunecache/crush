@@ -4218,3 +4218,520 @@ fn sigterm_drains_binary_killing_shell_job_and_cleaning_socket() {
     );
     let _ = std::fs::remove_file(&pidfile);
 }
+
+// --- Task 3: MCP management endpoints -------------------------------------
+
+fn mock_mcp_script() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mock_mcp_server.py")
+        .display()
+        .to_string()
+}
+
+fn create_workspace_with_mcp(
+    server: &Server,
+    path: &str,
+    client_id: &str,
+    config: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "path": path,
+        "client_id": client_id,
+        "config": config,
+        "agents": {"coder": {"id": "coder", "model": "large"}},
+    })
+    .to_string();
+    let (status, resp) = http(server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
+    (status, json(&resp))
+}
+
+/// Polls `GET .../mcp/states` until `name` reports `want` (or the
+/// deadline passes, asserting with the last body for diagnostics).
+fn poll_mcp_state(server: &Server, ws_id: &str, name: &str, want: &str) -> serde_json::Value {
+    let path = format!("/v1/workspaces/{ws_id}/mcp/states");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = http(server, "GET", &path, None).expect("mcp states");
+        assert_eq!(status, 200, "states must answer 200: {body}");
+        let states = json(&body);
+        let got = states
+            .get(name)
+            .and_then(|s| s.get("state"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if got == want {
+            return states;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mcp server {name} never reached state {want:?} (got {got:?}): {body}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn mcp_mock_only_config() -> serde_json::Value {
+    serde_json::json!({
+        "mcp": {
+            "mock": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [mock_mcp_script()],
+                "timeout": 5,
+            }
+        },
+        "options": {"retry_max_attempts": 1},
+    })
+}
+
+#[test]
+fn mcp_management_surface_states_prompts_resources_and_errors() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| !s.success())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let config = serde_json::json!({
+        "mcp": {
+            "mock": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [mock_mcp_script()],
+                "timeout": 5,
+            },
+            "remote": {"type": "http", "url": "https://example.com/mcp", "oauth": true},
+        },
+        "options": {"retry_max_attempts": 1},
+    });
+    let (status, ws) = create_workspace_with_mcp(&server, &path, CLIENT_ID, &config);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let base = format!("/v1/workspaces/{ws_id}/mcp");
+
+    // States: the mock stdio server reaches connected with Go
+    // MCPClientInfo counts; the OAuth HTTP server sits in the
+    // pending-auth state (Task 4 owns the flow itself).
+    let states = poll_mcp_state(&server, &ws_id, "mock", "connected");
+    let mock = &states["mock"];
+    assert_eq!(mock["name"], "mock", "states entry: {states}");
+    assert_eq!(mock["tool_count"], 7, "mock tool count: {states}");
+    assert_eq!(mock["prompt_count"], 1, "mock prompt count: {states}");
+    assert!(
+        mock.get("error").is_none(),
+        "ready server carries no error: {states}"
+    );
+    let connected_at = mock["connected_at"].as_str().expect("connected_at");
+    assert_ne!(
+        connected_at, "0001-01-01T00:00:00Z",
+        "connected server stamps connected_at: {states}"
+    );
+    assert_eq!(
+        states["remote"]["state"], "needs auth",
+        "oauth http server pending state: {states}"
+    );
+
+    // Prompts list (Go proto.MCPPrompt shape).
+    let prompts_path = format!("{base}/prompts");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let prompts = loop {
+        let (status, body) = http(&server, "GET", &prompts_path, None).expect("mcp prompts");
+        assert_eq!(status, 200, "prompts: {body}");
+        let list = json(&body);
+        if list.as_array().is_some_and(|a| !a.is_empty()) {
+            break list;
+        }
+        assert!(Instant::now() < deadline, "prompts never listed: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let greet = &prompts[0];
+    assert_eq!(greet["id"], "mock:greet", "prompt: {prompts}");
+    assert_eq!(greet["prompt_id"], "greet", "prompt: {prompts}");
+    assert_eq!(greet["client_id"], "mock", "prompt: {prompts}");
+    assert_eq!(greet["description"], "Greet someone", "prompt: {prompts}");
+    assert_eq!(greet["arguments"][0]["id"], "who", "prompt: {prompts}");
+    assert_eq!(greet["arguments"][0]["title"], "who", "prompt: {prompts}");
+    assert_eq!(greet["arguments"][0]["required"], true, "prompt: {prompts}");
+
+    // Read resource returns the server contents in Go wire shape.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/read-resource"),
+        Some(r#"{"name":"mock","uri":"mock://hello"}"#),
+    )
+    .expect("read-resource");
+    assert_eq!(status, 200, "read-resource: {status} {body}");
+    let contents = json(&body);
+    assert_eq!(contents[0]["uri"], "mock://hello", "contents: {body}");
+    assert_eq!(contents[0]["mime_type"], "text/plain", "contents: {body}");
+    assert_eq!(contents[0]["text"], "hello resource", "contents: {body}");
+
+    // Get prompt renders user-role texts joined with a space.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/get-prompt"),
+        Some(r#"{"client_id":"mock","prompt_id":"greet","args":{"who":"Ada"}}"#),
+    )
+    .expect("get-prompt");
+    assert_eq!(status, 200, "get-prompt: {status} {body}");
+    assert_eq!(
+        json(&body)["prompt"],
+        "Hello Ada",
+        "get-prompt joins user texts: {body}"
+    );
+
+    // Refresh endpoints: 200 even for unknown servers (Go swallows
+    // refresh failures; only workspace lookup can fail refresh-tools).
+    for (suffix, payload) in [
+        ("refresh-tools", r#"{"name":"mock"}"#),
+        ("refresh-tools", r#"{"name":"nope"}"#),
+        ("refresh-prompts", r#"{"name":"mock"}"#),
+        ("refresh-resources", r#"{"name":"mock"}"#),
+        ("refresh-resources", r#"{"name":"nope"}"#),
+    ] {
+        let (status, body) =
+            http(&server, "POST", &format!("{base}/{suffix}"), Some(payload)).expect("refresh");
+        assert_eq!(status, 200, "{suffix} {payload}: {status} {body}");
+    }
+
+    // Unknown server: Go's getOrRenewClient text at 500.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/read-resource"),
+        Some(r#"{"name":"nope","uri":"x"}"#),
+    )
+    .expect("read-resource unknown");
+    assert_eq!(status, 500, "unknown server must be 500: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "mcp 'nope' not available",
+        "unknown server Go text: {body}"
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/get-prompt"),
+        Some(r#"{"client_id":"nope","prompt_id":"greet","args":{}}"#),
+    )
+    .expect("get-prompt unknown");
+    assert_eq!(status, 500, "unknown client must be 500: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "mcp 'nope' not available",
+        "unknown client Go text: {body}"
+    );
+
+    // Unknown workspace per-endpoint Go behavior: states and
+    // refresh-prompts/resources swallow it; the rest 404.
+    let (status, body) =
+        http(&server, "GET", "/v1/workspaces/nope/mcp/states", None).expect("states unknown ws");
+    assert_eq!(status, 200, "states unknown ws: {body}");
+    assert_eq!(json(&body), serde_json::json!({}), "empty states: {body}");
+    let (status, body) = http(&server, "GET", "/v1/workspaces/nope/mcp/pending-auth", None)
+        .expect("pending-auth unknown ws");
+    assert_eq!(status, 404, "pending-auth unknown ws: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "workspace not found",
+        "body: {body}"
+    );
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/mcp/read-resource",
+        Some(r#"{"name":"mock","uri":"mock://hello"}"#),
+    )
+    .expect("read-resource unknown ws");
+    assert_eq!(status, 404, "read-resource unknown ws must 404");
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/mcp/refresh-tools",
+        Some(r#"{"name":"mock"}"#),
+    )
+    .expect("refresh-tools unknown ws");
+    assert_eq!(status, 404, "refresh-tools unknown ws must 404");
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/mcp/refresh-prompts",
+        Some(r#"{"name":"mock"}"#),
+    )
+    .expect("refresh-prompts unknown ws");
+    assert_eq!(status, 200, "refresh-prompts unknown ws stays 200 (Go)");
+
+    // Auth surface: name required, validation errors mirror Go, the
+    // OAuth flow itself is an explicit 501 (Task 4).
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/auth-url"), None).expect("auth-url no name");
+    assert_eq!(status, 400, "auth-url without name: {body}");
+    assert_eq!(json(&body)["message"], "name is required", "body: {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/auth-url?name=mock"), None).expect("auth-url");
+    assert_eq!(status, 200, "auth-url: {body}");
+    assert!(json(&body).get("auth_url").is_none(), "no flow: {body}");
+    let (status, _) = http(
+        &server,
+        "GET",
+        "/v1/workspaces/nope/mcp/auth-url?name=mock",
+        None,
+    )
+    .expect("auth-url unknown ws");
+    assert_eq!(status, 200, "auth-url unknown ws stays 200 (Go)");
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/auth"),
+        Some(r#"{"name":"mock"}"#),
+    )
+    .expect("auth stdio");
+    assert_eq!(status, 500, "auth non-oauth: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "mcp 'mock' does not use OAuth authentication",
+        "body: {body}"
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/auth"),
+        Some(r#"{"name":"nope"}"#),
+    )
+    .expect("auth unknown");
+    assert_eq!(status, 500, "auth unknown: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "mcp 'nope' not found in configuration",
+        "body: {body}"
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/auth"),
+        Some(r#"{"name":"remote"}"#),
+    )
+    .expect("auth oauth deferred");
+    assert_eq!(status, 501, "oauth flow deferred must be 501: {body}");
+    let msg = json(&body)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        msg.contains("oauth") && msg.contains("not implemented"),
+        "501 must name the deferred oauth flow: {msg}"
+    );
+
+    // Pending-auth lists the OAuth HTTP server with its URL.
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/pending-auth"), None).expect("pending-auth");
+    assert_eq!(status, 200, "pending-auth: {body}");
+    let pending = json(&body);
+    assert_eq!(
+        pending.as_array().map(|a| a.len()),
+        Some(1),
+        "pending: {body}"
+    );
+    assert_eq!(pending[0]["name"], "remote", "pending: {body}");
+    assert_eq!(
+        pending[0]["url"], "https://example.com/mcp",
+        "pending: {body}"
+    );
+
+    // Docker: enable answers Go's availability error when docker is
+    // absent; disable always succeeds for a known workspace.
+    let docker_absent = std::process::Command::new("docker")
+        .arg("mcp")
+        .arg("version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| !s.success())
+        .unwrap_or(true);
+    let (status, body) =
+        http(&server, "POST", &format!("{base}/docker/enable"), None).expect("docker enable");
+    if docker_absent {
+        assert_eq!(status, 500, "docker enable without docker: {body}");
+        assert_eq!(
+            json(&body)["message"],
+            "docker mcp is not available, please ensure docker is installed and 'docker mcp version' succeeds",
+            "docker enable Go text: {body}"
+        );
+    } else {
+        assert_ne!(status, 501, "docker enable must not be a stub: {body}");
+    }
+    let (status, body) =
+        http(&server, "POST", &format!("{base}/docker/disable"), None).expect("docker disable");
+    assert_eq!(status, 200, "docker disable: {status} {body}");
+    let (status, _) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/mcp/docker/enable",
+        None,
+    )
+    .expect("docker enable unknown ws");
+    assert_eq!(status, 404, "docker enable unknown ws must 404");
+
+    // Decode/name validation parity.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/refresh-tools"),
+        Some("not json"),
+    )
+    .expect("refresh-tools malformed");
+    assert_eq!(status, 400, "malformed refresh-tools: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to decode request",
+        "body: {body}"
+    );
+    let (status, body) =
+        http(&server, "POST", &format!("{base}/disabled"), Some("{}")).expect("disabled no name");
+    assert_eq!(status, 400, "disabled without name: {body}");
+    assert_eq!(json(&body)["message"], "name is required", "body: {body}");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn mcp_toggles_config_start_and_repository_disabled() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| !s.success())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) =
+        create_workspace_with_mcp(&server, &path, CLIENT_ID, &mcp_mock_only_config());
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let base = format!("/v1/workspaces/{ws_id}/mcp");
+    poll_mcp_state(&server, &ws_id, "mock", "connected");
+
+    // config-disabled: unknown names get Go's not-configured error.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/config-disabled"),
+        Some(r#"{"name":"nope","disabled":true}"#),
+    )
+    .expect("config-disabled unknown");
+    assert_eq!(status, 500, "config-disabled unknown: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "mcp \"nope\" is not configured",
+        "body: {body}"
+    );
+
+    // config-disabled true persists to the snapshot and tears the
+    // running server down (no repository override yet).
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/config-disabled"),
+        Some(r#"{"name":"mock","disabled":true}"#),
+    )
+    .expect("config-disabled true");
+    assert_eq!(status, 200, "config-disabled true: {status} {body}");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/config"),
+        None,
+    )
+    .expect("get config");
+    assert_eq!(status, 200, "get config: {body}");
+    assert_eq!(
+        json(&body)["mcp"]["mock"]["disabled"],
+        true,
+        "config-disabled persisted: {body}"
+    );
+    poll_mcp_state(&server, &ws_id, "mock", "disabled");
+
+    // start force-starts even though the config entry is disabled.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/start"),
+        Some(r#"{"name":"mock"}"#),
+    )
+    .expect("mcp start");
+    assert_eq!(status, 200, "forced start: {status} {body}");
+    poll_mcp_state(&server, &ws_id, "mock", "connected");
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/start"),
+        Some(r#"{"name":"nope"}"#),
+    )
+    .expect("mcp start unknown");
+    assert_eq!(status, 500, "start unknown: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "mcp 'nope' not found in configuration",
+        "body: {body}"
+    );
+    let (status, body) =
+        http(&server, "POST", &format!("{base}/start"), Some("{}")).expect("mcp start no name");
+    assert_eq!(status, 400, "start without name: {body}");
+    assert_eq!(json(&body)["message"], "name is required", "body: {body}");
+
+    // Repository-scoped disabled override tears the server down and
+    // is listed by GET disabled; enabled list drops it.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"mock","disabled":true}"#),
+    )
+    .expect("repo disable");
+    assert_eq!(status, 200, "repo disable: {status} {body}");
+    poll_mcp_state(&server, &ws_id, "mock", "disabled");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/disabled"), None).expect("list disabled");
+    assert_eq!(status, 200, "list disabled: {body}");
+    assert_eq!(json(&body), serde_json::json!(["mock"]), "disabled: {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled");
+    assert_eq!(status, 200, "list enabled: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "enabled: {body}");
+
+    // Re-enabling records the enabled override and force-starts the
+    // server even though its config entry stays disabled.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"mock","disabled":false}"#),
+    )
+    .expect("repo enable");
+    assert_eq!(status, 200, "repo enable: {status} {body}");
+    poll_mcp_state(&server, &ws_id, "mock", "connected");
+    let (status, body) = http(&server, "GET", &format!("{base}/disabled"), None)
+        .expect("list disabled after enable");
+    assert_eq!(status, 200, "list disabled after enable: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "disabled: {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled after enable");
+    assert_eq!(status, 200, "list enabled after enable: {body}");
+    assert_eq!(json(&body), serde_json::json!(["mock"]), "enabled: {body}");
+
+    server.shutdown_and_wait();
+}

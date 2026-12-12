@@ -92,6 +92,10 @@ pub const CODE_METHOD_NOT_FOUND: i64 = -32601;
 /// Bounded stderr tail retained per session for diagnostics.
 pub const STDERR_TAIL_CAPACITY: usize = 50;
 
+/// Reserved server name for the Docker MCP gateway (Go
+/// `config.DockerMCPName`).
+pub const DOCKER_MCP_NAME: &str = "docker";
+
 /// Client name advertised in `initialize` (Go `mcp.Implementation`).
 pub const CLIENT_NAME: &str = "crush";
 /// Client title advertised in `initialize`.
@@ -109,6 +113,12 @@ pub enum McpState {
     Ready,
     /// Spawn/handshake/transport failure (Go `StateError`).
     Failed,
+    /// OAuth HTTP server awaiting user authentication (Go
+    /// `StateNeedsAuth`). The HTTP transport and OAuth flow are
+    /// deferred (Task 4); oauth servers land here instead of
+    /// Failed so the pending-auth management surface can list
+    /// them, with the unsupported transport named in the error.
+    NeedsAuth,
     /// Manager shut this session down.
     Closed,
 }
@@ -121,6 +131,7 @@ impl McpState {
             McpState::Connecting => "starting",
             McpState::Ready => "connected",
             McpState::Failed => "error",
+            McpState::NeedsAuth => "needs auth",
             McpState::Closed => "closed",
         }
     }
@@ -611,6 +622,166 @@ pub struct McpServerState {
     /// Anchored init deadline for the current/last connect episode
     /// (arm time + init budget); all init waiters share it.
     pub connect_deadline: Option<Instant>,
+    /// RFC3339 stamp of the last transition to Ready (Go
+    /// `ClientInfo.ConnectedAt`, set on every Connected update and
+    /// retained afterwards); `None` until first connected.
+    pub connected_at: Option<String>,
+    /// Whether the server config opts this server in as a channel
+    /// (`channel_enabled`); cleared on the wire while Disabled,
+    /// mirroring Go's `StateDisabled` handling.
+    pub channel_opt_in: bool,
+    /// Whether the server declared the `claude/channel`
+    /// experimental capability at handshake.
+    pub channel_capable: bool,
+}
+
+/// Go zero `time.Time` wire form, emitted for servers that have
+/// never connected (`connected_at` has no `omitempty` in Go).
+pub const ZERO_TIME_RFC3339: &str = "0001-01-01T00:00:00Z";
+
+/// Wire form of one server state: Go `proto.MCPClientInfo`
+/// (`{name, state, error?, tool_count?, prompt_count?,
+/// resource_count?, connected_at, channel_opt_in?,
+/// channel_capable?}`). The manager-local Closed state has no Go
+/// counterpart and surfaces as `disabled`; the active-channel
+/// flag stays false (Task 4 owns channel activation).
+pub fn client_info_value(state: &McpServerState) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".to_string(), Value::String(state.name.clone()));
+    let wire_state = match state.state {
+        McpState::Closed => "disabled",
+        other => other.as_str(),
+    };
+    obj.insert("state".to_string(), Value::String(wire_state.to_string()));
+    if let Some(err) = &state.error
+        && !err.is_empty()
+    {
+        obj.insert("error".to_string(), Value::String(err.clone()));
+    }
+    if state.tool_count > 0 {
+        obj.insert(
+            "tool_count".to_string(),
+            Value::Number(state.tool_count.into()),
+        );
+    }
+    if state.prompt_count > 0 {
+        obj.insert(
+            "prompt_count".to_string(),
+            Value::Number(state.prompt_count.into()),
+        );
+    }
+    if state.resource_count > 0 {
+        obj.insert(
+            "resource_count".to_string(),
+            Value::Number(state.resource_count.into()),
+        );
+    }
+    obj.insert(
+        "connected_at".to_string(),
+        Value::String(
+            state
+                .connected_at
+                .clone()
+                .unwrap_or_else(|| ZERO_TIME_RFC3339.to_string()),
+        ),
+    );
+    if state.state != McpState::Disabled {
+        if state.channel_opt_in {
+            obj.insert("channel_opt_in".to_string(), Value::Bool(true));
+        }
+        if state.channel_capable {
+            obj.insert("channel_capable".to_string(), Value::Bool(true));
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Wire form of one cached prompt definition: Go
+/// `proto.MCPPrompt` (`{id: "<server>:<name>", title?,
+/// description?, prompt_id, client_id, arguments?}`), with
+/// argument `title` falling back to the argument name (Go
+/// `LoadMCPPrompts`).
+pub fn prompt_wire_value(server: &str, prompt: &Value) -> Value {
+    let name = get_str(prompt, "name");
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_string(), Value::String(format!("{server}:{name}")));
+    let title = get_str(prompt, "title");
+    if !title.is_empty() {
+        obj.insert("title".to_string(), Value::String(title.to_string()));
+    }
+    let description = get_str(prompt, "description");
+    if !description.is_empty() {
+        obj.insert(
+            "description".to_string(),
+            Value::String(description.to_string()),
+        );
+    }
+    obj.insert("prompt_id".to_string(), Value::String(name.to_string()));
+    obj.insert("client_id".to_string(), Value::String(server.to_string()));
+    if let Some(args) = prompt.get("arguments").and_then(Value::as_array)
+        && !args.is_empty()
+    {
+        let arguments: Vec<Value> = args
+            .iter()
+            .map(|arg| {
+                let arg_name = get_str(arg, "name");
+                let arg_title = get_str(arg, "title");
+                let mut arg_obj = serde_json::Map::new();
+                arg_obj.insert("id".to_string(), Value::String(arg_name.to_string()));
+                arg_obj.insert(
+                    "title".to_string(),
+                    Value::String(if arg_title.is_empty() {
+                        arg_name.to_string()
+                    } else {
+                        arg_title.to_string()
+                    }),
+                );
+                let arg_desc = get_str(arg, "description");
+                if !arg_desc.is_empty() {
+                    arg_obj.insert(
+                        "description".to_string(),
+                        Value::String(arg_desc.to_string()),
+                    );
+                }
+                if arg.get("required").and_then(Value::as_bool) == Some(true) {
+                    arg_obj.insert("required".to_string(), Value::Bool(true));
+                }
+                Value::Object(arg_obj)
+            })
+            .collect();
+        obj.insert("arguments".to_string(), Value::Array(arguments));
+    }
+    Value::Object(obj)
+}
+
+/// Wire form of `resources/read` contents: Go backend
+/// `MCPResourceContents` (`{uri, mime_type?, text?, blob?}`),
+/// mapped from the server's raw content objects (`mimeType`).
+pub fn resource_contents_wire(contents: &[Value]) -> Vec<Value> {
+    contents
+        .iter()
+        .map(|content| {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "uri".to_string(),
+                Value::String(get_str(content, "uri").to_string()),
+            );
+            let mime = get_str(content, "mimeType");
+            if !mime.is_empty() {
+                obj.insert("mime_type".to_string(), Value::String(mime.to_string()));
+            }
+            let text = get_str(content, "text");
+            if !text.is_empty() {
+                obj.insert("text".to_string(), Value::String(text.to_string()));
+            }
+            if let Some(blob) = content.get("blob").and_then(Value::as_str)
+                && !blob.is_empty()
+            {
+                obj.insert("blob".to_string(), Value::String(blob.to_string()));
+            }
+            Value::Object(obj)
+        })
+        .collect()
 }
 
 struct SessionInner {
@@ -629,6 +800,7 @@ struct SessionInner {
     exited: bool,
     shutdown: bool,
     connect_deadline: Option<Instant>,
+    connected_at: Option<String>,
     stderr_tail: VecDeque<String>,
 }
 
@@ -650,6 +822,7 @@ impl SessionInner {
             exited: false,
             shutdown: false,
             connect_deadline: None,
+            connected_at: None,
             stderr_tail: VecDeque::new(),
         }
     }
@@ -716,7 +889,54 @@ impl ServerSession {
             resource_count: inner.resources.len(),
             pid: inner.pid,
             connect_deadline: inner.connect_deadline,
+            connected_at: inner.connected_at.clone(),
+            channel_opt_in: self.config.channel_enabled,
+            channel_capable: has_channel_capability(&inner.capabilities),
         }
+    }
+}
+
+/// True when the server declared the `claude/channel`
+/// experimental capability (Go `hasChannelCapability`).
+fn has_channel_capability(capabilities: &Value) -> bool {
+    capabilities
+        .get("experimental")
+        .and_then(|e| e.get("claude/channel"))
+        .is_some()
+}
+
+/// Current time as RFC3339 UTC with millisecond precision, in the
+/// shape Go's `time.Time` JSON marshaling produces for
+/// `ClientInfo.ConnectedAt` (fraction omitted at zero).
+fn now_rfc3339() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format_rfc3339(now.as_secs(), now.subsec_millis())
+}
+
+/// Formats unix seconds + milliseconds as RFC3339 UTC
+/// (`YYYY-MM-DDTHH:MM:SS[.fff]Z`), the Go `time.Time` wire form.
+fn format_rfc3339(secs: u64, millis: u32) -> String {
+    let days = (secs / 86_400) as i64;
+    let day_secs = secs % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm), epoch shifted
+    // so the era starts 0000-03-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let (hour, minute, second) = (day_secs / 3600, (day_secs % 3600) / 60, day_secs % 60);
+    if millis == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
     }
 }
 
@@ -1439,6 +1659,8 @@ impl McpManager {
                 state == McpState::Disabled
             } else if config.is_stdio() {
                 state == McpState::Ready
+            } else if config.oauth {
+                state == McpState::NeedsAuth
             } else {
                 state == McpState::Failed
             };
@@ -1504,16 +1726,21 @@ impl McpManager {
             }
             if !config.is_stdio() {
                 let transport = config.effective_transport().to_string();
-                session.set_state(
-                    McpState::Failed,
-                    Some(
-                        McpError::UnsupportedTransport {
-                            server: name.clone(),
-                            transport,
-                        }
-                        .to_string(),
-                    ),
-                );
+                let err = McpError::UnsupportedTransport {
+                    server: name.clone(),
+                    transport,
+                };
+                if config.oauth {
+                    // Go `initClient`: an OAuth server without a
+                    // usable token parks in StateNeedsAuth for the
+                    // UI to prompt. There is no token store here
+                    // (Task 4), so every OAuth HTTP server is
+                    // pending; the transport error stays attached
+                    // so the state is never a silent stub.
+                    session.set_state(McpState::NeedsAuth, Some(err.to_string()));
+                } else {
+                    session.set_state(McpState::Failed, Some(err.to_string()));
+                }
                 eprintln!("MCP server {name}: unsupported transport (stdio only in this build)");
                 continue;
             }
@@ -1630,6 +1857,13 @@ impl McpManager {
                     }
                 }
                 McpState::Disabled => return Err(McpError::Disabled(name.to_string())),
+                McpState::NeedsAuth => {
+                    return Err(McpError::NotReady {
+                        server: name.to_string(),
+                        state,
+                        error,
+                    });
+                }
                 McpState::Closed => return Err(McpError::NotAvailable(name.to_string())),
                 McpState::Connecting => {
                     if token.is_cancelled() {
@@ -1758,11 +1992,7 @@ impl McpManager {
         token: &CancellationToken,
     ) -> Result<Vec<McpToolDef>, McpError> {
         let session = self.ready_session(server, token).await?;
-        let result = request(&session, "tools/list", json!({}), Some(token), None).await?;
-        let tools = parse_defs(&result, "tools")?;
-        let tools = filter_tools(&session.config, tools);
-        lock(&session.inner).tools = tools.clone();
-        Ok(tools)
+        fetch_tools(&session, token).await
     }
 
     /// Lists resources, updating the cache. Servers that do not
@@ -1774,20 +2004,7 @@ impl McpManager {
         token: &CancellationToken,
     ) -> Result<Vec<Value>, McpError> {
         let session = self.ready_session(server, token).await?;
-        if lock(&session.inner).capabilities.get("resources").is_none() {
-            return Ok(Vec::new());
-        }
-        let result = match request(&session, "resources/list", json!({}), Some(token), None).await {
-            Ok(v) => v,
-            Err(e) if e.is_method_not_found() => {
-                eprintln!("MCP server {server} does not support resources/list: {e}");
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(e),
-        };
-        let resources = parse_array(&result, "resources")?;
-        lock(&session.inner).resources = resources.clone();
-        Ok(resources)
+        fetch_resources(&session, token).await
     }
 
     /// Reads one resource's contents (raw content objects).
@@ -1817,13 +2034,7 @@ impl McpManager {
         token: &CancellationToken,
     ) -> Result<Vec<Value>, McpError> {
         let session = self.ready_session(server, token).await?;
-        if lock(&session.inner).capabilities.get("prompts").is_none() {
-            return Ok(Vec::new());
-        }
-        let result = request(&session, "prompts/list", json!({}), Some(token), None).await?;
-        let prompts = parse_array(&result, "prompts")?;
-        lock(&session.inner).prompts = prompts.clone();
-        Ok(prompts)
+        fetch_prompts(&session, token).await
     }
 
     /// Gets one prompt with JSON-object arguments (raw result).
@@ -1884,6 +2095,217 @@ impl McpManager {
         }
         Ok(texts)
     }
+
+    // --- Management surface (Task 3) ---
+
+    /// Refreshes one server's tools cache from its live session
+    /// (Go `RefreshTools`): no live session is a silent no-op, a
+    /// failed fetch lands the server in Failed with that cache
+    /// cleared. Errors never propagate (the Go endpoint answers
+    /// 200 for every known workspace).
+    pub async fn refresh_tools(&self, server: &str, token: &CancellationToken) {
+        let Some(session) = self.session(server) else {
+            return;
+        };
+        if session.state_info().0 != McpState::Ready {
+            return;
+        }
+        if let Err(err) = fetch_tools(&session, token).await {
+            eprintln!("MCP server {server} failed to refresh tools: {err}");
+            lock(&session.inner).tools.clear();
+            session.set_state(McpState::Failed, Some(err.to_string()));
+        }
+    }
+
+    /// Refreshes one server's prompts cache (Go `RefreshPrompts`);
+    /// see [`McpManager::refresh_tools`] for the no-op/error
+    /// contract.
+    pub async fn refresh_prompts(&self, server: &str, token: &CancellationToken) {
+        let Some(session) = self.session(server) else {
+            return;
+        };
+        if session.state_info().0 != McpState::Ready {
+            return;
+        }
+        if let Err(err) = fetch_prompts(&session, token).await {
+            eprintln!("MCP server {server} failed to refresh prompts: {err}");
+            lock(&session.inner).prompts.clear();
+            session.set_state(McpState::Failed, Some(err.to_string()));
+        }
+    }
+
+    /// Refreshes one server's resources cache (Go
+    /// `RefreshResources`); see [`McpManager::refresh_tools`] for
+    /// the no-op/error contract.
+    pub async fn refresh_resources(&self, server: &str, token: &CancellationToken) {
+        let Some(session) = self.session(server) else {
+            return;
+        };
+        if session.state_info().0 != McpState::Ready {
+            return;
+        }
+        if let Err(err) = fetch_resources(&session, token).await {
+            eprintln!("MCP server {server} failed to refresh resources: {err}");
+            lock(&session.inner).resources.clear();
+            session.set_state(McpState::Failed, Some(err.to_string()));
+        }
+    }
+
+    /// Starts one server even when its config entry is disabled
+    /// (Go `InitializeSingleForced`; the stored session config
+    /// carries `disabled: false` so the ready gate and later
+    /// renewals accept it). An already-Ready session with the
+    /// same effective config is left running; any other existing
+    /// session is torn down and replaced. OAuth HTTP servers
+    /// park in NeedsAuth and report Ok (Go's no-token path);
+    /// other non-stdio transports and empty stdio commands fail
+    /// with the session left in Failed.
+    pub async fn start_single_forced(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        token: &CancellationToken,
+    ) -> Result<(), McpError> {
+        let mut forced = config.clone();
+        forced.disabled = false;
+        if let Some(existing) = self.session(name) {
+            if existing.config == forced && existing.state_info().0 == McpState::Ready {
+                return Ok(());
+            }
+            lock(&existing.inner).state = McpState::Closed;
+            terminate_transport(
+                &existing,
+                Duration::from_secs(2),
+                false,
+                "server restarting",
+            )
+            .await;
+            lock(&self.inner.sessions).remove(name);
+        }
+        let session = Arc::new(ServerSession::new(name.to_string(), forced.clone()));
+        lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
+        if !forced.is_stdio() {
+            let err = McpError::UnsupportedTransport {
+                server: name.to_string(),
+                transport: forced.effective_transport().to_string(),
+            };
+            if forced.oauth {
+                session.set_state(McpState::NeedsAuth, Some(err.to_string()));
+                return Ok(());
+            }
+            session.set_state(McpState::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+        if forced.command.trim().is_empty() {
+            let err = McpError::InvalidConfig(
+                "mcp stdio config requires a non-empty 'command' field".to_string(),
+            );
+            session.set_state(McpState::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+        connect(&session, &self.workspace_dir, token, self.init_budget()).await?;
+        Ok(())
+    }
+
+    /// Disables one server (Go `DisableSingle`): tears its
+    /// transport down, clears the tools/prompts/resources
+    /// caches, and parks it in Disabled. Unknown names get a
+    /// Disabled placeholder session (Go records the state too),
+    /// so the states endpoint shows the toggle.
+    pub async fn disable_single(&self, name: &str) {
+        let session = self.session(name).unwrap_or_else(|| {
+            let session = Arc::new(ServerSession::new(
+                name.to_string(),
+                McpServerConfig::default(),
+            ));
+            lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
+            session
+        });
+        terminate_transport(&session, Duration::from_secs(2), false, "server disabled").await;
+        {
+            let mut inner = lock(&session.inner);
+            inner.tools.clear();
+            inner.prompts.clear();
+            inner.resources.clear();
+            inner.state = McpState::Disabled;
+            inner.error = None;
+            inner.shutdown = false;
+        }
+    }
+
+    /// Servers parked in NeedsAuth, as `(name, config url)` pairs
+    /// sorted by name (Go `PendingAuthMCPs`).
+    pub fn pending_auth(&self) -> Vec<(String, String)> {
+        let mut pending: Vec<(String, String)> = lock(&self.inner.sessions)
+            .iter()
+            .filter(|(_, s)| s.state_info().0 == McpState::NeedsAuth)
+            .map(|(name, s)| (name.clone(), s.config.url.clone()))
+            .collect();
+        pending.sort();
+        pending
+    }
+
+    /// Current OAuth authorization URL for a server. No OAuth
+    /// handler exists yet (the flow is Task 4), so this is always
+    /// empty; the auth-url endpoint surfaces that honestly
+    /// instead of a fabricated URL.
+    pub fn auth_url(&self, _name: &str) -> String {
+        String::new()
+    }
+}
+
+/// Lists tools on a live session (no ready/renew gate: the
+/// caller owns readiness) and refreshes the filtered cache.
+async fn fetch_tools(
+    session: &Arc<ServerSession>,
+    token: &CancellationToken,
+) -> Result<Vec<McpToolDef>, McpError> {
+    let result = request(session, "tools/list", json!({}), Some(token), None).await?;
+    let tools = parse_defs(&result, "tools")?;
+    let tools = filter_tools(&session.config, tools);
+    lock(&session.inner).tools = tools.clone();
+    Ok(tools)
+}
+
+/// Lists resources on a live session, updating the cache.
+/// Servers without the resources capability (or answering
+/// method-not-found) yield an empty list.
+async fn fetch_resources(
+    session: &Arc<ServerSession>,
+    token: &CancellationToken,
+) -> Result<Vec<Value>, McpError> {
+    if lock(&session.inner).capabilities.get("resources").is_none() {
+        return Ok(Vec::new());
+    }
+    let result = match request(session, "resources/list", json!({}), Some(token), None).await {
+        Ok(v) => v,
+        Err(e) if e.is_method_not_found() => {
+            eprintln!(
+                "MCP server {} does not support resources/list: {e}",
+                session.name
+            );
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let resources = parse_array(&result, "resources")?;
+    lock(&session.inner).resources = resources.clone();
+    Ok(resources)
+}
+
+/// Lists prompts on a live session, updating the cache. Servers
+/// without the prompts capability yield an empty list.
+async fn fetch_prompts(
+    session: &Arc<ServerSession>,
+    token: &CancellationToken,
+) -> Result<Vec<Value>, McpError> {
+    if lock(&session.inner).capabilities.get("prompts").is_none() {
+        return Ok(Vec::new());
+    }
+    let result = request(session, "prompts/list", json!({}), Some(token), None).await?;
+    let prompts = parse_array(&result, "prompts")?;
+    lock(&session.inner).prompts = prompts.clone();
+    Ok(prompts)
 }
 
 fn parse_array(result: &Value, key: &str) -> Result<Vec<Value>, McpError> {
@@ -2480,6 +2902,7 @@ async fn connect_inner(
     if lock(&session.inner).shutdown {
         return Err(McpError::Transport("connection closed".to_string()));
     }
+    lock(&session.inner).connected_at = Some(now_rfc3339());
     session.set_state(McpState::Ready, None);
     Ok(())
 }
@@ -2618,5 +3041,6 @@ mod tests {
         assert_eq!(McpState::Connecting.as_str(), "starting");
         assert_eq!(McpState::Ready.as_str(), "connected");
         assert_eq!(McpState::Failed.as_str(), "error");
+        assert_eq!(McpState::NeedsAuth.as_str(), "needs auth");
     }
 }

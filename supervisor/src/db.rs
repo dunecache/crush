@@ -841,6 +841,68 @@ impl Db {
         Ok(out)
     }
 
+    /// Lists repository-scoped disabled MCP server names ordered
+    /// by name (Go `ListMCPDisabledServers`).
+    pub fn list_mcp_disabled_servers(&self) -> Result<Vec<String>, DbError> {
+        self.list_mcp_override_names("SELECT name FROM mcp_disabled_servers ORDER BY name")
+    }
+
+    /// Records a repository-scoped disabled override (Go
+    /// `InsertMCPDisabledServer`).
+    pub fn insert_mcp_disabled_server(&self, name: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mcp_disabled_servers (name) VALUES (?)",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a repository-scoped disabled override (Go
+    /// `DeleteMCPDisabledServer`).
+    pub fn delete_mcp_disabled_server(&self, name: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM mcp_disabled_servers WHERE name = ?",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// Lists repository-scoped enabled-override MCP server names
+    /// ordered by name (Go `ListMCPEnabledServers`).
+    pub fn list_mcp_enabled_servers(&self) -> Result<Vec<String>, DbError> {
+        self.list_mcp_override_names("SELECT name FROM mcp_enabled_servers ORDER BY name")
+    }
+
+    /// Records a repository-scoped enabled override (Go
+    /// `InsertMCPEnabledServer`).
+    pub fn insert_mcp_enabled_server(&self, name: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mcp_enabled_servers (name) VALUES (?)",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a repository-scoped enabled override (Go
+    /// `DeleteMCPEnabledServer`).
+    pub fn delete_mcp_enabled_server(&self, name: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM mcp_enabled_servers WHERE name = ?",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    fn list_mcp_override_names(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get(0)?);
+        }
+        Ok(out)
+    }
+
     pub fn update_session(&self, p: &UpdateSessionParams) -> Result<Session, DbError> {
         let sql = format!(
             "UPDATE sessions SET parent_session_id = ?, title = ?, message_count = ?, prompt_tokens = ?, completion_tokens = ?, cost = ?, summary_message_id = ?, channel = ?, directory = ?, updated_at = strftime('%s', 'now') WHERE id = ? RETURNING {SESSION_COLUMNS}"

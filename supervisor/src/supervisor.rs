@@ -1036,6 +1036,98 @@ impl Supervisor {
         self.mcp.clone()
     }
 
+    /// The snapshot config entry for one MCP server, if the
+    /// workspace config declares it.
+    pub fn mcp_snapshot_config(&self, name: &str) -> Option<crate::mcp::McpServerConfig> {
+        crate::mcp::parse_mcp_configs(&self.config_snapshot_value())
+            .get(name)
+            .cloned()
+    }
+
+    /// Starts a named MCP server even when its config entry is
+    /// disabled (Go `InitializeSingleForced`). Errors carry Go's
+    /// unknown-server text verbatim; connect/transport failures
+    /// surface the manager error text.
+    pub async fn mcp_forced_start(&self, name: &str) -> Result<(), String> {
+        let Some(config) = self.mcp_snapshot_config(name) else {
+            return Err(format!("mcp '{name}' not found in configuration"));
+        };
+        let token = CancellationToken::new();
+        self.mcp
+            .start_single_forced(name, &config, &token)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Applies a repository-scoped disabled toggle to the
+    /// running client (Go `SetLocalDisabled`): disabling tears
+    /// the session down, enabling force-starts it even when the
+    /// config entry is disabled.
+    pub async fn mcp_set_local_disabled(&self, name: &str, disabled: bool) -> Result<(), String> {
+        if disabled {
+            self.mcp.disable_single(name).await;
+            Ok(())
+        } else {
+            self.mcp_forced_start(name).await
+        }
+    }
+
+    /// Enables the Docker MCP server (Go backend `EnableDockerMCP`):
+    /// validates `docker mcp version`, starts the stdio gateway
+    /// (`docker mcp gateway run`), then records the config entry
+    /// in the workspace snapshot. A failed start rolls the
+    /// session back to Disabled and reports Go's wrapped error.
+    pub async fn enable_docker_mcp(&self) -> Result<(), String> {
+        if !docker_mcp_available().await {
+            return Err(
+                "docker mcp is not available, please ensure docker is installed and 'docker mcp version' succeeds"
+                    .to_string(),
+            );
+        }
+        let config = crate::mcp::McpServerConfig {
+            transport: "stdio".to_string(),
+            command: "docker".to_string(),
+            args: vec!["mcp".to_string(), "gateway".to_string(), "run".to_string()],
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        if let Err(err) = self
+            .mcp
+            .start_single_forced(crate::mcp::DOCKER_MCP_NAME, &config, &token)
+            .await
+        {
+            self.mcp.disable_single(crate::mcp::DOCKER_MCP_NAME).await;
+            return Err(format!("failed to start docker MCP: {err}"));
+        }
+        if let Err(err) = self.inner.registry.config_apply_set(
+            &self.inner.workspace_id,
+            "mcp.docker",
+            serde_json::json!({
+                "type": "stdio",
+                "command": "docker",
+                "args": ["mcp", "gateway", "run"],
+                "disabled": false,
+            }),
+        ) {
+            self.mcp.disable_single(crate::mcp::DOCKER_MCP_NAME).await;
+            return Err(format!(
+                "docker MCP started but failed to persist configuration: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Disables the Docker MCP server (Go backend
+    /// `DisableDockerMCP`): tears the session down and removes
+    /// the `docker` entry from the workspace snapshot.
+    pub async fn disable_docker_mcp(&self) -> Result<(), String> {
+        self.mcp.disable_single(crate::mcp::DOCKER_MCP_NAME).await;
+        self.inner
+            .registry
+            .config_apply_remove(&self.inner.workspace_id, "mcp.docker")
+            .map_err(|e| e.to_string())
+    }
+
     /// Returns a copy of this supervisor always streaming steps
     /// through the provider injected at construction, skipping
     /// per-run config resolution (tests and embeddings that supply
@@ -7058,6 +7150,22 @@ fn snapshot_allowed_mcp(
 /// server up again and resubscribes to the current session,
 /// waiting with backoff (bounded) while it is absent. The
 /// workspace token ends every wait.
+/// True when `docker mcp version` succeeds within 5s (Go
+/// `config.IsDockerMCPAvailable`).
+async fn docker_mcp_available() -> bool {
+    let probe = tokio::process::Command::new("docker")
+        .arg("mcp")
+        .arg("version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), probe).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
 fn spawn_mcp_list_changed_watchers(mcp: crate::mcp::McpManager, token: CancellationToken) {
     for server in mcp.server_names() {
         let mcp = mcp.clone();
@@ -16512,5 +16620,83 @@ mod tests {
             (unsafe { libc::kill(pid, 0) }) != 0,
             "mock MCP pid {pid} survived synchronous teardown"
         );
+    }
+
+    /// Task 3: the repository-scoped disable toggle (DB override +
+    /// `mcp_set_local_disabled`, the exact calls the `POST
+    /// .../mcp/disabled` handler makes) tears the server down so its
+    /// tools leave the advertised defs; re-enabling force-starts it
+    /// and the tools return.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_disable_toggle_removes_tools_from_defs() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("mcpdisableaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let config = mcp_mock_config(&aux, "normal", serde_json::json!({}), serde_json::json!({}));
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("mcpdisable", provider, Some(config), "normal");
+        seed_session(&h, "s1");
+        wait_mock_ready(&h.supervisor).await;
+        assert!(
+            mcp_def_names(&h.supervisor)
+                .iter()
+                .any(|name| name == "mcp_mock_echo"),
+            "mock tools advertised before toggle: {:?}",
+            mcp_def_names(&h.supervisor)
+        );
+
+        h.registry
+            .set_mcp_server_disabled(&h.ws_id, "mock", true)
+            .expect("record repo disabled override");
+        assert_eq!(
+            h.registry
+                .mcp_disabled_servers(&h.ws_id)
+                .expect("list disabled"),
+            vec!["mock".to_string()]
+        );
+        h.supervisor
+            .mcp_set_local_disabled("mock", true)
+            .await
+            .expect("apply local disable");
+        assert_eq!(
+            h.supervisor.mcp_manager().state("mock"),
+            Some(crate::mcp::McpState::Disabled)
+        );
+        assert!(
+            !mcp_def_names(&h.supervisor)
+                .iter()
+                .any(|name| name.starts_with("mcp_mock_")),
+            "mock tools gone from defs after disable: {:?}",
+            mcp_def_names(&h.supervisor)
+        );
+
+        h.registry
+            .set_mcp_server_disabled(&h.ws_id, "mock", false)
+            .expect("record repo enabled override");
+        assert_eq!(
+            h.registry
+                .mcp_enabled_servers(&h.ws_id)
+                .expect("list enabled"),
+            vec!["mock".to_string()]
+        );
+        h.supervisor
+            .mcp_set_local_disabled("mock", false)
+            .await
+            .expect("apply local enable (forced start)");
+        assert_eq!(
+            h.supervisor.mcp_manager().state("mock"),
+            Some(crate::mcp::McpState::Ready)
+        );
+        assert!(
+            mcp_def_names(&h.supervisor)
+                .iter()
+                .any(|name| name == "mcp_mock_echo"),
+            "mock tools advertised again after enable: {:?}",
+            mcp_def_names(&h.supervisor)
+        );
+        h.supervisor.cancel_all();
     }
 }

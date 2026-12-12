@@ -1230,6 +1230,63 @@ impl Registry {
         Ok(())
     }
 
+    /// Lists the workspace's repository-scoped disabled MCP
+    /// servers (Go `MCPDisabledServers`), ordered by name.
+    pub fn mcp_disabled_servers(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_mcp_disabled_servers()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Lists the workspace's repository-scoped enabled-override
+    /// MCP servers (Go `MCPServersEnabled`), ordered by name.
+    pub fn mcp_enabled_servers(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_mcp_enabled_servers()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Applies a repository-scoped MCP override to the workspace
+    /// DB (Go `session.SetMCPServerDisabled`): disabling inserts
+    /// into the disabled set and drops any enabled override;
+    /// enabling drops the disabled entry and records an enabled
+    /// override unconditionally.
+    pub fn set_mcp_server_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        disabled: bool,
+    ) -> Result<(), RegistryError> {
+        self.with_db(workspace_id, |db| {
+            if disabled {
+                db.insert_mcp_disabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                db.delete_mcp_enabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+            } else {
+                db.delete_mcp_disabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                db.insert_mcp_enabled_server(name)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reports whether `name` has a repository-scoped MCP
+    /// override (disabled or enabled), which takes precedence
+    /// over the config entry (Go `session.HasMCPOverride`).
+    pub fn has_mcp_override(&self, workspace_id: &str, name: &str) -> Result<bool, RegistryError> {
+        let disabled = self.mcp_disabled_servers(workspace_id)?;
+        if disabled.iter().any(|n| n == name) {
+            return Ok(true);
+        }
+        let enabled = self.mcp_enabled_servers(workspace_id)?;
+        Ok(enabled.iter().any(|n| n == name))
+    }
+
     /// Returns the workspace's host context.
     pub fn host_context(&self, workspace_id: &str) -> Result<proto::HostContext, RegistryError> {
         let inner = self.lock();

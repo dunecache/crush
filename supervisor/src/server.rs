@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::AsRawFd;
@@ -28,6 +28,7 @@ use crush_supervisor::broker::{Broker, Subscription};
 use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
 use crush_supervisor::gate::PermissionMode;
+use crush_supervisor::mcp::{McpError, McpState};
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
@@ -67,6 +68,11 @@ pub const ERR_WORKSPACE_CLOSING: &str = "workspace closing";
 
 /// Message carried by a rejected unauthenticated TCP request.
 pub const ERR_UNAUTHORIZED: &str = "unauthorized";
+
+/// Message carried by the deferred OAuth flow (501). The flow
+/// itself lands with the channel/OAuth task; unknown-server and
+/// non-OAuth validation still mirror Go's errors at 500.
+pub const ERR_MCP_OAUTH_NOT_IMPLEMENTED: &str = "oauth flow not implemented in rust supervisor";
 
 /// Bounds the wait for another process binding the same socket path,
 /// mirroring the Go server's socket lock timeout.
@@ -500,6 +506,49 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}/agent/sessions/{session_id}/notes",
             post(post_agent_note),
         )
+        .route(
+            "/v1/workspaces/{id}/mcp/refresh-tools",
+            post(mcp_refresh_tools),
+        )
+        .route(
+            "/v1/workspaces/{id}/mcp/read-resource",
+            post(mcp_read_resource),
+        )
+        .route("/v1/workspaces/{id}/mcp/prompts", get(mcp_prompts))
+        .route("/v1/workspaces/{id}/mcp/get-prompt", post(mcp_get_prompt))
+        .route("/v1/workspaces/{id}/mcp/states", get(mcp_states))
+        .route(
+            "/v1/workspaces/{id}/mcp/pending-auth",
+            get(mcp_pending_auth),
+        )
+        .route("/v1/workspaces/{id}/mcp/auth-url", get(mcp_auth_url))
+        .route("/v1/workspaces/{id}/mcp/auth", post(mcp_auth))
+        .route(
+            "/v1/workspaces/{id}/mcp/refresh-prompts",
+            post(mcp_refresh_prompts),
+        )
+        .route(
+            "/v1/workspaces/{id}/mcp/refresh-resources",
+            post(mcp_refresh_resources),
+        )
+        .route(
+            "/v1/workspaces/{id}/mcp/docker/enable",
+            post(mcp_docker_enable),
+        )
+        .route(
+            "/v1/workspaces/{id}/mcp/docker/disable",
+            post(mcp_docker_disable),
+        )
+        .route(
+            "/v1/workspaces/{id}/mcp/disabled",
+            get(mcp_servers_disabled).post(mcp_set_server_disabled),
+        )
+        .route("/v1/workspaces/{id}/mcp/enabled", get(mcp_servers_enabled))
+        .route(
+            "/v1/workspaces/{id}/mcp/config-disabled",
+            post(mcp_set_server_config_disabled),
+        )
+        .route("/v1/workspaces/{id}/mcp/start", post(mcp_start_server))
         .route("/v1/clients/{client_id}", delete(delete_client))
         .method_not_allowed_fallback(not_implemented)
         .fallback(not_implemented)
@@ -826,6 +875,51 @@ struct DefaultSmallModelQuery {
 struct SessionNoteRequest {
     #[serde(default)]
     text: String,
+}
+
+/// `proto.MCPNameRequest` body.
+#[derive(Debug, Deserialize, Default)]
+struct McpNameRequest {
+    #[serde(default)]
+    name: String,
+}
+
+/// `proto.MCPSetServerDisabledRequest` body.
+#[derive(Debug, Deserialize, Default)]
+struct McpSetServerDisabledRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    disabled: bool,
+}
+
+/// `proto.MCPReadResourceRequest` body.
+#[derive(Debug, Deserialize, Default)]
+struct McpReadResourceRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    uri: String,
+}
+
+/// `proto.MCPGetPromptRequest` body. `args` is
+/// `map[string]string` in Go, so non-string values fail the
+/// decode (400), exactly as here.
+#[derive(Debug, Deserialize, Default)]
+struct McpGetPromptRequest {
+    #[serde(default, rename = "client_id")]
+    client_id: String,
+    #[serde(default, rename = "prompt_id")]
+    prompt_id: String,
+    #[serde(default)]
+    args: BTreeMap<String, String>,
+}
+
+/// Query for `GET .../mcp/auth-url`.
+#[derive(Debug, Deserialize, Default)]
+struct McpAuthUrlQuery {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1931,6 +2025,426 @@ async fn post_agent_note(
     }
     state.supervisor_for(&id).add_note(&session_id, &body.text);
     Response::new(Body::empty())
+}
+
+// --- MCP management endpoints (Go `internal/server/config.go`) ---
+//
+// Status/text parity notes: handlers that validate `name` answer
+// 400 `name is required`; malformed bodies answer 400 `failed to
+// decode request`; unknown workspaces answer 404 `workspace not
+// found` except where Go swallows the lookup (states, auth-url,
+// refresh-prompts, refresh-resources). All other backend errors
+// fall through Go's `handleError` default: 500 with the error
+// text. Refresh failures never surface (handlers answer 200).
+
+/// Maps a manager error to the wire response, mirroring Go's
+/// `handleError` default (500 + error text) with the
+/// `getOrRenewClient` unknown/disabled/pending-auth text
+/// (`mcp '<name>' not available`) for the paths that resolve a
+/// live session in Go.
+fn mcp_error_response(err: &McpError) -> Response {
+    let message = match err {
+        McpError::UnknownServer(name) | McpError::Disabled(name) => {
+            format!("mcp '{name}' not available")
+        }
+        McpError::NotReady {
+            server,
+            state: McpState::NeedsAuth,
+            ..
+        } => format!("mcp '{server}' not available"),
+        other => other.to_string(),
+    };
+    error_response(StatusCode::INTERNAL_SERVER_ERROR, &message)
+}
+
+/// `GET .../mcp/states`: Go answers the per-server
+/// `MCPClientInfo` map and `{}` for an unknown workspace (the
+/// backend swallows the lookup error).
+async fn mcp_states(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    if state.registry.get(&id).is_err() {
+        return json_response(StatusCode::OK, &serde_json::json!({}));
+    }
+    let manager = state.supervisor_for(&id).mcp_manager();
+    let result: BTreeMap<String, Value> = manager
+        .states()
+        .iter()
+        .map(|(name, st)| (name.clone(), crush_supervisor::mcp::client_info_value(st)))
+        .collect();
+    json_response(StatusCode::OK, &result)
+}
+
+/// `GET .../mcp/pending-auth`: servers parked awaiting OAuth,
+/// sorted by name.
+async fn mcp_pending_auth(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let pending = state.supervisor_for(&id).mcp_manager().pending_auth();
+    let result: Vec<Value> = pending
+        .iter()
+        .map(|(name, url)| serde_json::json!({"name": name, "url": url}))
+        .collect();
+    json_response(StatusCode::OK, &result)
+}
+
+/// `GET .../mcp/auth-url?name=`: the in-progress OAuth URL, or
+/// `{}` when no flow is running (always, until Task 4). Go does
+/// not 404 unknown workspaces here.
+async fn mcp_auth_url(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<McpAuthUrlQuery>,
+) -> Response {
+    if q.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    let url = state
+        .peek_supervisor(&id)
+        .map_or_else(String::new, |s| s.mcp_manager().auth_url(&q.name));
+    if url.is_empty() {
+        json_response(StatusCode::OK, &serde_json::json!({}))
+    } else {
+        json_response(StatusCode::OK, &serde_json::json!({"auth_url": url}))
+    }
+}
+
+/// `POST .../mcp/auth`: Go validation parity (unknown server /
+/// non-OAuth server at 500); the OAuth flow itself is deferred
+/// to Task 4 and answers an explicit 501.
+async fn mcp_auth(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpNameRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let ws = match state.registry.get(&id) {
+        Ok(ws) => ws,
+        Err(e) => return registry_err_response(e),
+    };
+    let configs = crush_supervisor::mcp::parse_mcp_configs(&ws.config.unwrap_or(Value::Null));
+    match configs.get(&body.name) {
+        None => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("mcp '{}' not found in configuration", body.name),
+        ),
+        Some(config) if !(config.oauth && config.effective_transport() == "http") => {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("mcp '{}' does not use OAuth authentication", body.name),
+            )
+        }
+        Some(_) => error_response(StatusCode::NOT_IMPLEMENTED, ERR_MCP_OAUTH_NOT_IMPLEMENTED),
+    }
+}
+
+/// `GET .../mcp/prompts`: every configured server's cached
+/// prompts in Go `proto.MCPPrompt` shape.
+async fn mcp_prompts(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let manager = state.supervisor_for(&id).mcp_manager();
+    let mut result = Vec::new();
+    for name in manager.server_names() {
+        for prompt in manager.prompts(&name) {
+            result.push(crush_supervisor::mcp::prompt_wire_value(&name, &prompt));
+        }
+    }
+    json_response(StatusCode::OK, &result)
+}
+
+/// `POST .../mcp/get-prompt`: user-role prompt texts joined with
+/// a space (Go `commands.GetMCPPrompt`).
+async fn mcp_get_prompt(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpGetPromptRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let supervisor = state.supervisor_for(&id);
+    let token = supervisor.workspace_token().child();
+    let args = Value::Object(
+        body.args
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect(),
+    );
+    match supervisor
+        .mcp_manager()
+        .get_prompt_messages_text(&body.client_id, &body.prompt_id, &args, &token)
+        .await
+    {
+        Ok(texts) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({"prompt": texts.join(" ")}),
+        ),
+        Err(err) => mcp_error_response(&err),
+    }
+}
+
+/// `POST .../mcp/read-resource`: raw contents mapped to the Go
+/// backend `MCPResourceContents` wire shape.
+async fn mcp_read_resource(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpReadResourceRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let supervisor = state.supervisor_for(&id);
+    let token = supervisor.workspace_token().child();
+    match supervisor
+        .mcp_manager()
+        .read_resource(&body.name, &body.uri, &token)
+        .await
+    {
+        Ok(contents) => json_response(
+            StatusCode::OK,
+            &crush_supervisor::mcp::resource_contents_wire(&contents),
+        ),
+        Err(err) => mcp_error_response(&err),
+    }
+}
+
+/// `POST .../mcp/refresh-tools`: Go refreshes tools and always
+/// answers 200 for a known workspace (unknown server included).
+async fn mcp_refresh_tools(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpNameRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let supervisor = state.supervisor_for(&id);
+    let token = supervisor.workspace_token().child();
+    supervisor
+        .mcp_manager()
+        .refresh_tools(&body.name, &token)
+        .await;
+    Response::new(Body::empty())
+}
+
+/// `POST .../mcp/refresh-prompts`: Go answers 200 unconditionally
+/// (the backend swallows workspace and refresh errors).
+async fn mcp_refresh_prompts(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpNameRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(supervisor) = state.peek_supervisor(&id) {
+        let token = supervisor.workspace_token().child();
+        supervisor
+            .mcp_manager()
+            .refresh_prompts(&body.name, &token)
+            .await;
+    }
+    Response::new(Body::empty())
+}
+
+/// `POST .../mcp/refresh-resources`: see `mcp_refresh_prompts`.
+async fn mcp_refresh_resources(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpNameRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(supervisor) = state.peek_supervisor(&id) {
+        let token = supervisor.workspace_token().child();
+        supervisor
+            .mcp_manager()
+            .refresh_resources(&body.name, &token)
+            .await;
+    }
+    Response::new(Body::empty())
+}
+
+/// `POST .../mcp/docker/enable`.
+async fn mcp_docker_enable(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state.supervisor_for(&id).enable_docker_mcp().await {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+/// `POST .../mcp/docker/disable`.
+async fn mcp_docker_disable(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state.supervisor_for(&id).disable_docker_mcp().await {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+/// `GET .../mcp/disabled`: repository-scoped disabled overrides.
+async fn mcp_servers_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.mcp_disabled_servers(&id) {
+        Ok(servers) => json_response(StatusCode::OK, &servers),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET .../mcp/enabled`: repository-scoped enabled overrides.
+async fn mcp_servers_enabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.mcp_enabled_servers(&id) {
+        Ok(servers) => json_response(StatusCode::OK, &servers),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST .../mcp/disabled`: records the repository override in
+/// the DB first (Go order), then applies it to the running
+/// client; a failed forced start surfaces at 500 with the
+/// override already persisted.
+async fn mcp_set_server_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpSetServerDisabledRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    if let Err(e) = state
+        .registry
+        .set_mcp_server_disabled(&id, &body.name, body.disabled)
+    {
+        return registry_err_response(e);
+    }
+    match state
+        .supervisor_for(&id)
+        .mcp_set_local_disabled(&body.name, body.disabled)
+        .await
+    {
+        Ok(()) => Response::new(Body::empty()),
+        Err(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+/// `POST .../mcp/config-disabled`: persists the config entry's
+/// disabled flag (unknown names fail like Go), then applies it
+/// to the running client unless a repository override exists.
+async fn mcp_set_server_config_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpSetServerDisabledRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    let ws = match state.registry.get(&id) {
+        Ok(ws) => ws,
+        Err(e) => return registry_err_response(e),
+    };
+    let configs = crush_supervisor::mcp::parse_mcp_configs(&ws.config.unwrap_or(Value::Null));
+    if !configs.contains_key(&body.name) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("mcp {:?} is not configured", body.name),
+        );
+    }
+    let has_override = match state.registry.has_mcp_override(&id, &body.name) {
+        Ok(v) => v,
+        Err(e) => return registry_err_response(e),
+    };
+    let key = format!("mcp.{}.disabled", body.name);
+    if let Err(e) = state
+        .registry
+        .config_apply_set(&id, &key, Value::Bool(body.disabled))
+    {
+        return registry_err_response(e);
+    }
+    if !has_override
+        && let Err(msg) = state
+            .supervisor_for(&id)
+            .mcp_set_local_disabled(&body.name, body.disabled)
+            .await
+    {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg);
+    }
+    publish_config_changed(&state, &id);
+    Response::new(Body::empty())
+}
+
+/// `POST .../mcp/start`: force-starts a configured server even
+/// when its config entry is disabled.
+async fn mcp_start_server(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: McpNameRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state.supervisor_for(&id).mcp_forced_start(&body.name).await {
+        Ok(()) => Response::new(Body::empty()),
+        Err(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
 }
 
 async fn handle_health(State(state): State<AppState>) -> Response {
