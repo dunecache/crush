@@ -607,7 +607,7 @@ async fn cancelled_flood_write_kills_process_promptly() {
     }
     // Mock stops reading stdin after init, so a 1MiB tools/call
     // blocks the writer mid-frame once the pipe fills.
-    let (snap, _log, _pidfile) = snapshot("stop-after-init", "flood", 1);
+    let (snap, _log, _pidfile) = snapshot("stop-after-init", "flood", 2);
     let manager = McpManager::new(std::env::temp_dir());
     manager.start_all(&snap).await;
     assert_eq!(manager.state("mock"), Some(McpState::Ready));
@@ -625,8 +625,8 @@ async fn cancelled_flood_write_kills_process_promptly() {
             )
             .await
     });
-    // Give the ping timeout (1s) + renew + blocked write time to set up.
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    // Give the ping timeout (2s) + renew + blocked write time to set up.
+    tokio::time::sleep(Duration::from_millis(2900)).await;
     let pid = manager.pid("mock").expect("flood session pid");
     let cancelled_at = Instant::now();
     token.cancel();
@@ -664,5 +664,62 @@ async fn concurrent_start_all_single_flights_one_spawn() {
     tokio::join!(run_a, run_b);
     assert_eq!(manager.state("mock"), Some(McpState::Ready));
     assert_eq!(spawn_count(&log), 1, "coalesced start_all spawns once");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+/// Regression (fix round 2): a second start pass landing more than
+/// one budget after the first arm must re-arm its episode deadline.
+/// Pre-fix, `begin_init` never reset `armed_at` while started, so
+/// the second pass's deadline was already in the past and the
+/// first `ready_session` call spuriously failed `NotReady`
+/// immediately even though the handshake succeeded moments later.
+#[tokio::test]
+async fn second_start_pass_rearms_init_deadline() {
+    if !python3_available() {
+        return;
+    }
+    // Seam budget 900ms; slow-init mock takes ~600ms (within a
+    // fresh budget, ~2x would exceed the stacked bound).
+    let (snap_first, _log1, _pid1) = snapshot("normal", "rearm-first", 5);
+    let (snap_second, _log2, _pid2) = snapshot("slow-init", "rearm-second", 5);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_init_budget(Duration::from_millis(900));
+
+    // First pass completes fast; then let the first episode's
+    // budget fully elapse (past armed_at + budget).
+    manager.start_all(&snap_first).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    // Config change (mode normal -> slow-init) forces a respawn.
+    let started_manager = manager.clone();
+    let handle = tokio::spawn(async move {
+        started_manager.start_all(&snap_second).await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let token = CancellationToken::new();
+    let call_started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        manager.call_tool("mock", "echo", &json!({"text": "second pass"}), &token),
+    )
+    .await
+    .expect("second-pass call must not hang");
+    let elapsed = call_started.elapsed();
+    handle.await.expect("second start_all task");
+    let result = result.expect("call waits out the re-armed episode and succeeds");
+    assert_eq!(result.content, "second pass");
+    // Not immediate (~100ms in, init needs ~500ms more): proves the
+    // call waited on the NEW episode deadline. And < stacked bound
+    // (fresh budget stacked on the stale wait would be ~1.4s+).
+    assert!(
+        elapsed >= Duration::from_millis(400),
+        "call did not wait for init (stale deadline?): {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1300),
+        "stacked budgets would exceed this: {elapsed:?}"
+    );
     manager.shutdown_all(Duration::from_secs(2)).await;
 }

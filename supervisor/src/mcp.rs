@@ -1212,12 +1212,21 @@ impl McpManager {
 
     fn begin_init(&self) {
         let mut init = lock(&self.inner.init);
-        if !init.started {
+        if init.in_flight == 0 {
+            // A pass starting with nothing in flight is a new
+            // episode: re-arm the anchor so its deadline is this
+            // pass's start + budget, never a stale armed_at from a
+            // previous pass (which would already be in the past
+            // once a later config change lands >budget after the
+            // first arm and spuriously fail Connecting sessions).
             init.started = true;
             init.armed_at = Some(Instant::now());
-        }
-        if *init.done.borrow() {
-            let _ = init.done.send(false);
+            if *init.done.borrow() {
+                let _ = init.done.send(false);
+            }
+        } else if !init.started {
+            init.started = true;
+            init.armed_at = Some(Instant::now());
         }
         init.in_flight += 1;
     }
@@ -1244,21 +1253,6 @@ impl McpManager {
     /// Current init-wait budget.
     pub fn init_budget(&self) -> Duration {
         Duration::from_millis(self.inner.init_budget_ms.load(Ordering::SeqCst))
-    }
-
-    /// The single anchored deadline for the current connect
-    /// episode: armed-at (or now, if never armed) + init budget.
-    /// `wait_for_init_budget` with the manager budget and every
-    /// session's `connect_deadline` derive from this same anchor,
-    /// so sequential waiters share one deadline instead of
-    /// stacking fresh budgets (Go `WaitForInitBudget` anchoring).
-    fn episode_deadline(&self) -> Instant {
-        let budget = self.init_budget();
-        let armed_at = {
-            let init = lock(&self.inner.init);
-            if init.started { init.armed_at } else { None }
-        };
-        armed_at.unwrap_or_else(Instant::now) + budget
     }
 
     /// Waits for in-flight initialization, bounded by `budget`
@@ -1367,7 +1361,6 @@ impl McpManager {
 
     async fn start_all_inner(&self, configs: &BTreeMap<String, McpServerConfig>) {
         self.begin_init();
-        let episode_deadline = self.episode_deadline();
         let manager = self.clone();
 
         // Tear down sessions whose server vanished from config.
@@ -1444,9 +1437,10 @@ impl McpManager {
 
             let connect_session = Arc::clone(&session);
             let dir = manager.workspace_dir.clone();
+            let budget = manager.init_budget();
             handles.push(tokio::spawn(async move {
                 let token = CancellationToken::new();
-                if let Err(err) = connect(&connect_session, &dir, &token, episode_deadline).await {
+                if let Err(err) = connect(&connect_session, &dir, &token, budget).await {
                     eprintln!(
                         "MCP server {} failed to initialize: {err}",
                         connect_session.name
@@ -1603,8 +1597,7 @@ impl McpManager {
         // (a wedged-but-alive server must not survive the renew),
         // then reconnect under a fresh anchored deadline.
         terminate_transport(&session, Duration::from_secs(1), true, "session renew").await;
-        let deadline = Instant::now() + self.init_budget();
-        connect(&session, &self.workspace_dir, token, deadline).await?;
+        connect(&session, &self.workspace_dir, token, self.init_budget()).await?;
         let (state, error) = session.state_info();
         if state == McpState::Ready {
             Ok(Arc::clone(&session))
@@ -2280,16 +2273,19 @@ async fn connect(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
     token: &CancellationToken,
-    deadline: Instant,
+    budget: Duration,
 ) -> Result<(), McpError> {
     {
-        // Record the single anchored deadline for this episode:
-        // every init waiter (wait_for_init_budget with the manager
-        // budget, ready_session's Connecting loop) shares it.
+        // Stamp this session's episode deadline at connect start:
+        // every waiter on this Connecting episode (ready_session
+        // calls) shares this one deadline — never re-derived from
+        // a stale manager arm time, and never stacked fresh per
+        // call. Repeated ready_session calls during the episode
+        // all bound by this same instant.
         let mut inner = lock(&session.inner);
         inner.state = McpState::Connecting;
         inner.error = None;
-        inner.connect_deadline = Some(deadline);
+        inner.connect_deadline = Some(Instant::now() + budget);
     }
     match connect_inner(session, workspace_dir, token).await {
         Ok(()) => Ok(()),
