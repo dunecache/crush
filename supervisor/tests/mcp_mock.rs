@@ -651,6 +651,79 @@ async fn cancelled_flood_write_kills_process_promptly() {
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
 
+/// Fix round 2 regression: a mid-write cancellation teardown
+/// leaves `shutdown` set on the Failed session — it must NOT be
+/// treated as refresh-dead. The next call renews (respawns) and
+/// succeeds, exactly as before the `is_dead` gate existed. The
+/// wedged first two spawns (initial connect + ping-timeout
+/// renew, where the flood write actually blocks) are replaced
+/// by a healthy third spawn (`stop-after-init-first2` mode).
+#[tokio::test]
+async fn cancelled_write_call_renews_on_next_call() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) = snapshot("stop-after-init-first2", "floodrenew", 2);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert_eq!(spawn_count(&log), 1, "one spawn after start");
+
+    let token = CancellationToken::new();
+    let flood_manager = manager.clone();
+    let flood_token = token.clone();
+    let handle = tokio::spawn(async move {
+        flood_manager
+            .call_tool(
+                "mock",
+                "flood",
+                &json!({"text": "x".repeat(1 << 20)}),
+                &flood_token,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(2900)).await;
+    let pid = manager.pid("mock").expect("flood session pid");
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("cancelled flood call must return promptly");
+    let err = result
+        .expect("flood call task panicked")
+        .expect_err("flood call cancelled");
+    assert!(matches!(err, McpError::Cancelled), "got {err:?}");
+    assert!(
+        wait_pid_gone(pid as i32, Duration::from_secs(3)).await,
+        "flood process killed after cancelled mid-write call"
+    );
+    assert_eq!(
+        manager.state("mock"),
+        Some(McpState::Failed),
+        "session parked Failed after write-cancel teardown: {:?}",
+        manager.server_state("mock")
+    );
+
+    // Next call renews: a fresh spawn answers and the call goes
+    // through (previously short-circuited to NotAvailable by the
+    // shutdown-based is_dead check).
+    let token2 = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.call_tool("mock", "echo", &json!({"text": "renewed"}), &token2),
+    )
+    .await
+    .expect("renewing call must not hang");
+    let result = result.expect("call after write-cancel renew succeeds");
+    assert_eq!(result.content, "renewed");
+    assert_eq!(
+        spawn_count(&log),
+        3,
+        "renew respawned the server exactly once more (third spawn)"
+    );
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
 #[tokio::test]
 async fn concurrent_start_all_single_flights_one_spawn() {
     if !python3_available() {

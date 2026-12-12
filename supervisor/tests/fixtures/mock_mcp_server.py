@@ -290,9 +290,15 @@ def main():
                     ]
                 },
             )
-            if MODE == "stop-after-init":
+            if MODE == "stop-after-init" or (
+                MODE == "stop-after-init-first2" and SPAWN_INDEX <= 2
+            ):
                 # Never read stdin again: writes from the client
-                # block once the pipe buffer fills.
+                # block once the pipe buffer fills. The "-first2"
+                # variant wedges the first two spawns (initial +
+                # ping-timeout renew), so the mid-write cancel
+                # lands on spawn 2 and the NEXT renew (spawn 3)
+                # lands on a healthy server.
                 time.sleep(3600)
         elif method == "prompts/get":
             who = (params.get("arguments") or {}).get("who", "world")

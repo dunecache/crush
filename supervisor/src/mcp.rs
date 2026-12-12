@@ -837,6 +837,13 @@ struct ServerSession {
     /// True while the writer task is inside write_all/flush for a
     /// message; a cancel in that window tears the transport down.
     writer_busy: AtomicBool,
+    /// Set only by `fail_session_after_refresh`: this session was
+    /// closed out by a failed refresh and must not lazily renew
+    /// (Go removes it from the sessions registry). Distinct from
+    /// `shutdown`, which mid-write cancellation teardowns also
+    /// leave set — those sessions renew on the next call. Cleared
+    /// when a new connect episode starts (`connect`).
+    refresh_killed: AtomicBool,
     #[cfg(unix)]
     child: AsyncMutex<Option<Arc<AsyncMutex<Child>>>>,
     renew_lock: AsyncMutex<()>,
@@ -856,6 +863,7 @@ impl ServerSession {
             inner: Mutex::new(SessionInner::new()),
             writer: AsyncMutex::new(None),
             writer_busy: AtomicBool::new(false),
+            refresh_killed: AtomicBool::new(false),
             #[cfg(unix)]
             child: AsyncMutex::new(None),
             renew_lock: AsyncMutex::new(()),
@@ -873,11 +881,13 @@ impl ServerSession {
     /// `updateState(StateError)` removes the session from the
     /// registry): the entry stays visible in states as Failed,
     /// but calls report not-available instead of renewing, until
-    /// a fresh start pass replaces it. Connect failures clear
-    /// `shutdown` (see `connect`), so only refresh kills are dead.
+    /// a fresh start pass replaces it. Keyed on the dedicated
+    /// `refresh_killed` flag, NOT `shutdown`: mid-write
+    /// cancellation teardowns also leave `shutdown` set (nothing
+    /// clears it there), and those sessions must renew on the
+    /// next call as they did pre-fix.
     fn is_dead(&self) -> bool {
-        let inner = lock(&self.inner);
-        inner.state == McpState::Failed && inner.shutdown
+        lock(&self.inner).state == McpState::Failed && self.refresh_killed.load(Ordering::SeqCst)
     }
 
     fn set_state(&self, state: McpState, error: Option<String>) {
@@ -2343,6 +2353,10 @@ async fn fail_session_after_refresh(session: &Arc<ServerSession>, err: &McpError
         inner.prompts.clear();
         inner.resources.clear();
     }
+    // Dedicated dead marker (see `ServerSession::refresh_killed`):
+    // set here and nowhere else, so write-cancel teardowns that
+    // also set `shutdown` still renew on the next call.
+    session.refresh_killed.store(true, Ordering::SeqCst);
     terminate_transport(session, Duration::from_secs(1), true, "refresh failed").await;
     session.set_state(McpState::Failed, Some(err.to_string()));
 }
@@ -2914,6 +2928,10 @@ async fn connect(
         inner.error = None;
         inner.connect_deadline = Some(Instant::now() + budget);
     }
+    // A new connect episode is alive by definition; clear the
+    // refresh-kill marker alongside the shutdown reset
+    // `spawn_transport` performs for the fresh transport.
+    session.refresh_killed.store(false, Ordering::SeqCst);
     match connect_inner(session, workspace_dir, token).await {
         Ok(()) => Ok(()),
         Err(err) => {
