@@ -46,10 +46,11 @@ def result(req_id, value):
 
 
 CHANGED = False
+LIST_CALLS = 0
 
 
 def main():
-    global CHANGED
+    global CHANGED, LIST_CALLS
     if PIDFILE:
         with open(PIDFILE, "w", encoding="utf-8") as fh:
             fh.write(str(os.getpid()))
@@ -97,6 +98,16 @@ def main():
             else:
                 result(req_id, {})
         elif method == "tools/list":
+            LIST_CALLS += 1
+            if MODE == "fail-second-list" and LIST_CALLS >= 2:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "list refused"},
+                    }
+                )
+                continue
             tools = [
                 {
                     "name": "echo",

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crush_supervisor::config_sync::ConfigSnapshot;
-use crush_supervisor::mcp::{McpError, McpManager, McpState};
+use crush_supervisor::mcp::{McpError, McpManager, McpState, client_info_value};
 use crush_supervisor::supervisor::CancellationToken;
 use serde_json::{Value, json};
 
@@ -358,8 +358,10 @@ async fn disabled_unknown_and_unsupported_servers_error_cleanly() {
         .call_tool("ghost", "echo", &json!({}), &token)
         .await
         .expect_err("unknown server must error");
-    assert!(matches!(err, McpError::UnknownServer(_)), "got {err:?}");
-    assert_eq!(err.to_string(), "mcp 'ghost' not found in configuration");
+    // Go `getOrRenewClient` parity: no registered session is
+    // not-available (returned immediately, no init wait).
+    assert!(matches!(err, McpError::NotAvailable(_)), "got {err:?}");
+    assert_eq!(err.to_string(), "mcp 'ghost' not available");
 
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
@@ -721,5 +723,144 @@ async fn second_start_pass_rearms_init_deadline() {
         elapsed < Duration::from_millis(1300),
         "stacked budgets would exceed this: {elapsed:?}"
     );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+/// Fix round 1 (Go `RefreshTools` error path): a failed refresh
+/// fetch closes the session out — Go `updateState(StateError,
+/// err, session, Counts{})` keeps the states entry as `error`
+/// with zeroed counts, clears every cache, and closes the child
+/// process. Calls afterwards report not-available (session
+/// removed from the registry) without respawning.
+#[tokio::test]
+async fn refresh_failure_closes_session_clears_caches_and_kills_process() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, log, _pidfile) = snapshot("fail-second-list", "refreshfail", 5);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    let token = CancellationToken::new();
+    assert_eq!(
+        manager
+            .list_resources("mock", &token)
+            .await
+            .expect("resources")
+            .len(),
+        1
+    );
+    assert_eq!(manager.tools("mock").len(), 7);
+    assert_eq!(manager.prompts("mock").len(), 1);
+    assert_eq!(manager.resources("mock").len(), 1);
+    let pid = manager.pid("mock").expect("mock pid") as i32;
+    assert!(pid_alive(pid), "mock alive before refresh");
+    let connected_before = manager
+        .server_state("mock")
+        .and_then(|s| s.connected_at)
+        .expect("connected_at stamped");
+
+    // The mock refuses its second tools/list.
+    manager.refresh_tools("mock", &token).await;
+
+    let state = manager.server_state("mock").expect("state entry retained");
+    assert_eq!(state.state, McpState::Failed, "state: {state:?}");
+    assert!(
+        state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("list refused")),
+        "error names the fetch failure: {state:?}"
+    );
+    assert_eq!(state.tool_count, 0, "counts zeroed: {state:?}");
+    assert_eq!(state.prompt_count, 0, "counts zeroed: {state:?}");
+    assert_eq!(state.resource_count, 0, "counts zeroed: {state:?}");
+    assert!(manager.tools("mock").is_empty(), "tools cache cleared");
+    assert!(manager.prompts("mock").is_empty(), "prompts cache cleared");
+    assert!(
+        manager.resources("mock").is_empty(),
+        "resources cache cleared"
+    );
+    // Wire pin: Go keeps an `error` states entry (counts omitted
+    // at zero, connected_at retained from the last Connected).
+    let wire = client_info_value(&state);
+    assert_eq!(wire["state"], "error", "wire: {wire}");
+    assert!(
+        wire.get("tool_count").is_none(),
+        "wire counts omitted: {wire}"
+    );
+    assert_eq!(
+        wire["connected_at"].as_str(),
+        Some(connected_before.as_str()),
+        "wire connected_at retained: {wire}"
+    );
+    assert!(
+        wait_pid_gone(pid, Duration::from_secs(3)).await,
+        "mock process terminated after failed refresh"
+    );
+
+    // Dead session: calls are not-available and do not respawn
+    // (Go removed the session from the registry).
+    let err = manager
+        .call_tool("mock", "echo", &json!({"text": "x"}), &token)
+        .await
+        .expect_err("dead session must not be callable");
+    assert!(matches!(err, McpError::NotAvailable(_)), "got {err:?}");
+    assert_eq!(spawn_count(&log), 1, "no respawn after refresh kill");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+/// Fix round 1: a successful refresh re-stamps `connected_at`
+/// (Go `updateState(StateConnected)` on every refresh path) and
+/// leaves caches/state intact.
+#[tokio::test]
+async fn refresh_success_bumps_connected_at() {
+    if !python3_available() {
+        return;
+    }
+    let (snap, _log, _pidfile) = snapshot("normal", "refreshok", 5);
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    let token = CancellationToken::new();
+    let before = manager
+        .server_state("mock")
+        .and_then(|s| s.connected_at)
+        .expect("connected_at stamped");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    manager.refresh_tools("mock", &token).await;
+    let after_tools = manager
+        .server_state("mock")
+        .and_then(|s| s.connected_at)
+        .expect("connected_at after tools refresh");
+    assert_ne!(after_tools, before, "tools refresh bumps connected_at");
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
+    assert_eq!(manager.tools("mock").len(), 7);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    manager.refresh_prompts("mock", &token).await;
+    let after_prompts = manager
+        .server_state("mock")
+        .and_then(|s| s.connected_at)
+        .expect("connected_at after prompts refresh");
+    assert_ne!(
+        after_prompts, after_tools,
+        "prompts refresh bumps connected_at"
+    );
+    assert_eq!(manager.prompts("mock").len(), 1);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    manager.refresh_resources("mock", &token).await;
+    let after_resources = manager
+        .server_state("mock")
+        .and_then(|s| s.connected_at)
+        .expect("connected_at after resources refresh");
+    assert_ne!(
+        after_resources, after_prompts,
+        "resources refresh bumps connected_at"
+    );
+    assert_eq!(manager.resources("mock").len(), 1);
+    assert_eq!(manager.state("mock"), Some(McpState::Ready));
     manager.shutdown_all(Duration::from_secs(2)).await;
 }

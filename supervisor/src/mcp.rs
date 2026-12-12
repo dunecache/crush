@@ -869,6 +869,17 @@ impl ServerSession {
         (inner.state, inner.error.clone())
     }
 
+    /// True for a session closed after a failed refresh (Go
+    /// `updateState(StateError)` removes the session from the
+    /// registry): the entry stays visible in states as Failed,
+    /// but calls report not-available instead of renewing, until
+    /// a fresh start pass replaces it. Connect failures clear
+    /// `shutdown` (see `connect`), so only refresh kills are dead.
+    fn is_dead(&self) -> bool {
+        let inner = lock(&self.inner);
+        inner.state == McpState::Failed && inner.shutdown
+    }
+
     fn set_state(&self, state: McpState, error: Option<String>) {
         let mut inner = lock(&self.inner);
         inner.state = state;
@@ -1835,13 +1846,25 @@ impl McpManager {
         name: &str,
         token: &CancellationToken,
     ) -> Result<Arc<ServerSession>, McpError> {
+        // Go `getOrRenewClient` parity: no registered session (or
+        // a refresh-killed dead one) is not-available immediately,
+        // without spending the init budget waiting.
+        let Some(session) = self.session(name) else {
+            return Err(McpError::NotAvailable(name.to_string()));
+        };
+        if session.is_dead() {
+            return Err(McpError::NotAvailable(name.to_string()));
+        }
         // One anchored deadline for this whole wait: the init
         // budget measured from arming/connect start, never a fresh
         // budget per stage (generation/I2).
         self.wait_for_init_budget(token, self.init_budget()).await?;
         let Some(session) = self.session(name) else {
-            return Err(McpError::UnknownServer(name.to_string()));
+            return Err(McpError::NotAvailable(name.to_string()));
         };
+        if session.is_dead() {
+            return Err(McpError::NotAvailable(name.to_string()));
+        }
         let entry_generation = lock(&session.inner).generation;
         loop {
             let (state, error) = session.state_info();
@@ -1887,6 +1910,9 @@ impl McpManager {
         // Renew once (Go getOrRenewClient), serialized per server
         // so concurrent callers cannot race a rebuild. Lock
         // acquisition races the caller token.
+        if session.is_dead() {
+            return Err(McpError::NotAvailable(name.to_string()));
+        }
         if !session.config.is_stdio() || session.config.disabled {
             let (state, error) = session.state_info();
             return Err(McpError::NotReady {
@@ -1907,6 +1933,9 @@ impl McpManager {
         let state = session.state_info().0;
         match state {
             McpState::Disabled => return Err(McpError::Disabled(name.to_string())),
+            McpState::Failed if session.is_dead() => {
+                return Err(McpError::NotAvailable(name.to_string()));
+            }
             McpState::Closed => return Err(McpError::NotAvailable(name.to_string())),
             McpState::Ready if lock(&session.inner).generation != entry_generation => {
                 match ping_session(&session, token).await {
@@ -2099,10 +2128,13 @@ impl McpManager {
     // --- Management surface (Task 3) ---
 
     /// Refreshes one server's tools cache from its live session
-    /// (Go `RefreshTools`): no live session is a silent no-op, a
-    /// failed fetch lands the server in Failed with that cache
-    /// cleared. Errors never propagate (the Go endpoint answers
-    /// 200 for every known workspace).
+    /// (Go `RefreshTools`): serialized with session renewal under
+    /// the per-server renew lock; no live session is a silent
+    /// no-op. Success re-stamps `connected_at` (Go
+    /// `updateState(StateConnected)`); failure closes the session
+    /// out (see `fail_session_after_refresh`). Errors never
+    /// propagate (the Go endpoint answers 200 for every known
+    /// workspace).
     pub async fn refresh_tools(&self, server: &str, token: &CancellationToken) {
         let Some(session) = self.session(server) else {
             return;
@@ -2110,10 +2142,24 @@ impl McpManager {
         if session.state_info().0 != McpState::Ready {
             return;
         }
-        if let Err(err) = fetch_tools(&session, token).await {
-            eprintln!("MCP server {server} failed to refresh tools: {err}");
-            lock(&session.inner).tools.clear();
-            session.set_state(McpState::Failed, Some(err.to_string()));
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return,
+            guard = session.renew_lock.lock() => guard,
+        };
+        if self
+            .session(server)
+            .is_none_or(|current| !Arc::ptr_eq(&session, &current))
+            || session.state_info().0 != McpState::Ready
+        {
+            return;
+        }
+        match fetch_tools(&session, token).await {
+            Ok(_) => lock(&session.inner).connected_at = Some(now_rfc3339()),
+            Err(err) => {
+                eprintln!("MCP server {server} failed to refresh tools: {err}");
+                fail_session_after_refresh(&session, &err).await;
+            }
         }
     }
 
@@ -2127,10 +2173,24 @@ impl McpManager {
         if session.state_info().0 != McpState::Ready {
             return;
         }
-        if let Err(err) = fetch_prompts(&session, token).await {
-            eprintln!("MCP server {server} failed to refresh prompts: {err}");
-            lock(&session.inner).prompts.clear();
-            session.set_state(McpState::Failed, Some(err.to_string()));
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return,
+            guard = session.renew_lock.lock() => guard,
+        };
+        if self
+            .session(server)
+            .is_none_or(|current| !Arc::ptr_eq(&session, &current))
+            || session.state_info().0 != McpState::Ready
+        {
+            return;
+        }
+        match fetch_prompts(&session, token).await {
+            Ok(_) => lock(&session.inner).connected_at = Some(now_rfc3339()),
+            Err(err) => {
+                eprintln!("MCP server {server} failed to refresh prompts: {err}");
+                fail_session_after_refresh(&session, &err).await;
+            }
         }
     }
 
@@ -2144,10 +2204,24 @@ impl McpManager {
         if session.state_info().0 != McpState::Ready {
             return;
         }
-        if let Err(err) = fetch_resources(&session, token).await {
-            eprintln!("MCP server {server} failed to refresh resources: {err}");
-            lock(&session.inner).resources.clear();
-            session.set_state(McpState::Failed, Some(err.to_string()));
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return,
+            guard = session.renew_lock.lock() => guard,
+        };
+        if self
+            .session(server)
+            .is_none_or(|current| !Arc::ptr_eq(&session, &current))
+            || session.state_info().0 != McpState::Ready
+        {
+            return;
+        }
+        match fetch_resources(&session, token).await {
+            Ok(_) => lock(&session.inner).connected_at = Some(now_rfc3339()),
+            Err(err) => {
+                eprintln!("MCP server {server} failed to refresh resources: {err}");
+                fail_session_after_refresh(&session, &err).await;
+            }
         }
     }
 
@@ -2252,6 +2326,25 @@ impl McpManager {
     pub fn auth_url(&self, _name: &str) -> String {
         String::new()
     }
+}
+
+/// Closes a session out after a failed refresh, mirroring Go
+/// `updateState(StateError, err, session, Counts{})`: every
+/// cache (tools/prompts/resources) is cleared so counts read
+/// zero, the transport is killed (process group reaped), and the
+/// session parks in Failed with the fetch error — still visible
+/// in states, but dead for calls (`session.is_dead()`, matching
+/// Go's removal from the sessions registry) until a fresh start
+/// pass replaces it.
+async fn fail_session_after_refresh(session: &Arc<ServerSession>, err: &McpError) {
+    {
+        let mut inner = lock(&session.inner);
+        inner.tools.clear();
+        inner.prompts.clear();
+        inner.resources.clear();
+    }
+    terminate_transport(session, Duration::from_secs(1), true, "refresh failed").await;
+    session.set_state(McpState::Failed, Some(err.to_string()));
 }
 
 /// Lists tools on a live session (no ready/renew gate: the

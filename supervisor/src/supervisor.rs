@@ -1014,9 +1014,44 @@ impl Supervisor {
     /// subscribe after the start pass so refreshed defs track
     /// server-side tool/resource/prompt changes.
     fn start_mcp_servers(&self) {
-        let configs = crate::mcp::parse_mcp_configs(&self.config_snapshot_value());
+        let mut configs = crate::mcp::parse_mcp_configs(&self.config_snapshot_value());
         if configs.is_empty() {
             return;
+        }
+        // Replay repository-scoped DB overrides with Go
+        // `Initialize` precedence (`init.go:644`): localDisabled
+        // is checked first (never spawned), then a config entry
+        // disabled in the snapshot is force-started only when an
+        // enabled override exists. A workspace built before its
+        // DB registered reads no overrides (Go's empty lists);
+        // real failures are logged, never silently dropped.
+        let ws_id = self.inner.workspace_id.clone();
+        let local_disabled = match self.inner.registry.mcp_disabled_servers(&ws_id) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("Failed to read MCP disabled overrides for startup: {err}");
+                Vec::new()
+            }
+        };
+        for name in &local_disabled {
+            if let Some(config) = configs.get_mut(name) {
+                config.disabled = true;
+            }
+        }
+        let force_start = match self.inner.registry.mcp_enabled_servers(&ws_id) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("Failed to read MCP enabled overrides for startup: {err}");
+                Vec::new()
+            }
+        };
+        for name in &force_start {
+            if local_disabled.contains(name) {
+                continue;
+            }
+            if let Some(config) = configs.get_mut(name) {
+                config.disabled = false;
+            }
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1052,7 +1087,7 @@ impl Supervisor {
         let Some(config) = self.mcp_snapshot_config(name) else {
             return Err(format!("mcp '{name}' not found in configuration"));
         };
-        let token = CancellationToken::new();
+        let token = self.workspace_token().child();
         self.mcp
             .start_single_forced(name, &config, &token)
             .await
@@ -1090,7 +1125,7 @@ impl Supervisor {
             args: vec!["mcp".to_string(), "gateway".to_string(), "run".to_string()],
             ..Default::default()
         };
-        let token = CancellationToken::new();
+        let token = self.workspace_token().child();
         if let Err(err) = self
             .mcp
             .start_single_forced(crate::mcp::DOCKER_MCP_NAME, &config, &token)
@@ -7156,6 +7191,7 @@ async fn docker_mcp_available() -> bool {
     let probe = tokio::process::Command::new("docker")
         .arg("mcp")
         .arg("version")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -16698,5 +16734,93 @@ mod tests {
             mcp_def_names(&h.supervisor)
         );
         h.supervisor.cancel_all();
+    }
+
+    /// Fix round 1 (CRITICAL): repository overrides replay at
+    /// startup with Go `Initialize` precedence — a repo-disabled
+    /// server must not spawn in a NEW supervisor over the same
+    /// data dir, and a config-disabled server with a repo-enabled
+    /// override must start. Sequence mirrors the endpoint logic:
+    /// DB write + local apply on the first supervisor, teardown,
+    /// then fresh supervisors replay the DB lists.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_repo_overrides_replay_at_startup_after_restart() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("mcpreplayaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let config = mcp_mock_config(&aux, "normal", serde_json::json!({}), serde_json::json!({}));
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("mcpreplay", provider, Some(config), "normal");
+        seed_session(&h, "s1");
+        wait_mock_ready(&h.supervisor).await;
+
+        // Endpoint logic: repo-disable (DB first, then local).
+        h.registry
+            .set_mcp_server_disabled(&h.ws_id, "mock", true)
+            .expect("record repo disabled override");
+        h.supervisor
+            .mcp_set_local_disabled("mock", true)
+            .await
+            .expect("apply local disable");
+        h.supervisor.cancel_all();
+
+        // Restart: a NEW supervisor over the same registry/data
+        // dir replays the DB lists at startup — the repo-disabled
+        // server must not spawn and contributes no tools.
+        let sup2 = Supervisor::new(
+            h.ws_id.clone(),
+            h.registry.clone(),
+            Broker::new(),
+            StepProvider::new(gated_scripts(), false),
+        )
+        .with_fixed_provider();
+        let token = CancellationToken::new();
+        sup2.mcp_manager()
+            .wait_for_init(&token)
+            .await
+            .expect("second supervisor start pass completes");
+        assert_eq!(
+            sup2.mcp_manager().state("mock"),
+            Some(crate::mcp::McpState::Disabled),
+            "repo-disabled server must not spawn after restart: {:?}",
+            sup2.mcp_manager().server_state("mock")
+        );
+        assert!(
+            !mcp_def_names(&sup2)
+                .iter()
+                .any(|name| name.starts_with("mcp_mock_")),
+            "no mock tools after restart with repo-disable: {:?}",
+            mcp_def_names(&sup2)
+        );
+        sup2.cancel_all();
+
+        // Re-enable at repo scope AND disable in config: the
+        // enabled override force-starts the config-disabled
+        // server on the next startup (Go forceStart precedence).
+        h.registry
+            .set_mcp_server_disabled(&h.ws_id, "mock", false)
+            .expect("record repo enabled override");
+        h.registry
+            .config_apply_set(&h.ws_id, "mcp.mock.disabled", serde_json::json!(true))
+            .expect("config-disable the server entry");
+        let sup3 = Supervisor::new(
+            h.ws_id.clone(),
+            h.registry.clone(),
+            Broker::new(),
+            StepProvider::new(gated_scripts(), false),
+        )
+        .with_fixed_provider();
+        wait_mock_ready(&sup3).await;
+        assert!(
+            mcp_def_names(&sup3)
+                .iter()
+                .any(|name| name == "mcp_mock_echo"),
+            "config-disabled server with repo-enabled override starts: {:?}",
+            mcp_def_names(&sup3)
+        );
+        sup3.cancel_all();
     }
 }
