@@ -694,6 +694,25 @@ impl Registry {
         let client_id = validate_client_id(&args.client_id)?;
         let key = resolve_key(&args.path);
 
+        // The carried config snapshot is validated before the
+        // duplicate-create first-wins join below, mirroring Go's
+        // load-time `ValidateHooks` (`internal/config/load.go:287`):
+        // a duplicate create carrying a different snapshot with an
+        // invalid hook matcher regex fails loudly with the same
+        // `InvalidConfig` error as a fresh create (which revalidates
+        // the same snapshot in `create_slow` — same function, so the
+        // two checks cannot disagree) instead of silently joining
+        // and discarding the bad snapshot. Bounded impact noted in
+        // review: the discarded snapshot was never stored or fired,
+        // the Go client pre-validates, and the gate's runtime
+        // skip-with-warning is the backstop — but loud admission
+        // beats a silent 200. Valid duplicates still join
+        // first-wins unchanged, snapshot discarded as before.
+        let carried = ConfigSnapshot::new(args.config.clone());
+        if let Err(msg) = crate::gate::validate_hook_matchers(carried.as_value()) {
+            return Err(RegistryError::InvalidConfig(msg));
+        }
+
         let mut arms: Vec<HoldTimerArm> = Vec::new();
         {
             let mut inner = self.lock();
@@ -1931,6 +1950,84 @@ mod tests {
                 serde_json::json!([{"command": "echo y", "matcher": "(?i)SHELL"}]),
             )
             .expect("valid matcher set applies");
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_matcher_duplicate_create_validates_before_join() {
+        // The duplicate-create first-wins join must not bypass
+        // hook-matcher validation: a duplicate create carrying a
+        // different snapshot with an invalid matcher fails loudly
+        // with the same InvalidConfig shape as a fresh create, and
+        // the existing workspace is untouched. A duplicate create
+        // with a valid (even different) snapshot still joins
+        // first-wins unchanged.
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-hookmatcherdup-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let registry = Registry::new(PathBuf::new());
+        let client_id = "550e8400-e29b-41d4-a716-446655440003";
+        let created = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
+                })),
+                ..Default::default()
+            })
+            .expect("valid matcher creates");
+
+        // Duplicate create with an invalid matcher: refused before
+        // the join, naming the bad pattern.
+        let dup_err = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
+                })),
+                ..Default::default()
+            })
+            .expect_err("duplicate create with invalid matcher must fail");
+        assert!(
+            matches!(&dup_err, RegistryError::InvalidConfig(_)),
+            "expected InvalidConfig, got {dup_err}"
+        );
+        assert!(
+            dup_err.to_string().contains('['),
+            "error names the bad pattern: {dup_err}"
+        );
+        // The existing workspace is untouched: still the only
+        // workspace, still holding the original valid hook.
+        assert_eq!(registry.list().len(), 1, "no duplicate workspace");
+        let got = registry.get(&created.id).expect("get workspace");
+        let cfg = got.config.expect("config present");
+        assert_eq!(cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$");
+
+        // Duplicate create with a valid but different snapshot
+        // still joins first-wins: same id, original config kept.
+        let dup = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({
+                    "hooks": {"PreToolUse": [{"command": "echo y", "matcher": "(?i)SHELL"}]}
+                })),
+                ..Default::default()
+            })
+            .expect("valid duplicate create joins");
+        assert_eq!(dup.id, created.id);
+        let cfg = dup.config.expect("config present");
+        assert_eq!(
+            cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$",
+            "first-wins snapshot is kept"
+        );
+        assert_eq!(registry.list().len(), 1, "no duplicate workspace");
         registry.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
