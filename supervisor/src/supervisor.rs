@@ -4991,7 +4991,6 @@ impl Supervisor {
     /// provider neither wedges the session (leaked active entry)
     /// nor strands queued follow-ups without terminals.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn execute_turn(
         &self,
         ctx_token: &CancellationToken,
