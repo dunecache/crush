@@ -2,8 +2,11 @@
 
 Status: **P5 implemented + CI/packaging polish done (default flipped;
 Go fallback retained one release)**. Subagents/lifecycle/compaction
-landed; providers landed except Vertex auth, Copilot token-exchange,
-and Hyper (the `copilot`/`hyper` ids fail fast as unsupported) —
+landed; the `execute` Code Mode tool landed (#113, rquickjs sandbox
+with gated catalog calls and decision-B uncatchable gate stops;
+turtle remains an explicit non-port); providers landed except
+Vertex auth, Copilot token-exchange, and Hyper (the
+`copilot`/`hyper` ids fail fast as unsupported) —
 Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
 OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
 landed (OpenRouter/Vercel serve through the OpenAI-compatible client
@@ -85,8 +88,9 @@ Known limitations / follow-ons (honest status):
   Limitations: **real-bash deviation** — the core spawns the OS
   `bash -lc` instead of Go's embedded shell interpreter, so the Go
   shell dangerous-command **blocklist** and **turtle** semantics do
-  not apply (`execute`/turtle remain deferred; the shell *tool*'s
-  blocklist scan landed in P4);
+  not apply (`execute` has since landed as its own tool — see the
+  P4 bullet; turtle remains an explicit non-port; the shell
+  *tool*'s blocklist scan landed in P4);
   **pinentry/askpass env deferred** — Go's `withNonInteractiveEnv`
   also forces the integrated pinentry (`GitWrapperEnv`) and ssh
   askpass (`AskpassEnv`) variables on every shell execution; the
@@ -106,8 +110,17 @@ Known limitations / follow-ons (honest status):
   `grep`/`glob`, `question`, and `skill`, all behind the
   PreToolUse-hooks-before-permissions gate (normal/yolo/sysadmin
   modes, session grants/auto-approve, cancel-while-pending).
-  Limitations: `execute` (#113)/`search` (#114)/MCP (#115) tools are
-  deferred (tracked as follow-up issues); LSP was removed
+  The `execute` tool (#113) has landed: a sandboxed-JS Code Mode
+  tool (rquickjs; `tools`/`fetch`/`console` globals) whose catalog
+  calls run the same hooks→permissions gate per call, with
+  **uncatchable stops (decision-B Go divergence)** — a hook halt or
+  permission deny-stop inside a program aborts execution and stops
+  the turn exactly as a direct call would, instead of throwing a
+  catchable JS error the program could swallow (plain hook/yolo
+  denies stay catchable); turtle/jq semantics are not ported (the
+  shell tool runs the OS `bash -lc`). Limitations: `search`
+  (#114)/MCP (#115) tools are deferred (tracked as follow-up
+  issues); LSP was removed
   from main by design (no port planned): a call naming one (or a tool filtered out for the main
   agent, e.g. `write` under `plan`) returns a clear tool error
   result and the turn continues so the model can adapt (never a
@@ -480,10 +493,11 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
 
 - **Tool matrix (v1):** native in Rust — shell, read, write, edit,
   grep, glob, question, skill (reads discovery snapshot from sync).
-  Deferred with a clear tool error (never silent stub): `execute`
-  (Go shell interpreter + turtle/jq + JS sandbox — real OS shell via
-  the shell tool covers the user need; the interpreter port is a
-  follow-up), `search` (DDG scrape), LSP helpers (need live LSP
+  `execute` landed after this matrix was drawn (JS sandbox on
+  rquickjs with gated catalog calls and decision-B uncatchable
+  stops; turtle/jq not ported — real OS shell via the shell tool
+  covers that need). Deferred with a clear tool error (never
+  silent stub): `search` (DDG scrape), LSP helpers (need live LSP
   manager), MCP tools/resources/prompts (need MCP host). Hooks run
   in Rust before permission checks using synced hook config; hook
   *execution* is local (shell commands), no cross-process blocking.
