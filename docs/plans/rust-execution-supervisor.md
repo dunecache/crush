@@ -136,8 +136,10 @@ Known limitations / follow-ons (honest status):
   disable the tool by adding `search` to `disabled_tools`.
   Provider-defined `web_search`
   forwarding (Anthropic/OpenAI server tools) remains a follow-on.
-  Limitations: the MCP (#115) tool is deferred (tracked as a
-  follow-up issue); LSP was removed
+  Limitations: the MCP host (#115) has landed (stdio lifecycle,
+  gated tools/resources/prompts, management endpoints, and
+  server-side channels — see the Channels gate below); its OAuth
+  flow and HTTP/SSE transports remain deferred; LSP was removed
   from main by design (no port planned): a call naming one (or a tool filtered out for the main
   agent, e.g. `write` under `plan`) returns a clear tool error
   result and the turn continues so the model can adapt (never a
@@ -293,8 +295,10 @@ existing client/server seam so the Go TUI keeps working throughout.
 
 - No Rust TUI in this project. The Go Bubble Tea TUI stays the only UI.
 - Config loading (`crushrc`/crush.json, Bash-builtin config format),
-  OAuth/login flows, LSP host, and MCP host process management are
-  **not** reimplemented here. Rust receives resolved config via the
+  OAuth/login flows, and LSP host are
+  **not** reimplemented here (MCP host process management landed
+  under #115; its OAuth flow and HTTP/SSE transports remain
+  deferred — see the Channels gate below). Rust receives resolved config via the
   wire (`proto.Workspace.Config` + live-sync events below) and owns
   prompts via the existing SSE request/response pairs
   (permission/question/pinentry/sshaskpass). Note: with no Go server
@@ -517,7 +521,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   (first-party DuckDuckGo Lite tool; provider-defined `web_search`
   forwarding remains a follow-on). Deferred with a clear tool
   error (never silent stub): LSP helpers (need live LSP
-  manager), MCP tools/resources/prompts (need MCP host). Hooks run
+  manager). MCP tools/resources/prompts landed with #115. Hooks run
   in Rust before permission checks using synced hook config; hook
   *execution* is local (shell commands), no cross-process blocking.
 - **Platforms:** Unix-first (filesystem socket, abstract socket,
@@ -547,10 +551,27 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   against the Rust binary, ported retry/background/cancel unit
   suites, and the `liteprovider` fixture matrix. In-process Go fake
   tests stay Go-only (they test Go interfaces Rust doesn't have).
-- **Channels:** MCP host is deferred (above), so channel injection
-  is out of v1 scope; when MCP lands, channel binding stays
-  server-side-only in Rust (never a client-writable wire field),
-  preserving today's trust boundary.
+- **Channels:** landed with the MCP host (#115). A server opted
+  in via `channel_enabled` that declares the `claude/channel`
+  capability may push `notifications/claude/channel`; the
+  supervisor intercepts pushes at the transport, buffers them
+  behind a negotiation gate (fail closed), validates/renders
+  them fail-closed (size caps, meta sanitization, XML escaping
+  with the trusted server name as `source`), and injects them
+  into the bound session (viewed session, else most-recent
+  channel-bound/top-level session, creating one if none) with
+  the binding attached server-side only — never a client-writable
+  wire field (`proto.AgentMessage` has no channel field; a
+  rendered-element prompt forge is covered by test). Channel
+  turns see only the origin server's MCP tools plus native
+  tools, sync the session's persisted channel, and route their
+  reply back through the server's messaging tool (`channel_reply`
+  config, or auto-discovered tools in yolo/sysadmin mode only;
+  a fixed notice on failure, cut-off notes on truncated turns).
+  Deferred with the HTTP transport: the OAuth flow — OAuth HTTP
+  servers park in `needs auth`, surface via `pending-auth`, and
+  error cleanly (501 on auth, empty auth-url) rather than failing
+  silently; porting streamable HTTP is the prerequisite.
 
 ## Open questions for the approver
 
