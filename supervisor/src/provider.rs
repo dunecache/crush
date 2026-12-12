@@ -878,6 +878,91 @@ fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) ->
     }
 }
 
+/// The verdict of one snapshot `provider_options` layer (model
+/// or provider) for the serving kind's effort key, mirroring
+/// Go `getProviderOptions` (`internal/agent/
+/// coordinator_options.go`): key presence blocks the
+/// snapshot-field fill (openai `:120-123`, azure `:144-147`,
+/// anthropic/bedrock `:166`/`:188`, openrouter `:200-206`,
+/// vercel `:213-219`, compat `:231`), and a present value
+/// that yields no union effort is dropped with the fill
+/// blocked (Go discards parsed options on `ParseOptions`
+/// error behind `if err == nil` guards, e.g. `:134-137` and
+/// `:194-197`). Wrong-kind keys never appear here: each kind
+/// looks up only its own key, so absence is absence and the
+/// lower layers still apply.
+enum ProviderOptionsEffort {
+    /// The kind's key is absent in this layer.
+    Absent,
+    /// The kind's key is present but carries no union effort:
+    /// a non-string value, a string outside
+    /// [`REASONING_EFFORT_VALUES`], or a nested
+    /// `thinking_config`/`reasoning` object without its
+    /// effort subkey. Blocks every lower layer.
+    Invalid,
+    /// A valid union effort, verbatim.
+    Valid(String),
+}
+
+/// Reads one `provider_options` layer's effort for `kind`
+/// (see [`ProviderOptionsEffort`] for the verdict rules).
+/// Flat keys: anthropic/bedrock read `effort` (the alibaba
+/// ids ride this branch too — their provider-options
+/// `effort` still parses via `anthropic.ParseOptions`,
+/// `coordinator_options.go:194-197`; the
+/// `extra_body.reasoning_effort` fill shape at `:172-183`
+/// stays unread residual); openai/azure/responses-wire/
+/// completions-wire/unknown kinds read `reasoning_effort`.
+/// Nested shapes: google reads `thinking_config.
+/// thinking_level` with presence at the `thinking_config`
+/// key (`internal/agent/provider_google.go:52-66`), and
+/// openrouter/vercel read `reasoning.effort` with presence
+/// at the `reasoning` key (`coordinator_options.go:200`,
+/// `:213`); the snapshot maps carry both objects verbatim
+/// (`internal/config/config.go:101`, `:150`).
+fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> ProviderOptionsEffort {
+    fn verdict(value: &Value) -> ProviderOptionsEffort {
+        value
+            .as_str()
+            .filter(|value| REASONING_EFFORT_VALUES.contains(value))
+            .map_or(ProviderOptionsEffort::Invalid, |value| {
+                ProviderOptionsEffort::Valid(value.to_string())
+            })
+    }
+    let flat_key = match kind {
+        ProviderKind::Anthropic | ProviderKind::Bedrock => Some("effort"),
+        ProviderKind::OpenAi
+        | ProviderKind::Azure
+        | ProviderKind::WireResponses
+        | ProviderKind::WireCompletions
+        | ProviderKind::UnknownWire => Some("reasoning_effort"),
+        _ => None,
+    };
+    if let Some(key) = flat_key {
+        return match options.and_then(|options| options.get(key)) {
+            None => ProviderOptionsEffort::Absent,
+            Some(value) => verdict(value),
+        };
+    }
+    let nested = match kind {
+        ProviderKind::Google => ("thinking_config", "thinking_level"),
+        ProviderKind::OpenRouter | ProviderKind::Vercel => ("reasoning", "effort"),
+        // VertexDeferred returns before the effort block; any
+        // other kind reaches here only via the flat-key miss.
+        _ => return ProviderOptionsEffort::Absent,
+    };
+    match options.and_then(|options| options.get(nested.0)) {
+        None => ProviderOptionsEffort::Absent,
+        // The container key's presence decides the layer: a
+        // missing or invalid effort subkey is Invalid (blocks
+        // the field fill), never Absent.
+        Some(object) => match object.get(nested.1) {
+            Some(value) => verdict(value),
+            None => ProviderOptionsEffort::Invalid,
+        },
+    }
+}
+
 /// Resolves provider parameters from the synced config `snapshot`
 /// (`{providers: {<id>: entry}, models: {...}}`) and the selected
 /// model value (`models.large`, `{model, provider, max_tokens?}`).
@@ -942,8 +1027,11 @@ pub fn resolve_provider_config(
 
 /// [`resolve_provider_config`] with an explicit reasoning-effort
 /// override (a subagent child's `#effort` segment). Precedence:
-/// the override when given, else the selected model's own
-/// snapshot `reasoning_effort`, else `None`. The layers validate
+/// the override when given, else the snapshot
+/// `provider_options` effort layers (model layer over provider
+/// layer, per-kind keys; see the resolution body), else the
+/// selected model's own snapshot `reasoning_effort`, else
+/// `None`. The layers validate
 /// differently, mirroring their Go counterparts: an override
 /// outside [`REASONING_EFFORT_VALUES`] (exact, case-sensitive
 /// match) fails resolution with the Go `ValidateReasoningEffort`
@@ -1165,11 +1253,30 @@ pub fn resolve_provider_config_with_effort(
     } else {
         Some(configured_timeout)
     };
-    // The run's reasoning effort, by layer:
+    // The run's reasoning effort, by layer (highest first):
     //
     // - Explicit override (a subagent child's `#effort`): strict.
     //   An unknown value fails resolution (the plan-mandated
     //   deviation from Go's silent catalog fallback on that path).
+    // - Snapshot `provider_options` effort keys, model layer
+    //   (`selected.provider_options`) over provider layer (the
+    //   `providers.<id>` entry's own `provider_options`), per
+    //   serving kind ([`provider_options_effort`]): a valid
+    //   union value wins verbatim; a present key with no valid
+    //   union value resolves `None` and blocks every lower
+    //   layer, with no resolution error — Go's merge order
+    //   catwalk < provider < model (`internal/agent/
+    //   coordinator_options.go:92-98`) with the catwalk layer
+    //   absent from the Rust snapshot (documented residual),
+    //   presence-blocks-fill (`:120-123` openai, `:144-147`
+    //   azure, `:166`/`:188` anthropic/bedrock, `:200-206`
+    //   openrouter, `:213-219` vercel, `:231` compat;
+    //   `internal/agent/provider_google.go:52-66` google), and
+    //   parse-drop (`if err == nil` guards,
+    //   `coordinator_options.go:134-137`, `:194-197`).
+    //   The numeric google `thinking_budget` provider option
+    //   stays unread (residual): a `thinking_config` carrying
+    //   only a budget blocks the field fill and yields `None`.
     // - Snapshot selected-model value: lenient, mirroring Go's
     //   `applySelection` normalization (`internal/config/load.go`
     //   971-980) and `effectiveReasoningEffort` (`internal/agent/
@@ -1181,9 +1288,9 @@ pub fn resolve_provider_config_with_effort(
     //   back to the catalog default/first level where Rust
     //   resolution has no catalog default to fall back to.)
     //
-    // Both run last, after every existing resolution failure
-    // above has had its say (Go checks provider and model
-    // existence before effort is ever consulted).
+    // All layers run last, after every existing resolution
+    // failure above has had its say (Go checks provider and
+    // model existence before effort is ever consulted).
     let effort = match effort_override {
         Some(value) => {
             if !REASONING_EFFORT_VALUES.contains(&value) {
@@ -1191,11 +1298,20 @@ pub fn resolve_provider_config_with_effort(
             }
             Some(value.to_string())
         }
-        None => selected
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .filter(|value| REASONING_EFFORT_VALUES.contains(value))
-            .map(str::to_string),
+        None => match (
+            provider_options_effort(kind, selected.get("provider_options")),
+            provider_options_effort(kind, entry.get("provider_options")),
+        ) {
+            (ProviderOptionsEffort::Valid(value), _) => Some(value),
+            (ProviderOptionsEffort::Invalid, _) => None,
+            (_, ProviderOptionsEffort::Valid(value)) => Some(value),
+            (_, ProviderOptionsEffort::Invalid) => None,
+            (ProviderOptionsEffort::Absent, ProviderOptionsEffort::Absent) => selected
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .filter(|value| REASONING_EFFORT_VALUES.contains(value))
+                .map(str::to_string),
+        },
     };
     Ok(ResolvedProviderConfig {
         anthropic,
@@ -1676,6 +1792,295 @@ mod tests {
         sel["reasoning_effort"] = serde_json::json!("");
         let cfg =
             resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_provider_options_override_wins_over_all_layers() {
+        // Go `getProviderOptions` presence-blocks-fill per kind
+        // (`internal/agent/coordinator_options.go:120-123` openai),
+        // but the explicit `#effort` override outranks every
+        // provider-options layer in Rust resolution precedence.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key",
+                       "provider_options": {"reasoning_effort": "medium"}}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": "high"});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, Some("max"))
+            .expect("openai entry resolves");
+        assert_eq!(cfg.effort, Some("max".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_model_layer_wins_over_provider_and_field() {
+        // Go merges catwalk < provider < model
+        // (`internal/agent/coordinator_options.go:92-98`): the
+        // model-layer `provider_options` value wins over the
+        // provider-layer value and over the selected
+        // `reasoning_effort` field. The catwalk layer is not in
+        // the Rust snapshot (documented residual).
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key",
+                       "provider_options": {"reasoning_effort": "medium"}}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": "high"});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(cfg.effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_provider_layer_wins_over_field() {
+        // No model-layer key: the provider-layer value (the
+        // `providers.<id>.provider_options` entry field, Go
+        // `ProviderConfig.ProviderOptions`
+        // `internal/config/config.go:150`, merged at
+        // `coordinator_options.go:78-83`) beats the snapshot
+        // selected-model `reasoning_effort` field.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key",
+                       "provider_options": {"reasoning_effort": "medium"}}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_invalid_model_value_blocks_all_fallbacks() {
+        // A present-but-invalid model-layer value decides the
+        // layer: effort None, no fallback to the provider layer
+        // or the snapshot field (Go presence-blocks-fill
+        // `coordinator_options.go:120-123`; resolution never
+        // errors on this layer).
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key",
+                       "provider_options": {"reasoning_effort": "high"}}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": "ultra"});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("resolves Ok, no error");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_provider_options_invalid_provider_value_blocks_field() {
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key",
+                       "provider_options": {"reasoning_effort": "ultra"}}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("resolves Ok, no error");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_provider_options_non_string_value_blocks_field() {
+        // Go parse-drop parity: a non-string value fails the
+        // liteprovider `ParseOptions` unmarshal and the whole
+        // parsed options set is discarded (`if err == nil`
+        // guards, e.g. `coordinator_options.go:134-137`) — here
+        // the key is present, so the field fill is blocked and
+        // effort resolves None without an error.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": 42});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("resolves Ok, no error");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_provider_options_anthropic_reads_effort_key() {
+        // Anthropic/bedrock serving kind reads the flat `effort`
+        // key (`coordinator_options.go:166`, fill at `:188`).
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "k"}
+        }));
+        let mut sel = selected("anth", "claude-x");
+        sel["reasoning_effort"] = serde_json::json!("medium");
+        sel["provider_options"] = serde_json::json!({"effort": "high", "reasoning_effort": "low"});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("anthropic resolves");
+        assert_eq!(cfg.effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_anthropic_ignores_reasoning_effort_key() {
+        // Wrong-kind keys are ignored entirely: `reasoning_effort`
+        // does not even block the snapshot-field fallback for the
+        // anthropic kind (Go checks only `mergedOptions["effort"]`
+        // presence, `coordinator_options.go:166`).
+        let snap = snapshot(serde_json::json!({
+            "anth": {"type": "anthropic", "api_key": "k"}
+        }));
+        let mut sel = selected("anth", "claude-x");
+        sel["reasoning_effort"] = serde_json::json!("medium");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": "low"});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("anthropic resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_bedrock_reads_effort_key() {
+        // Bedrock shares the anthropic branch (`effort` key,
+        // `coordinator_options.go:164-188`).
+        let _bedrock_env_guard = lock_bedrock_env();
+        unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") }
+        unsafe { std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1") }
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock"}
+        }));
+        let mut sel = selected("bd", "claude-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"effort": "xhigh"});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("bedrock resolves");
+        unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
+        assert_eq!(cfg.effort, Some("xhigh".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_chat_ignores_effort_key() {
+        // Chat/responses kinds read `reasoning_effort` only
+        // (`coordinator_options.go:120`); an `effort` key there
+        // is ignored and the snapshot field applies.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"type": "openai", "api_key": "lit-key"}
+        }));
+        let mut sel = selected("openai", "gpt-x");
+        sel["reasoning_effort"] = serde_json::json!("medium");
+        sel["provider_options"] = serde_json::json!({"effort": "high"});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openai entry resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_azure_reads_reasoning_effort() {
+        // Azure reads `reasoning_effort`
+        // (`coordinator_options.go:144-147`).
+        let snap = snapshot(serde_json::json!({
+            "azure": {"id": "azure", "type": "completions", "api_key": "k",
+                      "base_url": "myres.openai.azure.com"}
+        }));
+        let mut sel = selected("azure", "gpt-4o-mini");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": "high"});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("azure resolves");
+        assert_eq!(cfg.effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_google_reads_thinking_level() {
+        // Google `applyGoogleOptions`
+        // (`internal/agent/provider_google.go:52-66`): the
+        // enum-valued key is `thinking_config.thinking_level`
+        // (filled verbatim from the reasoning-effort string for
+        // non-`gemini-2` models); presence of `thinking_config`
+        // blocks the fill.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] =
+            serde_json::json!({"thinking_config": {"thinking_level": "high"}});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
+        assert_eq!(cfg.effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_google_thinking_budget_only_blocks_field() {
+        // `thinking_config` present without `thinking_level`:
+        // Go blocks the fill on `thinking_config` presence
+        // (`provider_google.go:53-54`). The numeric
+        // `thinking_budget` itself stays unread (residual) —
+        // effort resolves None and the snapshot field does not
+        // apply.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"thinking_config": {"thinking_budget": 2000}});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn effort_provider_options_google_ignores_reasoning_effort_key() {
+        // Wrong-kind keys ignored for google too: only
+        // `thinking_config` governs (`provider_google.go:53`).
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"type": "google", "api_key": "g-key"}
+        }));
+        let mut sel = selected("gemini", "gemini-x");
+        sel["reasoning_effort"] = serde_json::json!("medium");
+        sel["provider_options"] = serde_json::json!({"reasoning_effort": "low"});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("google resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_openrouter_reads_nested_reasoning_effort() {
+        // OpenRouter reads the nested `reasoning.effort` object
+        // (`coordinator_options.go:200-206`; the snapshot
+        // `provider_options` map carries the object verbatim,
+        // `internal/config/config.go:101`).
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"api_key": "k"}
+        }));
+        let mut sel = selected("openrouter", "some-model");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning": {"effort": "high"}});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openrouter resolves");
+        assert_eq!(cfg.effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_vercel_reads_nested_reasoning_effort() {
+        // Vercel reads the nested `reasoning.effort` object
+        // (`coordinator_options.go:213-219`).
+        let snap = snapshot(serde_json::json!({
+            "vercel": {"api_key": "k"}
+        }));
+        let mut sel = selected("vercel", "some-model");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning": {"effort": "medium"}});
+        let cfg = resolve_provider_config_with_effort(&snap, &sel, None).expect("vercel resolves");
+        assert_eq!(cfg.effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn effort_provider_options_openrouter_reasoning_without_effort_blocks_field() {
+        // Go blocks the fill on `reasoning` presence, not on
+        // `reasoning.effort` (`coordinator_options.go:200-201`):
+        // a `reasoning` object without an effort (e.g. the
+        // `max_tokens` form) carries no enum effort and the
+        // snapshot field does not apply.
+        let snap = snapshot(serde_json::json!({
+            "openrouter": {"api_key": "k"}
+        }));
+        let mut sel = selected("openrouter", "some-model");
+        sel["reasoning_effort"] = serde_json::json!("low");
+        sel["provider_options"] = serde_json::json!({"reasoning": {"max_tokens": 100}});
+        let cfg =
+            resolve_provider_config_with_effort(&snap, &sel, None).expect("openrouter resolves");
         assert_eq!(cfg.effort, None);
     }
 
