@@ -475,6 +475,32 @@ pub fn resolve_variant(
     description: &str,
     def_names: &[String],
 ) -> Result<ResolvedVariant, String> {
+    resolve_variant_with_mcp(
+        snapshot,
+        parent_agent,
+        requested,
+        description,
+        def_names,
+        &HashSet::new(),
+    )
+}
+
+/// [`resolve_variant`] with the dispatcher's dynamic MCP names:
+/// those names are stripped from every variant allowlist —
+/// fallbacks (write variant's coder tools / a custom agent's
+/// unrestricted set) and explicit lists alike. Go admits MCP
+/// tools solely through the agent's `AllowedMCP` (coordinator
+/// MCP loop), never through `allowed_tools`; the supervisor
+/// gate re-admits them per `allowed_mcp` in its tool_allow
+/// branch, so stripping here cannot lose an admitted tool.
+pub fn resolve_variant_with_mcp(
+    snapshot: &Value,
+    parent_agent: &str,
+    requested: &str,
+    description: &str,
+    def_names: &[String],
+    dynamic_mcp_names: &HashSet<String>,
+) -> Result<ResolvedVariant, String> {
     let requested = if requested.is_empty() {
         "read"
     } else {
@@ -507,6 +533,10 @@ pub fn resolve_variant(
                     .and_then(agent_allowed_tools)
                     .unwrap_or_else(|| def_names.to_vec())
             };
+            let allow: Vec<String> = allow
+                .into_iter()
+                .filter(|name| !dynamic_mcp_names.contains(name))
+                .collect();
             Ok(ResolvedVariant {
                 access: requested.to_string(),
                 agent_label: "task".to_string(),
@@ -556,7 +586,11 @@ pub fn resolve_variant(
                 ));
             }
             let can_write = custom_can_write(allowed.as_deref());
-            let allow = allowed.unwrap_or_else(|| def_names.to_vec());
+            let allow: Vec<String> = allowed
+                .unwrap_or_else(|| def_names.to_vec())
+                .into_iter()
+                .filter(|name| !dynamic_mcp_names.contains(name))
+                .collect();
             let name = agent_cfg
                 .get("name")
                 .and_then(Value::as_str)
@@ -1255,6 +1289,7 @@ fn report_for(
 pub async fn execute_subagent(
     runtime: &Arc<SubagentRuntime>,
     def_names: &[String],
+    dynamic_mcp_names: &HashSet<String>,
     ctx: &ToolCtx,
     call: &ToolCall,
 ) -> proto::ToolResult {
@@ -1277,12 +1312,13 @@ pub async fn execute_subagent(
     } else {
         ctx.agent_name.clone()
     };
-    let resolved = match resolve_variant(
+    let resolved = match resolve_variant_with_mcp(
         &snapshot,
         &parent_agent,
         &params.agent,
         &params.description,
         def_names,
+        dynamic_mcp_names,
     ) {
         Ok(resolved) => resolved,
         Err(text) => return error_result(call, &text),
@@ -1642,6 +1678,49 @@ mod tests {
         );
         // Read still resolves under plan.
         assert!(resolve_variant(&snapshot, "plan", "read", "", &[]).is_ok());
+    }
+
+    #[test]
+    fn resolve_variant_fallbacks_and_explicit_lists_exclude_dynamic_mcp() {
+        // Dynamic MCP names never enter a variant allowlist —
+        // not via the write variant's every-defs fallback, not
+        // via a custom agent's unrestricted fallback, and not
+        // via an explicit list. The gate re-admits admitted
+        // tools through `allowed_mcp` instead.
+        let dynamic: HashSet<String> = ["mcp_mock_echo".to_string()].into_iter().collect();
+        let defs: Vec<String> = ["shell", "read", "mcp_mock_echo", "subagent", "question"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let snapshot = serde_json::json!({
+            "agents": {
+                "coder": {},
+                "open": {"name": "Open"},
+                "listed": {"name": "Listed", "allowed_tools": ["read", "mcp_mock_echo"]},
+            }
+        });
+        let write = resolve_variant_with_mcp(&snapshot, "coder", "write", "", &defs, &dynamic)
+            .expect("write resolves");
+        assert!(
+            write.allow.iter().any(|name| name == "shell"),
+            "fallback keeps static defs: {:?}",
+            write.allow
+        );
+        assert!(
+            !write.allow.iter().any(|name| name == "mcp_mock_echo"),
+            "write fallback excludes dynamic: {:?}",
+            write.allow
+        );
+        let open = resolve_variant_with_mcp(&snapshot, "coder", "open", "", &defs, &dynamic)
+            .expect("custom resolves");
+        assert!(
+            !open.allow.iter().any(|name| name == "mcp_mock_echo"),
+            "custom fallback excludes dynamic: {:?}",
+            open.allow
+        );
+        let listed = resolve_variant_with_mcp(&snapshot, "coder", "listed", "", &defs, &dynamic)
+            .expect("custom resolves");
+        assert_eq!(listed.allow, vec!["read"], "explicit dynamic name stripped");
     }
 
     #[test]

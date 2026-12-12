@@ -2281,17 +2281,19 @@ impl Supervisor {
             .iter()
             .map(|def| def.name.clone())
             .collect();
-        let disabled = snapshot_disabled_tools(&snapshot);
         let effective: Option<HashSet<String>> = if def_names.is_empty() {
             None
         } else if let Some(allow) = &ctx.tool_allow {
-            Some(
-                allow
-                    .iter()
-                    .filter(|name| def_names.contains(*name) && !disabled.contains(*name))
-                    .cloned()
-                    .collect(),
-            )
+            // Subagent/variant context: native names follow the
+            // variant allowlist; dynamic MCP names are admitted
+            // by the child agent's `allowed_mcp` alone.
+            Some(effective_tool_set_for_allow(
+                &snapshot,
+                &agent_name,
+                allow,
+                &def_names,
+                &|name| dispatcher.mcp_route(name),
+            ))
         } else {
             Some(effective_tool_set_with_mcp(
                 &snapshot,
@@ -2537,17 +2539,19 @@ impl Supervisor {
             ctx.agent_name.clone()
         };
         let snapshot = self.config_snapshot_value();
-        let disabled = snapshot_disabled_tools(&snapshot);
+        // Same admission as the step defs and the gate: dynamic
+        // MCP tools enter the catalog only through the agent's
+        // `allowed_mcp`, never through `allowed_tools` alone.
         let effective: HashSet<String> = if def_names.is_empty() {
             HashSet::new()
         } else if let Some(allow) = &ctx.tool_allow {
-            allow
-                .iter()
-                .filter(|name| def_names.contains(*name) && !disabled.contains(*name))
-                .cloned()
-                .collect()
+            effective_tool_set_for_allow(&snapshot, &agent_name, allow, &def_names, &|name| {
+                dispatcher.mcp_route(name)
+            })
         } else {
-            effective_tool_set(&snapshot, &agent_name, &def_names)
+            effective_tool_set_with_mcp(&snapshot, &agent_name, &def_names, &|name| {
+                dispatcher.mcp_route(name)
+            })
         };
         let catalog_names: Vec<String> = defs
             .iter()
@@ -3879,6 +3883,11 @@ impl Supervisor {
         // records the stop reason so the settle reports "stopped"
         // instead of waking a closing workspace).
         self.subagent.stop_all("the workspace was closed");
+        // Synchronous MCP teardown first: reaps owned server
+        // processes within its bound even when no runtime is
+        // current on this thread (the async shutdown spawned
+        // below then becomes a backup no-op).
+        self.mcp.terminate_all_sync(Duration::from_secs(3));
         // Workspace teardown also stops this workspace's
         // background shells (owner-tagged): extract + token-cancel
         // synchronously first — no fire-and-forget window where
@@ -4673,18 +4682,23 @@ impl Supervisor {
         // config snapshot (config changes apply to the next run).
         let policy = self.retry_policy();
 
-        // MCP initialization wait (Go `WaitForInitBudget` at turn
-        // start): bounded by the shared anchored budget measured
-        // from arming. On expiry the turn proceeds with whatever
-        // servers have registered so far and stragglers appear on
-        // a later step or turn; unarmed managers (no MCP servers
-        // configured, or no runtime at construction) return at
-        // once. Cancellation is an error the checks below already
-        // handle as the cancelled terminal.
-        let _ = self
-            .mcp
-            .wait_for_init_budget(run_token, crate::mcp::INIT_WAIT_BUDGET)
-            .await;
+        // MCP initialization wait (Go coordinator): interactive
+        // runs never wait — the tool list is built from whatever
+        // is registered right now and connecting servers appear
+        // on later runs (blocking froze the TUI on the slowest
+        // connect). Non-interactive runs wait once, bounded by
+        // the shared anchored budget; on expiry the turn
+        // proceeds with whatever registered. Unarmed managers
+        // (no MCP servers configured, or no runtime at
+        // construction) return at once. Cancellation is an error
+        // the checks below already handle as the cancelled
+        // terminal.
+        if !self.is_interactive() {
+            let _ = self
+                .mcp
+                .wait_for_init_budget(run_token, crate::mcp::INIT_WAIT_BUDGET)
+                .await;
+        }
 
         // Tool definitions offered on every step: the wired
         // dispatcher's defs (empty when no dispatcher is wired,
@@ -4703,26 +4717,25 @@ impl Supervisor {
                 tool_defs
             } else {
                 let snapshot = self.config_snapshot_value();
+                let agent_label = if opts.agent_label.is_empty() {
+                    self.main_agent()
+                } else {
+                    opts.agent_label.clone()
+                };
+                let route = |name: &str| {
+                    self.tool_dispatcher
+                        .as_ref()
+                        .and_then(|dispatcher| dispatcher.mcp_route(name))
+                };
                 let effective = match &opts.tool_allow {
-                    Some(allow) => {
-                        let disabled = snapshot_disabled_tools(&snapshot);
-                        allow
-                            .iter()
-                            .filter(|name| available.contains(*name) && !disabled.contains(*name))
-                            .cloned()
-                            .collect()
-                    }
+                    Some(allow) => effective_tool_set_for_allow(
+                        &snapshot,
+                        &agent_label,
+                        allow,
+                        &available,
+                        &route,
+                    ),
                     None => {
-                        let agent_label = if opts.agent_label.is_empty() {
-                            self.main_agent()
-                        } else {
-                            opts.agent_label.clone()
-                        };
-                        let route = |name: &str| {
-                            self.tool_dispatcher
-                                .as_ref()
-                                .and_then(|dispatcher| dispatcher.mcp_route(name))
-                        };
                         effective_tool_set_with_mcp(&snapshot, &agent_label, &available, &route)
                     }
                 };
@@ -6923,45 +6936,90 @@ fn effective_tool_set_with_mcp(
     mcp_route: &dyn Fn(&str) -> Option<(String, String)>,
 ) -> HashSet<String> {
     let mut base = effective_tool_set(snapshot, agent_name, available);
-    let dynamic: Vec<String> = available
+    base.retain(|name| mcp_route(name).is_none());
+    let disabled = snapshot_disabled_tools(snapshot);
+    base.extend(mcp_admitted_names(
+        snapshot, agent_name, available, &disabled, mcp_route,
+    ));
+    base
+}
+
+/// Effective set for an explicit allowlist context (subagent
+/// child runs via `tool_allow`, codemode catalogs under a
+/// variant): native names follow the allowlist exactly, while
+/// dynamic MCP names are admitted solely by the agent's
+/// `allowed_mcp` (see [`mcp_admitted_names`]) — an allowlist
+/// entry never admits an MCP tool by itself, and an admitted
+/// MCP tool is reachable even when the allowlist omits it
+/// (variant resolution strips dynamic names; the gate re-admits).
+fn effective_tool_set_for_allow(
+    snapshot: &Value,
+    agent_name: &str,
+    allow: &[String],
+    available: &HashSet<String>,
+    mcp_route: &dyn Fn(&str) -> Option<(String, String)>,
+) -> HashSet<String> {
+    let disabled = snapshot_disabled_tools(snapshot);
+    let mut base: HashSet<String> = allow
         .iter()
-        .filter(|name| mcp_route(name).is_some())
+        .filter(|name| {
+            available.contains(*name) && !disabled.contains(*name) && mcp_route(name).is_none()
+        })
         .cloned()
         .collect();
-    for name in &dynamic {
-        base.remove(name);
-    }
-    if dynamic.is_empty() {
-        return base;
-    }
+    base.extend(mcp_admitted_names(
+        snapshot, agent_name, available, &disabled, mcp_route,
+    ));
+    base
+}
+
+/// Dynamic MCP names in `available` admitted for `agent_name`
+/// under Go coordinator `AllowedMCP` semantics: an absent key
+/// admits all — except `plan`/`task`, whose Go defaults carry
+/// `AllowedMCP: {}` (`config.go` SetupAgents), so a bare
+/// snapshot that never recorded the key denies for those labels;
+/// a present map admits a tool when its server is listed with
+/// an empty list or the raw tool name; malformed (non-object)
+/// values read as a present empty map (fail closed).
+/// `options.disabled_tools` always wins.
+fn mcp_admitted_names(
+    snapshot: &Value,
+    agent_name: &str,
+    available: &HashSet<String>,
+    disabled: &HashSet<String>,
+    mcp_route: &dyn Fn(&str) -> Option<(String, String)>,
+) -> HashSet<String> {
     let allowed_mcp = snapshot_allowed_mcp(snapshot, agent_name);
-    let disabled = snapshot_disabled_tools(snapshot);
-    for name in dynamic {
-        if disabled.contains(&name) {
+    let absent_denies = matches!(agent_name, "plan" | "task");
+    let mut out = HashSet::new();
+    for name in available {
+        if disabled.contains(name) {
             continue;
         }
-        let Some((server, tool)) = mcp_route(&name) else {
+        let Some((server, tool)) = mcp_route(name) else {
             continue;
         };
         let admitted = match &allowed_mcp {
-            None => true,
+            None => !absent_denies,
             Some(map) => match map.get(&server) {
                 Some(tools) => tools.is_empty() || tools.iter().any(|listed| listed == &tool),
                 None => false,
             },
         };
         if admitted {
-            base.insert(name);
+            out.insert(name.clone());
         }
     }
-    base
+    out
 }
 
 /// `agents[<name>].allowed_mcp` from a config snapshot: `None`
-/// when the key is absent (Go nil map: all MCP tools admitted),
-/// `Some` when present as an object (an empty object admits
-/// none). Non-array values read as empty lists; non-string
-/// entries are dropped.
+/// when the key is absent (Go nil map: all MCP tools admitted,
+/// subject to the plan/task bare-default deny in
+/// [`mcp_admitted_names`]), `Some` when present as an object (an
+/// empty object admits none). A present but non-object value is
+/// malformed and fails closed as `Some(empty)`. Non-array values
+/// read as empty lists; non-string entries are dropped.
 fn snapshot_allowed_mcp(
     snapshot: &Value,
     agent_name: &str,
@@ -6970,7 +7028,9 @@ fn snapshot_allowed_mcp(
         .get("agents")
         .and_then(|agents| agents.get(agent_name))
         .and_then(|agent| agent.get("allowed_mcp"))?;
-    let obj = value.as_object()?;
+    let Some(obj) = value.as_object() else {
+        return Some(HashMap::new());
+    };
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for (server, tools) in obj {
         let list = tools
@@ -6987,52 +7047,94 @@ fn snapshot_allowed_mcp(
     Some(out)
 }
 
-/// Subscribes one watcher per MCP server session: list-changed
+/// Subscribes one watcher per MCP server: list-changed
 /// notifications refresh the manager's cached
 /// tools/resources/prompts so the next `tool_defs` reflects the
 /// server (Go `RefreshTools`/`RefreshResources` on events).
-/// Watchers end on workspace-token cancellation or a closed
-/// session channel; lagging receivers resubscribe once.
+/// The watcher rebinds instead of dying: a lagged receiver
+/// refreshes every cache of its server (the missed events are
+/// unknown) and resubscribes; a closed channel means the
+/// session was replaced or removed, so the watcher looks the
+/// server up again and resubscribes to the current session,
+/// waiting with backoff (bounded) while it is absent. The
+/// workspace token ends every wait.
 fn spawn_mcp_list_changed_watchers(mcp: crate::mcp::McpManager, token: CancellationToken) {
     for server in mcp.server_names() {
-        let Some(mut rx) = mcp.subscribe_notifications(&server) else {
-            continue;
-        };
         let mcp = mcp.clone();
         let token = token.clone();
         tokio::spawn(async move {
-            loop {
-                let note = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => break,
-                    note = rx.recv() => note,
-                };
-                match note {
-                    Ok(value) => {
-                        let refresh = CancellationToken::new();
-                        match value.get("method").and_then(Value::as_str) {
-                            Some("notifications/tools/list_changed") => {
-                                let _ = mcp.list_tools(&server, &refresh).await;
-                            }
-                            Some("notifications/resources/list_changed") => {
-                                let _ = mcp.list_resources(&server, &refresh).await;
-                            }
-                            Some("notifications/prompts/list_changed") => {
-                                let _ = mcp.list_prompts(&server, &refresh).await;
-                            }
-                            _ => {}
+            mcp_list_changed_watcher(mcp, server, token).await;
+        });
+    }
+}
+
+/// One server's watcher loop (see
+/// [`spawn_mcp_list_changed_watchers`]): subscribe → serve →
+/// rebind, until the workspace token fires or the server stays
+/// absent past the bounded rebind wait.
+async fn mcp_list_changed_watcher(
+    mcp: crate::mcp::McpManager,
+    server: String,
+    token: CancellationToken,
+) {
+    // Bounded rebind wait while no session exists for the
+    // server: 300 tries at 100ms (~30s) covers slow restarts.
+    const MAX_ABSENT_WAITS: u32 = 300;
+    let mut absent_waits: u32 = 0;
+    'rebind: loop {
+        if token.is_cancelled() {
+            break;
+        }
+        let Some(mut rx) = mcp.subscribe_notifications(&server) else {
+            absent_waits += 1;
+            if absent_waits > MAX_ABSENT_WAITS {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => break 'rebind,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            continue;
+        };
+        absent_waits = 0;
+        loop {
+            let note = tokio::select! {
+                biased;
+                _ = token.cancelled() => break 'rebind,
+                note = rx.recv() => note,
+            };
+            match note {
+                Ok(value) => {
+                    let refresh = CancellationToken::new();
+                    match value.get("method").and_then(Value::as_str) {
+                        Some("notifications/tools/list_changed") => {
+                            let _ = mcp.list_tools(&server, &refresh).await;
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        match mcp.subscribe_notifications(&server) {
-                            Some(fresh) => rx = fresh,
-                            None => break,
+                        Some("notifications/resources/list_changed") => {
+                            let _ = mcp.list_resources(&server, &refresh).await;
                         }
+                        Some("notifications/prompts/list_changed") => {
+                            let _ = mcp.list_prompts(&server, &refresh).await;
+                        }
+                        _ => {}
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Events were missed: refresh every cache of
+                    // this server, then rebind a fresh receiver.
+                    let refresh = CancellationToken::new();
+                    let _ = mcp.list_tools(&server, &refresh).await;
+                    let _ = mcp.list_resources(&server, &refresh).await;
+                    let _ = mcp.list_prompts(&server, &refresh).await;
+                    break;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    // Session replaced or removed: rebind by name.
+                    break;
                 }
             }
-        });
+        }
     }
 }
 
@@ -15861,6 +15963,38 @@ mod tests {
                 && !eff.contains("mcp_other_x"),
             "{eff:?}"
         );
+        // Bare snapshot: plan/task labels deny dynamic tools when
+        // `allowed_mcp` was never recorded (Go SetupAgents defaults
+        // both to `{}`), even though other labels admit on absent.
+        let bare = serde_json::json!({});
+        for label in ["plan", "task"] {
+            let eff = effective_tool_set_with_mcp(&bare, label, &available, &route);
+            assert!(
+                !eff.iter().any(|name| name.starts_with("mcp_")),
+                "{label} bare denies dynamic: {eff:?}"
+            );
+        }
+        // An explicit `allowed_mcp` for plan wins over the default.
+        let snap = serde_json::json!({
+            "agents": {"plan": {"allowed_mcp": {"mock": []}}}
+        });
+        let eff = effective_tool_set_with_mcp(&snap, "plan", &available, &route);
+        assert!(
+            eff.contains("mcp_mock_echo")
+                && eff.contains("mcp_mock_boom")
+                && !eff.contains("mcp_other_x"),
+            "plan explicit admission: {eff:?}"
+        );
+        // Malformed (non-object) `allowed_mcp` fails closed.
+        let snap = serde_json::json!({
+            "agents": {"coder": {"allowed_mcp": "yes"}}
+        });
+        let eff = effective_tool_set_with_mcp(&snap, "coder", &available, &route);
+        assert_eq!(
+            eff,
+            HashSet::from(["read".to_string()]),
+            "malformed allowed_mcp denies dynamic: {eff:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -15913,6 +16047,9 @@ mod tests {
             ]}
         });
         let h = harness_gated("mcpdeny", provider.clone(), Some(config), "normal");
+        // Non-interactive: the turn waits (bounded) for MCP init
+        // before building defs, so the gate sees the ready tool.
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         let rc = tokio::time::timeout(
             Duration::from_secs(20),
@@ -15959,5 +16096,421 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    // --- Fix round 1: subagent admission, codemode catalog, interactive
+    // wait, watcher refresh, synchronous teardown -------------------------
+
+    #[cfg(unix)]
+    fn mcp_python3_ok() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn mcp_mock_config(
+        aux: &std::path::Path,
+        mode: &str,
+        extra_env: serde_json::Value,
+        agents: serde_json::Value,
+    ) -> serde_json::Value {
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_mcp_server.py");
+        let mut env = serde_json::json!({
+            "MOCK_MCP_MODE": mode,
+            "MOCK_MCP_LOG": aux.join("requests.jsonl").display().to_string(),
+            "MOCK_MCP_PIDFILE": aux.join("server.pid").display().to_string(),
+        });
+        if let (Some(dst), Some(src)) = (env.as_object_mut(), extra_env.as_object()) {
+            for (key, value) in src {
+                dst.insert(key.clone(), value.clone());
+            }
+        }
+        let mut config = serde_json::json!({
+            "mcp": {
+                "mock": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": env,
+                    "timeout": 5,
+                }
+            }
+        });
+        if let (Some(dst), Some(src)) = (config.as_object_mut(), agents.as_object()) {
+            for (key, value) in src {
+                dst.insert(key.clone(), value.clone());
+            }
+        }
+        config
+    }
+
+    #[cfg(unix)]
+    async fn wait_mock_ready(supervisor: &Supervisor) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if supervisor.mcp_manager().state("mock") == Some(crate::mcp::McpState::Ready) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mock MCP server never became Ready: {:?}",
+                supervisor.mcp_manager().server_state("mock")
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn mcp_def_names(supervisor: &Supervisor) -> Vec<String> {
+        supervisor
+            .tool_dispatcher
+            .as_ref()
+            .expect("dispatcher wired")
+            .tool_defs()
+            .into_iter()
+            .map(|def| def.name)
+            .collect()
+    }
+
+    /// C1: a write-variant subagent (coder fallback tools, task
+    /// `allowed_mcp` never recorded) cannot call an MCP tool —
+    /// the gate refuses it and the mock log stays free of calls.
+    /// A custom agent whose `allowed_mcp` admits the server can.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_subagent_admission_write_denied_custom_admitted() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        async fn run_variant(
+            tag: &str,
+            agents: Value,
+            requested: &str,
+        ) -> (Vec<proto::ToolResult>, String, Harness) {
+            let aux = temp_data_dir(&format!("{tag}aux"));
+            std::fs::create_dir_all(&aux).expect("aux dir");
+            let config = mcp_mock_config(&aux, "normal", serde_json::json!({}), agents);
+            let provider = StepProvider::new(
+                vec![
+                    vec![
+                        tool_part("c1", "mcp_mock_echo", r#"{"text":"hello"}"#),
+                        ProviderPart::finish("tool_use"),
+                    ],
+                    vec![text("done"), ProviderPart::finish("end_turn")],
+                ],
+                false,
+            );
+            let h = harness_gated(tag, provider, Some(config), "sysadmin");
+            h.supervisor.set_interactive(false);
+            seed_session(&h, "s1");
+            wait_mock_ready(&h.supervisor).await;
+            let snapshot = h.supervisor.snapshot_value();
+            let dispatcher = h
+                .supervisor
+                .tool_dispatcher
+                .clone()
+                .expect("dispatcher wired");
+            let def_names = mcp_def_names(&h.supervisor);
+            let dynamic: HashSet<String> = def_names
+                .iter()
+                .filter(|name| dispatcher.mcp_route(name).is_some())
+                .cloned()
+                .collect();
+            assert!(
+                dynamic.contains("mcp_mock_echo"),
+                "dynamic defs present: {def_names:?}"
+            );
+            let resolved = crate::subagent::resolve_variant_with_mcp(
+                &snapshot, "coder", requested, "", &def_names, &dynamic,
+            )
+            .expect("variant resolves");
+            assert!(
+                !resolved.allow.iter().any(|name| name == "mcp_mock_echo"),
+                "variant allowlist strips dynamic MCP: {:?}",
+                resolved.allow
+            );
+            let opts = RunOptions {
+                tool_allow: Some(resolved.allow),
+                agent_label: resolved.agent_label,
+                is_subagent: true,
+                ..Default::default()
+            };
+            let token = h.supervisor.workspace_token();
+            let rc = tokio::time::timeout(
+                Duration::from_secs(15),
+                h.supervisor.run_active(
+                    &token,
+                    "s1",
+                    "go",
+                    &format!("run-{tag}"),
+                    false,
+                    &[],
+                    &opts,
+                ),
+            )
+            .await
+            .expect("variant run completes");
+            assert!(rc.error.is_empty(), "{rc:?}");
+            let results = tool_results(&h, "s1");
+            let logged = std::fs::read_to_string(aux.join("requests.jsonl")).unwrap_or_default();
+            (results, logged, h)
+        }
+
+        // Write variant: coder carries no `allowed_tools`, so the
+        // fallback is every def minus dynamic names; task's
+        // `allowed_mcp` is absent (bare default denies).
+        let (results, logged, h) = run_variant(
+            "mcpwrite",
+            serde_json::json!({"agents": {"coder": {}}}),
+            "write",
+        )
+        .await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("not available for agent task"),
+            "gate refusal reaches the result: {}",
+            results[0].content
+        );
+        assert!(
+            !logged.contains("tools/call"),
+            "write subagent never reached the mock: {logged}"
+        );
+        h.supervisor.cancel_all();
+
+        // Custom agent admitting mock.echo via allowed_mcp: the
+        // same stripped allowlist still calls successfully.
+        let (results, logged, h) = run_variant(
+            "mcpCustom",
+            serde_json::json!({"agents": {"reviewer": {
+                "name": "Reviewer",
+                "allowed_tools": ["read"],
+                "allowed_mcp": {"mock": ["echo"]}
+            }}}),
+            "reviewer",
+        )
+        .await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+        assert_eq!(results[0].content, "hello");
+        assert!(
+            logged.contains("tools/call"),
+            "custom subagent reached the mock: {logged}"
+        );
+        h.supervisor.cancel_all();
+    }
+
+    /// I1: the codemode catalog follows the same `allowed_mcp`
+    /// admission as the step defs (native `allowed_tools` never
+    /// admits MCP tools by itself; absent `allowed_mcp` admits,
+    /// `{}` denies, a listed server/tool admits).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_codemode_catalog_follows_allowed_mcp_admission() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let cases: Vec<(&str, Value, &str)> = vec![
+            (
+                "mcpCatNil",
+                serde_json::json!({"agents": {"coder": {"allowed_tools": ["read"]}}}),
+                "function",
+            ),
+            (
+                "mcpCatEmpty",
+                serde_json::json!({"agents": {"coder": {
+                    "allowed_tools": ["read"],
+                    "allowed_mcp": {}
+                }}}),
+                "undefined",
+            ),
+            (
+                "mcpCatAdmit",
+                serde_json::json!({"agents": {"coder": {
+                    "allowed_tools": ["read"],
+                    "allowed_mcp": {"mock": ["echo"]}
+                }}}),
+                "function",
+            ),
+        ];
+        for (tag, agents, expect) in cases {
+            let aux = temp_data_dir(&format!("{tag}aux"));
+            std::fs::create_dir_all(&aux).expect("aux dir");
+            let config = mcp_mock_config(&aux, "normal", serde_json::json!({}), agents);
+            let provider = StepProvider::new(gated_scripts(), false);
+            let h = harness_gated(tag, provider, Some(config), "sysadmin");
+            seed_session(&h, "s1");
+            wait_mock_ready(&h.supervisor).await;
+            let ctx = codemode_test_ctx(&h);
+            let outcome = h
+                .supervisor
+                .run_codemode(
+                    &ctx,
+                    "s1",
+                    r#"[typeof tools.mcp_mock_echo].join(",")"#,
+                    &codemode_test_opts(),
+                )
+                .await;
+            assert!(outcome.error.is_none(), "{tag}: {outcome:?}");
+            assert_eq!(outcome.execution.output, expect, "{tag} catalog admission");
+            h.supervisor.cancel_all();
+        }
+    }
+
+    /// I3: an interactive run never waits for MCP init — with a
+    /// wedged-handshake server the turn proceeds immediately
+    /// (tool unknown) instead of blocking on the init budget.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_interactive_run_skips_init_wait() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("mcpintaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let config = mcp_mock_config(
+            &aux,
+            "hang-init",
+            serde_json::json!({}),
+            serde_json::json!({}),
+        );
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("c1", "mcp_mock_echo", r#"{"text":"hi"}"#),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated("mcpint", provider, Some(config), "normal");
+        // Interactive is the default (no set_interactive call).
+        seed_session(&h, "s1");
+        let started = Instant::now();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_run(h.supervisor.clone(), "s1", "run-mcp-int"),
+        )
+        .await
+        .expect("interactive run must not wait for init")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "interactive run blocked on init: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(rc.text, "done", "{rc:?}");
+        let results = tool_results(&h, "s1");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
+        assert!(
+            results[0].content.contains("unknown tool: mcp_mock_echo"),
+            "connecting server absent from this run: {}",
+            results[0].content
+        );
+        h.supervisor.cancel_all();
+    }
+
+    /// I4: after the mock flips its tool set and emits
+    /// `notifications/tools/list_changed`, the advertised defs
+    /// gain the new tool without a restart (same pid).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_list_changed_notification_refreshes_defs_without_restart() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("mcpwatchaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let config = mcp_mock_config(
+            &aux,
+            "normal",
+            serde_json::json!({"MOCK_MCP_NOTIFY_CHANGED": "1"}),
+            serde_json::json!({}),
+        );
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("mcpwatch", provider, Some(config), "sysadmin");
+        seed_session(&h, "s1");
+        wait_mock_ready(&h.supervisor).await;
+        let manager = h.supervisor.mcp_manager();
+        let pid_before = manager.pid("mock").expect("mock pid");
+        assert!(
+            !mcp_def_names(&h.supervisor)
+                .iter()
+                .any(|name| name == "mcp_mock_extra"),
+            "extra tool absent before the change"
+        );
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // Re-notify each round: the watcher may subscribe
+            // just after the first notification races by.
+            manager
+                .call_tool("mock", "notify", &serde_json::json!({}), &token)
+                .await
+                .expect("notify call");
+            if mcp_def_names(&h.supervisor)
+                .iter()
+                .any(|name| name == "mcp_mock_extra")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "defs never refreshed after list_changed: {:?}",
+                mcp_def_names(&h.supervisor)
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(
+            manager.pid("mock"),
+            Some(pid_before),
+            "refresh happened without a restart"
+        );
+        assert_eq!(manager.state("mock"), Some(crate::mcp::McpState::Ready));
+        h.supervisor.cancel_all();
+    }
+
+    /// I5: `cancel_all` from a plain thread (no async runtime)
+    /// synchronously reaps the MCP subprocess within its bound.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_cancel_all_from_plain_thread_reaps_server() {
+        if !mcp_python3_ok() {
+            return;
+        }
+        let aux = temp_data_dir("mcptermaux");
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let config = mcp_mock_config(&aux, "normal", serde_json::json!({}), serde_json::json!({}));
+        let provider = StepProvider::new(gated_scripts(), false);
+        let h = harness_gated("mcpterm", provider, Some(config), "normal");
+        seed_session(&h, "s1");
+        wait_mock_ready(&h.supervisor).await;
+        let pid = h.supervisor.mcp_manager().pid("mock").expect("mock pid") as i32;
+        let supervisor = h.supervisor.clone();
+        let started = Instant::now();
+        // A fresh OS thread carries no tokio runtime: only the
+        // synchronous terminate path can reap the server here.
+        std::thread::spawn(move || supervisor.cancel_all())
+            .join()
+            .expect("teardown thread joins");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "sync teardown bounded: {:?}",
+            started.elapsed()
+        );
+        // SAFETY: signal 0 probes existence; no memory is dereferenced.
+        assert!(
+            (unsafe { libc::kill(pid, 0) }) != 0,
+            "mock MCP pid {pid} survived synchronous teardown"
+        );
     }
 }

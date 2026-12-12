@@ -45,7 +45,11 @@ def result(req_id, value):
     send({"jsonrpc": "2.0", "id": req_id, "result": value})
 
 
+CHANGED = False
+
+
 def main():
+    global CHANGED
     if PIDFILE:
         with open(PIDFILE, "w", encoding="utf-8") as fh:
             fh.write(str(os.getpid()))
@@ -93,60 +97,64 @@ def main():
             else:
                 result(req_id, {})
         elif method == "tools/list":
-            result(
-                req_id,
+            tools = [
                 {
-                    "tools": [
-                        {
-                            "name": "echo",
-                            "description": "Echo text back",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"text": {"type": "string"}},
-                                "required": ["text"],
-                            },
-                        },
-                        {
-                            "name": "boom",
-                            "description": "Exit without answering",
-                            "inputSchema": {"type": "object", "properties": {}},
-                        },
-                        {
-                            "name": "picture",
-                            "description": "Return an image",
-                            "inputSchema": {"type": "object", "properties": {}},
-                        },
-                        {
-                            "name": "notify",
-                            "description": "Send a notification, then answer",
-                            "inputSchema": {"type": "object", "properties": {}},
-                        },
-                        {
-                            "name": "envprobe",
-                            "description": "Report selected env vars",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "keys": {"type": "array", "items": {"type": "string"}}
-                                },
-                            },
-                        },
-                        {
-                            "name": "slow",
-                            "description": "Sleep then answer",
-                            "inputSchema": {"type": "object", "properties": {}},
-                        },
-                        {
-                            "name": "flood",
-                            "description": "Echo a large text argument",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"text": {"type": "string"}},
-                            },
-                        },
-                    ]
+                    "name": "echo",
+                    "description": "Echo text back",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"],
+                    },
                 },
-            )
+                {
+                    "name": "boom",
+                    "description": "Exit without answering",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "picture",
+                    "description": "Return an image",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "notify",
+                    "description": "Send a notification, then answer",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "envprobe",
+                    "description": "Report selected env vars",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "keys": {"type": "array", "items": {"type": "string"}}
+                        },
+                    },
+                },
+                {
+                    "name": "slow",
+                    "description": "Sleep then answer",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "flood",
+                    "description": "Echo a large text argument",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                },
+            ]
+            if CHANGED:
+                tools.append(
+                    {
+                        "name": "extra",
+                        "description": "Appears after list_changed",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                )
+            result(req_id, {"tools": tools})
         elif method == "tools/call":
             name = params.get("name", "")
             arguments = params.get("arguments") or {}
@@ -186,6 +194,17 @@ def main():
                     },
                 )
             elif name == "notify":
+                if os.environ.get("MOCK_MCP_NOTIFY_CHANGED") == "1":
+                    # Flip the advertised tool set and announce it:
+                    # the next tools/list gains the "extra" tool.
+                    CHANGED = True
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed",
+                            "params": {},
+                        }
+                    )
                 send(
                     {
                         "jsonrpc": "2.0",

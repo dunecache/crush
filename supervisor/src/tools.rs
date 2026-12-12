@@ -998,7 +998,15 @@ impl ToolRegistry {
     /// fallback allowlists.
     async fn execute_subagent(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
         let def_names: Vec<String> = self.tool_defs().into_iter().map(|def| def.name).collect();
-        crate::subagent::execute_subagent(&self.subagent, &def_names, ctx, call).await
+        // Dynamic MCP names route through Ready sessions; variant
+        // resolution strips them from every allowlist (admission
+        // is the gate's `allowed_mcp` job, never `allowed_tools`).
+        let dynamic_mcp: HashSet<String> = def_names
+            .iter()
+            .filter(|name| self.resolve_mcp_tool(name).is_some())
+            .cloned()
+            .collect();
+        crate::subagent::execute_subagent(&self.subagent, &def_names, &dynamic_mcp, ctx, call).await
     }
 
     // --- Execute tool executor -------------------------------------------------

@@ -885,6 +885,95 @@ async fn terminate_transport(
     session.exit_notify.notify_waiters();
 }
 
+/// Synchronous twin of the async transport teardown (see
+/// [`McpManager::terminate_all_sync`]): same pending-drain and
+/// generation retirement, then process-group SIGTERM -> SIGKILL
+/// with `waitpid` polling instead of the async child waiter. The
+/// async reader/waiter tasks observe the bumped generation and
+/// stand down; an externally reaped child surfaces there as a
+/// waiter error, which that path already treats as exited.
+fn terminate_session_sync(session: &Arc<ServerSession>, timeout: Duration) {
+    let (pid, pending): (Option<u32>, Vec<oneshot::Sender<Result<Value, McpError>>>) = {
+        let mut inner = lock(&session.inner);
+        inner.shutdown = true;
+        inner.state = McpState::Closed;
+        (inner.pid, inner.pending.drain().map(|(_, tx)| tx).collect())
+    };
+    for tx in pending {
+        let _ = tx.send(Err(McpError::Transport("server terminated".to_string())));
+    }
+    // Best-effort stdin close so well-behaved servers see EOF;
+    // the tokio mutex try-works without a runtime when uncontended.
+    if let Ok(mut writer) = session.writer.try_lock() {
+        *writer = None;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let phase = if timeout.is_zero() {
+            Duration::ZERO
+        } else {
+            (timeout / 3).max(Duration::from_millis(10))
+        };
+        if !pid_gone_sync(pid, phase) {
+            let _ = signal_group(pid, libc::SIGTERM);
+            if !pid_gone_sync(pid, phase) {
+                let _ = signal_group(pid, libc::SIGKILL);
+                pid_gone_sync(pid, phase + Duration::from_secs(1));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    {
+        let mut inner = lock(&session.inner);
+        inner.generation += 1;
+        inner.exited = true;
+    }
+    session.exit_notify.notify_waiters();
+}
+
+/// Polls until `pid` is reaped or within `timeout` elapses:
+/// `waitpid(WNOHANG)` reaps a zombie we own; `ECHILD` means the
+/// async waiter already reaped it (the process is gone either
+/// way); `kill(pid, 0)` ESRCH covers the reused-pid gap. Plain
+/// `std::thread::sleep` pacing — no runtime involved.
+#[cfg(unix)]
+fn pid_gone_sync(pid: u32, timeout: Duration) -> bool {
+    let Ok(pid_i) = i32::try_from(pid) else {
+        return true;
+    };
+    if pid_i <= 0 {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: `waitpid` takes plain ints; `status` is a plain
+        // int out-param. WNOHANG never blocks.
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid_i, &mut status, libc::WNOHANG) };
+        if rc == pid_i {
+            return true;
+        }
+        if rc == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return true;
+            }
+        }
+        // SAFETY: signal 0 probes existence only.
+        if unsafe { libc::kill(pid_i, 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Queues one framed message for the writer task, racing queue
 /// acquisition/send against the caller token (biased: cancellation
 /// wins ties). A cancelled queueing returns [`McpError::Cancelled`]
@@ -1483,6 +1572,28 @@ impl McpManager {
         }
         for handle in handles {
             let _ = handle.await;
+        }
+        *lock(&self.inner.last_started) = None;
+        let mut init = lock(&self.inner.init);
+        init.started = false;
+        let _ = init.done.send(true);
+    }
+
+    /// Synchronous bounded teardown of every session, callable
+    /// from a plain thread with no async runtime (workspace
+    /// delete/teardown must reap owned subprocesses even when no
+    /// runtime is current to spawn the async shutdown on). Fails
+    /// pending requests, best-effort closes stdin, then escalates
+    /// SIGTERM -> SIGKILL to each process group, polling
+    /// `waitpid(WNOHANG)` with `std::thread::sleep` until the
+    /// child is reaped (or already reaped by the async waiter).
+    /// Sessions end Closed; bounded by `timeout` plus a short
+    /// reap allowance, like [`McpManager::shutdown_all`].
+    pub fn terminate_all_sync(&self, timeout: Duration) {
+        let sessions: Vec<Arc<ServerSession>> =
+            lock(&self.inner.sessions).values().cloned().collect();
+        for session in &sessions {
+            terminate_session_sync(session, timeout);
         }
         *lock(&self.inner.last_started) = None;
         let mut init = lock(&self.inner.init);
