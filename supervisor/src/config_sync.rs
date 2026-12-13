@@ -255,6 +255,17 @@ impl ConfigSnapshot {
         ) else {
             return 0;
         };
+        self.context_window_for(provider, model)
+    }
+
+    /// The `context_window` of catalog model `(provider, model)` in
+    /// this snapshot, mirroring Go's `Config.GetModel` search order
+    /// (`models`, then `chatgpt_models`, then `grok_models` under
+    /// `providers[<provider>]`): the first entry whose `id` matches
+    /// wins and its window is returned as-is (0 when the entry
+    /// carries none or a non-integer); no match anywhere yields 0
+    /// (Go's unknown-window sentinel: auto-summarize never fires).
+    pub fn context_window_for(&self, provider: &str, model: &str) -> i64 {
         if provider.is_empty() || model.is_empty() {
             return 0;
         }
@@ -698,6 +709,25 @@ mod tests {
             let snap = ConfigSnapshot::from_value(value.clone());
             assert_eq!(snap.selected_model_context_window(), 0, "{value}");
         }
+
+        // Direct (provider, model) lookup for override models: same
+        // catalog search, first match wins even when its window is
+        // absent (0, no fall-through to later catalogs).
+        let snap = ConfigSnapshot::from_value(json!({
+            "providers": {"p1": {"id": "p1",
+                "models": [{"id": "m1"}],
+                "grok_models": [{"id": "m1", "context_window": 333}]
+            }}
+        }));
+        assert_eq!(
+            snap.context_window_for("p1", "m1"),
+            0,
+            "first match (no cw) wins"
+        );
+        assert_eq!(snap.context_window_for("p1", "ghost"), 0);
+        assert_eq!(snap.context_window_for("ghost", "m1"), 0);
+        assert_eq!(snap.context_window_for("", "m1"), 0);
+        assert_eq!(snap.context_window_for("p1", ""), 0);
     }
 
     #[test]

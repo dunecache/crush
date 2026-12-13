@@ -1192,6 +1192,16 @@ pub struct RunOptions {
     /// it also rides here so the run's own resolution fallback
     /// carries the same override.
     pub effort_override: Option<String>,
+    /// Context window of this run's model when the run carries a
+    /// model override (a subagent child's `provider/model` segment):
+    /// the budget trigger reads the RUN model's window (Go
+    /// `call.Model.CatwalkCfg.ContextWindow`), not the workspace
+    /// selection's. `None` = no override (use the workspace selected
+    /// model's window); `Some(0)` = override model with unknown
+    /// window (never triggers, no fallback to the workspace window).
+    /// Computed at override resolution in the subagent dispatch
+    /// (stub/fixed resolution keeps `None`, as today).
+    pub context_window: Option<i64>,
     /// True for a subagent child run: PreToolUse hooks are
     /// suppressed for the child's own tool calls (Go
     /// `wrapToolsWithHooks(..., isSubAgent=true)`).
@@ -1222,6 +1232,7 @@ impl std::fmt::Debug for RunOptions {
             .field("agent_label", &self.agent_label)
             .field("provider_override", &self.provider_override.is_some())
             .field("effort_override", &self.effort_override)
+            .field("context_window", &self.context_window)
             .field("is_subagent", &self.is_subagent)
             .field("report_part", &self.report_part.is_some())
             .field("channel", &self.channel.as_ref().map(|c| &c.server))
@@ -5217,6 +5228,7 @@ impl Supervisor {
             agent_label: self.main_agent(),
             provider_override: None,
             effort_override: None,
+            context_window: None,
             is_subagent: false,
             // A wake turn (or a queued report successor) carries
             // its report part; ordinary turns carry none.
@@ -6262,7 +6274,12 @@ impl Supervisor {
                 // (the overflow path's rebuild). A PreCompact block
                 // or a summarize failure ends the run as an error.
                 match self
-                    .maybe_budget_compact(session_id, run_token, budget_compacted)
+                    .maybe_budget_compact(
+                        session_id,
+                        run_token,
+                        budget_compacted,
+                        opts.context_window,
+                    )
                     .await
                 {
                     BudgetCompactOutcome::NotDue => {}
@@ -6357,7 +6374,7 @@ impl Supervisor {
             // PreCompact block or a summarize failure ends the run as
             // an error instead.
             match self
-                .maybe_budget_compact(session_id, run_token, budget_compacted)
+                .maybe_budget_compact(session_id, run_token, budget_compacted, opts.context_window)
                 .await
             {
                 BudgetCompactOutcome::NotDue | BudgetCompactOutcome::Compacted => {}
@@ -6659,6 +6676,7 @@ impl Supervisor {
         session_id: &str,
         run_token: &CancellationToken,
         already_compacted: bool,
+        run_context_window: Option<i64>,
     ) -> BudgetCompactOutcome {
         if already_compacted {
             return BudgetCompactOutcome::NotDue;
@@ -6668,8 +6686,12 @@ impl Supervisor {
             Ok(Some(session)) => (session.prompt_tokens, session.completion_tokens),
             _ => return BudgetCompactOutcome::NotDue,
         };
+        // The run model's window: an override child's catalog window
+        // when present (`Some(0)` = unknown, never fires), else the
+        // workspace selected model's (Go `call.Model`).
+        let cw = run_context_window.unwrap_or_else(|| self.selected_model_context_window());
         if !budget_trigger(
-            self.selected_model_context_window(),
+            cw,
             prompt_tokens,
             completion_tokens,
             self.disable_auto_summarize(),

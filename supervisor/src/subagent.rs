@@ -1334,6 +1334,11 @@ pub async fn execute_subagent(
     // validation — is skipped, as before).
     let mut provider_override: Option<Arc<dyn Provider>> = None;
     let mut effort_override: Option<String> = None;
+    // Catalog context window of the override model (real-resolution
+    // path only; stub/fixed dispatch keeps `None`): the child's
+    // budget trigger reads the override model's window, Go parity
+    // (`call.Model.CatwalkCfg.ContextWindow`).
+    let mut context_window: Option<i64> = None;
     let mut model_display = if params.model.is_empty() {
         supervisor.selected_model_display()
     } else {
@@ -1356,6 +1361,10 @@ pub async fn execute_subagent(
                         Ok(resolved_provider) => provider_override = Some(resolved_provider),
                         Err(err) => return error_result(call, &err.message),
                     }
+                    context_window = Some(
+                        crate::config_sync::ConfigSnapshot::from_value(snapshot.clone())
+                            .context_window_for(&provider, &model),
+                    );
                 }
                 display
             }
@@ -1416,6 +1425,9 @@ pub async fn execute_subagent(
         if let Some(stored_effort) = stored.effort_override.clone() {
             effort_override = Some(stored_effort);
         }
+        if let Some(stored_cw) = stored.context_window {
+            context_window = Some(stored_cw);
+        }
         model_display = entry.model_display.clone();
     }
 
@@ -1471,6 +1483,7 @@ pub async fn execute_subagent(
         agent_label: resolved.agent_label.clone(),
         provider_override,
         effort_override,
+        context_window,
         is_subagent: true,
         report_part: None,
         channel: None,
@@ -3187,6 +3200,222 @@ mod tests {
                 && resumed.contains("continue the inspection"),
             "resume ran in the same child transcript: {resumed}"
         );
+    }
+
+    // --- Budget trigger uses the child run model's context window --
+    //
+    // Same real-resolution loopback drive as the effort-resume tests,
+    // with snapshot catalog `context_window` entries. The child
+    // session is pre-seeded (linked to the parent) with token totals;
+    // the loopback reply reports no usage, so the seeded totals are
+    // exactly what the step-boundary predicate sees.
+    struct BudgetOverrideDrive {
+        runtime: Arc<SubagentRuntime>,
+        ws_id: String,
+        data_dir: std::path::PathBuf,
+        parent_session: String,
+        captured: Arc<Mutex<Vec<Value>>>,
+        registry: Registry,
+    }
+
+    async fn budget_override_drive(tag: &str, parent_cw: i64) -> BudgetOverrideDrive {
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let (base, captured) = spawn_child_capture_server(None).await;
+        let config = serde_json::json!({
+            "providers": {
+                "openai": {
+                    "type": "openai", "api_key": "test-key", "base_url": base,
+                    "models": [
+                        {"id": "parent-model", "context_window": parent_cw},
+                        {"id": "child-model", "context_window": 10_000}
+                    ]
+                }
+            },
+            "models": {
+                "large": {"model": "parent-model", "provider": "openai"}
+            },
+        });
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let data_dir = std::env::temp_dir().join(format!(
+            "crush-sup-budget-override-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(config),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let parent_session = "parent-1".to_string();
+        registry
+            .with_db(&ws.id, |db: &Db| {
+                let mut params = CreateSessionParams::new(parent_session.clone(), "Parent");
+                params.directory = Some(data_dir.display().to_string());
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed parent session");
+        let injected: Arc<dyn Provider> = Arc::new(NotConfiguredProvider);
+        let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), Broker::new(), injected);
+        supervisor.set_interactive(false);
+        let runtime = Arc::new(SubagentRuntime::new());
+        runtime.attach(supervisor);
+        BudgetOverrideDrive {
+            runtime,
+            ws_id: ws.id,
+            data_dir,
+            parent_session,
+            captured,
+            registry,
+        }
+    }
+
+    fn seed_budget_child(h: &BudgetOverrideDrive, child_id: &str, prompt_tokens: i64) {
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                let mut params = CreateSessionParams::new(child_id, "Child");
+                params.parent_session_id = Some(h.parent_session.clone());
+                params.directory = Some(h.data_dir.display().to_string());
+                params.prompt_tokens = prompt_tokens;
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed child session");
+    }
+
+    async fn drive_budget_call(
+        h: &BudgetOverrideDrive,
+        call_id: &str,
+        input: Value,
+    ) -> proto::ToolResult {
+        let ctx = ToolCtx {
+            workspace_id: h.ws_id.clone(),
+            session_id: h.parent_session.clone(),
+            run_token: CancellationToken::new(),
+            session_dir: h.data_dir.clone(),
+            agent_name: String::new(),
+            tool_allow: None,
+            message_id: "msg-effort".to_string(),
+            is_subagent: false,
+            channel_origin: String::new(),
+        };
+        let call = ToolCall {
+            id: call_id.to_string(),
+            name: "subagent".to_string(),
+            input: input.to_string(),
+        };
+        let defs: Vec<String> = Vec::new();
+        let dynamic: HashSet<String> = HashSet::new();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_subagent(&h.runtime, &defs, &dynamic, &ctx, &call),
+        )
+        .await
+        .expect("subagent call completes within bound")
+    }
+
+    fn budget_child_row(h: &BudgetOverrideDrive, child_id: &str) -> crate::db::Session {
+        h.registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.get_session(child_id)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?
+                    .ok_or_else(|| crate::workspace::RegistryError::Db("child missing".into()))
+            })
+            .expect("child row")
+    }
+
+    #[tokio::test]
+    async fn budget_child_uses_override_model_context_window() {
+        // Workspace cw=300_000 (threshold 20_000) would never fire at
+        // 9_000 seeded tokens; the override model's cw=10_000
+        // (threshold 2_000, remaining 1_000) must fire instead — Go
+        // reads cw from the run's model (`call.Model`, agent.go:978,
+        // :1334), which for an override child is the override model.
+        let h = budget_override_drive("override", 300_000).await;
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+        seed_budget_child(&h, &child_id, 9_000);
+
+        let result = drive_budget_call(
+            &h,
+            "call-1",
+            serde_json::json!({
+                "description": "budget child",
+                "prompt": "inspect the workspace",
+                "sessionID": child_id,
+                "model": "openai/child-model",
+            }),
+        )
+        .await;
+        assert!(!result.is_error, "child dispatch ok: {result:?}");
+        assert!(result.content.contains("child answer"), "{result:?}");
+
+        let captured = h.captured.lock().expect("capture mutex").clone();
+        assert_eq!(
+            captured.len(),
+            2,
+            "child step + budget summarize call: {captured:?}"
+        );
+        assert_eq!(captured[0]["model"], "child-model", "{}", captured[0]);
+        let row = budget_child_row(&h, &child_id);
+        assert!(
+            row.summary_message_id.is_some(),
+            "budget compaction ran on the child session: {row:?}"
+        );
+        assert_eq!(row.prompt_tokens, 0, "summary rollup reset child totals");
+        let has_summary = h
+            .registry
+            .with_db(&h.ws_id, |db: &Db| {
+                db.list_messages(&child_id)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))
+            })
+            .expect("child messages")
+            .iter()
+            .any(|m| m.is_summary_message == 1);
+        assert!(has_summary, "summary row persisted on the child session");
+    }
+
+    #[tokio::test]
+    async fn budget_child_unknown_override_cw_never_triggers() {
+        // Inverse: workspace cw=10_000 WOULD fire at the seeded
+        // totals, but the override model has no catalog entry
+        // (cw=0) — Some(0) semantics: never trigger, no fallback to
+        // the workspace window.
+        let h = budget_override_drive("unknown-override", 10_000).await;
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+        seed_budget_child(&h, &child_id, 9_000);
+
+        let result = drive_budget_call(
+            &h,
+            "call-1",
+            serde_json::json!({
+                "description": "budget child",
+                "prompt": "inspect the workspace",
+                "sessionID": child_id,
+                "model": "openai/unknown-model",
+            }),
+        )
+        .await;
+        assert!(!result.is_error, "child dispatch ok: {result:?}");
+        assert!(result.content.contains("child answer"), "{result:?}");
+
+        let captured = h.captured.lock().expect("capture mutex").clone();
+        assert_eq!(
+            captured.len(),
+            1,
+            "no summarize call consumed: {captured:?}"
+        );
+        let row = budget_child_row(&h, &child_id);
+        assert!(
+            row.summary_message_id.is_none(),
+            "override cw=0 never compacts: {row:?}"
+        );
+        assert_eq!(row.prompt_tokens, 9_000, "totals untouched");
     }
 
     #[tokio::test]
