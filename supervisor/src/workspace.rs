@@ -116,6 +116,27 @@ impl From<db::DbError> for RegistryError {
     }
 }
 
+/// Credential decoded from a `POST .../config/provider-key` request,
+/// mirroring Go's `proto.ConfigProviderKeyRequest.DecodeAPIKey`
+/// (`internal/proto/requests.go:64`): a plain string API key, or an
+/// `oauth.Token`. The server handler performs the wire decode (and
+/// its Go error texts); this registry applies the store semantics.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderCredential {
+    /// Plain string API key (Go `APIKeyKindString`).
+    ApiKey(String),
+    /// OAuth token (Go `APIKeyKindOAuth`): the token JSON stored
+    /// verbatim at `providers.<id>.oauth`, plus the extracted
+    /// `access_token` Go mirrors into `providers.<id>.api_key` for
+    /// every provider except OpenAI.
+    OAuth {
+        /// Token JSON value, stored as sent.
+        token: Value,
+        /// The token's `access_token` field (empty when absent).
+        access_token: String,
+    },
+}
+
 /// One client's claim on a workspace.
 #[derive(Debug, Clone, Default)]
 struct ClientState {
@@ -343,6 +364,11 @@ pub struct Registry {
     /// A leaf lock: it is never held while acquiring another lock,
     /// so supervisors may mirror into it under their own lock.
     session_busy: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Per-provider credential refresh locks (Go `withRefreshLock`):
+    /// one mutex per provider id, created on demand by
+    /// [`Registry::refresh_lock_for`]. A leaf lock map: the map
+    /// guard is dropped before the per-provider mutex is taken.
+    refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Graceful-shutdown callback invoked when the idle timer fires
     /// (Go `shutdownFn`); `None` disables idle scheduling entirely,
     /// as in Go. Set by the server at startup; a leaf lock, never
@@ -402,6 +428,7 @@ impl Registry {
             data_dir,
             db_pool: Arc::new(DbPool::new()),
             session_busy: Arc::new(Mutex::new(HashSet::new())),
+            refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
         }
     }
@@ -1272,6 +1299,136 @@ impl Registry {
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
         ws.config.apply_remove(key);
+        Ok(())
+    }
+
+    /// The per-provider credential refresh lock (Go
+    /// `withRefreshLock` / `refreshLockPath` in
+    /// `internal/config/store.go`): one in-process mutex per
+    /// provider id, created on demand and shared by every clone of
+    /// this registry. The OAuth-token branch of
+    /// [`Registry::config_apply_provider_key`] holds it across the
+    /// credential write, and the refresh-oauth path reuses the same
+    /// locks around its token exchange, so a peer exchange cannot
+    /// land on top of a credential the user just stored
+    /// interactively. Unlike Go's cross-process flock (best-effort
+    /// deadlines: 10s on credential writes, 45s on refresh, running
+    /// the write anyway on timeout) this is process-local
+    /// coordination only: the mutex blocks until acquired and no
+    /// other supervisor process participates.
+    pub fn refresh_lock_for(&self, provider_id: &str) -> Arc<Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .expect("provider refresh lock map mutex poisoned")
+            .entry(provider_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Applies a `config/provider-key` credential to the workspace
+    /// snapshot, mirroring Go's `ConfigStore.SetProviderAPIKey`
+    /// (`internal/config/store.go:611`) field-for-field:
+    ///
+    /// - string kind: writes `providers.<id>.api_key`; for OpenAI
+    ///   also removes `oauth` + `chatgpt_models`, for xAI also
+    ///   removes `oauth` + `grok_models` (either credential, never
+    ///   both). Other providers keep any existing `oauth`.
+    /// - oauth kind: writes `providers.<id>.oauth` verbatim and,
+    ///   for every provider except OpenAI, mirrors `access_token`
+    ///   into `providers.<id>.api_key`; for OpenAI instead removes
+    ///   the prior `api_key` (Go's token branch does *not* remove
+    ///   `chatgpt_models` — the post-login catalog refetch owns
+    ///   that field). The write runs under the per-provider
+    ///   refresh lock (`withRefreshLock` parity).
+    ///
+    /// Lock ordering: the refresh lock is always acquired BEFORE
+    /// the registry lock taken here (refresh-before-config-write);
+    /// the snapshot write itself is registry-internal, and no path
+    /// acquires a refresh lock while holding the registry lock.
+    ///
+    /// Scope semantics (Go `SetConfigField(s)`/`RemoveConfigField`
+    /// `store.go:402`): Go persists each field to the scope's
+    /// config file (global `~/.local/share/crush/crush.json`,
+    /// workspace `.crush/crush.json`) under an in-process mutex
+    /// plus cross-process flock, then reloads. The supervisor has
+    /// no config-file loader and no persisted config store: the
+    /// per-workspace snapshot (seeded from the client's create
+    /// payload, first-wins on duplicate create) is the single
+    /// source of truth for config reads and provider resolution,
+    /// so both scopes write that one snapshot — a global-scope
+    /// key is snapshot-local here, not shared via a global file.
+    /// Same divergence as `config/set` (see
+    /// `config_sync::SCOPE_GLOBAL`).
+    ///
+    /// Provider existence: Go synthesizes a missing provider entry
+    /// from its known-provider catalog, or errors `provider with
+    /// ID %s not found in known providers` (500) when the id is
+    /// unknown there. The snapshot carries no catalog, so a
+    /// missing `providers.<id>` entry is created by the write
+    /// itself, matching `config/set` behavior for new paths.
+    ///
+    /// Deliberately not ported (best-effort Go side effects with
+    /// no supervisor counterpart yet): the post-login model
+    /// catalog refetches (Hyper/OpenAI/xAI) and Copilot's
+    /// in-memory-only `SetupGitHubCopilot` header copy.
+    pub fn config_apply_provider_key(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        credential: ProviderCredential,
+    ) -> Result<(), RegistryError> {
+        // Refresh-before-config-write ordering: the per-provider
+        // refresh lock is taken (oauth branch only, as in Go)
+        // before the registry lock inside the write below, and is
+        // held across that write.
+        let refresh_lock = match &credential {
+            ProviderCredential::OAuth { .. } => Some(self.refresh_lock_for(provider_id)),
+            ProviderCredential::ApiKey(_) => None,
+        };
+        let _refresh_guard = refresh_lock
+            .as_ref()
+            .map(|lock| lock.lock().expect("provider refresh mutex poisoned"));
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let previous = ws.config.clone();
+        match &credential {
+            ProviderCredential::ApiKey(api_key) => {
+                ws.config.apply_set(
+                    &format!("providers.{provider_id}.api_key"),
+                    Value::String(api_key.clone()),
+                );
+                if provider_id == "openai" {
+                    ws.config.apply_remove("providers.openai.oauth");
+                    ws.config.apply_remove("providers.openai.chatgpt_models");
+                }
+                if provider_id == "xai" {
+                    ws.config.apply_remove("providers.xai.oauth");
+                    ws.config.apply_remove("providers.xai.grok_models");
+                }
+            }
+            ProviderCredential::OAuth {
+                token,
+                access_token,
+            } => {
+                ws.config
+                    .apply_set(&format!("providers.{provider_id}.oauth"), token.clone());
+                if provider_id == "openai" {
+                    ws.config.apply_remove("providers.openai.api_key");
+                } else {
+                    ws.config.apply_set(
+                        &format!("providers.{provider_id}.api_key"),
+                        Value::String(access_token.clone()),
+                    );
+                }
+            }
+        }
+        if let Err(msg) = crate::gate::validate_hook_matchers(ws.config.as_value()) {
+            ws.config = previous;
+            return Err(RegistryError::InvalidConfig(msg));
+        }
         Ok(())
     }
 

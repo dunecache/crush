@@ -852,6 +852,342 @@ fn workspace_config_set_get_remove_and_model() {
     server.shutdown_and_wait();
 }
 
+fn post_provider_key(server: &Server, ws_id: &str, body: &str) -> (u16, String) {
+    http(
+        server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/provider-key"),
+        Some(body),
+    )
+    .expect("post provider-key")
+}
+
+fn get_workspace_config(server: &Server, ws_id: &str) -> serde_json::Value {
+    let (status, body) = http(
+        server,
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/config"),
+        None,
+    )
+    .expect("get config");
+    assert_eq!(status, 200, "get config: {status} {body}");
+    json(&body)
+}
+
+fn seed_config_set(server: &Server, ws_id: &str, key: &str, value: &str) {
+    let body = format!(r#"{{"scope":0,"key":{key:?},"value":{value}}}"#);
+    let (status, resp) = http(
+        server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/set"),
+        Some(&body),
+    )
+    .expect("seed config set");
+    assert_eq!(status, 200, "seed {key}: {status} {resp}");
+}
+
+#[test]
+fn workspace_config_provider_key_string_kind_sets_api_key() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"string","api_key":"sk-ant-test"}"#,
+    );
+    assert_eq!(status, 200, "provider-key string: {status} {body}");
+    assert!(
+        body.is_empty(),
+        "provider-key answers an empty 200: {body:?}"
+    );
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["anthropic"]["api_key"], "sk-ant-test",
+        "api_key written to snapshot: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_openai_string_removes_oauth_and_chatgpt_models() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.openai.oauth",
+        r#"{"access_token":"old-token"}"#,
+    );
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.openai.chatgpt_models",
+        r#"[{"id":"gpt-x"}]"#,
+    );
+    seed_config_set(&server, &ws_id, "providers.openai.api_key", r#""sk-old""#);
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"openai","kind":"string","api_key":"sk-new"}"#,
+    );
+    assert_eq!(status, 200, "provider-key openai string: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["openai"];
+    assert_eq!(entry["api_key"], "sk-new", "new key stored: {cfg}");
+    assert!(
+        entry.get("oauth").is_none(),
+        "openai string kind removes oauth: {cfg}"
+    );
+    assert!(
+        entry.get("chatgpt_models").is_none(),
+        "openai string kind removes chatgpt_models: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_xai_string_removes_oauth_and_grok_models() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.xai.oauth",
+        r#"{"access_token":"old-token"}"#,
+    );
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.xai.grok_models",
+        r#"[{"id":"grok-x"}]"#,
+    );
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":1,"provider_id":"xai","kind":"string","api_key":"sk-xai-new"}"#,
+    );
+    assert_eq!(status, 200, "provider-key xai string: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["xai"];
+    assert_eq!(entry["api_key"], "sk-xai-new", "new key stored: {cfg}");
+    assert!(
+        entry.get("oauth").is_none(),
+        "xai string kind removes oauth: {cfg}"
+    );
+    assert!(
+        entry.get("grok_models").is_none(),
+        "xai string kind removes grok_models: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_unknown_kind_is_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"x","api_key":"whatever"}"#,
+    );
+    assert_eq!(status, 400, "unknown kind: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "unsupported api key kind \"x\"",
+        "Go DecodeAPIKey text: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_malformed_string_is_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"string","api_key":123}"#,
+    );
+    assert_eq!(status, 400, "malformed string payload: {status} {body}");
+    let message = json(&body)["message"]
+        .as_str()
+        .expect("error message")
+        .to_string();
+    assert!(
+        message.starts_with("decode api key string: "),
+        "Go DecodeAPIKey text: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_oauth_kind_sets_token_and_mirrors_api_key() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let token = r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"expires_at":1893456000}"#;
+    let body_in =
+        format!(r#"{{"scope":0,"provider_id":"anthropic","kind":"oauth","api_key":{token}}}"#);
+    let (status, body) = post_provider_key(&server, &ws_id, &body_in);
+    assert_eq!(status, 200, "provider-key oauth: {status} {body}");
+    assert!(
+        body.is_empty(),
+        "provider-key answers an empty 200: {body:?}"
+    );
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["anthropic"]["oauth"],
+        json(token),
+        "oauth token stored verbatim: {cfg}"
+    );
+    assert_eq!(
+        cfg["providers"]["anthropic"]["api_key"], "at-1",
+        "non-openai oauth mirrors access_token into api_key: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_openai_oauth_removes_api_key_keeps_chatgpt_models() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    seed_config_set(&server, &ws_id, "providers.openai.api_key", r#""sk-old""#);
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.openai.chatgpt_models",
+        r#"[{"id":"gpt-cx"}]"#,
+    );
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"openai","kind":"oauth","api_key":{"access_token":"at-oai","expires_in":3600,"expires_at":1893456000}}"#,
+    );
+    assert_eq!(status, 200, "provider-key openai oauth: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["openai"];
+    assert_eq!(
+        entry["oauth"]["access_token"], "at-oai",
+        "oauth token stored: {cfg}"
+    );
+    assert!(
+        entry.get("api_key").is_none(),
+        "openai oauth removes prior api_key: {cfg}"
+    );
+    assert_eq!(
+        entry["chatgpt_models"],
+        serde_json::json!([{"id": "gpt-cx"}]),
+        "Go token branch does not remove chatgpt_models (store.go:675-681): {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_malformed_oauth_is_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"oauth","api_key":"not-an-object"}"#,
+    );
+    assert_eq!(status, 400, "malformed oauth payload: {status} {body}");
+    let message = json(&body)["message"]
+        .as_str()
+        .expect("error message")
+        .to_string();
+    assert!(
+        message.starts_with("decode api key oauth token: "),
+        "Go DecodeAPIKey text: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_unknown_workspace_is_404() {
+    let mut server = Server::spawn();
+
+    let (status, body) = post_provider_key(
+        &server,
+        "no-such-workspace",
+        r#"{"scope":0,"provider_id":"anthropic","kind":"string","api_key":"sk-x"}"#,
+    );
+    assert_eq!(status, 404, "unknown workspace: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "workspace not found",
+        "registry 404 shape: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_malformed_json_is_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (status, body) = post_provider_key(&server, &ws_id, "{");
+    assert_eq!(status, 400, "malformed JSON body: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to decode request",
+        "Go decode-failure text: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
 #[test]
 fn explicit_server_refuses_idle_shutdown_and_keeps_workspaces() {
     // Go: `crush server` (no CRUSH_SPAWNED_SERVER) disables idle

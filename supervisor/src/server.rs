@@ -32,7 +32,7 @@ use crush_supervisor::mcp::{McpError, McpState};
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
-use crush_supervisor::workspace::{Registry, RegistryError};
+use crush_supervisor::workspace::{ProviderCredential, Registry, RegistryError};
 
 /// Message carried by every 501 fallback response.
 pub const NOT_IMPLEMENTED: &str = "not implemented in rust supervisor";
@@ -422,6 +422,10 @@ pub fn router(state: AppState) -> Router {
             post(post_config_remove),
         )
         .route("/v1/workspaces/{id}/config/model", post(post_config_model))
+        .route(
+            "/v1/workspaces/{id}/config/provider-key",
+            post(post_config_provider_key),
+        )
         .route(
             "/v1/workspaces/{id}/sessions",
             get(list_sessions).post(create_session_handler),
@@ -934,6 +938,98 @@ struct ConfigModelRequest {
     model: proto::SelectedModel,
 }
 
+/// `proto.ConfigProviderKeyRequest`: `kind` selects how the raw
+/// `api_key` JSON decodes (`string` or `oauth`), mirroring Go's
+/// `APIKeyKind`. `api_key` stays untyped here (Go `json.RawMessage`)
+/// so the decode step can reproduce `DecodeAPIKey`'s errors.
+#[derive(Debug, Deserialize)]
+struct ConfigProviderKeyRequest {
+    #[serde(default)]
+    scope: i64,
+    #[serde(default, rename = "provider_id")]
+    provider_id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    api_key: Option<Value>,
+}
+
+/// `oauth.Token` wire shape (`internal/oauth/token.go:29`), used
+/// only to validate an oauth-kind payload the way Go's
+/// `json.Unmarshal` into `oauth.Token` does (a wrong-typed known
+/// field is a decode error; unknown fields are ignored by both
+/// decoders). The stored snapshot value is the payload verbatim,
+/// so only `access_token` is ever read back.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct OAuthTokenWire {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    id_token: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    expires_in: i64,
+    #[serde(default)]
+    expires_at: i64,
+    #[serde(default)]
+    client: Option<Value>,
+}
+
+/// `ConfigProviderKeyRequest.DecodeAPIKey`
+/// (`internal/proto/requests.go:64`): string kind decodes a JSON
+/// string, oauth kind an `oauth.Token`; any other kind is
+/// `unsupported api key kind %q`. Error texts keep Go's prefixes
+/// (`decode api key string: …`, `decode api key oauth token: …`);
+/// the wrapped detail is this decoder's, where Go wraps
+/// `encoding/json`'s. A JSON `null` payload decodes to Go's zero
+/// value (empty string / zero token, which Go marshals back as
+/// the always-present token fields); an absent `api_key` fails
+/// as Go's empty-`RawMessage` unmarshal does.
+fn decode_provider_credential(
+    kind: &str,
+    api_key: Option<Value>,
+) -> Result<ProviderCredential, String> {
+    match kind {
+        "string" => {
+            let Some(value) = api_key else {
+                return Err("decode api key string: unexpected end of JSON input".to_string());
+            };
+            if value.is_null() {
+                return Ok(ProviderCredential::ApiKey(String::new()));
+            }
+            serde_json::from_value::<String>(value)
+                .map(ProviderCredential::ApiKey)
+                .map_err(|e| format!("decode api key string: {e}"))
+        }
+        "oauth" => {
+            let Some(value) = api_key else {
+                return Err("decode api key oauth token: unexpected end of JSON input".to_string());
+            };
+            if value.is_null() {
+                return Ok(ProviderCredential::OAuth {
+                    token: serde_json::json!({
+                        "access_token": "",
+                        "expires_in": 0,
+                        "expires_at": 0,
+                    }),
+                    access_token: String::new(),
+                });
+            }
+            let wire: OAuthTokenWire = serde_json::from_value(value.clone())
+                .map_err(|e| format!("decode api key oauth token: {e}"))?;
+            Ok(ProviderCredential::OAuth {
+                token: value,
+                access_token: wire.access_token,
+            })
+        }
+        other => Err(format!("unsupported api key kind {other:?}")),
+    }
+}
+
 fn registry_err_response(err: RegistryError) -> Response {
     let (status, message) = match &err {
         RegistryError::Closing => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
@@ -1141,6 +1237,48 @@ async fn post_config_model(
         .config_apply_model(&id, &body.model_type, &value)
     {
         Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn post_config_provider_key(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: ConfigProviderKeyRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // Go validation order (`handlePostWorkspaceConfigProviderKey`,
+    // `internal/server/config.go:83`): decode the body (400
+    // "failed to decode request"), then `DecodeAPIKey` (400 with
+    // its text), then the backend op. The scope check sits
+    // between the credential decode and the op, as on the sibling
+    // config endpoints; Go itself would only surface a bad scope
+    // from the store write.
+    let credential = match decode_provider_credential(&body.kind, body.api_key) {
+        Ok(c) => c,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg),
+    };
+    if !valid_scope(body.scope) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid scope");
+    }
+    match state
+        .registry
+        .config_apply_provider_key(&id, &body.provider_id, credential)
+    {
+        Ok(()) => {
+            // Success-only side effects, mirroring Go's
+            // `Backend.SetProviderAPIKey` (`internal/backend/config.go:197`):
+            // signal auth completion, then publish `config_changed`.
+            // The supervisor has no `WaitForTokenChange` re-auth
+            // waiter (Go's sits in the agent coordinator's
+            // interactive-reauth path) yet, so the publish is the
+            // whole signal here.
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
         }
