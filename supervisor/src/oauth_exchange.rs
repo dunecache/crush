@@ -1,0 +1,445 @@
+//! Provider OAuth token exchanges for the `refresh-oauth` endpoint.
+//!
+//! Mirrors Go's `ConfigStore.exchangeWithProvider` dispatch
+//! (`internal/config/store.go:1141`): copilot, openai, xai (grok), and
+//! hyper have refresh exchanges; every other provider errors with
+//! `OAuth refresh not supported for provider %s`. Each exchange
+//! returns an `oauth.Token`-shaped JSON value (built by
+//! [`token_value`]) that the caller writes back with `tokenFields`
+//! semantics.
+//!
+//! Token-endpoint URLs resolve from environment overrides
+//! (`CRUSH_OPENAI_TOKEN_URL`, `CRUSH_XAI_TOKEN_URL`,
+//! `CRUSH_COPILOT_TOKEN_URL`, `HYPER_URL`) so tests can point the
+//! supervisor at a loopback stub; production uses the inventoried Go
+//! constants. `HYPER_URL` is Go's own override
+//! (`internal/agent/hyper/provider.go:47`); the `CRUSH_*` names are
+//! supervisor test seams replacing Go's package-var endpoint stubs
+//! (`tokenEndpoint` in `internal/oauth/openai|grok/oauth.go`).
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value};
+
+/// OpenAI authorization server (Go `openai.Issuer`).
+pub const OPENAI_ISSUER: &str = "https://auth.openai.com";
+/// OpenAI OAuth client id (Go `openai.ClientID`).
+pub const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// Go `oauth.SetExpiresAt` validity window: `expires_in` seconds from
+/// now when positive.
+fn set_expires_at(expires_in: i64, expires_at: i64) -> i64 {
+    if expires_in > 0 {
+        return now_unix() + expires_in;
+    }
+    if expires_at > 0 {
+        return expires_at;
+    }
+    0
+}
+
+/// Go `oauth.SetExpiresIn`: seconds until `expires_at`.
+fn set_expires_in(expires_at: i64) -> i64 {
+    expires_at - now_unix()
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => v,
+        _ => default.to_string(),
+    }
+}
+
+fn openai_token_endpoint() -> String {
+    env_or(
+        "CRUSH_OPENAI_TOKEN_URL",
+        &format!("{OPENAI_ISSUER}/oauth/token"),
+    )
+    .trim_end_matches('/')
+    .to_string()
+}
+
+fn xai_token_endpoint() -> String {
+    env_or("CRUSH_XAI_TOKEN_URL", "https://auth.x.ai/oauth2/token")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn copilot_token_url() -> String {
+    env_or(
+        "CRUSH_COPILOT_TOKEN_URL",
+        "https://api.github.com/copilot_internal/v2/token",
+    )
+    .trim_end_matches('/')
+    .to_string()
+}
+
+fn hyper_base_url() -> String {
+    env_or("HYPER_URL", "https://hyper.charm.land")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Builds the stored `oauth.Token` JSON the way Go marshals its
+/// struct (`internal/oauth/token.go:29`): `access_token`,
+/// `expires_in`, and `expires_at` are always present; `refresh_token`,
+/// `id_token`, `account_id`, and `client` are `omitempty` and dropped
+/// when empty. Field order follows the Go struct declaration.
+fn token_value(
+    access_token: &str,
+    refresh_token: &str,
+    id_token: &str,
+    account_id: &str,
+    expires_in: i64,
+    expires_at: i64,
+) -> Value {
+    let mut m = Map::new();
+    m.insert(
+        "access_token".to_string(),
+        Value::String(access_token.to_string()),
+    );
+    if !refresh_token.is_empty() {
+        m.insert(
+            "refresh_token".to_string(),
+            Value::String(refresh_token.to_string()),
+        );
+    }
+    if !id_token.is_empty() {
+        m.insert("id_token".to_string(), Value::String(id_token.to_string()));
+    }
+    if !account_id.is_empty() {
+        m.insert(
+            "account_id".to_string(),
+            Value::String(account_id.to_string()),
+        );
+    }
+    m.insert("expires_in".to_string(), Value::Number(expires_in.into()));
+    m.insert("expires_at".to_string(), Value::Number(expires_at.into()));
+    Value::Object(m)
+}
+
+/// Go `%q` quoting for a string (`strconv.Quote`): double-quoted
+/// with Go escapes — `\"`, `\\`, `\n`, `\r`, `\t`, `\xNN` for
+/// control bytes, `\uXXXX`/`\UXXXXXXXX` for other non-printable
+/// runes, printable runes as-is. The server's provider-key handler
+/// delegates here so both endpoints share one implementation.
+pub fn go_quote_str(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() => {
+                let cp = c as u32;
+                if cp < 0x10000 {
+                    out.push_str(&format!("\\u{cp:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{cp:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Go `oauth.TokenExchangeError` text
+/// (`internal/oauth/token.go:89`): `token exchange failed: status %d
+/// body %q`, with Go `%q` quoting of the raw body.
+fn exchange_error(status: u16, body: &str) -> String {
+    format!(
+        "token exchange failed: status {status} body {}",
+        go_quote_str(body)
+    )
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn read_body(resp: reqwest::Response) -> String {
+    resp.text().await.unwrap_or_default()
+}
+
+/// Form-grant refresh shared by openai and xai (Go `requestToken` in
+/// `internal/oauth/openai/oauth.go:147` / `grok/oauth.go:155`):
+/// `application/x-www-form-urlencoded` POST with `grant_type`,
+/// `refresh_token`, `client_id`; on success the response decodes as
+/// `tokenResponse{access_token, refresh_token, id_token, expires_in}`.
+/// An empty response refresh token keeps the previous one (both Go
+/// `RefreshToken` funcs). `account_id` extraction from JWT claims is
+/// openai-only (Go `openai.ParseJWTClaims`).
+async fn form_refresh(
+    endpoint: &str,
+    client_id: &str,
+    refresh_token: &str,
+    extract_account: bool,
+) -> Result<Value, String> {
+    let mut form = String::new();
+    let push = |form: &mut String, key: &str, val: &str| {
+        if !form.is_empty() {
+            form.push('&');
+        }
+        form.push_str(&form_encode(key));
+        form.push('=');
+        form.push_str(&form_encode(val));
+    };
+    push(&mut form, "grant_type", "refresh_token");
+    push(&mut form, "refresh_token", refresh_token);
+    push(&mut form, "client_id", client_id);
+
+    let resp = client()
+        .post(endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = read_body(resp).await;
+    if status != 200 {
+        return Err(exchange_error(status, &body));
+    }
+    let v: Value =
+        serde_json::from_str(&body).map_err(|e| format!("decode token response: {e}"))?;
+    let str_field = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let access_token = str_field("access_token");
+    if access_token.is_empty() {
+        return Err("token response contained no access token".to_string());
+    }
+    let mut refresh = str_field("refresh_token");
+    if refresh.is_empty() {
+        refresh = refresh_token.to_string();
+    }
+    let id_token = str_field("id_token");
+    let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+    let expires_at = set_expires_at(expires_in, 0);
+    let account_id = if extract_account {
+        extract_openai_account_id(&id_token, &access_token)
+    } else {
+        String::new()
+    };
+    Ok(token_value(
+        &access_token,
+        &refresh,
+        &id_token,
+        &account_id,
+        expires_in,
+        expires_at,
+    ))
+}
+
+/// URL-form encoding mirroring Go `url.Values.Encode` (query escape:
+/// space as `+`, unreserved `[A-Za-z0-9-_.~]` literal).
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Go `openai.ParseJWTClaims` + `ExtractAccountID`
+/// (`openai/oauth.go:209`): decode the JWT payload segment without
+/// verifying; `chatgpt_account_id` wins over the nested
+/// `https://api.openai.com/auth` claim. The ID token is tried first,
+/// the access token as fallback.
+fn extract_openai_account_id(id_token: &str, access_token: &str) -> String {
+    for tok in [id_token, access_token] {
+        if let Some(acct) = jwt_account_id(tok) {
+            return acct;
+        }
+    }
+    String::new()
+}
+
+fn jwt_account_id(token: &str) -> Option<String> {
+    let mut parts = token.splitn(3, '.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    if payload_b64.is_empty() || parts.next().is_none() {
+        return None;
+    }
+    let payload = decode_base64url(payload_b64)?;
+    let claims: Value = serde_json::from_slice(&payload).ok()?;
+    if let Some(v) = claims.get("chatgpt_account_id").and_then(Value::as_str)
+        && !v.is_empty()
+    {
+        return Some(v.to_string());
+    }
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|a| a.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn decode_base64url(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
+        .ok()
+}
+
+/// Hyper exchange (Go `hyper.ExchangeToken`,
+/// `internal/oauth/hyper/device.go:153`): JSON POST
+/// `{"refresh_token": ...}` to `{base}/token/exchange` with
+/// `User-Agent: crush`; the response unmarshals directly into
+/// `oauth.Token` (unknown fields dropped, struct order preserved by
+/// [`token_value`]), then `SetExpiresAt` runs.
+async fn hyper_exchange(refresh_token: &str) -> Result<Value, String> {
+    let url = format!("{}/token/exchange", hyper_base_url());
+    let body = serde_json::json!({ "refresh_token": refresh_token }).to_string();
+    let resp = client()
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "crush")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("execute request: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = read_body(resp).await;
+    if status != 200 {
+        return Err(exchange_error(status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("unmarshal response: {e}"))?;
+    let get_str = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+    let expires_at_in = v.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+    let expires_at = set_expires_at(expires_in, expires_at_in);
+    let client = v.get("client").filter(|c| !c.is_null()).cloned();
+    let mut tok = match token_value(
+        &get_str("access_token"),
+        &get_str("refresh_token"),
+        &get_str("id_token"),
+        &get_str("account_id"),
+        expires_in,
+        expires_at,
+    ) {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    if let Some(client) = client {
+        tok.insert("client".to_string(), client);
+    }
+    Ok(Value::Object(tok))
+}
+
+/// Copilot refresh (Go `copilot.RefreshToken` →
+/// `getCopilotToken`, `internal/oauth/copilot/oauth.go:149`): GET
+/// the copilot token URL with `Authorization: Bearer <github token>`
+/// (the stored refresh token) plus the VS Code header set; response
+/// `{token, expires_at}` becomes `oauth.Token{access_token: token,
+/// refresh_token: <github token>}` with `SetExpiresIn`. A 403 maps to
+/// `ErrNotAvailable` ("github copilot not available"); other
+/// non-200s wrap in `TokenExchangeError` as `copilot token request
+/// failed: %w`.
+async fn copilot_exchange(github_token: &str) -> Result<Value, String> {
+    let mut req = client()
+        .get(copilot_token_url())
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {github_token}"));
+    for (k, v) in [
+        ("User-Agent", "GitHubCopilotChat/0.32.4"),
+        ("Editor-Version", "vscode/1.105.1"),
+        ("Editor-Plugin-Version", "copilot-chat/0.32.4"),
+        ("Copilot-Integration-Id", "vscode-chat"),
+    ] {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let text = read_body(resp).await;
+    if status == 403 {
+        return Err("github copilot not available".to_string());
+    }
+    if status != 200 {
+        return Err(format!(
+            "copilot token request failed: {}",
+            exchange_error(status, &text)
+        ));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let token = v
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let expires_at = v.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+    let expires_in = set_expires_in(expires_at);
+    Ok(token_value(
+        &token,
+        github_token,
+        "",
+        "",
+        expires_in,
+        expires_at,
+    ))
+}
+
+/// Provider-specific refresh exchange (Go `exchangeWithProvider`,
+/// `store.go:1141`). Returns the new stored-token JSON value, or the
+/// Go-shaped inner error text; the caller wraps it as `failed to
+/// refresh OAuth token for provider %s: %w`.
+pub async fn exchange_with_provider(
+    provider_id: &str,
+    refresh_token: &str,
+) -> Result<Value, String> {
+    match provider_id {
+        "copilot" => copilot_exchange(refresh_token).await,
+        "openai" => form_refresh(
+            &openai_token_endpoint(),
+            OPENAI_CLIENT_ID,
+            refresh_token,
+            true,
+        )
+        .await
+        .map_err(|e| format!("refresh token: {e}")),
+        "xai" => form_refresh(
+            &xai_token_endpoint(),
+            "b1a00492-073a-47ea-816f-4c329264a828",
+            refresh_token,
+            false,
+        )
+        .await
+        .map_err(|e| format!("refresh token: {e}")),
+        "hyper" => hyper_exchange(refresh_token).await,
+        other => Err(format!("OAuth refresh not supported for provider {other}")),
+    }
+}

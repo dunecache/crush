@@ -32,7 +32,7 @@ use crush_supervisor::mcp::{McpError, McpState};
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
-use crush_supervisor::workspace::{ProviderCredential, Registry, RegistryError};
+use crush_supervisor::workspace::{ProviderCredential, RefreshOAuthError, Registry, RegistryError};
 
 /// Message carried by every 501 fallback response.
 pub const NOT_IMPLEMENTED: &str = "not implemented in rust supervisor";
@@ -425,6 +425,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{id}/config/provider-key",
             post(post_config_provider_key),
+        )
+        .route(
+            "/v1/workspaces/{id}/config/refresh-oauth",
+            post(post_config_refresh_oauth),
         )
         .route(
             "/v1/workspaces/{id}/sessions",
@@ -946,6 +950,20 @@ struct ConfigModelRequest {
 /// from an explicit `"api_key":null` (present message, unmarshals
 /// to the zero value). The handler therefore decodes the body as a
 /// raw `Value` first and reads `api_key` presence off it.
+/// `proto.ConfigRefreshOAuthRequest` (`internal/proto/requests.go:84`):
+/// `{scope, provider_id}` — the stored token comes from the snapshot,
+/// so no credential field rides the wire.
+#[derive(Debug, Deserialize)]
+struct ConfigRefreshOAuthRequest {
+    /// Decoded for type parity only (a non-integer fails the body
+    /// decode); the value itself is never range-checked — see the
+    /// handler's scope note.
+    #[serde(default, rename = "scope")]
+    _scope: i64,
+    #[serde(default, rename = "provider_id")]
+    provider_id: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct ConfigProviderKeyRequest {
     /// Decoded for type parity only (a non-integer fails the body
@@ -1010,31 +1028,7 @@ struct OAuthClientWire {
 /// `\uXXXX`/`\UXXXXXXXX` for other non-printable runes, printable
 /// runes as-is. Used by `unsupported api key kind %q`.
 fn go_quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if c.is_control() => {
-                let cp = c as u32;
-                if cp < 0x10000 {
-                    out.push_str(&format!("\\u{cp:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{cp:08x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    crush_supervisor::oauth_exchange::go_quote_str(value)
 }
 
 /// `ConfigProviderKeyRequest.DecodeAPIKey`
@@ -1361,6 +1355,105 @@ async fn post_config_provider_key(
             Response::new(Body::empty())
         }
         Err(e) => registry_err_response(e),
+    }
+}
+
+/// One refresh-oauth attempt as the single-flight leader:
+/// read the stored refresh token, run the provider exchange, write
+/// the new token back — the whole cycle under the per-provider
+/// async refresh lock (Go holds its cross-process flock across the
+/// same cycle, `refreshOAuthTokenLocked` `store.go:899`; here the
+/// lock is in-process only, see
+/// [`Registry::refresh_lock_for_async`]). Errors carry the Go texts:
+/// `provider %s not found`, `provider %s does not have an OAuth
+/// token`, and exchange failures wrapped as `failed to refresh OAuth
+/// token for provider %s: %w` (`store.go:964`). Nothing is written
+/// and nothing publishes on error; the handler publishes only after
+/// a shared success, and only the leader's caller re-enters this
+/// function for the write-back's own registry errors (invalid hook
+/// matcher → 400, as on the sibling config endpoints).
+async fn run_refresh_oauth_exchange(
+    registry: &Registry,
+    workspace_id: &str,
+    provider_id: &str,
+) -> Result<(), String> {
+    let lock = registry.refresh_lock_for_async(provider_id);
+    let _guard = lock.lock().await;
+    let refresh_token = match registry.config_oauth_refresh_token(workspace_id, provider_id) {
+        Ok(t) => t,
+        Err(RefreshOAuthError::WorkspaceNotFound) => return Err("workspace not found".to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let token =
+        match crush_supervisor::oauth_exchange::exchange_with_provider(provider_id, &refresh_token)
+            .await
+        {
+            Ok(t) => t,
+            Err(inner) => {
+                return Err(format!(
+                    "failed to refresh OAuth token for provider {provider_id}: {inner}"
+                ));
+            }
+        };
+    match registry.config_apply_refreshed_token(workspace_id, provider_id, &token) {
+        Ok(()) => Ok(()),
+        Err(RegistryError::NotFound) => Err("workspace not found".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn post_config_refresh_oauth(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    // Go validation order (`handlePostWorkspaceConfigRefreshOAuth`,
+    // `internal/server/config.go:119`): decode the body (400
+    // "failed to decode request"), then the backend op (workspace
+    // lookup 404s there, before any scope handling —
+    // `internal/backend/config.go:225`). A non-integer `scope`
+    // fails the body decode, exactly as Go's `config.Scope` int
+    // decode does; an out-of-range integer is accepted (plain int,
+    // no unmarshal validation) and lands in the one snapshot —
+    // the T1 provider-key ruling for this endpoint too. Both
+    // scopes write the single snapshot (documented divergence).
+    let body: ConfigRefreshOAuthRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // In-process single-flight (Go `refreshSF.Do`, `store.go:888`):
+    // concurrent calls for the same (workspace, scope, provider)
+    // share one exchange; the leader publishes the shared outcome
+    // and every caller maps it the same way.
+    let scope = body._scope;
+    let (cell, is_leader) = state
+        .registry
+        .refresh_flight_begin(&id, scope, &body.provider_id);
+    let outcome: Result<(), String> = if is_leader {
+        let result = run_refresh_oauth_exchange(&state.registry, &id, &body.provider_id).await;
+        state
+            .registry
+            .refresh_flight_finish(&id, scope, &body.provider_id, &cell, result.clone());
+        result
+    } else {
+        match cell.wait_result().await {
+            Some(r) => r,
+            None => Err("refresh attempt lost".to_string()),
+        }
+    };
+    match outcome {
+        Ok(()) => {
+            // Success-only side effect, mirroring Go's
+            // `Backend.RefreshOAuthToken` (`internal/backend/config.go:224`):
+            // publish `config_changed` (Go also signals auth
+            // completion; the supervisor has no re-auth waiter yet —
+            // same publish-only note as provider-key). No publish
+            // and no writes on error (`handleError` 500 texts above).
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(ref msg) if msg == "workspace not found" => error_response(StatusCode::NOT_FOUND, msg),
+        Err(ref msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
 }
 

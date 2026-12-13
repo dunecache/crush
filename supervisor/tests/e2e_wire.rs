@@ -19,7 +19,8 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1475,6 +1476,719 @@ fn workspace_config_provider_key_publishes_config_changed_only_on_success() {
 
     drop(sse);
     std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+// ---- refresh-oauth endpoint (Task 2) ----
+//
+// Go oracle: `handlePostWorkspaceConfigRefreshOAuth`
+// (internal/server/config.go:118), backend `RefreshOAuthToken`
+// (internal/backend/config.go:224), store `RefreshOAuthToken` +
+// `exchangeWithProvider` (internal/config/store.go:888,1141). The
+// token-endpoint URLs resolve from env overrides so these tests point
+// the supervisor at the loopback mock below (production defaults are
+// the inventoried Go constants).
+
+fn post_refresh_oauth(server: &Server, ws_id: &str, body: &str) -> (u16, String) {
+    http(
+        server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/refresh-oauth"),
+        Some(body),
+    )
+    .expect("post refresh-oauth")
+}
+
+fn refresh_oauth_body(scope: i64, provider_id: &str) -> String {
+    format!(r#"{{"scope":{scope},"provider_id":{provider_id:?}}}"#)
+}
+
+fn seed_oauth_token(server: &Server, ws_id: &str, provider_id: &str, token_json: &str) {
+    seed_config_set(
+        server,
+        ws_id,
+        &format!("providers.{provider_id}.oauth"),
+        token_json,
+    );
+}
+
+fn create_ws(server: &Server) -> String {
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    ws["id"].as_str().expect("ws id").to_string()
+}
+
+/// Loopback stand-in for a provider token endpoint: records each
+/// request (line + body), optionally blocks on a gate until released,
+/// then answers with the configured status/body.
+struct TokenMock {
+    base_url: String,
+    hits: Arc<Mutex<Vec<String>>>,
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TokenMock {
+    fn spawn(status: u16, response_body: &str, gated: bool) -> TokenMock {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind token mock");
+        let addr = listener.local_addr().expect("token mock addr");
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new(!gated), std::sync::Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hits_t, gate_t, stop_t, body_owned) = (
+            hits.clone(),
+            gate.clone(),
+            stop.clone(),
+            response_body.to_string(),
+        );
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let (hits_c, gate_c, body_c) =
+                            (hits_t.clone(), gate_t.clone(), body_owned.clone());
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 8192];
+                            let mut data = String::new();
+                            // Read until the declared content-length is satisfied
+                            // (the exchange body is a few hundred bytes at most).
+                            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        data.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                        if let Some(pos) = data.find("\r\n\r\n") {
+                                            let mut len = 0usize;
+                                            for line in data[..pos].lines() {
+                                                if let Some((k, v)) = line.split_once(':')
+                                                    && k.eq_ignore_ascii_case("content-length")
+                                                {
+                                                    len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                            if data.len() >= pos + 4 + len {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            hits_c.lock().expect("hits").push(data);
+                            // Gate: hold the response until released so
+                            // concurrent callers pile onto one flight.
+                            let mut open = gate_c.0.lock().expect("gate");
+                            while !*open {
+                                open = gate_c.1.wait(open).expect("gate wait");
+                            }
+                            drop(open);
+                            let resp = format!(
+                                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                body_c.len(),
+                                body_c
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        TokenMock {
+            base_url: format!("http://{addr}"),
+            hits,
+            gate,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn hit_count(&self) -> usize {
+        self.hits.lock().expect("hits").len()
+    }
+
+    fn hits(&self) -> Vec<String> {
+        self.hits.lock().expect("hits").clone()
+    }
+
+    fn release_gate(&self) {
+        let mut open = self.gate.0.lock().expect("gate");
+        *open = true;
+        self.gate.1.notify_all();
+    }
+}
+
+impl Drop for TokenMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_with_token_env(var: &str, url: &str) -> Server {
+    let mut cmd_envs: Vec<(String, String)> = vec![(var.to_string(), url.to_string())];
+    // Hyper's override reads HYPER_URL in both Go and Rust; ensure no
+    // ambient value leaks into the other tests' default.
+    if var != "HYPER_URL" {
+        cmd_envs.push((String::new(), String::new()));
+    }
+    let refs: Vec<(&str, &str)> = cmd_envs
+        .iter()
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    Server::spawn_with_envs(&refs)
+}
+
+#[test]
+fn workspace_config_refresh_oauth_unknown_workspace_is_404() {
+    let mut server = Server::spawn();
+    let (status, body) = post_refresh_oauth(
+        &server,
+        "no-such-workspace",
+        &refresh_oauth_body(0, "hyper"),
+    );
+    assert_eq!(status, 404, "unknown workspace: {status} {body}");
+    assert_eq!(json(&body)["message"], "workspace not found");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_provider_not_found() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 500, "provider not found: {status} {body}");
+    assert_eq!(json(&body)["message"], "provider hyper not found");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_no_oauth_token() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    // Provider entry exists but carries no oauth token.
+    seed_config_set(&server, &ws_id, "providers.hyper.api_key", r#""at-old""#);
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 500, "no oauth token: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "provider hyper does not have an OAuth token"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_unsupported_provider() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "anthropic",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "anthropic"));
+    assert_eq!(status, 500, "unsupported provider: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to refresh OAuth token for provider anthropic: OAuth refresh not supported for provider anthropic"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_hyper_success_writes_back_and_mirrors() {
+    // Go hyper exchange: POST {HYPER_URL}/token/exchange, JSON body
+    // {"refresh_token": ...}; response unmarshals directly into
+    // oauth.Token then SetExpiresAt derives expires_at from expires_in.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+    seed_config_set(&server, &ws_id, "providers.hyper.api_key", r#""at-old""#);
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 200, "hyper refresh: {status} {body}");
+    assert!(
+        body.is_empty(),
+        "refresh-oauth answers an empty 200: {body:?}"
+    );
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["hyper"];
+    assert_eq!(
+        entry["oauth"]["access_token"], "at-new",
+        "oauth rewritten: {cfg}"
+    );
+    assert_eq!(
+        entry["oauth"]["refresh_token"], "rt-new",
+        "oauth rewritten: {cfg}"
+    );
+    assert_eq!(entry["oauth"]["expires_in"], 3600, "oauth rewritten: {cfg}");
+    let expires_at = entry["oauth"]["expires_at"]
+        .as_i64()
+        .expect("expires_at derived by SetExpiresAt");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    assert!(
+        (now + 3500..=now + 3700).contains(&expires_at),
+        "expires_at ≈ now+3600: got {expires_at}, now {now}"
+    );
+    assert_eq!(
+        entry["api_key"], "at-new",
+        "non-openai providers mirror access_token into api_key: {cfg}"
+    );
+
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+    assert!(
+        hits[0].contains("POST /token/exchange"),
+        "hyper exchange path: {}",
+        hits[0]
+    );
+    assert!(
+        hits[0].contains(r#""refresh_token":"rt-old""#),
+        "hyper exchange body carries the stored refresh token: {}",
+        hits[0]
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_openai_success_no_api_key_mirror() {
+    // Go openai exchange: POST https://auth.openai.com/oauth/token,
+    // form grant_type=refresh_token&refresh_token=..&client_id=..;
+    // response tokenResponse{access_token,refresh_token,id_token,
+    // expires_in}; empty refresh_token keeps the previous one; token
+    // is NOT mirrored into api_key for openai (tokenFields rule).
+    let mock = TokenMock::spawn(200, r#"{"access_token":"at-new","expires_in":7200}"#, false);
+    let mut server = spawn_with_token_env(
+        "CRUSH_OPENAI_TOKEN_URL",
+        &format!("{}/oauth/token", mock.base_url),
+    );
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "openai",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.openai.api_key",
+        r#""sk-manual""#,
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "openai"));
+    assert_eq!(status, 200, "openai refresh: {status} {body}");
+    assert!(
+        body.is_empty(),
+        "refresh-oauth answers an empty 200: {body:?}"
+    );
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["openai"];
+    assert_eq!(
+        entry["oauth"]["access_token"], "at-new",
+        "oauth rewritten: {cfg}"
+    );
+    assert_eq!(
+        entry["oauth"]["refresh_token"], "rt-old",
+        "omitted refresh_token keeps the previous one: {cfg}"
+    );
+    assert_eq!(entry["oauth"]["expires_in"], 7200, "oauth rewritten: {cfg}");
+    assert!(
+        entry["oauth"]["expires_at"].as_i64().is_some_and(|v| v > 1),
+        "expires_at derived: {cfg}"
+    );
+    assert_eq!(
+        entry["api_key"], "sk-manual",
+        "openai is never mirrored (a manual key coexists): {cfg}"
+    );
+
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+    assert!(
+        hits[0].contains("POST /oauth/token"),
+        "openai exchange path: {}",
+        hits[0]
+    );
+    for needle in [
+        "grant_type=refresh_token",
+        "refresh_token=rt-old",
+        "client_id=app_EMoamEEZ73f0CkXaXp7hrann",
+    ] {
+        assert!(
+            hits[0].contains(needle),
+            "form carries {needle}: {}",
+            hits[0]
+        );
+    }
+    assert!(
+        hits[0]
+            .to_lowercase()
+            .contains("application/x-www-form-urlencoded"),
+        "form encoding: {}",
+        hits[0]
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_xai_success_mirrors_api_key() {
+    // Go xai (grok) exchange: POST https://auth.x.ai/oauth2/token,
+    // same form shape as openai with the xAI client id; token IS
+    // mirrored into api_key (xai is not openai).
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env(
+        "CRUSH_XAI_TOKEN_URL",
+        &format!("{}/oauth2/token", mock.base_url),
+    );
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "xai",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "xai"));
+    assert_eq!(status, 200, "xai refresh: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["xai"];
+    assert_eq!(
+        entry["oauth"]["access_token"], "at-new",
+        "oauth rewritten: {cfg}"
+    );
+    assert_eq!(
+        entry["oauth"]["refresh_token"], "rt-new",
+        "oauth rewritten: {cfg}"
+    );
+    assert_eq!(
+        entry["api_key"], "at-new",
+        "xai mirrors access_token into api_key: {cfg}"
+    );
+
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+    assert!(
+        hits[0].contains("POST /oauth2/token"),
+        "xai exchange path: {}",
+        hits[0]
+    );
+    for needle in [
+        "grant_type=refresh_token",
+        "refresh_token=rt-old",
+        "client_id=b1a00492-073a-47ea-816f-4c329264a828",
+    ] {
+        assert!(
+            hits[0].contains(needle),
+            "form carries {needle}: {}",
+            hits[0]
+        );
+    }
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_copilot_success() {
+    // Go copilot refresh: GET https://api.github.com/copilot_internal/v2/token
+    // with Authorization: Bearer <github token> (the stored token's
+    // refresh_token field); response {token, expires_at} becomes
+    // oauth.Token{access_token: token, refresh_token: <github token>},
+    // ExpiresIn derived via SetExpiresIn (expires_at - now).
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"token":"copilot-at","expires_at":1893456000}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env(
+        "CRUSH_COPILOT_TOKEN_URL",
+        &format!("{}/copilot_internal/v2/token", mock.base_url),
+    );
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "copilot",
+        r#"{"access_token":"gh-old","refresh_token":"gh-token","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "copilot"));
+    assert_eq!(status, 200, "copilot refresh: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["copilot"];
+    assert_eq!(
+        entry["oauth"]["access_token"], "copilot-at",
+        "copilot token written: {cfg}"
+    );
+    assert_eq!(
+        entry["oauth"]["refresh_token"], "gh-token",
+        "github token preserved as refresh_token: {cfg}"
+    );
+    assert_eq!(
+        entry["oauth"]["expires_at"], 1893456000,
+        "expiry kept: {cfg}"
+    );
+    let expires_in = entry["oauth"]["expires_in"]
+        .as_i64()
+        .expect("expires_in derived by SetExpiresIn");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    assert!(
+        (1893456000 - now - 120..=1893456000 - now).contains(&expires_in),
+        "expires_in ≈ expires_at-now: got {expires_in}"
+    );
+    assert_eq!(
+        entry["api_key"], "copilot-at",
+        "copilot mirrors access_token (not openai): {cfg}"
+    );
+
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+    assert!(
+        hits[0].contains("GET /copilot_internal/v2/token"),
+        "copilot exchange path: {}",
+        hits[0]
+    );
+    assert!(
+        hits[0].contains("Bearer gh-token"),
+        "copilot bearer is the stored refresh_token: {}",
+        hits[0]
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_exchange_failure_no_write_no_publish() {
+    // Go: exchange HTTP error wraps as
+    // "failed to refresh OAuth token for provider %s: %w" over
+    // TokenExchangeError `token exchange failed: status %d body %q`,
+    // and for openai additionally "refresh token: %w". No publish, no
+    // snapshot mutation (backend returns before publishConfigChanged;
+    // TestRefreshOAuthToken_NoEventOnError parity).
+    let mock = TokenMock::spawn(401, r#"{"error":"invalid_grant"}"#, false);
+    let mut server = spawn_with_token_env(
+        "CRUSH_OPENAI_TOKEN_URL",
+        &format!("{}/oauth/token", mock.base_url),
+    );
+    let ws_id = create_ws(&server);
+    let old_token =
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#;
+    seed_oauth_token(&server, &ws_id, "openai", old_token);
+    let before = get_workspace_config(&server, &ws_id);
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "openai"));
+    assert_eq!(status, 500, "exchange failure: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to refresh OAuth token for provider openai: refresh token: token exchange failed: status 401 body \"{\\\"error\\\":\\\"invalid_grant\\\"}\"",
+        "Go-shaped wrapped exchange error: {body}"
+    );
+
+    let after = get_workspace_config(&server, &ws_id);
+    assert_eq!(before, after, "snapshot unchanged on exchange failure");
+
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("config_changed"),
+        "exchange failure publishes no config_changed: {drained:?}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_publishes_config_changed_on_success() {
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 200, "hyper refresh: {status} {body}");
+
+    let frame = read_until(&mut sse, "config_changed", Duration::from_secs(5));
+    assert!(
+        frame.contains("data: {\"type\":\"config_changed\""),
+        "frame must be data: envelope: {frame:?}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_concurrent_collapses_to_one_exchange() {
+    // Go singleflight (store.go:888): concurrent same-key refreshes
+    // share one attempt. The gated mock holds the first exchange open
+    // so the peers must join the flight, not start their own.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        true,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let sock = server.sock.clone();
+    let path = format!("/v1/workspaces/{ws_id}/config/refresh-oauth");
+    let body = refresh_oauth_body(0, "hyper");
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let (sock_c, path_c, body_c) = (sock.clone(), path.clone(), body.clone());
+        handles.push(std::thread::spawn(move || {
+            http_on(&sock_c, "POST", &path_c, Some(&body_c)).expect("concurrent refresh")
+        }));
+    }
+
+    // Wait until the single exchange is in flight at the mock, then
+    // give the peers a moment to join before releasing the gate.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mock.hit_count() == 0 {
+        assert!(Instant::now() < deadline, "exchange never reached the mock");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    mock.release_gate();
+
+    for h in handles {
+        let (status, resp) = h.join().expect("refresh thread");
+        assert_eq!(status, 200, "every caller succeeds: {status} {resp}");
+    }
+    assert_eq!(
+        mock.hit_count(),
+        1,
+        "concurrent refreshes collapse into exactly one exchange"
+    );
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["hyper"]["oauth"]["access_token"], "at-new",
+        "shared result written back: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_malformed_json_is_400() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, "{");
+    assert_eq!(status, 400, "malformed json: {status} {body}");
+    assert_eq!(json(&body)["message"], "failed to decode request");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_non_int_scope_is_decode_400() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+
+    let (status, body) =
+        post_refresh_oauth(&server, &ws_id, r#"{"scope":"x","provider_id":"hyper"}"#);
+    assert_eq!(status, 400, "non-int scope: {status} {body}");
+    assert_eq!(json(&body)["message"], "failed to decode request");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_out_of_range_scope_lands_in_snapshot() {
+    // Go scope is a plain int with no unmarshal validation; the
+    // provider-key ruling (T1) applies here too: scope 99 is accepted
+    // and lands in the single snapshot (documented divergence).
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(99, "hyper"));
+    assert_eq!(status, 200, "scope 99: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(cfg["providers"]["hyper"]["oauth"]["access_token"], "at-new");
+
     server.shutdown_and_wait();
 }
 

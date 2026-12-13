@@ -27,6 +27,55 @@ use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db, DbPool};
 use crate::proto;
 
+/// Shared outcome of one in-flight refresh-oauth attempt: every
+/// caller that joined the flight observes the same result (Go
+/// `singleflight.Group` semantics in `RefreshOAuthToken`,
+/// `store.go:888`).
+pub type RefreshFlightResult = Result<(), String>;
+
+/// The single-flight cell one refresh attempt publishes into. The
+/// leader fills it once; joiners wait on it.
+pub type RefreshFlightCell = Arc<RefreshFlightCellInner>;
+
+/// One in-flight attempt's shared slot: the outcome plus the
+/// notification joiners wait on (set by the leader at completion).
+pub struct RefreshFlightCellInner {
+    result: std::sync::Mutex<Option<RefreshFlightResult>>,
+    ready: tokio::sync::Notify,
+}
+
+impl RefreshFlightCellInner {
+    fn new() -> Self {
+        Self {
+            result: std::sync::Mutex::new(None),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Publishes the attempt outcome and wakes every joiner.
+    fn publish(&self, result: RefreshFlightResult) {
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        self.ready.notify_waiters();
+    }
+
+    /// Waits for the leader's outcome. Re-checks the slot after
+    /// every wakeup so a notification racing the publish cannot be
+    /// missed.
+    pub async fn wait_result(&self) -> Option<RefreshFlightResult> {
+        loop {
+            if let Some(r) = self
+                .result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return Some(r);
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
 /// How long a client has to open its first SSE stream after creating
 /// a workspace before the creation hold expires (Go
 /// `DefaultCreateGrace`).
@@ -109,6 +158,38 @@ impl std::fmt::Display for RegistryError {
 }
 
 impl std::error::Error for RegistryError {}
+
+/// Failure of the read-decide phase of a refresh-oauth attempt,
+/// mirroring the entry errors of Go's `refreshOAuthTokenLocked`
+/// (`store.go:902`): the texts are the Go handler's verbatim
+/// (`provider %s not found`, `provider %s does not have an OAuth
+/// token`); the HTTP status mapping (404 for the workspace arm,
+/// 500 for the rest) happens in the server handler, as Go's
+/// `handleError` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOAuthError {
+    /// No workspace with that id (Go backend `GetWorkspace` 404,
+    /// before any scope handling — `internal/backend/config.go:225`).
+    WorkspaceNotFound,
+    /// No `providers.<id>` entry in the snapshot.
+    ProviderNotFound(String),
+    /// The provider entry carries no `oauth` token object.
+    NoOAuthToken(String),
+}
+
+impl std::fmt::Display for RefreshOAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RefreshOAuthError::WorkspaceNotFound => write!(f, "workspace not found"),
+            RefreshOAuthError::ProviderNotFound(id) => write!(f, "provider {id} not found"),
+            RefreshOAuthError::NoOAuthToken(id) => {
+                write!(f, "provider {id} does not have an OAuth token")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RefreshOAuthError {}
 
 impl From<db::DbError> for RegistryError {
     fn from(e: db::DbError) -> Self {
@@ -369,6 +450,19 @@ pub struct Registry {
     /// [`Registry::refresh_lock_for`]. A leaf lock map: the map
     /// guard is dropped before the per-provider mutex is taken.
     refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Async twins of the per-provider refresh locks, for the
+    /// refresh-oauth exchange path (a network call must not block a
+    /// thread pool thread on a `std` mutex). Keyed identically to
+    /// `refresh_locks`; see [`Registry::refresh_lock_for_async`]
+    /// for the ordering between the two.
+    refresh_locks_async: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// In-flight refresh-oauth attempts, keyed by
+    /// `workspace\0scope\0provider` (Go's singleflight key,
+    /// `store.go:889`, widened with the workspace id because the
+    /// supervisor hosts many workspaces in one store). A leaf lock
+    /// map: the guard is held only to insert/look up/remove the
+    /// cell, never across the exchange.
+    refresh_flights: Arc<Mutex<HashMap<String, RefreshFlightCell>>>,
     /// Graceful-shutdown callback invoked when the idle timer fires
     /// (Go `shutdownFn`); `None` disables idle scheduling entirely,
     /// as in Go. Set by the server at startup; a leaf lock, never
@@ -429,6 +523,8 @@ impl Registry {
             db_pool: Arc::new(DbPool::new()),
             session_busy: Arc::new(Mutex::new(HashSet::new())),
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+            refresh_locks_async: Arc::new(Mutex::new(HashMap::new())),
+            refresh_flights: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
         }
     }
@@ -1323,6 +1419,188 @@ impl Registry {
             .entry(provider_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Async twin of [`Registry::refresh_lock_for`] for the
+    /// refresh-oauth exchange path: one `tokio` mutex per provider
+    /// id, created on demand. Leaf lock map in the same pattern
+    /// (map guard dropped before the per-provider mutex is taken);
+    /// poisoned map mutexes recover via `into_inner`, matching the
+    /// sync map.
+    ///
+    /// Ordering between the twins: the sync lock (provider-key
+    /// oauth writes) and the async lock (refresh exchange + its
+    /// write-back) are never held at once by a single operation, and
+    /// the snapshot mutation itself is registry-internal — but the
+    /// two are *independent* mutexes, so a provider-key write can
+    /// still land while an exchange is in flight. The write-back at
+    /// exchange completion then overwrites `oauth` (and mirrors
+    /// `api_key` per the token-fields rule), which is exactly Go's
+    /// observable outcome when its best-effort flock times out and
+    /// the credential write runs anyway (`withRefreshLock`,
+    /// `store.go:1164`). Cross-process flock parity is not claimed:
+    /// Go's lock path derives from the global config data path
+    /// (`refreshLockPath`, `store.go:1181`:
+    /// `Dir(globalDataPath)/locks/<provider>.refresh.lock`), which
+    /// here would be the supervisor data dir — but the supervisor's
+    /// persisted-config store does not exist (snapshot-only, see
+    /// `config_apply_provider_key`), so there is no cross-process
+    /// disk token to adopt and no peer to exclude. In-process only,
+    /// documented divergence.
+    pub fn refresh_lock_for_async(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks_async
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(provider_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Joins (or starts) the single flight for one
+    /// `(workspace, scope, provider)` refresh attempt, mirroring
+    /// Go's `refreshSF.Do` key (`fmt.Sprintf("%d\x00%s", scope,
+    /// providerID)`, `store.go:889`) widened with the workspace id.
+    /// Returns `(cell, is_leader)`: the leader runs the attempt and
+    /// publishes the outcome with
+    /// [`Registry::refresh_flight_finish`]; joiners await the cell
+    /// and observe the same result. Scope is part of the key exactly
+    /// as in Go, even though both scopes land in the one snapshot
+    /// here (the T1 provider-key divergence).
+    pub fn refresh_flight_begin(
+        &self,
+        workspace_id: &str,
+        scope: i64,
+        provider_id: &str,
+    ) -> (RefreshFlightCell, bool) {
+        let key = format!("{workspace_id}\0{scope}\0{provider_id}");
+        let mut flights = self
+            .refresh_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = flights.get(&key) {
+            return (cell.clone(), false);
+        }
+        let cell: RefreshFlightCell = Arc::new(RefreshFlightCellInner::new());
+        flights.insert(key, cell.clone());
+        (cell, true)
+    }
+
+    /// Publishes one flight's outcome and removes its cell so later
+    /// callers start a fresh attempt (Go's `singleflight` forgets
+    /// the key on completion). The cell is removed only if it is
+    /// still the registered one. Joiners already holding a clone
+    /// still observe the published result.
+    pub fn refresh_flight_finish(
+        &self,
+        workspace_id: &str,
+        scope: i64,
+        provider_id: &str,
+        cell: &RefreshFlightCell,
+        result: RefreshFlightResult,
+    ) {
+        let key = format!("{workspace_id}\0{scope}\0{provider_id}");
+        {
+            let mut flights = self
+                .refresh_flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if flights
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, cell))
+            {
+                flights.remove(&key);
+            }
+        }
+        // Publish after removal so a caller racing in right now
+        // starts a new flight instead of joining a finished one;
+        // existing joiners hold their own clone and still wake.
+        cell.publish(result);
+    }
+
+    /// Reads the stored refresh token for one provider from the
+    /// workspace snapshot, mirroring the entry checks at the top of
+    /// Go's `refreshOAuthTokenLocked` (`store.go:900`): missing
+    /// provider entry errors `provider %s not found`; an entry
+    /// without an `oauth` object (or with a non-object `oauth`)
+    /// errors `provider %s does not have an OAuth token`. The
+    /// `refresh_token` string field is extracted (empty when absent
+    /// or mistyped, as Go would decode it to `""`).
+    pub fn config_oauth_refresh_token(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+    ) -> Result<String, RefreshOAuthError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RefreshOAuthError::WorkspaceNotFound)?;
+        let entry = ws
+            .config
+            .get_path(&format!("providers.{provider_id}"))
+            .ok_or_else(|| RefreshOAuthError::ProviderNotFound(provider_id.to_string()))?;
+        let oauth = entry
+            .as_object()
+            .and_then(|o| o.get("oauth"))
+            .filter(|v| v.is_object())
+            .ok_or_else(|| RefreshOAuthError::NoOAuthToken(provider_id.to_string()))?;
+        Ok(oauth
+            .as_object()
+            .and_then(|o| o.get("refresh_token"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// Writes a refreshed token back to the snapshot, mirroring
+    /// Go's `applyToken` + `tokenFields` write-back
+    /// (`store.go:968`, `store.go:978`): `providers.<id>.oauth` is
+    /// replaced with the new token value; for every provider except
+    /// openai, `providers.<id>.api_key` mirrors the new
+    /// `access_token`; openai leaves any existing `api_key` alone
+    /// (a manually entered key coexists with the ChatGPT login —
+    /// `applyToken` only *clears* the in-memory key in Go while the
+    /// persisted field set never removes it). No other fields are
+    /// touched: `applyToken` performs no removals and no
+    /// `chatgpt_models`/`grok_models` handling (those belong to the
+    /// post-login refetches). Hook-matcher validation with rollback,
+    /// mirroring `config_apply_provider_key`.
+    ///
+    /// The caller holds the per-provider async refresh lock and the
+    /// single flight across read–exchange–write, so this runs as
+    /// the last step of that cycle (refresh-before-config-write
+    /// ordering as in `config_apply_provider_key`).
+    pub fn config_apply_refreshed_token(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        token: &Value,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let previous = ws.config.clone();
+        ws.config
+            .apply_set(&format!("providers.{provider_id}.oauth"), token.clone());
+        if provider_id != "openai" {
+            let access = token
+                .as_object()
+                .and_then(|o| o.get("access_token"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            ws.config.apply_set(
+                &format!("providers.{provider_id}.api_key"),
+                Value::String(access),
+            );
+        }
+        if let Err(msg) = crate::gate::validate_hook_matchers(ws.config.as_value()) {
+            ws.config = previous;
+            return Err(RegistryError::InvalidConfig(msg));
+        }
+        Ok(())
     }
 
     /// Applies a `config/provider-key` credential to the workspace
