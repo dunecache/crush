@@ -1432,11 +1432,13 @@ impl Supervisor {
         // through this handle (see `SubagentRuntime::attach`).
         subagent.attach(supervisor.clone());
         // Retained-subagent TTL sweeper (issue #120): one task per
-        // runtime, exiting on workspace-token cancel. Spawned here
+        // runtime, exiting on workspace-token cancel. Ensured here
         // (runtime construction completion) because derived
         // supervisors share this runtime and each tick re-reads
-        // the attached handle.
-        crate::subagent::spawn_retained_sweeper(subagent.clone(), supervisor.workspace_token());
+        // the attached handle; a construction outside a tokio
+        // runtime no-ops and the first `run_active` re-ensures
+        // (issue #124).
+        supervisor.ensure_retained_sweeper();
         // Start this workspace's MCP servers from the synced
         // snapshot (Go `ArmInit` + `Initialize` at app startup).
         // No-op without a runtime or without configured servers:
@@ -1661,6 +1663,15 @@ impl Supervisor {
                 }
             }
         });
+    }
+
+    /// Spawns the retained sweeper (once per runtime, issue
+    /// #124): mirrors `ensure_channel_router` for supervisors
+    /// constructed outside a tokio runtime, where the
+    /// construction-time spawn no-ops — the first production
+    /// turn inside a runtime spawns it here instead.
+    pub(crate) fn ensure_retained_sweeper(&self) {
+        crate::subagent::spawn_retained_sweeper(self.subagent.clone(), self.workspace_token());
     }
 
     /// Runs one validated channel push as an agent turn in its
@@ -5782,6 +5793,14 @@ impl Supervisor {
         attachments: &[proto::Attachment],
         opts: &RunOptions,
     ) -> proto::RunComplete {
+        // Lazy-ensure the retained sweeper (issue #124): a
+        // supervisor constructed outside a tokio runtime never
+        // spawned it at construction. Every production turn
+        // passes through here (main runs via `run_accepted`,
+        // child runs via `run_isolated_turn`), so the first turn
+        // inside a runtime guarantees the sweeper is running;
+        // once spawned this is an atomic-flag no-op.
+        self.ensure_retained_sweeper();
         let rc = self
             .run_active_inner(
                 run_token,

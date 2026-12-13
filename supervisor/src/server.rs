@@ -217,6 +217,35 @@ impl AppState {
         self
     }
 
+    /// Installs `candidate` for `workspace_id` when no supervisor
+    /// is installed yet and returns the installed supervisor. On
+    /// a lost insert race the candidate's workspace token is
+    /// cancelled before it drops (issue #124): its retained
+    /// sweeper and channel router observe the token and exit, so
+    /// the orphaned runtime/supervisor cycle frees instead of
+    /// waking every sweep interval forever. Token-only cancel,
+    /// deliberately NOT `cancel_all`: the candidate was never
+    /// served, and `cancel_all` reaches shared state keyed by
+    /// workspace id — the process-global background-shell
+    /// manager would cancel the winner's shells tagged with the
+    /// same id.
+    fn insert_supervisor_candidate(&self, workspace_id: &str, candidate: Supervisor) -> Supervisor {
+        let (inserted, installed) = {
+            let mut map = self.supervisors.lock().expect("supervisors mutex");
+            match map.get(workspace_id) {
+                Some(existing) => (existing.clone(), false),
+                None => {
+                    map.insert(workspace_id.to_string(), candidate.clone());
+                    (candidate.clone(), true)
+                }
+            }
+        };
+        if !installed {
+            candidate.workspace_token().cancel();
+        }
+        inserted
+    }
+
     /// Returns the supervisor for `workspace_id`, creating it (and
     /// registering its teardown cancel hook) on first use. Every
     /// client of the workspace shares this one supervisor.
@@ -233,19 +262,11 @@ impl AppState {
             self.broker.clone(),
             self.provider.clone(),
         );
-        let inserted = {
-            let mut map = self.supervisors.lock().expect("supervisors mutex");
-            match map.get(workspace_id) {
-                Some(existing) => existing.clone(),
-                None => {
-                    map.insert(workspace_id.to_string(), supervisor.clone());
-                    supervisor.clone()
-                }
-            }
-        };
-        // Register the teardown hook for the winning entry. A
-        // racing loser registers a hook on its own orphaned
-        // supervisor, whose cancel is a harmless no-op.
+        // Install this candidate (or lose the race to an
+        // already-installed winner, whose token stays live; the
+        // loser's token is cancelled inside the helper).
+        let inserted = self.insert_supervisor_candidate(workspace_id, supervisor);
+        // Register the teardown hook for the winning entry.
         let hook_supervisor = inserted.clone();
         let _ = self
             .registry
@@ -3466,6 +3487,53 @@ fn socket_addr_abstract(name: &str) -> (libc::sockaddr_un, libc::socklen_t) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #124 item 3: when two `supervisor_for` racers both
+    /// construct a candidate, the insert loser gets its workspace
+    /// token cancelled (its retained sweeper exits instead of
+    /// waking forever on the orphaned runtime/supervisor cycle),
+    /// while the installed winner's token stays live.
+    #[test]
+    fn supervisor_insert_loser_candidate_token_cancelled_winner_untouched() {
+        let state = AppState::new();
+        let winner = Supervisor::new(
+            "ws-race".to_string(),
+            state.registry.clone(),
+            state.broker.clone(),
+            state.provider.clone(),
+        );
+        let loser = Supervisor::new(
+            "ws-race".to_string(),
+            state.registry.clone(),
+            state.broker.clone(),
+            state.provider.clone(),
+        );
+        let winner_token = winner.workspace_token();
+        let loser_token = loser.workspace_token();
+        // Winner installs first; its token stays live.
+        let inserted = state.insert_supervisor_candidate("ws-race", winner.clone());
+        assert!(!inserted.workspace_token().is_cancelled());
+        assert!(!winner_token.is_cancelled());
+        // Loser insert: the returned supervisor is the winner, the
+        // loser token is cancelled, and the winner is untouched.
+        let loser_inserted = state.insert_supervisor_candidate("ws-race", loser);
+        assert!(
+            loser_token.is_cancelled(),
+            "loser candidate workspace token must be cancelled"
+        );
+        assert!(
+            !winner_token.is_cancelled(),
+            "winner token must be untouched by the loser cancel"
+        );
+        assert!(
+            !loser_inserted.workspace_token().is_cancelled(),
+            "the returned supervisor is the live winner"
+        );
+        let installed = state
+            .peek_supervisor("ws-race")
+            .expect("winner installed in the map");
+        assert!(!installed.workspace_token().is_cancelled());
+    }
 
     /// Fix round 1 (IMPORTANT): a refresh write-back store failure
     /// maps through `registry_err_response` (InvalidConfig → 400)

@@ -18,6 +18,7 @@
 //! `recordDispatchReport` parity).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,11 @@ pub const SUBAGENT_NO_OUTPUT: &str = "Subagent completed but produced no text ou
 pub const SUBAGENT_REFUSED: &str = "Subagent stopped early: the provider's safety classifier refused its response, so it never finished the task. The same task on the same model will likely be refused again; rephrase it or dispatch a new subagent on a different model.";
 /// Go `subAgentTruncated`: the child ran out of output tokens.
 pub const SUBAGENT_TRUNCATED: &str = "Subagent stopped early: it ran out of output tokens mid-response, so it never finished the task. Ask it to continue in smaller steps.";
+/// Provider-emitted `"canceled"` finish (issue #124): Go has no
+/// subagent arm for it (`subAgentResponse` only pins the refused
+/// and truncated shapes), so this follows the same
+/// stopped-early shape with the last-words suffix.
+pub const SUBAGENT_CANCELED: &str = "Subagent stopped early: the provider canceled the response before it was complete, so it never finished the task.";
 
 /// Go's `agent_tool.md` description, verbatim (the registry entry's
 /// description).
@@ -856,6 +862,38 @@ impl ChildOutcome {
                 // the finish-reason taxonomy (#120).
                 retainable: !rc.terminal_error,
             },
+            // Provider-emitted "error"/"canceled" finishes (issue
+            // #124): reach here only with `rc.cancelled == false`
+            // (internal cancels took the early return above) and
+            // fall through to the `rc.error` arm below when the
+            // run also carries a specific error — Go's
+            // `runSubAgent` checks the run error before
+            // `subAgentResponse` (coordinator.go), so the specific
+            // error surfaces exactly once, never double-wrapped.
+            // The error arm's copy follows Go's provider-stop
+            // banner (`turnFinish` in agent.go: title "Provider
+            // stopped the response" plus its details sentence)
+            // with the `withLastWords` shape. Retainable for
+            // provider-emitted finishes; a loop-synthesized
+            // terminal tag still wins (#120).
+            "error" if rc.error.is_empty() => ChildOutcome {
+                content: with_last_words(
+                    &format!(
+                        "Provider stopped the response: The provider ended this response before it was complete (finish_reason={}). Try again, or use a different model.",
+                        rc.finish_reason
+                    ),
+                    &rc.text,
+                ),
+                is_error: true,
+                cancelled: false,
+                retainable: !rc.terminal_error,
+            },
+            "canceled" if rc.error.is_empty() => ChildOutcome {
+                content: with_last_words(SUBAGENT_CANCELED, &rc.text),
+                is_error: true,
+                cancelled: false,
+                retainable: !rc.terminal_error,
+            },
             _ => {
                 if !rc.error.is_empty() {
                     ChildOutcome {
@@ -1310,6 +1348,11 @@ pub struct SubagentRuntime {
     /// override applies to the NEXT spawned loop. A field so
     /// tests can shorten it, mirroring `background_after`.
     sweep_interval: Mutex<Duration>,
+    /// Sweeper-spawned flag (issue #124): set by the first
+    /// successful spawn so construction-time and lazy-ensure
+    /// calls spawn exactly one loop per runtime (mirrors the
+    /// channel router's take-once receiver).
+    sweeper_spawned: AtomicBool,
     /// Go `coordinator.names`: hands each new subagent its first
     /// name (`<first>-agent-<tail>` labels).
     namer: SubagentNamer,
@@ -1323,6 +1366,7 @@ impl Default for SubagentRuntime {
             background_after: Mutex::new(SUBAGENT_BACKGROUND_AFTER),
             retained_ttl: Mutex::new(Duration::from_secs(RETAINED_TTL_SECS)),
             sweep_interval: Mutex::new(Duration::from_secs(RETAINED_SWEEP_INTERVAL_SECS)),
+            sweeper_spawned: AtomicBool::new(false),
             namer: SubagentNamer::default(),
         }
     }
@@ -1405,7 +1449,11 @@ impl SubagentRuntime {
             if workspace_token.is_cancelled() {
                 return;
             }
-            let ttl_expired = now.duration_since(*retained_at) >= ttl;
+            // `now` was captured before the snapshot above, so
+            // an entry that settled Retained in between carries a
+            // future `retained_at`: saturate its age to zero
+            // instead of panicking (issue #124).
+            let ttl_expired = now.saturating_duration_since(*retained_at) >= ttl;
             if !ttl_expired && index >= over_cap {
                 continue;
             }
@@ -1738,19 +1786,30 @@ async fn deliver_report(
 }
 
 /// Spawns the retained-TTL sweeper task (issue #120) for one
-/// workspace runtime; called once at `Supervisor::new` (the
-/// runtime construction site) — derived supervisors share the
-/// runtime, and each tick re-reads the attached supervisor
-/// handle, so the task always delivers through the current
-/// derivation. The loop exits when the workspace token is
-/// cancelled, delivering nothing further (a closing workspace
-/// owes no expiry reports). No-op outside a tokio runtime, like
-/// the other construction-time spawns.
+/// workspace runtime, at most once per runtime (issue #124):
+/// called at `Supervisor::new` (the runtime construction site)
+/// and lazily ensured at the entry of every production turn
+/// (`run_active`, via `Supervisor::ensure_retained_sweeper`) so
+/// a supervisor constructed outside a tokio runtime still gets
+/// its sweeper on the first turn inside one. Derived
+/// supervisors share the runtime, and each tick re-reads the
+/// attached supervisor handle, so the task always delivers
+/// through the current derivation. The loop exits when the
+/// workspace token is cancelled, delivering nothing further (a
+/// closing workspace owes no expiry reports). No-op outside a
+/// tokio runtime (the spawned flag stays clear for the next
+/// ensure), like the other construction-time spawns.
 pub(crate) fn spawn_retained_sweeper(
     runtime: Arc<SubagentRuntime>,
     workspace_token: CancellationToken,
 ) {
+    if runtime.sweeper_spawned.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // No runtime to spawn on: clear the flag so a later
+        // ensure inside a runtime can still spawn the loop.
+        runtime.sweeper_spawned.store(false, Ordering::SeqCst);
         return;
     };
     handle.clone().spawn(async move {
@@ -6309,6 +6368,190 @@ mod tests {
             ..Default::default()
         });
         assert!(!o.is_error && !o.retainable, "{o:?}");
+    }
+
+    /// Issue #124 item 3: a supervisor constructed outside a tokio
+    /// runtime gets no sweeper at construction (the spawn attempt
+    /// no-ops), but the lazy ensure — the same call `run_active`
+    /// makes at the entry of every production turn — spawns it
+    /// once inside a runtime, and a short-TTL retained entry then
+    /// expires with no manual tick and exactly one delivery.
+    #[test]
+    fn retained_ensure_spawn_after_sync_construction_expires_without_manual_tick() {
+        use crate::supervisor::ChildRunOutcome;
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("unused".to_string()),
+        );
+        let h = harness("retained-ensure", provider, None);
+        let runtime = h.supervisor.subagent_runtime().clone();
+        runtime.set_retained_ttl(Duration::from_millis(30));
+        runtime.set_sweep_interval(Duration::from_millis(10));
+        // Plain #[test] thread: no runtime is current, so the
+        // construction-time spawn (and this explicit retry) no-op
+        // and the spawned flag stays clear for a later ensure.
+        h.supervisor.ensure_retained_sweeper();
+        assert!(
+            !runtime.sweeper_spawned.load(Ordering::SeqCst),
+            "no runtime current: sweeper must stay unspawned"
+        );
+        let entry = retained_test_entry("ensure");
+        let (_token, generation) = entry.claim().expect("claim");
+        entry.settle(
+            generation,
+            retained_outcome(ChildRunOutcome {
+                error: "provider returned 429".to_string(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(entry.state(), DispatchState::Retained);
+        runtime.register(entry.clone());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            // Double-ensure spawns exactly one sweeper.
+            h.supervisor.ensure_retained_sweeper();
+            h.supervisor.ensure_retained_sweeper();
+            assert!(
+                runtime.sweeper_spawned.load(Ordering::SeqCst),
+                "ensure inside a runtime spawns the sweeper"
+            );
+            wait_until(
+                || entry.state() == DispatchState::Failed,
+                "ensured sweeper to expire the entry without a manual tick",
+            )
+            .await;
+            wait_until(
+                || subagent_reports(&h, &h.parent_session).len() == 1,
+                "single expiry report to land",
+            )
+            .await;
+            assert_eq!(
+                subagent_reports(&h, &h.parent_session).len(),
+                1,
+                "exactly one expiry delivery"
+            );
+            // Let the loop observe the cancel and exit before the
+            // runtime drops.
+            h.supervisor.workspace_token().cancel();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+    }
+
+    /// Issue #124 item 1: a tick whose `now` was captured before an
+    /// entry settled Retained in between sees `retained_at > now`;
+    /// the age must saturate to zero instead of panicking, and the
+    /// future-dated entry must not expire.
+    #[tokio::test]
+    async fn retained_future_retained_at_tick_neither_panics_nor_expires() {
+        use crate::supervisor::ChildRunOutcome;
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("unused".to_string()),
+        );
+        let h = harness("retained-future", provider, None);
+        let runtime = h.supervisor.subagent_runtime().clone();
+        runtime.set_retained_ttl(Duration::from_millis(30));
+        let entry = retained_test_entry("future");
+        let (_token, generation) = entry.claim().expect("claim");
+        entry.settle(
+            generation,
+            retained_outcome(ChildRunOutcome {
+                error: "provider returned 429".to_string(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(entry.state(), DispatchState::Retained);
+        {
+            let mut inner = entry.inner.lock().expect("entry mutex");
+            inner.retained_at = Some(Instant::now() + Duration::from_secs(60));
+        }
+        runtime.register(entry.clone());
+        // Must not panic (pre-fix: duration_since on a future time).
+        runtime.expire_retained_tick(&h.supervisor).await;
+        assert_eq!(
+            entry.state(),
+            DispatchState::Retained,
+            "future-dated retained_at ages as zero, never past the TTL"
+        );
+    }
+
+    /// Issue #124 item 2: provider-emitted finish reasons `"error"`
+    /// and `"canceled"` (with `cancelled=false` and no `rc.error`)
+    /// must map to retainable error outcomes, not fall through to
+    /// the success arm just because the child produced text.
+    #[test]
+    fn retained_finish_error_and_canceled_provider_arms() {
+        use crate::supervisor::ChildRunOutcome;
+        // Provider "error" finish (e.g. Google RECITATION mapped to
+        // "error"): error outcome, retainable, last words kept.
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "error".to_string(),
+            ..Default::default()
+        });
+        assert!(o.is_error && o.retainable && !o.cancelled, "{o:?}");
+        assert_eq!(
+            o.content,
+            "Provider stopped the response: The provider ended this response before it was complete (finish_reason=error). Try again, or use a different model.\n\nIts last output before stopping:\n\npartial",
+            "{o:?}"
+        );
+        // Provider-emitted "canceled" finish (cancelled=false): the
+        // internal-cancel early return must not swallow it, and it
+        // must not pass as success either.
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "canceled".to_string(),
+            cancelled: false,
+            ..Default::default()
+        });
+        assert!(o.is_error && o.retainable && !o.cancelled, "{o:?}");
+        assert_eq!(
+            o.content,
+            "Subagent stopped early: the provider canceled the response before it was complete, so it never finished the task.\n\nIts last output before stopping:\n\npartial",
+            "{o:?}"
+        );
+        // Internal cancel path unchanged: `rc.cancelled` early
+        // return wins over every finish-reason arm.
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "canceled".to_string(),
+            cancelled: true,
+            ..Default::default()
+        });
+        assert!(o.is_error && o.cancelled && o.retainable, "{o:?}");
+        assert_eq!(o.content, "Failed to generate response: context canceled");
+        // `rc.error` precedence (Go `runSubAgent` checks the run
+        // error before `subAgentResponse`): a provider-"error"
+        // finish that also carries `rc.error` surfaces the specific
+        // error exactly once — no double wrap, no retainable flip.
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            error: "provider returned 429".to_string(),
+            finish_reason: "error".to_string(),
+            ..Default::default()
+        });
+        assert!(o.is_error && o.retainable && !o.cancelled, "{o:?}");
+        assert_eq!(
+            o.content, "Failed to generate response: provider returned 429",
+            "{o:?}"
+        );
+        // Settle of a provider-"error" child: Retained, no report.
+        let entry = retained_test_entry("perrfinish");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "error".to_string(),
+            ..Default::default()
+        });
+        let (stop_reason, report) = entry.settle(generation, outcome);
+        assert!(stop_reason.is_empty() && !report);
+        assert_eq!(entry.state(), DispatchState::Retained);
     }
 
     /// Regression (CI #120): loop-synthesized deterministic errors
