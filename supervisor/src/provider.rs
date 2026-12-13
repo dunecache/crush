@@ -9,6 +9,7 @@
 //! not-configured provider so a run without provider config errors
 //! immediately instead of hanging.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -238,12 +239,28 @@ pub trait Provider: Send + Sync {
 /// the workspace base), resolved once per dispatch batch by the
 /// supervisor; an empty path means "workspace base" for callers
 /// that build a context outside a dispatch batch.
+/// Per-agent MCP admission map (`allowed_mcp`): server name to
+/// admitted raw tool names (empty list admits every tool of that
+/// server), mirroring Go `AllowedMCP` semantics.
+pub type AllowedMcpMap = HashMap<String, Vec<String>>;
+
+/// Tri-state MCP admission override for one run/dispatch: outer
+/// `None` = no override (live snapshot lookup by agent label, the
+/// main-run and builtin-variant behavior); `Some(None)` =
+/// unrestricted (Go nil map); `Some(Some(map))` = restricted map
+/// (empty map admits no dynamic MCP tools).
+pub type AllowedMcpOverride = Option<Option<AllowedMcpMap>>;
+
 /// `agent_name` names the agent whose effective tool set gates
 /// this batch (the main agent for top-level runs, the subagent
 /// variant for child runs; empty falls back to the supervisor's
 /// main agent). `tool_allow`, when set, replaces the snapshot
 /// resolution with this explicit allowlist (subagent child runs;
 /// the delegation surface is already stripped by the caller).
+/// `allowed_mcp_override` carries a custom variant's resolved
+/// `allowed_mcp` (discovered/snapshot) so gate sites enforce it
+/// instead of re-reading the live config snapshot, which in
+/// production carries no `agents` key at all.
 #[derive(Debug, Clone)]
 pub struct ToolCtx {
     pub workspace_id: String,
@@ -252,6 +269,11 @@ pub struct ToolCtx {
     pub session_dir: std::path::PathBuf,
     pub agent_name: String,
     pub tool_allow: Option<Vec<String>>,
+    /// Resolved `allowed_mcp` override for this dispatch batch
+    /// (see [`AllowedMcpOverride`]); set from the run's
+    /// `RunOptions` for subagent children, inherited by codemode
+    /// bridge clones.
+    pub allowed_mcp_override: AllowedMcpOverride,
     /// Assistant message carrying this batch's tool calls (Go's
     /// `GetMessageFromContext`); the subagent tool derives its
     /// deterministic child session id from it.

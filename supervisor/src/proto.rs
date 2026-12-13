@@ -592,8 +592,8 @@ pub struct AgentDef {
 // --- Workspace ----------------------------------------------------------------
 
 /// A running workspace with its associated resources and state. Mirrors
-/// Go `proto.Workspace`, plus the additive `agents` map described at the
-/// top of this module. `config` stays an opaque JSON value: Task 5's
+/// Go `proto.Workspace`, including its `agents` map. `config` stays an
+/// opaque JSON value: Task 5's
 /// config sync treats the snapshot opaquely with typed accessors for the
 /// keys it needs, and Go's `*config.Config` marshaling (omitempty maps,
 /// omitzero tools, csync providers) is not re-modeled here.
@@ -625,8 +625,9 @@ pub struct Workspace {
     pub prompts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillState>,
-    /// Agent definitions keyed by agent id. New field vs Go (`agents`
-    /// is not sent by Go today); omitted when absent.
+    /// Agent definitions keyed by agent id, as sent by Go at
+    /// workspace creation (`internal/cmd/root.go` sends
+    /// `cfgSnapshot.Agents` here); omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<BTreeMap<String, AgentDef>>,
 }

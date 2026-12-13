@@ -1287,6 +1287,17 @@ pub struct RunOptions {
     /// no scaffold templates into `ProviderRequest` today, so
     /// rendering is the body suffix only.
     pub agent_base_prompt: String,
+    /// Resolved `allowed_mcp` override for a subagent child
+    /// (custom variants: the effective entry's map; see
+    /// [`crate::provider::AllowedMcpOverride`]). `None` (main runs
+    /// and builtin read/write variants) keeps the live snapshot
+    /// lookup by label at every MCP gate site. Set fresh from the
+    /// CURRENT dispatch's resolved variant on every dispatch —
+    /// never from stored resume opts — so a file edit changing
+    /// base/`allowed_mcp` takes effect on resume. (Pairing with a
+    /// reused stored provider is coherent: provider identity is
+    /// independent of MCP admission.)
+    pub allowed_mcp_override: crate::provider::AllowedMcpOverride,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1303,6 +1314,7 @@ impl std::fmt::Debug for RunOptions {
             .field("channel_origin", &self.channel_origin)
             .field("agent_instructions", &self.agent_instructions)
             .field("agent_base_prompt", &self.agent_base_prompt)
+            .field("allowed_mcp_override", &self.allowed_mcp_override.is_some())
             .finish()
     }
 }
@@ -3378,6 +3390,7 @@ impl Supervisor {
                 allow,
                 &def_names,
                 &|name| dispatcher.mcp_route(name),
+                ctx.allowed_mcp_override.as_ref(),
             ))
         } else {
             Some(effective_tool_set_with_mcp(
@@ -3630,9 +3643,14 @@ impl Supervisor {
         let effective: HashSet<String> = if def_names.is_empty() {
             HashSet::new()
         } else if let Some(allow) = &ctx.tool_allow {
-            effective_tool_set_for_allow(&snapshot, &agent_name, allow, &def_names, &|name| {
-                dispatcher.mcp_route(name)
-            })
+            effective_tool_set_for_allow(
+                &snapshot,
+                &agent_name,
+                allow,
+                &def_names,
+                &|name| dispatcher.mcp_route(name),
+                ctx.allowed_mcp_override.as_ref(),
+            )
         } else {
             effective_tool_set_with_mcp(&snapshot, &agent_name, &def_names, &|name| {
                 dispatcher.mcp_route(name)
@@ -5514,6 +5532,7 @@ impl Supervisor {
             channel_origin: String::new(),
             agent_instructions: String::new(),
             agent_base_prompt: String::new(),
+            allowed_mcp_override: None,
         };
         let rc = self
             .run_active(
@@ -5961,6 +5980,7 @@ impl Supervisor {
                         allow,
                         &available,
                         &route,
+                        opts.allowed_mcp_override.as_ref(),
                     ),
                     None => {
                         effective_tool_set_with_mcp(&snapshot, &agent_label, &available, &route)
@@ -6442,6 +6462,7 @@ impl Supervisor {
                         opts.agent_label.clone()
                     },
                     tool_allow: opts.tool_allow.clone(),
+                    allowed_mcp_override: opts.allowed_mcp_override.clone(),
                     message_id: assistant_msg.id.clone(),
                     is_subagent: opts.is_subagent,
                     // Go `GetChannelFromContext` parity: the turn's
@@ -8423,7 +8444,7 @@ fn effective_tool_set_with_mcp(
     base.retain(|name| mcp_route(name).is_none());
     let disabled = snapshot_disabled_tools(snapshot);
     base.extend(mcp_admitted_names(
-        snapshot, agent_name, available, &disabled, mcp_route,
+        snapshot, agent_name, available, &disabled, mcp_route, None,
     ));
     base
 }
@@ -8442,6 +8463,7 @@ fn effective_tool_set_for_allow(
     allow: &[String],
     available: &HashSet<String>,
     mcp_route: &dyn Fn(&str) -> Option<(String, String)>,
+    allowed_mcp_override: Option<&Option<HashMap<String, Vec<String>>>>,
 ) -> HashSet<String> {
     let disabled = snapshot_disabled_tools(snapshot);
     let mut base: HashSet<String> = allow
@@ -8452,7 +8474,12 @@ fn effective_tool_set_for_allow(
         .cloned()
         .collect();
     base.extend(mcp_admitted_names(
-        snapshot, agent_name, available, &disabled, mcp_route,
+        snapshot,
+        agent_name,
+        available,
+        &disabled,
+        mcp_route,
+        allowed_mcp_override,
     ));
     base
 }
@@ -8465,15 +8492,25 @@ fn effective_tool_set_for_allow(
 /// a present map admits a tool when its server is listed with
 /// an empty list or the raw tool name; malformed (non-object)
 /// values read as a present empty map (fail closed).
-/// `options.disabled_tools` always wins.
+/// `options.disabled_tools` always wins. `allowed_mcp_override`
+/// (see [`crate::provider::AllowedMcpOverride`]) replaces the live
+/// snapshot lookup when present — subagent children carry their
+/// dispatch-resolved map because the live config snapshot may
+/// carry no `agents` entry for a discovered custom at all; the
+/// plan/task bare-default deny still applies to an unrestricted
+/// override under those labels.
 fn mcp_admitted_names(
     snapshot: &Value,
     agent_name: &str,
     available: &HashSet<String>,
     disabled: &HashSet<String>,
     mcp_route: &dyn Fn(&str) -> Option<(String, String)>,
+    allowed_mcp_override: Option<&Option<HashMap<String, Vec<String>>>>,
 ) -> HashSet<String> {
-    let allowed_mcp = snapshot_allowed_mcp(snapshot, agent_name);
+    let allowed_mcp = match allowed_mcp_override {
+        Some(inner) => inner.clone(),
+        None => snapshot_allowed_mcp(snapshot, agent_name),
+    };
     let absent_denies = matches!(agent_name, "plan" | "task");
     let mut out = HashSet::new();
     for name in available {
@@ -8504,7 +8541,7 @@ fn mcp_admitted_names(
 /// empty object admits none). A present but non-object value is
 /// malformed and fails closed as `Some(empty)`. Non-array values
 /// read as empty lists; non-string entries are dropped.
-fn snapshot_allowed_mcp(
+pub(crate) fn snapshot_allowed_mcp(
     snapshot: &Value,
     agent_name: &str,
 ) -> Option<HashMap<String, Vec<String>>> {
@@ -10830,6 +10867,7 @@ mod tests {
             session_dir: PathBuf::new(),
             agent_name: "coder".to_string(),
             tool_allow: None,
+            allowed_mcp_override: None,
             message_id: String::new(),
             is_subagent: false,
             channel_origin: String::new(),

@@ -413,6 +413,16 @@ pub struct ResolvedVariant {
     /// templates today, so only the body suffix is wired into the
     /// child prompt (see `RunOptions::agent_instructions`).
     pub base_prompt: String,
+    /// Resolved `allowed_mcp` for a custom variant, tri-state
+    /// (see `crate::provider::AllowedMcpOverride`): outer `None`
+    /// = no override, live snapshot lookup by label (the
+    /// read/write builtin variants, unchanged); `Some(None)` =
+    /// unrestricted (Go nil); `Some(Some(map))` = restricted map
+    /// (empty map denies dynamic MCP tools). Threaded into
+    /// `RunOptions` fresh on every dispatch so gate sites enforce
+    /// the discovered/snapshot entry's map instead of re-reading
+    /// a live snapshot that may carry no `agents` entry at all.
+    pub allowed_mcp: crate::provider::AllowedMcpOverride,
 }
 
 fn snapshot_agent<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
@@ -617,6 +627,7 @@ pub fn resolve_variant_with_mcp(
                 model: String::new(),
                 system_prompt: String::new(),
                 base_prompt: String::new(),
+                allowed_mcp: None,
             })
         }
         custom_id => {
@@ -694,6 +705,12 @@ pub fn resolve_variant_with_mcp(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                // Outer `Some`: a custom variant always carries
+                // its entry's resolved map (discovered entries
+                // serialize the base-effective map — task/plan
+                // base `{}`, coder base absent/nil), enforced at
+                // the child gate sites via `RunOptions`.
+                allowed_mcp: Some(crate::supervisor::snapshot_allowed_mcp(snapshot, custom_id)),
             })
         }
     }
@@ -1730,6 +1747,12 @@ pub async fn execute_subagent(
         channel_origin: ctx.channel_origin.clone(),
         agent_instructions: resolved.system_prompt.clone(),
         agent_base_prompt: resolved.base_prompt.clone(),
+        // Fresh from THIS dispatch's resolution (never the stored
+        // resume opts): a file edit changing base/`allowed_mcp`
+        // between dispatch and resume takes effect on resume.
+        // Pairing with a reused stored provider is coherent —
+        // provider identity is independent of MCP admission.
+        allowed_mcp_override: resolved.allowed_mcp.clone(),
     };
 
     let background_after = runtime.background_after();
@@ -3364,6 +3387,7 @@ mod tests {
             session_dir: h.data_dir.clone(),
             agent_name: String::new(),
             tool_allow: None,
+            allowed_mcp_override: None,
             message_id: "msg-effort".to_string(),
             is_subagent: false,
             channel_origin: String::new(),
@@ -3549,6 +3573,7 @@ mod tests {
             session_dir: h.data_dir.clone(),
             agent_name: String::new(),
             tool_allow: None,
+            allowed_mcp_override: None,
             message_id: "msg-effort".to_string(),
             is_subagent: false,
             channel_origin: String::new(),
@@ -5589,5 +5614,256 @@ mod tests {
         );
         let tools = child_tool_names(&children[0]);
         assert!(tools.iter().any(|n| n == "grep"), "{tools:?}");
+    }
+
+    /// I1 (final wave): discovered `allowed_mcp` is enforced at
+    /// the child gate sites, production shape (agents only via the
+    /// registry proto channel + discovered file; the config
+    /// snapshot carries no `agents` key). Default task base
+    /// (`allowed_mcp` {}) → mock MCP tools neither advertised to
+    /// the child nor callable; editing the file to `base: coder`
+    /// (unrestricted) → the next dispatch calls the mock tool.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custom_agent_mcp_admission_follows_discovered_base() {
+        let python3_ok = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !python3_ok {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let aux = std::env::temp_dir().join(format!(
+            "crush-sup-subagent-{}-custommcpaux-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let log = aux.join("requests.jsonl");
+        let pidfile = aux.join("server.pid");
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mock_mcp_server.py");
+
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("unused".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .extend([
+                vec![
+                    ProviderPart::ToolCall {
+                        id: "cc1".to_string(),
+                        name: "mcp_mock_echo".to_string(),
+                        input: serde_json::json!({"text": "hello"}).to_string(),
+                    },
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![
+                    ProviderPart::Text("done-a".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+                vec![
+                    ProviderPart::ToolCall {
+                        id: "cc2".to_string(),
+                        name: "mcp_mock_echo".to_string(),
+                        input: serde_json::json!({"text": "hello"}).to_string(),
+                    },
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![
+                    ProviderPart::Text("done-b".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+            ]);
+
+        // Registry-only agents + mock MCP config; the config
+        // snapshot itself carries NO `agents` key (production).
+        let data_dir = std::env::temp_dir().join(format!(
+            "crush-sup-subagent-{}-custommcp-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let registry = Registry::new(data_dir.clone());
+        let agent_def = |id: &str, tools: &[&str]| crate::proto::AgentDef {
+            id: id.to_string(),
+            model: "large".to_string(),
+            allowed_tools: tools.iter().map(|t| (*t).to_string()).collect(),
+            ..Default::default()
+        };
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            "coder".to_string(),
+            agent_def(
+                "coder",
+                &[
+                    "read", "write", "edit", "grep", "glob", "shell", "search", "skill", "subagent",
+                ],
+            ),
+        );
+        agents.insert(
+            "task".to_string(),
+            agent_def(
+                "task",
+                &["read", "grep", "glob", "shell", "search", "skill"],
+            ),
+        );
+        agents.insert(
+            "plan".to_string(),
+            agent_def("plan", &["read", "grep", "glob"]),
+        );
+        let config = serde_json::json!({
+            "mcp": {"mock": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [script],
+                "env": {
+                    "MOCK_MCP_LOG": log.display().to_string(),
+                    "MOCK_MCP_PIDFILE": pidfile.display().to_string(),
+                },
+                "timeout": 5,
+            }},
+            "options": {"agents_paths": ["agents"]},
+        });
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(config),
+                agents: Some(agents),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let broker = Broker::new();
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let supervisor = Supervisor::new(
+            ws.id.clone(),
+            registry.clone(),
+            broker.clone(),
+            provider_dyn,
+        )
+        .with_fixed_provider();
+        supervisor.set_interactive(false);
+        let parent_session = "parent-1".to_string();
+        registry
+            .with_db(&ws.id, |db: &Db| {
+                let mut params = CreateSessionParams::new(parent_session.clone(), "Parent");
+                params.directory = Some(data_dir.display().to_string());
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed parent session");
+        let h = Harness {
+            supervisor,
+            registry,
+            broker,
+            ws_id: ws.id,
+            data_dir,
+            parent_session,
+        };
+
+        // The child inherits the parent's automatic approval, so
+        // an admitted MCP call executes without a grant round-trip
+        // (mirrors `child_inherits_parent_auto_approval`).
+        h.supervisor
+            .permission_broker()
+            .auto_approve_session(&h.parent_session);
+        let sup = h.supervisor.clone();
+        wait_until(
+            move || sup.mcp_manager().state("mock") == Some(crate::mcp::McpState::Ready),
+            "mock MCP server ready",
+        )
+        .await;
+
+        // (a) Default task base: discovered allowed_mcp is {}.
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            "---\nname: reviewer\ndescription: Reviews code\ntools: [read]\n---\nBODY\n",
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-mcp-1").await;
+        assert_eq!(result_value(&h, "c1")["content"], "done-a");
+        // Two provider requests for the one child (tool step +
+        // text step); index 0 is its first step.
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 2, "{children:?}");
+        let tools_a = child_tool_names(&children[0]);
+        assert!(
+            !tools_a.iter().any(|name| name == "mcp_mock_echo"),
+            "task-base child defs exclude dynamic MCP: {tools_a:?}"
+        );
+        let child_results_a = tool_results(&h, &children[0].session_id);
+        let refused = child_results_a
+            .iter()
+            .find(|r| r["tool_call_id"] == "cc1")
+            .expect("child mcp result");
+        assert_eq!(refused["is_error"], Value::Bool(true), "{refused}");
+        assert!(
+            refused["content"]
+                .as_str()
+                .expect("refusal text")
+                .contains("not available for agent reviewer"),
+            "{refused}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(logged.contains("tools/list"), "server started: {logged}");
+        assert!(
+            !logged.contains("tools/call"),
+            "task-base child never reached the mock: {logged}"
+        );
+
+        // (b) Edit base to coder: allowed_mcp becomes unrestricted.
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            "---\nname: reviewer\ndescription: Reviews code\nbase: coder\ntools: [read]\n---\nBODY\n",
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go again"}),
+            ),
+        );
+        run_parent(&h, "run-custom-mcp-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "done-b");
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 4, "{children:?}");
+        let tools_b = child_tool_names(&children[2]);
+        assert!(
+            tools_b.iter().any(|name| name == "mcp_mock_echo"),
+            "coder-base child defs admit dynamic MCP: {tools_b:?}"
+        );
+        let child_results_b = tool_results(&h, &children[2].session_id);
+        let called = child_results_b
+            .iter()
+            .find(|r| r["tool_call_id"] == "cc2")
+            .expect("child mcp result");
+        assert_ne!(
+            called["is_error"],
+            Value::Bool(true),
+            "coder-base child calls the mock: {called}"
+        );
+        assert_eq!(called["content"], "hello", "{called}");
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logged.contains("tools/call"),
+            "coder-base child reached the mock: {logged}"
+        );
+        h.supervisor.cancel_all();
     }
 }
