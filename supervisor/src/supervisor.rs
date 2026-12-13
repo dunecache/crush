@@ -334,18 +334,41 @@ impl SupervisorState {
     }
 }
 
+/// Cheap content hash of a JSON value (`DefaultHasher` over the
+/// serialized form; `None` hashes as the literal `null`). Used in
+/// the discovery cache key (snapshot-agents changes must force
+/// rediscovery even when files are unchanged) and to key
+/// tombstones by the snapshot entry they were taken against.
+fn hash_json_value(value: Option<&Value>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match value {
+        Some(value) => serde_json::to_string(value)
+            .unwrap_or_default()
+            .hash(&mut hasher),
+        None => "null".hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
 /// Supervisor-held cache of the last custom-agent discovery pass
 /// (fingerprint-gated live refresh at subagent dispatch): the
-/// directory list + stat fingerprint it was computed from, the
-/// merged outcome, and the tombstone set of ids discovered by an
-/// earlier pass but absent now (removed from the effective
-/// snapshot so a stale creation-snapshot entry cannot resurrect
-/// a deleted file's agent).
+/// directory list + stat fingerprint + snapshot-agents hash it was
+/// computed from, the merged outcome, and the tombstones for ids
+/// discovered by an earlier pass but absent now. A tombstone is
+/// keyed by (id, hash of the snapshot entry at tombstone time):
+/// the effective snapshot removes `snapshot[id]` only while the
+/// current entry still hashes the same; a `config/set` re-added
+/// entry with different content drops the tombstone and stands.
+/// Accepted residual: an id deleted before its first discovery in
+/// this process has no tombstone, so a stale creation-snapshot
+/// entry for it stands (dispatch never observed the file).
 struct CustomAgentCache {
     dirs: Vec<PathBuf>,
     fingerprint: crate::agents::Fingerprint,
+    agents_hash: u64,
     outcome: crate::agents::DiscoveryOutcome,
-    removed_ids: HashSet<String>,
+    removed_ids: HashMap<String, u64>,
 }
 
 /// Result of one [`Supervisor::refresh_custom_agents`] pass: the
@@ -1958,7 +1981,8 @@ impl Supervisor {
     /// [`crate::agents::default_agents_dirs`]. Relative entries
     /// anchor at the workspace path (Go resolves them against the
     /// client cwd, which is the workspace path; the supervisor
-    /// process cwd is unrelated). A stat fingerprint gates
+    /// process cwd is unrelated; empty entries are skipped). A
+    /// stat fingerprint plus a snapshot-agents content hash gate
     /// rediscovery against the supervisor-held cache; discovery
     /// errors are logged once per rediscovery, and a missing-
     /// builtin snapshot error proceeds snapshot-only rather than
@@ -1977,7 +2001,13 @@ impl Supervisor {
                 workspace_path.join(dir)
             }
         };
-        let configured = ConfigSnapshot::from_value(snapshot.clone()).agents_paths();
+        // Empty-string entries are skipped outright: anchoring one
+        // would walk the workspace root itself.
+        let configured: Vec<String> = ConfigSnapshot::from_value(snapshot.clone())
+            .agents_paths()
+            .into_iter()
+            .filter(|entry| !entry.is_empty())
+            .collect();
         let dirs: Vec<PathBuf> = if !configured.is_empty() {
             configured
                 .iter()
@@ -1986,6 +2016,7 @@ impl Supervisor {
         } else {
             crate::agents::default_agents_dirs(workspace_path.as_path(), snapshot.get("options"))
                 .iter()
+                .filter(|dir| !dir.as_os_str().is_empty())
                 .map(|dir| anchor(dir))
                 .collect()
         };
@@ -1996,16 +2027,24 @@ impl Supervisor {
             .or_else(|| self.registry_agent_defs_value());
 
         let fingerprint = crate::agents::fingerprint(&dirs);
+        // The cache key includes the snapshot-agents content hash:
+        // a `config/set` changing builtin inheritance (or the
+        // registry agents appearing) must force rediscovery even
+        // when every file is unchanged, or discovered agents keep
+        // stale base-inherited tools/MCP/context indefinitely.
+        let agents_hash = hash_json_value(snapshot_agents.as_ref());
         let mut cache = self
             .inner
             .custom_agents
             .lock()
             .expect("custom agents cache mutex");
         let hit = cache.as_ref().and_then(|cached| {
-            (cached.dirs == dirs && cached.fingerprint == fingerprint)
+            (cached.dirs == dirs
+                && cached.fingerprint == fingerprint
+                && cached.agents_hash == agents_hash)
                 .then(|| (cached.outcome.clone(), cached.removed_ids.clone()))
         });
-        let (outcome, removed_ids) = match hit {
+        let (outcome, mut removed_ids) = match hit {
             Some(hit) => hit,
             None => {
                 let outcome = crate::agents::discover(&dirs, snapshot_agents.as_ref());
@@ -2025,23 +2064,69 @@ impl Supervisor {
                     .iter()
                     .map(|agent| agent.id.clone())
                     .collect();
-                let mut removed_ids: HashSet<String> = cache
+                let mut removed_ids: HashMap<String, u64> = cache
                     .as_ref()
                     .map(|cached| cached.removed_ids.clone())
                     .unwrap_or_default();
+                // Tombstone each newly-absent id against the hash
+                // of its CURRENT snapshot entry (or absence), so a
+                // later `config/set` re-add with different content
+                // is recognized as a new definition, not the stale
+                // copy the deletion meant to remove.
                 if let Some(cached) = cache.as_ref() {
-                    removed_ids.extend(cached.outcome.agents.iter().map(|agent| agent.id.clone()));
+                    for agent in &cached.outcome.agents {
+                        let id = &agent.id;
+                        if !discovered_now.contains(id) && !removed_ids.contains_key(id) {
+                            removed_ids.insert(
+                                id.clone(),
+                                hash_json_value(
+                                    snapshot_agents
+                                        .as_ref()
+                                        .and_then(|agents| agents.get(id.as_str())),
+                                ),
+                            );
+                        }
+                    }
                 }
-                removed_ids.retain(|id| !discovered_now.contains(id));
+                removed_ids.retain(|id, _| !discovered_now.contains(id));
                 *cache = Some(CustomAgentCache {
                     dirs: dirs.clone(),
                     fingerprint,
+                    agents_hash,
                     outcome: outcome.clone(),
                     removed_ids: removed_ids.clone(),
                 });
                 (outcome, removed_ids)
             }
         };
+        // Prune tombstones whose snapshot entry changed content: a
+        // present entry hashing differently is a re-added
+        // definition and stands (the tombstone is dropped for
+        // good). An absent entry keeps its tombstone for a later
+        // identical re-add.
+        let snapshot_entry = |id: &str| snapshot_agents.as_ref().and_then(|agents| agents.get(id));
+        let mismatched: Vec<String> = removed_ids
+            .iter()
+            .filter(|(id, hash)| {
+                matches!(snapshot_entry(id), Some(entry) if hash_json_value(Some(entry)) != **hash)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !mismatched.is_empty() {
+            for id in &mismatched {
+                removed_ids.remove(id);
+            }
+            if let Some(cached) = cache.as_mut() {
+                cached.removed_ids = removed_ids.clone();
+            }
+        }
+        let effective_removed: HashSet<String> = removed_ids
+            .iter()
+            .filter(|(id, hash)| {
+                matches!(snapshot_entry(id), Some(entry) if hash_json_value(Some(entry)) == **hash)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         drop(cache);
 
         let discovered_ids: HashSet<String> = outcome
@@ -2053,7 +2138,7 @@ impl Supervisor {
             Some(Value::Object(map)) => map,
             _ => serde_json::Map::new(),
         };
-        for id in &removed_ids {
+        for id in &effective_removed {
             agents_obj.remove(id);
         }
         for agent in &outcome.agents {

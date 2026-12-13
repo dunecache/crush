@@ -1060,7 +1060,17 @@ fn discover_inner(
         if RESERVED_AGENT_IDS.contains(&file.id.as_str()) {
             continue;
         }
-        let (mode, _ok) = parse_agent_mode(&file.mode);
+        let (mode, mode_ok) = parse_agent_mode(&file.mode);
+        if !mode_ok {
+            // Go `slog.Warn("Custom agent has unknown mode;
+            // treating as subagent", …)` (`config.go`). Discovery
+            // passes run only on fingerprint change at dispatch,
+            // so this warns once per rediscovery.
+            eprintln!(
+                "Failed to parse mode {:?} for custom agent {:?}; treating as subagent",
+                file.mode, file.id
+            );
+        }
         let mut model = None;
         if !file.model_raw.is_empty() {
             match parse_model_ref(&file.model_raw) {

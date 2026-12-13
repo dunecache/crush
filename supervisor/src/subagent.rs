@@ -512,11 +512,18 @@ pub fn resolve_variant(
 /// omitted when empty) so dispatch can reuse the `params.model`
 /// parse + strict-resolution block verbatim. Accepts the object
 /// shape written by [`serialize_effective_agent`] and, for
-/// snapshot-carried forward compatibility, a plain string.
-fn agent_model_ref(agent: &Value) -> String {
+/// snapshot-carried forward compatibility, a plain string (parsed
+/// downstream, so an invalid string errors exactly like an
+/// invalid `params.model`). A present-but-unusable value (number,
+/// bool, array, or an object without non-empty provider/model) is
+/// an invalid variant model: the `Err` uses `parse_model_ref`'s
+/// error shape, so dispatch surfaces a tool error consistent
+/// with an invalid string model instead of silently dropping it.
+fn agent_model_ref(agent: &Value) -> Result<String, String> {
     match agent.get("model_selection") {
-        Some(Value::String(reference)) => reference.clone(),
-        Some(selection) => {
+        None => Ok(String::new()),
+        Some(Value::String(reference)) => Ok(reference.clone()),
+        Some(selection @ Value::Object(_)) => {
             let provider = selection
                 .get("provider")
                 .and_then(Value::as_str)
@@ -526,19 +533,23 @@ fn agent_model_ref(agent: &Value) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if provider.is_empty() || model.is_empty() {
-                return String::new();
+                return Err(format!(
+                    "invalid variant model {selection} is missing a provider/model separator"
+                ));
             }
             let effort = selection
                 .get("effort")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if effort.is_empty() {
-                format!("{provider}/{model}")
+                Ok(format!("{provider}/{model}"))
             } else {
-                format!("{provider}/{model}#{effort}")
+                Ok(format!("{provider}/{model}#{effort}"))
             }
         }
-        None => String::new(),
+        Some(other) => Err(format!(
+            "invalid variant model {other} is missing a provider/model separator"
+        )),
     }
 }
 
@@ -672,7 +683,7 @@ pub fn resolve_variant_with_mcp(
                     "New Agent Session".to_string()
                 },
                 allow: strip_subagent_surface(allow, &disabled),
-                model: agent_model_ref(agent_cfg),
+                model: agent_model_ref(agent_cfg)?,
                 system_prompt: agent_cfg
                     .get("system_prompt")
                     .and_then(Value::as_str)
@@ -887,8 +898,10 @@ pub struct DispatchedEntry {
     pub session_id: String,
     pub parent_session_id: String,
     pub access: String,
-    /// `provider/model` display string for reports.
-    pub model_display: String,
+    /// `provider/model` display string for reports. Mutex-held so
+    /// a resumed generation can refresh it post-claim (see
+    /// `set_model_display`) without racing a prior report read.
+    model_display: Mutex<String>,
     workspace_token: CancellationToken,
     inner: Mutex<EntryInner>,
     /// Child-run supervisor options captured at first dispatch
@@ -911,7 +924,7 @@ impl DispatchedEntry {
             session_id,
             parent_session_id,
             access,
-            model_display,
+            model_display: Mutex::new(model_display),
             workspace_token,
             inner: Mutex::new(EntryInner::default()),
             run_opts: Mutex::new(None),
@@ -924,6 +937,22 @@ impl DispatchedEntry {
 
     pub fn run_opts(&self) -> Option<crate::supervisor::RunOptions> {
         self.run_opts.lock().expect("entry opts mutex").clone()
+    }
+
+    /// The current `provider/model` display string for reports.
+    pub fn model_display(&self) -> String {
+        self.model_display
+            .lock()
+            .expect("entry model mutex")
+            .clone()
+    }
+
+    /// Refreshes the display model for a newly claimed generation
+    /// (a resumed dispatch carrying a different params/variant
+    /// model): reports of THIS generation read the new value,
+    /// while a refused claim never reaches this write.
+    pub fn set_model_display(&self, display: &str) {
+        *self.model_display.lock().expect("entry model mutex") = display.to_string();
     }
 
     /// Starts a new run if idle (Go `claim`). The claim context is
@@ -1425,7 +1454,7 @@ fn report_for(
             label: entry.label.clone(),
             output: format!("Stopped: {stop_reason}."),
             failed: true,
-            model: entry.model_display.clone(),
+            model: entry.model_display(),
             ..Default::default()
         };
     }
@@ -1438,7 +1467,7 @@ fn report_for(
         label: entry.label.clone(),
         output: body,
         failed,
-        model: entry.model_display.clone(),
+        model: entry.model_display(),
         ..Default::default()
     }
 }
@@ -1475,21 +1504,31 @@ pub async fn execute_subagent(
     // names itself (path + parse message) instead of falling
     // through to `unknown subagent` — unless a valid discovered
     // definition for the id exists. Non-matching dispatches are
-    // unaffected.
+    // unaffected, and the global `<snapshot>` error key never
+    // matches a dispatch. The path is printed once: discovery
+    // messages already embed it (`parsing "<path>": …`), so the
+    // `from <path>:` segment is added only when it does not.
     if !params.agent.is_empty()
         && !matches!(params.agent.as_str(), "read" | "write")
         && !refresh.discovered_ids.contains(&params.agent)
-        && let Some(err) = refresh.errors.iter().find(|err| err.key == params.agent)
+        && let Some(err) = refresh
+            .errors
+            .iter()
+            .find(|err| err.key == params.agent && err.key != "<snapshot>")
     {
-        return error_result(
-            call,
-            &format!(
+        let path_text = err.path.display().to_string();
+        let text = if err.message.contains(&path_text) {
+            format!(
+                "custom agent {:?} failed to load: {}",
+                params.agent, err.message
+            )
+        } else {
+            format!(
                 "custom agent {:?} failed to load from {}: {}",
-                params.agent,
-                err.path.display(),
-                err.message
-            ),
-        );
+                params.agent, path_text, err.message
+            )
+        };
+        return error_result(call, &text);
     }
     let parent_agent = if ctx.agent_name.is_empty() {
         supervisor.main_agent()
@@ -1625,7 +1664,7 @@ pub async fn execute_subagent(
         if let Some(stored_cw) = stored.context_window {
             context_window = Some(stored_cw);
         }
-        model_display = entry.model_display.clone();
+        model_display = entry.model_display();
     }
 
     let entry = match resumed_entry {
@@ -1707,6 +1746,11 @@ pub async fn execute_subagent(
     // Both dispatch branches below consume the local `opts`; the slot
     // is read only by a future resume's reuse.
     entry.set_run_opts(opts.clone());
+    // Same post-claim discipline for the report display model: a
+    // resumed generation dispatching with a different params or
+    // variant model must report THIS generation's model, not the
+    // entry's first-dispatch display.
+    entry.set_model_display(&model_display);
 
     // Headless runs block (Go `runSubAgentMaybeBackground`: a
     // non-interactive run exits before a later report turn could
@@ -4806,6 +4850,13 @@ mod tests {
             "names the file: {text}"
         );
         assert!(text.contains("missing required description"), "{text}");
+        // The file path is named exactly once (discovery messages
+        // already embed it; no duplicated `from <path>:` segment).
+        assert_eq!(
+            text.matches(&broken.display().to_string()).count(),
+            1,
+            "path named once: {text}"
+        );
         assert!(
             provider.child_requests().is_empty(),
             "malformed dispatch ran no child"
@@ -4830,6 +4881,20 @@ mod tests {
         );
         run_parent(&h, "run-custom-broken-3").await;
         assert_eq!(result_value(&h, "c3")["content"], "child answer");
+        assert_eq!(provider.child_requests().len(), 2);
+
+        // The global `<snapshot>` discovery-error key must never
+        // match a dispatch: it falls through to unknown-subagent.
+        push_step(
+            &provider,
+            tool_call_step(
+                "c4",
+                serde_json::json!({"agent": "<snapshot>", "description": "snap", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-broken-4").await;
+        let snap = result_value(&h, "c4");
+        assert_eq!(snap["content"], "unknown subagent \"<snapshot>\"", "{snap}");
         assert_eq!(provider.child_requests().len(), 2);
     }
 
@@ -4905,6 +4970,14 @@ mod tests {
         assert!(
             !inline_tools.iter().any(|n| n == "grep"),
             "snapshot-only agent keeps its own tools: {inline_tools:?}"
+        );
+        // Prompt cleanliness (suffix-only assembly): a
+        // snapshot-carried custom with no body produces NO
+        // `<agent_instructions>` block in the child prompt.
+        assert!(
+            !children[1].prompt.contains("<agent_instructions>"),
+            "empty body emits no suffix block: {}",
+            children[1].prompt
         );
     }
 
@@ -5003,5 +5076,518 @@ mod tests {
             !second_tools.iter().any(|n| n == "grep"),
             "edited tools apply to the next dispatch: {second_tools:?}"
         );
+    }
+
+    // --- Fix round 1 (I2/I3/I4, M1/M2/M5/M6) -------------------------------
+
+    /// I2: changing builtin inheritance in the snapshot (files
+    /// unchanged) forces rediscovery via the snapshot-agents hash
+    /// in the cache key; the next dispatch inherits the NEW base.
+    #[tokio::test]
+    async fn custom_agent_snapshot_builtin_change_rediscoveries_inheritance() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let h = harness(
+            "customcachekey",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        // No `tools:` in the file: allowed tools inherit the task
+        // builtin's list from the snapshot.
+        write_custom_agent(
+            &h,
+            "inheritor.md",
+            "---\nname: inheritor\ndescription: Inherits task tools\n---\nINHERIT-BODY\n",
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "inheritor", "description": "inherit", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-cachekey-1").await;
+        assert_eq!(result_value(&h, "c1")["content"], "child answer");
+        let first_tools = child_tool_names(&provider.child_requests()[0]);
+        assert!(
+            first_tools.iter().any(|n| n == "grep"),
+            "initial task inheritance includes grep: {first_tools:?}"
+        );
+
+        h.registry
+            .config_apply_set(
+                &h.ws_id,
+                "agents.task.allowed_tools",
+                serde_json::json!(["read"]),
+            )
+            .expect("change builtin task tools");
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "inheritor", "description": "inherit", "prompt": "go again"}),
+            ),
+        );
+        run_parent(&h, "run-custom-cachekey-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "child answer");
+        let second_tools = child_tool_names(&provider.child_requests()[1]);
+        assert!(second_tools.iter().any(|n| n == "read"), "{second_tools:?}");
+        assert!(
+            !second_tools.iter().any(|n| n == "grep"),
+            "changed builtin inheritance rediscovered: {second_tools:?}"
+        );
+    }
+
+    /// I3: a resumed generation dispatching with a different
+    /// params model reports the NEW model (post-claim display
+    /// update), not the entry's first-dispatch display.
+    #[tokio::test]
+    async fn custom_agent_resume_report_shows_new_model() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let h = harness(
+            "customresumemodel",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"description": "first", "prompt": "go", "background": true, "model": "mockprov/model-a"}),
+            ),
+        );
+        run_parent(&h, "run-custom-resume-1").await;
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "first report",
+        )
+        .await;
+        wait_wake_done(&h, &provider).await;
+        let first = subagent_reports(&h, &h.parent_session);
+        assert_eq!(first[0]["model"], "mockprov/model-a", "{first:?}");
+        let child_session = first[0]["session_id"]
+            .as_str()
+            .expect("child session id")
+            .to_string();
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"description": "second", "prompt": "again", "background": true, "sessionID": child_session, "model": "mockprov/model-b-longer"}),
+            ),
+        );
+        run_parent(&h, "run-custom-resume-2").await;
+        wait_until(
+            || subagent_reports(&h, &h.parent_session).len() == 2,
+            "second report",
+        )
+        .await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports[1]["model"], "mockprov/model-b-longer",
+            "resumed report carries the new display model: {reports:?}"
+        );
+        assert_eq!(reports[1]["session_id"], child_session);
+    }
+
+    /// I4a: a snapshot entry re-added (via config/set) with
+    /// DIFFERENT content after its file was deleted stands — the
+    /// tombstone only removes the exact stale copy it took.
+    #[tokio::test]
+    async fn custom_agent_readded_snapshot_entry_invalidates_tombstone() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("review done".to_string()),
+        );
+        let stale = serde_json::json!({
+            "reviewer": {"id": "reviewer", "name": "Stale Reviewer", "description": "Reviews code", "model": "large", "allowed_tools": ["read"]}
+        });
+        let h = harness(
+            "customtombstone",
+            provider.clone(),
+            Some(custom_agents_config(stale)),
+        );
+        let file = write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/reviewer-model", "BODY"),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look"}),
+            ),
+        );
+        run_parent(&h, "run-custom-tomb-1").await;
+        assert_eq!(result_value(&h, "c1")["content"], "review done");
+
+        std::fs::remove_file(&file).expect("delete agent file");
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look again"}),
+            ),
+        );
+        run_parent(&h, "run-custom-tomb-2").await;
+        assert_eq!(
+            result_value(&h, "c2")["content"],
+            "unknown subagent \"reviewer\""
+        );
+
+        // Re-add the id in the snapshot with different content.
+        h.registry
+            .config_apply_set(
+                &h.ws_id,
+                "agents.reviewer",
+                serde_json::json!({"id": "reviewer", "name": "Readded Reviewer", "description": "Reviews code", "model": "large", "allowed_tools": ["read", "grep"]}),
+            )
+            .expect("re-add snapshot reviewer");
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c3",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look once more"}),
+            ),
+        );
+        run_parent(&h, "run-custom-tomb-3").await;
+        assert_eq!(
+            result_value(&h, "c3")["content"],
+            "review done",
+            "re-added entry stands: {}",
+            result_value(&h, "c3")
+        );
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 2);
+        let tools = child_tool_names(&children[1]);
+        assert!(
+            tools.iter().any(|n| n == "grep"),
+            "new entry's tools apply: {tools:?}"
+        );
+    }
+
+    /// M1+M7: mode gating — a discovered primary (`primary`) file
+    /// rejects Go-shaped (`unknown subagent`), `all` is invocable,
+    /// and an unknown mode falls back to subagent (warned at
+    /// discovery).
+    #[tokio::test]
+    async fn custom_agent_mode_gating_primary_rejected_all_and_unknown_ok() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let h = harness(
+            "custommodes",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        write_custom_agent(
+            &h,
+            "primaryx.md",
+            "---\nname: primaryx\ndescription: Primary only\nmode: primary\ntools: [read]\n---\nBODY-P\n",
+        );
+        write_custom_agent(
+            &h,
+            "allyx.md",
+            "---\nname: allyx\ndescription: All modes\nmode: all\ntools: [read]\n---\nBODY-A2\n",
+        );
+        write_custom_agent(
+            &h,
+            "bananax.md",
+            "---\nname: bananax\ndescription: Unknown mode\nmode: banana\ntools: [read]\n---\nBODY-B2\n",
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "primaryx", "description": "primary", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-modes-1").await;
+        let rejected = result_value(&h, "c1");
+        assert_eq!(rejected["is_error"], Value::Bool(true), "{rejected}");
+        assert_eq!(rejected["content"], "unknown subagent \"primaryx\"");
+        assert!(provider.child_requests().is_empty());
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "allyx", "description": "all", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-modes-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "child answer");
+        assert!(
+            provider.child_requests()[0].prompt.contains("BODY-A2"),
+            "mode=all invocable with body"
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c3",
+                serde_json::json!({"agent": "bananax", "description": "banana", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-modes-3").await;
+        assert_eq!(
+            result_value(&h, "c3")["content"],
+            "child answer",
+            "unknown mode treats as subagent"
+        );
+        assert!(provider.child_requests()[1].prompt.contains("BODY-B2"));
+    }
+
+    /// M2: explicit `params.model` beats the variant model on the
+    /// wire (detached report display); a present-but-non-string
+    /// variant model errors instead of being silently ignored.
+    #[tokio::test]
+    async fn custom_agent_param_model_beats_and_invalid_variant_model_errors() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let extra = serde_json::json!({
+            "badnum": {"id": "badnum", "name": "Bad Num", "description": "Bad", "model": "large", "allowed_tools": ["read"], "model_selection": 42},
+            "badobj": {"id": "badobj", "name": "Bad Obj", "description": "Bad", "model": "large", "allowed_tools": ["read"], "model_selection": {}},
+        });
+        let h = harness(
+            "custommodelprec",
+            provider.clone(),
+            Some(custom_agents_config(extra)),
+        );
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/file-model", "BODY"),
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go", "background": true, "model": "mockprov/param-model"}),
+            ),
+        );
+        run_parent(&h, "run-custom-modelprec-1").await;
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "param-model report",
+        )
+        .await;
+        wait_wake_done(&h, &provider).await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports[0]["model"], "mockprov/param-model",
+            "params.model wins over variant model: {reports:?}"
+        );
+
+        for (call_id, agent, run_id) in [
+            ("c2", "badnum", "run-custom-modelprec-2"),
+            ("c3", "badobj", "run-custom-modelprec-3"),
+        ] {
+            push_step(
+                &provider,
+                tool_call_step(
+                    call_id,
+                    serde_json::json!({"agent": agent, "description": "bad", "prompt": "go"}),
+                ),
+            );
+            run_parent(&h, run_id).await;
+            let err = result_value(&h, call_id);
+            assert_eq!(err["is_error"], Value::Bool(true), "{err}");
+            let text = err["content"].as_str().expect("error text");
+            assert!(text.contains("invalid variant model"), "{text}");
+            assert!(
+                text.contains("missing a provider/model separator"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            provider.child_requests().len(),
+            1,
+            "invalid variant models ran no child"
+        );
+    }
+
+    /// M5: an empty-string `agents_paths` entry is skipped, never
+    /// anchored to (and walked as) the workspace root.
+    #[tokio::test]
+    async fn custom_agent_empty_agents_path_entry_skipped() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let mut config = custom_agents_config(serde_json::json!({}));
+        config["options"]["agents_paths"] = serde_json::json!(["", "agents"]);
+        let h = harness("customemptypath", provider.clone(), Some(config));
+        // A valid agent file at the workspace ROOT: discovered only
+        // if the empty entry wrongly anchored to the workspace.
+        std::fs::write(
+            h.data_dir.join("rootagent.md"),
+            "---\nname: rootagent\ndescription: At root\ntools: [read]\n---\nROOT-BODY\n",
+        )
+        .expect("root agent fixture");
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/reviewer-model", "BODY"),
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "rootagent", "description": "root", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-empty-1").await;
+        assert_eq!(
+            result_value(&h, "c1")["content"],
+            "unknown subagent \"rootagent\"",
+            "workspace root must not be walked via the empty entry"
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-empty-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "child answer");
+    }
+
+    /// M6: production path — agents only on the registry's proto
+    /// `agents` channel (snapshot config carries no `agents` key)
+    /// still supply builtin bases for discovery overlay.
+    #[tokio::test]
+    async fn custom_agent_registry_only_agents_overlay() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("review done".to_string()),
+        );
+        // Harness variant seeding the proto AgentDef channel
+        // (Go's Workspace.Agents), with a config snapshot that has
+        // NO "agents" key.
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let data_dir = std::env::temp_dir().join(format!(
+            "crush-sup-subagent-{}-customregistry-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let registry = Registry::new(data_dir.clone());
+        let agent_def = |id: &str, tools: &[&str]| crate::proto::AgentDef {
+            id: id.to_string(),
+            model: "large".to_string(),
+            allowed_tools: tools.iter().map(|t| (*t).to_string()).collect(),
+            ..Default::default()
+        };
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            "coder".to_string(),
+            agent_def(
+                "coder",
+                &[
+                    "read", "write", "edit", "grep", "glob", "shell", "search", "skill", "subagent",
+                ],
+            ),
+        );
+        agents.insert(
+            "task".to_string(),
+            agent_def(
+                "task",
+                &["read", "grep", "glob", "shell", "search", "skill"],
+            ),
+        );
+        agents.insert(
+            "plan".to_string(),
+            agent_def("plan", &["read", "grep", "glob"]),
+        );
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(serde_json::json!({
+                    "options": {"agents_paths": ["agents"]},
+                })),
+                agents: Some(agents),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let broker = Broker::new();
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let supervisor = Supervisor::new(
+            ws.id.clone(),
+            registry.clone(),
+            broker.clone(),
+            provider_dyn,
+        )
+        .with_fixed_provider();
+        let parent_session = "parent-1".to_string();
+        registry
+            .with_db(&ws.id, |db: &Db| {
+                let mut params = CreateSessionParams::new(parent_session.clone(), "Parent");
+                params.directory = Some(data_dir.display().to_string());
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed parent session");
+        let h = Harness {
+            supervisor,
+            registry,
+            broker,
+            ws_id: ws.id,
+            data_dir,
+            parent_session,
+        };
+        assert!(
+            h.supervisor.snapshot_value().get("agents").is_none(),
+            "config snapshot carries no agents key"
+        );
+
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/reviewer-model", "REGISTRY-BODY"),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-registry-1").await;
+        assert_eq!(result_value(&h, "c1")["content"], "review done");
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 1);
+        assert!(
+            children[0].prompt.contains("REGISTRY-BODY"),
+            "discovered overlay over registry agents: {}",
+            children[0].prompt
+        );
+        let tools = child_tool_names(&children[0]);
+        assert!(tools.iter().any(|n| n == "grep"), "{tools:?}");
     }
 }
