@@ -316,8 +316,14 @@ Known limitations / follow-ons (honest status):
   TCP listeners whenever configured — loopback included; the Go
   client sends it automatically from the same env/file. No
   guardrails for `config/set` exist yet, deliberately deferred.
-- Provider-key and refresh-oauth endpoints are not implemented in the
-  Rust supervisor yet (they fall through to the 501 fallback).
+- Provider-key and refresh-oauth endpoints are implemented in the
+  Rust supervisor with Go exclusivity/write-back semantics (both
+  scopes land in the single in-memory snapshot; refresh exchange is
+  single-flighted in-process per workspace+scope+provider).
+  Residuals: cross-process refresh adoption (Go's per-provider
+  flock + disk-token adoption) is not ported — Go's lock path
+  derives from the global config file, which the supervisor does
+  not persist; refresh locks are in-process only.
 - Rust config writes are in-memory only: `config/set|remove|model`
   mutate the synced snapshot and are not persisted to a config file.
 - Lifecycle timers landed in P5: workspace create/detach grace
