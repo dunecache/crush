@@ -398,6 +398,21 @@ pub struct ResolvedVariant {
     /// Effective child tool allowlist (subagent/question and
     /// snapshot `disabled_tools` already stripped).
     pub allow: Vec<String>,
+    /// The variant's own model reference (`provider/model#effort`)
+    /// for a custom agent carrying a model selection; empty for
+    /// the read/write variants and customs without one. An
+    /// explicit dispatch `params.model` always wins over this.
+    pub model: String,
+    /// The custom agent's instructions body (Go
+    /// `Agent.SystemPrompt`); empty unless the resolved entry
+    /// carries one (discovered files always do).
+    pub system_prompt: String,
+    /// The resolved base scaffold id (`coder`/`task`/`plan`) for a
+    /// custom variant (Go `Agent.BasePrompt`); empty for the
+    /// read/write variants. The supervisor renders no scaffold
+    /// templates today, so only the body suffix is wired into the
+    /// child prompt (see `RunOptions::agent_instructions`).
+    pub base_prompt: String,
 }
 
 fn snapshot_agent<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
@@ -439,9 +454,14 @@ pub fn custom_can_write(allowed: Option<&[String]>) -> bool {
     allowed.is_some_and(|tools| tools.iter().any(|t| t == "write" || t == "edit"))
 }
 
-/// Go `customReadOnly`: a nil tool list (every tool) is never
-/// read-only; otherwise every effective tool must be in
-/// {glob, grep, read, search} (delegation/question names skipped).
+/// Go `customReadOnly` (`agent_tool.go`): a nil tool list (every
+/// tool) is never read-only; otherwise every effective tool must
+/// be in {glob, grep, read} (delegation/question names skipped).
+/// Deliberate divergence from the read variant's surface: the
+/// builtin `read` variant keeps `search` (Go task tools,
+/// `READ_DEFAULT_TOOLS`), but a CUSTOM agent listing `search` is
+/// not plan-safe under Go's custom gate — this fn is only used
+/// for custom variants.
 pub fn custom_read_only(allowed: Option<&[String]>) -> bool {
     let Some(tools) = allowed else {
         return false;
@@ -449,7 +469,7 @@ pub fn custom_read_only(allowed: Option<&[String]>) -> bool {
     tools.iter().all(|name| {
         name == SUBAGENT_TOOL_NAME
             || name == QUESTION_TOOL_NAME
-            || matches!(name.as_str(), "glob" | "grep" | "read" | "search")
+            || matches!(name.as_str(), "glob" | "grep" | "read")
     })
 }
 
@@ -485,6 +505,41 @@ pub fn resolve_variant(
         def_names,
         &HashSet::new(),
     )
+}
+
+/// The `model_selection` carried on a (discovered) custom entry,
+/// rendered as a `provider/model#effort` reference (effort segment
+/// omitted when empty) so dispatch can reuse the `params.model`
+/// parse + strict-resolution block verbatim. Accepts the object
+/// shape written by [`serialize_effective_agent`] and, for
+/// snapshot-carried forward compatibility, a plain string.
+fn agent_model_ref(agent: &Value) -> String {
+    match agent.get("model_selection") {
+        Some(Value::String(reference)) => reference.clone(),
+        Some(selection) => {
+            let provider = selection
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let model = selection
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if provider.is_empty() || model.is_empty() {
+                return String::new();
+            }
+            let effort = selection
+                .get("effort")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if effort.is_empty() {
+                format!("{provider}/{model}")
+            } else {
+                format!("{provider}/{model}#{effort}")
+            }
+        }
+        None => String::new(),
+    }
 }
 
 /// [`resolve_variant`] with the dispatcher's dynamic MCP names:
@@ -548,6 +603,9 @@ pub fn resolve_variant_with_mcp(
                     description.to_string()
                 },
                 allow: strip_subagent_surface(allow, &disabled),
+                model: String::new(),
+                system_prompt: String::new(),
+                base_prompt: String::new(),
             })
         }
         custom_id => {
@@ -565,7 +623,13 @@ pub fn resolve_variant_with_mcp(
             // Go `customSubagent` gates on source path + mode, both
             // `json:"-"` in Go and absent from the synced snapshot;
             // honor them when the snapshot does carry them, and the
-            // disabled flag always.
+            // disabled flag always. Discovered entries (serialized
+            // by the dispatch refresh) always carry their true
+            // mode + source path, so a primary (`agent`) custom is
+            // rejected here with Go's `unknown subagent` text;
+            // snapshot entries lacking `mode` (the real Go wire
+            // shape) keep today's admissible behavior, as does the
+            // legacy `custom` marker.
             let disabled_flag = agent_cfg
                 .get("disabled")
                 .and_then(Value::as_bool)
@@ -608,9 +672,102 @@ pub fn resolve_variant_with_mcp(
                     "New Agent Session".to_string()
                 },
                 allow: strip_subagent_surface(allow, &disabled),
+                model: agent_model_ref(agent_cfg),
+                system_prompt: agent_cfg
+                    .get("system_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                base_prompt: agent_cfg
+                    .get("base_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
             })
         }
     }
+}
+
+/// Serializes one discovered [`crate::agents::EffectiveAgent`] into
+/// the internal snapshot-entry shape [`resolve_variant_with_mcp`]
+/// consumes. Go's wire shape drops mode/source/body/model-selection
+/// (`json:"-"`), so these keys exist only on this internal
+/// serialization (never sent to clients):
+///
+/// - `id`, `name`, `description`: passthrough.
+/// - `mode`: `agent|subagent|all` (the true parsed mode; primary
+///   customs are then rejected by the custom gate).
+/// - `source_path`: the file path (display string).
+/// - `base_prompt`: the resolved scaffold id.
+/// - `system_prompt`: the instructions body (Go `Agent.SystemPrompt`).
+/// - `model_selection`: `{provider, model, effort}` when the file
+///   carried a model; absent otherwise (the wire `model` enum is
+///   not written — resolution reads only `model_selection`).
+/// - `allowed_tools`: the effective list when restricted; absent
+///   when unrestricted (Go nil), preserving today's semantics.
+/// - `allowed_mcp`: the effective object when restricted
+///   (including `{}` = no MCPs); absent when unrestricted.
+/// - `context_paths`: passthrough (carried for parity; the child
+///   prompt rendering does not consume it today).
+pub(crate) fn serialize_effective_agent(agent: &crate::agents::EffectiveAgent) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_string(), Value::String(agent.id.clone()));
+    obj.insert("name".to_string(), Value::String(agent.name.clone()));
+    obj.insert(
+        "description".to_string(),
+        Value::String(agent.description.clone()),
+    );
+    obj.insert(
+        "mode".to_string(),
+        Value::String(agent.mode.as_str().to_string()),
+    );
+    obj.insert(
+        "source_path".to_string(),
+        Value::String(agent.source_path.display().to_string()),
+    );
+    obj.insert(
+        "base_prompt".to_string(),
+        Value::String(agent.base_prompt.clone()),
+    );
+    obj.insert(
+        "system_prompt".to_string(),
+        Value::String(agent.body.clone()),
+    );
+    if let Some(selection) = &agent.model {
+        obj.insert(
+            "model_selection".to_string(),
+            serde_json::json!({
+                "provider": selection.provider,
+                "model": selection.model,
+                "effort": selection.effort,
+            }),
+        );
+    }
+    if let Some(tools) = &agent.allowed_tools {
+        obj.insert(
+            "allowed_tools".to_string(),
+            Value::Array(
+                tools
+                    .iter()
+                    .map(|tool| Value::String(tool.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(allowed_mcp) = &agent.allowed_mcp {
+        obj.insert("allowed_mcp".to_string(), allowed_mcp.clone());
+    }
+    obj.insert(
+        "context_paths".to_string(),
+        Value::Array(
+            agent
+                .context_paths
+                .iter()
+                .map(|path| Value::String(path.clone()))
+                .collect(),
+        ),
+    );
+    Value::Object(obj)
 }
 
 // --- Child outcome ----------------------------------------------------------
@@ -1308,7 +1465,32 @@ pub async fn execute_subagent(
     let Some(supervisor) = runtime.supervisor() else {
         return error_result(call, "subagent supervisor unavailable");
     };
-    let snapshot = supervisor.snapshot_value();
+    // Live-refresh custom agents from disk (stat fingerprint gated,
+    // supervisor-held cache) and merge with the snapshot: discovered
+    // definitions win same-id, previously-discovered deletions are
+    // removed. Resolution below runs against the effective snapshot.
+    let refresh = supervisor.refresh_custom_agents(&supervisor.snapshot_value());
+    let snapshot = refresh.snapshot;
+    // A malformed file whose derivable id matches this dispatch
+    // names itself (path + parse message) instead of falling
+    // through to `unknown subagent` — unless a valid discovered
+    // definition for the id exists. Non-matching dispatches are
+    // unaffected.
+    if !params.agent.is_empty()
+        && !matches!(params.agent.as_str(), "read" | "write")
+        && !refresh.discovered_ids.contains(&params.agent)
+        && let Some(err) = refresh.errors.iter().find(|err| err.key == params.agent)
+    {
+        return error_result(
+            call,
+            &format!(
+                "custom agent {:?} failed to load from {}: {}",
+                params.agent,
+                err.path.display(),
+                err.message
+            ),
+        );
+    }
     let parent_agent = if ctx.agent_name.is_empty() {
         supervisor.main_agent()
     } else {
@@ -1339,10 +1521,20 @@ pub async fn execute_subagent(
     // budget trigger reads the override model's window, Go parity
     // (`call.Model.CatwalkCfg.ContextWindow`).
     let mut context_window: Option<i64> = None;
-    let mut model_display = if params.model.is_empty() {
+    // An explicit dispatch `params.model` always wins; otherwise
+    // the resolved variant's own model (a custom agent's file
+    // selection) becomes the override and runs through the same
+    // parse + strict-resolution block. With a fixed/stub provider
+    // it only changes the reported display model, as for params.
+    let model_ref = if params.model.is_empty() {
+        resolved.model.clone()
+    } else {
+        params.model.clone()
+    };
+    let mut model_display = if model_ref.is_empty() {
         supervisor.selected_model_display()
     } else {
-        match parse_model_ref(&params.model) {
+        match parse_model_ref(&model_ref) {
             Ok((provider, model, effort)) => {
                 if !effort.is_empty() {
                     effort_override = Some(effort.clone());
@@ -1415,7 +1607,12 @@ pub async fn execute_subagent(
     // variant/permissions/tool-allow derivation is untouched. The
     // `set_run_opts` overwrite after a successful claim (below)
     // keeps the slot current for the next resume.
+    // (A freshly resolved variant model outranks the stored reuse:
+    // the override block above already resolved it for this
+    // dispatch, so reuse applies only when neither the call nor
+    // the variant carried a model.)
     if params.model.is_empty()
+        && resolved.model.is_empty()
         && let Some(entry) = &resumed_entry
         && let Some(stored) = entry.run_opts()
     {
@@ -1492,6 +1689,8 @@ pub async fn execute_subagent(
         // execution-layer refusal in `execute_mcp_tool` must cover
         // delegated runs, not just the top-level channel turn.
         channel_origin: ctx.channel_origin.clone(),
+        agent_instructions: resolved.system_prompt.clone(),
+        agent_base_prompt: resolved.base_prompt.clone(),
     };
 
     let background_after = runtime.background_after();
@@ -1846,8 +2045,13 @@ mod tests {
             "read".into(),
             "subagent".into(),
             "question".into(),
-            "search".into()
+            "glob".into(),
+            "grep".into()
         ])));
+        // Go `customReadOnly` is exactly {glob, grep, read}: unlike
+        // the builtin read variant's task surface, `search` does
+        // not count read-only for a custom agent.
+        assert!(!custom_read_only(Some(&["search".into()])));
         assert!(!custom_read_only(Some(&["skill".into()])));
         assert!(!custom_read_only(Some(&["read".into(), "shell".into()])));
         assert!(custom_can_write(Some(&["write".into()])));
@@ -4260,5 +4464,544 @@ mod tests {
             })
             .expect("user prompt request");
         assert!(wake_idx < user_req_idx, "wake request precedes user turn");
+    }
+
+    // --- Custom-agent live refresh e2e (#121 task 2) ---------------------
+    //
+    // Snapshot fixture: builtin agents (coder/task/plan) in the REAL
+    // wire shape (model is the large/small enum; no mode/source/body)
+    // plus `options.agents_paths` as the RELATIVE entry "agents",
+    // anchored at the workspace path (the harness workspace dir).
+
+    fn custom_agents_config(extra_agents: Value) -> Value {
+        let mut agents = serde_json::json!({
+            "coder": {"id": "coder", "model": "large", "allowed_tools": ["read", "write", "edit", "grep", "glob", "shell", "search", "skill", "subagent"]},
+            "task": {"id": "task", "model": "large", "allowed_tools": ["read", "grep", "glob", "shell", "search", "skill"]},
+            "plan": {"id": "plan", "model": "large", "allowed_tools": ["read", "grep", "glob"]},
+        });
+        if let Some(extra) = extra_agents.as_object() {
+            for (id, entry) in extra {
+                agents[id] = entry.clone();
+            }
+        }
+        serde_json::json!({
+            "agents": agents,
+            "options": {"agents_paths": ["agents"]},
+        })
+    }
+
+    fn write_custom_agent(h: &Harness, filename: &str, content: &str) -> std::path::PathBuf {
+        let dir = h.data_dir.join("agents");
+        std::fs::create_dir_all(&dir).expect("agents dir");
+        let path = dir.join(filename);
+        std::fs::write(&path, content).expect("agent fixture");
+        path
+    }
+
+    fn reviewer_file(model: &str, body: &str) -> String {
+        format!(
+            "---\nname: reviewer\ndescription: Reviews code\nmodel: {model}\ntools: [read, grep]\n---\n{body}\n"
+        )
+    }
+
+    fn push_step(provider: &Arc<DistinguishingProvider>, parts: Vec<ProviderPart>) {
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_back((parts, Duration::ZERO));
+    }
+
+    async fn run_parent(h: &Harness, run_id: &str) {
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                run_id,
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+    }
+
+    fn result_value(h: &Harness, call_id: &str) -> Value {
+        tool_results(h, &h.parent_session)
+            .into_iter()
+            .find(|r| r["tool_call_id"] == call_id)
+            .unwrap_or_else(|| panic!("no result persisted for {call_id}"))
+    }
+
+    fn child_tool_names(req: &ProviderRequest) -> Vec<String> {
+        req.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    async fn wait_wake_done(h: &Harness, provider: &Arc<DistinguishingProvider>) {
+        wait_until(
+            || {
+                provider.requests().iter().any(|req| {
+                    req.session_id == h.parent_session && req.prompt.contains("<subagent-report")
+                }) && !h.supervisor.is_busy(&h.parent_session)
+            },
+            "report wake turn to finish",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    /// (a) A valid file dropped into the agents dir after startup
+    /// becomes invocable with its tools, its model, and its body in
+    /// the child system prompt.
+    #[tokio::test]
+    async fn custom_agent_drop_invocable_with_tools_model_body() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("review done".to_string()),
+        );
+        let h = harness(
+            "customdrop",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file(
+                "mockprov/reviewer-model#high",
+                "FILE-BODY-MARKER review thoroughly",
+            ),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "review the code", "background": true}),
+            ),
+        );
+        run_parent(&h, "run-custom-drop").await;
+        let notice = result_value(&h, "c1");
+        let notice_text = notice["content"].as_str().expect("notice text");
+        assert!(
+            notice_text.contains("moved to the background"),
+            "dispatch accepted: {notice}"
+        );
+
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "child report",
+        )
+        .await;
+        wait_wake_done(&h, &provider).await;
+
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 1, "{children:?}");
+        let tools = child_tool_names(&children[0]);
+        assert!(tools.iter().any(|n| n == "read"), "{tools:?}");
+        assert!(tools.iter().any(|n| n == "grep"), "{tools:?}");
+        for denied in ["write", "edit", "shell"] {
+            assert!(
+                !tools.iter().any(|n| n == denied),
+                "file tools exclude {denied}: {tools:?}"
+            );
+        }
+        // Body rides the child prompt as the Go agent_instructions
+        // suffix block, ahead of the task prompt.
+        let prompt = &children[0].prompt;
+        assert!(prompt.contains("<agent_instructions>"), "{prompt}");
+        assert!(prompt.contains("FILE-BODY-MARKER"), "{prompt}");
+        assert!(
+            prompt.find("FILE-BODY-MARKER").expect("body idx")
+                < prompt.find("review the code").expect("task idx"),
+            "{prompt}"
+        );
+        // ...but not in the persisted child user message.
+        let child_rows = db_messages(&h, &children[0].session_id);
+        let user_texts: Vec<String> = child_rows
+            .iter()
+            .filter(|row| row.role == "user")
+            .flat_map(parts_of)
+            .filter(|part| part["type"] == "text")
+            .map(|part| {
+                part["data"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["review the code".to_string()]);
+
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports[0]["model"], "mockprov/reviewer-model",
+            "{reports:?}"
+        );
+    }
+
+    /// (b) Editing the file's model changes the next dispatch's
+    /// model without a restart.
+    #[tokio::test]
+    async fn custom_agent_edit_model_next_dispatch_uses_new_model() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("review done".to_string()),
+        );
+        let h = harness(
+            "customedit",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/model-a", "BODY-A"),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look", "background": true}),
+            ),
+        );
+        run_parent(&h, "run-custom-edit-1").await;
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "first report",
+        )
+        .await;
+        wait_wake_done(&h, &provider).await;
+        let first = subagent_reports(&h, &h.parent_session);
+        assert_eq!(first[0]["model"], "mockprov/model-a", "{first:?}");
+
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/model-b-longer", "BODY-A"),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look again", "background": true}),
+            ),
+        );
+        run_parent(&h, "run-custom-edit-2").await;
+        wait_until(
+            || subagent_reports(&h, &h.parent_session).len() == 2,
+            "second report",
+        )
+        .await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports[1]["model"], "mockprov/model-b-longer",
+            "{reports:?}"
+        );
+    }
+
+    /// (c) Deleting the file removes the agent even though the
+    /// creation snapshot still carries a stale same-id entry in the
+    /// real wire shape (removal tracking, no resurrection).
+    #[tokio::test]
+    async fn custom_agent_delete_removes_stale_snapshot_entry() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("review done".to_string()),
+        );
+        let stale = serde_json::json!({
+            "reviewer": {"id": "reviewer", "name": "Stale Reviewer", "description": "Reviews code", "model": "large", "allowed_tools": ["read", "grep"]}
+        });
+        let h = harness(
+            "customdelete",
+            provider.clone(),
+            Some(custom_agents_config(stale)),
+        );
+        let file = write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/reviewer-model", "BODY"),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look"}),
+            ),
+        );
+        run_parent(&h, "run-custom-delete-1").await;
+        assert_eq!(result_value(&h, "c1")["content"], "review done");
+        assert_eq!(provider.child_requests().len(), 1);
+
+        std::fs::remove_file(&file).expect("delete agent file");
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look again"}),
+            ),
+        );
+        run_parent(&h, "run-custom-delete-2").await;
+        let gone = result_value(&h, "c2");
+        assert_eq!(gone["is_error"], Value::Bool(true), "{gone}");
+        assert_eq!(gone["content"], "unknown subagent \"reviewer\"", "{gone}");
+
+        // A later dispatch must not resurrect the stale snapshot
+        // entry either.
+        push_step(
+            &provider,
+            tool_call_step(
+                "c3",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "look once more"}),
+            ),
+        );
+        run_parent(&h, "run-custom-delete-3").await;
+        let still_gone = result_value(&h, "c3");
+        assert_eq!(still_gone["content"], "unknown subagent \"reviewer\"");
+        assert_eq!(provider.child_requests().len(), 1, "no new child ran");
+    }
+
+    /// (d) A malformed file dispatched by id errors naming the file;
+    /// other agents and the default read variant are unaffected.
+    #[tokio::test]
+    async fn custom_agent_malformed_named_error_others_unaffected() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let h = harness(
+            "custombroken",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        let broken = write_custom_agent(
+            &h,
+            "broken.md",
+            "---\nname: broken\n---\nBody without a description.\n",
+        );
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/reviewer-model", "BODY"),
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "broken", "description": "broken", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-broken-1").await;
+        let err = result_value(&h, "c1");
+        assert_eq!(err["is_error"], Value::Bool(true), "{err}");
+        let text = err["content"].as_str().expect("error text");
+        assert!(
+            text.contains(&broken.display().to_string()),
+            "names the file: {text}"
+        );
+        assert!(text.contains("missing required description"), "{text}");
+        assert!(
+            provider.child_requests().is_empty(),
+            "malformed dispatch ran no child"
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-broken-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "child answer");
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c3",
+                serde_json::json!({"description": "default read", "prompt": "go"}),
+            ),
+        );
+        run_parent(&h, "run-custom-broken-3").await;
+        assert_eq!(result_value(&h, "c3")["content"], "child answer");
+        assert_eq!(provider.child_requests().len(), 2);
+    }
+
+    /// (e) Same-id file wins over the snapshot inline entry (Go
+    /// load parity); a snapshot-only agent still works.
+    #[tokio::test]
+    async fn custom_agent_file_wins_over_snapshot_same_id() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("child answer".to_string()),
+        );
+        let extra = serde_json::json!({
+            "reviewer": {"id": "reviewer", "name": "Snapshot Reviewer", "description": "Reviews code", "model": "large", "allowed_tools": ["read"]},
+            "inlineonly": {"id": "inlineonly", "name": "Inline Only", "description": "Inline agent", "model": "large", "allowed_tools": ["read"]},
+        });
+        let h = harness(
+            "customprecedence",
+            provider.clone(),
+            Some(custom_agents_config(extra)),
+        );
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/file-model", "FILE-BODY-MARKER"),
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "go", "background": true}),
+            ),
+        );
+        run_parent(&h, "run-custom-prec-1").await;
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "file-agent report",
+        )
+        .await;
+        wait_wake_done(&h, &provider).await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports[0]["model"], "mockprov/file-model",
+            "file definition wins: {reports:?}"
+        );
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 1);
+        let tools = child_tool_names(&children[0]);
+        assert!(
+            tools.iter().any(|n| n == "grep"),
+            "file tools win over snapshot [read]: {tools:?}"
+        );
+        assert!(
+            children[0].prompt.contains("FILE-BODY-MARKER"),
+            "{prompt}",
+            prompt = children[0].prompt
+        );
+
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "inlineonly", "description": "inline", "prompt": "go inline"}),
+            ),
+        );
+        run_parent(&h, "run-custom-prec-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "child answer");
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 2);
+        let inline_tools = child_tool_names(&children[1]);
+        assert!(inline_tools.iter().any(|n| n == "read"), "{inline_tools:?}");
+        assert!(
+            !inline_tools.iter().any(|n| n == "grep"),
+            "snapshot-only agent keeps its own tools: {inline_tools:?}"
+        );
+    }
+
+    /// (f) Editing a file mid-run does not affect the in-flight
+    /// child; the next dispatch sees the edit.
+    #[tokio::test]
+    async fn custom_agent_inflight_unaffected_by_midrun_edit() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Delayed {
+                delay: Duration::from_millis(800),
+                text: "slow answer".to_string(),
+                usage: crate::provider::Usage::default(),
+            },
+        );
+        let h = harness(
+            "custominflight",
+            provider.clone(),
+            Some(custom_agents_config(serde_json::json!({}))),
+        );
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            &reviewer_file("mockprov/model-a", "BODY-A-MARKER"),
+        );
+        push_step(
+            &provider,
+            tool_call_step(
+                "c1",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "slow review", "background": true}),
+            ),
+        );
+        run_parent(&h, "run-custom-inflight-1").await;
+
+        // Child is in flight (its request already recorded with the
+        // original definition); edit the file mid-run.
+        wait_until(
+            || !provider.child_requests().is_empty(),
+            "in-flight child request",
+        )
+        .await;
+        write_custom_agent(
+            &h,
+            "reviewer.md",
+            "---\nname: reviewer\ndescription: Reviews code\nmodel: mockprov/model-b-longer\ntools: [read]\n---\nBODY-B-MARKER\n",
+        );
+
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "in-flight report",
+        )
+        .await;
+        wait_wake_done(&h, &provider).await;
+
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports[0]["model"], "mockprov/model-a",
+            "in-flight child kept its original model: {reports:?}"
+        );
+        let first_child = provider.child_requests()[0].clone();
+        assert!(
+            first_child.prompt.contains("BODY-A-MARKER"),
+            "in-flight child kept its original body: {}",
+            first_child.prompt
+        );
+        assert!(
+            !first_child.prompt.contains("BODY-B-MARKER"),
+            "edit leaked into the running child"
+        );
+        let first_tools = child_tool_names(&first_child);
+        assert!(
+            first_tools.iter().any(|n| n == "grep"),
+            "in-flight child kept its original tools: {first_tools:?}"
+        );
+
+        // The next dispatch sees the edit.
+        push_step(
+            &provider,
+            tool_call_step(
+                "c2",
+                serde_json::json!({"agent": "reviewer", "description": "review", "prompt": "second review"}),
+            ),
+        );
+        run_parent(&h, "run-custom-inflight-2").await;
+        assert_eq!(result_value(&h, "c2")["content"], "slow answer");
+        let children = provider.child_requests();
+        assert_eq!(children.len(), 2);
+        assert!(
+            children[1].prompt.contains("BODY-B-MARKER"),
+            "next dispatch sees the edit: {}",
+            children[1].prompt
+        );
+        let second_tools = child_tool_names(&children[1]);
+        assert!(
+            !second_tools.iter().any(|n| n == "grep"),
+            "edited tools apply to the next dispatch: {second_tools:?}"
+        );
     }
 }

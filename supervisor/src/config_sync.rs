@@ -220,6 +220,22 @@ impl ConfigSnapshot {
         self.request_timeout()
     }
 
+    /// The configured custom-agent directories
+    /// (`options.agents_paths`, Go `Options.AgentsPaths`): verbatim
+    /// string entries only, in order. Absent or non-array yields an
+    /// empty list (callers then fall back to the Go defaults);
+    /// non-string entries are dropped.
+    pub fn agents_paths(&self) -> Vec<String> {
+        match self.lookup("agents_paths") {
+            Some(Value::Array(list)) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether automatic summarization is disabled
     /// (`options.disable_auto_summarize`, Go `Options.DisableAutoSummarize`);
     /// absent or non-bool yields false (auto-summarize enabled).

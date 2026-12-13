@@ -334,6 +334,31 @@ impl SupervisorState {
     }
 }
 
+/// Supervisor-held cache of the last custom-agent discovery pass
+/// (fingerprint-gated live refresh at subagent dispatch): the
+/// directory list + stat fingerprint it was computed from, the
+/// merged outcome, and the tombstone set of ids discovered by an
+/// earlier pass but absent now (removed from the effective
+/// snapshot so a stale creation-snapshot entry cannot resurrect
+/// a deleted file's agent).
+struct CustomAgentCache {
+    dirs: Vec<PathBuf>,
+    fingerprint: crate::agents::Fingerprint,
+    outcome: crate::agents::DiscoveryOutcome,
+    removed_ids: HashSet<String>,
+}
+
+/// Result of one [`Supervisor::refresh_custom_agents`] pass: the
+/// effective snapshot (snapshot agents minus tombstones plus
+/// discovered overlays), the discovery errors of the cached pass
+/// (for malformed-id dispatch errors), and the currently
+/// discovered id set.
+pub(crate) struct CustomAgentsRefresh {
+    pub snapshot: Value,
+    pub errors: Vec<crate::agents::DiscoveryError>,
+    pub discovered_ids: HashSet<String>,
+}
+
 struct SupervisorInner {
     state: Mutex<SupervisorState>,
     workspace_id: String,
@@ -362,6 +387,9 @@ struct SupervisorInner {
     /// synchronously per event before the next). Held only across
     /// resolve, never across turn execution.
     channel_inject_lock: tokio::sync::Mutex<()>,
+    /// Live-refresh cache for custom-agent discovery (see
+    /// [`CustomAgentCache`]); refreshed at subagent dispatch.
+    custom_agents: Mutex<Option<CustomAgentCache>>,
 }
 
 impl SupervisorInner {
@@ -1223,6 +1251,19 @@ pub struct RunOptions {
     /// catalog filter and the execution-layer channel refusal
     /// cover delegated runs too.
     pub channel_origin: String,
+    /// Custom-agent instructions body for a subagent child (Go
+    /// `Agent.SystemPrompt`, appended by `WithAgentInstructions`
+    /// as the `<agent_instructions>` suffix block,
+    /// `internal/agent/prompt/prompt.go`). Empty for top-level
+    /// runs and customs without a body; when non-empty it leads
+    /// the child's effective prompt (see `run_active_inner`).
+    pub agent_instructions: String,
+    /// The custom variant's resolved base scaffold id (Go
+    /// `Agent.BasePrompt`: `coder`/`task`/`plan`). Carried for
+    /// parity with Go's prompt assembly; the supervisor renders
+    /// no scaffold templates into `ProviderRequest` today, so
+    /// rendering is the body suffix only.
+    pub agent_base_prompt: String,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1237,6 +1278,8 @@ impl std::fmt::Debug for RunOptions {
             .field("report_part", &self.report_part.is_some())
             .field("channel", &self.channel.as_ref().map(|c| &c.server))
             .field("channel_origin", &self.channel_origin)
+            .field("agent_instructions", &self.agent_instructions)
+            .field("agent_base_prompt", &self.agent_base_prompt)
             .finish()
     }
 }
@@ -1330,6 +1373,7 @@ impl Supervisor {
             question_broker,
             channel_rx: Mutex::new(mcp.subscribe_channel_pushes()),
             channel_inject_lock: tokio::sync::Mutex::new(()),
+            custom_agents: Mutex::new(None),
         });
         let supervisor = Supervisor {
             inner,
@@ -1882,6 +1926,154 @@ impl Supervisor {
     /// `config_snapshot_value`).
     pub(crate) fn snapshot_value(&self) -> Value {
         self.config_snapshot_value()
+    }
+
+    /// The workspace-create `agents` map (Go sends the agent
+    /// definitions as the separate `Workspace.Agents` field, never
+    /// inside `config`), serialized to a `Value` object. Used as
+    /// the snapshot agents base when the config snapshot itself
+    /// carries no `agents` object (existing tests seed it there).
+    fn registry_agent_defs_value(&self) -> Option<Value> {
+        let agents = self
+            .inner
+            .registry
+            .get(&self.inner.workspace_id)
+            .ok()?
+            .agents?;
+        if agents.is_empty() {
+            return None;
+        }
+        match serde_json::to_value(&agents) {
+            Ok(value @ Value::Object(_)) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Live-refreshes custom agents from disk for one subagent
+    /// dispatch and returns the effective snapshot to resolve the
+    /// variant against. Directory list, computed fresh per
+    /// dispatch: the snapshot's `options.agents_paths` verbatim
+    /// when present/non-empty (a Go-loaded snapshot already
+    /// carries the fully-defaulted list), else
+    /// [`crate::agents::default_agents_dirs`]. Relative entries
+    /// anchor at the workspace path (Go resolves them against the
+    /// client cwd, which is the workspace path; the supervisor
+    /// process cwd is unrelated). A stat fingerprint gates
+    /// rediscovery against the supervisor-held cache; discovery
+    /// errors are logged once per rediscovery, and a missing-
+    /// builtin snapshot error proceeds snapshot-only rather than
+    /// zeroing agents silently. In-flight runs are unaffected by
+    /// construction (each dispatch snapshots its own resolution).
+    pub(crate) fn refresh_custom_agents(&self, snapshot: &Value) -> CustomAgentsRefresh {
+        let workspace_path = self
+            .inner
+            .registry
+            .workspace_path(&self.inner.workspace_id)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let anchor = |dir: &Path| -> PathBuf {
+            if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                workspace_path.join(dir)
+            }
+        };
+        let configured = ConfigSnapshot::from_value(snapshot.clone()).agents_paths();
+        let dirs: Vec<PathBuf> = if !configured.is_empty() {
+            configured
+                .iter()
+                .map(|entry| anchor(Path::new(entry)))
+                .collect()
+        } else {
+            crate::agents::default_agents_dirs(workspace_path.as_path(), snapshot.get("options"))
+                .iter()
+                .map(|dir| anchor(dir))
+                .collect()
+        };
+        let snapshot_agents = snapshot
+            .get("agents")
+            .filter(|value| value.is_object())
+            .cloned()
+            .or_else(|| self.registry_agent_defs_value());
+
+        let fingerprint = crate::agents::fingerprint(&dirs);
+        let mut cache = self
+            .inner
+            .custom_agents
+            .lock()
+            .expect("custom agents cache mutex");
+        let hit = cache.as_ref().and_then(|cached| {
+            (cached.dirs == dirs && cached.fingerprint == fingerprint)
+                .then(|| (cached.outcome.clone(), cached.removed_ids.clone()))
+        });
+        let (outcome, removed_ids) = match hit {
+            Some(hit) => hit,
+            None => {
+                let outcome = crate::agents::discover(&dirs, snapshot_agents.as_ref());
+                for err in &outcome.errors {
+                    if err.path.as_os_str().is_empty() {
+                        eprintln!("Failed to discover custom agents: {}", err.message);
+                    } else {
+                        eprintln!(
+                            "Failed to discover custom agent {}: {}",
+                            err.path.display(),
+                            err.message
+                        );
+                    }
+                }
+                let discovered_now: HashSet<String> = outcome
+                    .agents
+                    .iter()
+                    .map(|agent| agent.id.clone())
+                    .collect();
+                let mut removed_ids: HashSet<String> = cache
+                    .as_ref()
+                    .map(|cached| cached.removed_ids.clone())
+                    .unwrap_or_default();
+                if let Some(cached) = cache.as_ref() {
+                    removed_ids.extend(cached.outcome.agents.iter().map(|agent| agent.id.clone()));
+                }
+                removed_ids.retain(|id| !discovered_now.contains(id));
+                *cache = Some(CustomAgentCache {
+                    dirs: dirs.clone(),
+                    fingerprint,
+                    outcome: outcome.clone(),
+                    removed_ids: removed_ids.clone(),
+                });
+                (outcome, removed_ids)
+            }
+        };
+        drop(cache);
+
+        let discovered_ids: HashSet<String> = outcome
+            .agents
+            .iter()
+            .map(|agent| agent.id.clone())
+            .collect();
+        let mut agents_obj = match snapshot_agents {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        for id in &removed_ids {
+            agents_obj.remove(id);
+        }
+        for agent in &outcome.agents {
+            agents_obj.insert(
+                agent.id.clone(),
+                crate::subagent::serialize_effective_agent(agent),
+            );
+        }
+        let mut effective = match snapshot {
+            Value::Object(_) => snapshot.clone(),
+            _ => Value::Object(serde_json::Map::new()),
+        };
+        if let Value::Object(obj) = &mut effective {
+            obj.insert("agents".to_string(), Value::Object(agents_obj));
+        }
+        CustomAgentsRefresh {
+            snapshot: effective,
+            errors: outcome.errors,
+            discovered_ids,
+        }
     }
 
     /// The injected provider when it always wins (fixed flag or
@@ -5235,6 +5427,8 @@ impl Supervisor {
             report_part,
             channel: channel.as_ref().map(ChannelBinding::new),
             channel_origin: String::new(),
+            agent_instructions: String::new(),
+            agent_base_prompt: String::new(),
         };
         let rc = self
             .run_active(
@@ -5566,7 +5760,24 @@ impl Supervisor {
             }
         }
 
-        let mut effective_prompt = format!("{model_context}{prompt}");
+        // Custom-agent body (Go `newAgentPrompt`: base scaffold +
+        // WithSkills prepend + the body suffix appended when
+        // non-empty, `internal/agent/prompt/prompt.go`). The
+        // supervisor's `ProviderRequest` carries no system channel
+        // and renders no coder/task/plan scaffold or skill XML
+        // today (the demotion documented at `system_with_prefix`),
+        // so the wiring is the exact Go suffix block leading the
+        // effective prompt; the persisted user message below keeps
+        // only the task prompt.
+        let agent_instructions_block = if opts.agent_instructions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\n<agent_instructions>\n{}\n</agent_instructions>\n",
+                opts.agent_instructions
+            )
+        };
+        let mut effective_prompt = format!("{model_context}{agent_instructions_block}{prompt}");
         for folded in &folded_prompts {
             effective_prompt.push_str("\n\n");
             effective_prompt.push_str(folded);
