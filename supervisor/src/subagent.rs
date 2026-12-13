@@ -40,8 +40,17 @@ pub const SUBAGENT_BACKGROUND_AFTER: Duration = Duration::from_secs(60);
 /// How long a mid-generation-stopped subagent keeps its retained
 /// context (issue #120): after this the sweeper expires the entry
 /// to Failed and frees the live dispatch state. The runtime TTL
-/// field (Task 2) defaults to this value.
+/// field defaults to this value (tests override it).
 pub(crate) const RETAINED_TTL_SECS: u64 = 600;
+
+/// Sweeper cadence (issue #120): how often the retained-TTL task
+/// scans for expirable or over-cap retained entries.
+pub(crate) const RETAINED_SWEEP_INTERVAL_SECS: u64 = 30;
+
+/// Maximum simultaneously retained entries per workspace (issue
+/// #120): a tick expires the oldest beyond this cap through the
+/// same expiry+delivery path as TTL expiry.
+pub(crate) const RETAINED_CAP: usize = 8;
 
 /// Go `subAgentNoOutput`: child finished without any text.
 pub const SUBAGENT_NO_OUTPUT: &str = "Subagent completed but produced no text output.";
@@ -1115,16 +1124,28 @@ impl DispatchedEntry {
         self.inner.lock().expect("entry mutex").state
     }
 
-    /// Expires a retained generation (issue #120, Task 2 sweeper):
+    /// The (generation, retained_at) pair while Retained, read
+    /// under one lock so the sweeper can age-check and then call
+    /// `expire_retained` with a generation that was current at
+    /// snapshot time.
+    pub(crate) fn retained_snapshot(&self) -> Option<(u64, Instant)> {
+        let inner = self.inner.lock().expect("entry mutex");
+        if inner.state != DispatchState::Retained {
+            return None;
+        }
+        Some((inner.generation, inner.retained_at?))
+    }
+
+    /// Expires a retained generation (issue #120, TTL sweeper):
     /// `Retained -> Failed` under the generation guard, keeping the
     /// outcome and re-anchoring `ended` at the expiry instant.
+    /// The reported duration therefore deliberately spans the
+    /// retained idle time (stop → expiry), not just run wall time.
     /// Returns the preserved outcome and whether its report is
     /// still owed to the parent, or `None` when the generation is
     /// stale or the entry is not retained. Notifying waiters is
     /// harmless here (the generation already settled once), so the
     /// settle notification is repeated for late waiters.
-    // Consumed by the Task 2 TTL sweeper; unit-tested here.
-    #[allow(dead_code)]
     pub(crate) fn expire_retained(&self, generation: u64) -> Option<(ChildOutcome, bool)> {
         let mut inner = self.inner.lock().expect("entry mutex");
         if generation != inner.generation || inner.state != DispatchState::Retained {
@@ -1232,6 +1253,10 @@ pub struct SubagentRuntime {
     supervisor: Mutex<Option<Supervisor>>,
     entries: Mutex<HashMap<(String, String), Arc<DispatchedEntry>>>,
     background_after: Mutex<Duration>,
+    /// Retained-context TTL (issue #120); the sweeper expires
+    /// entries older than this. A field so tests can shorten it,
+    /// mirroring `background_after`.
+    retained_ttl: Mutex<Duration>,
     /// Go `coordinator.names`: hands each new subagent its first
     /// name (`<first>-agent-<tail>` labels).
     namer: SubagentNamer,
@@ -1243,6 +1268,7 @@ impl Default for SubagentRuntime {
             supervisor: Mutex::new(None),
             entries: Mutex::new(HashMap::new()),
             background_after: Mutex::new(SUBAGENT_BACKGROUND_AFTER),
+            retained_ttl: Mutex::new(Duration::from_secs(RETAINED_TTL_SECS)),
             namer: SubagentNamer::default(),
         }
     }
@@ -1271,6 +1297,56 @@ impl SubagentRuntime {
 
     pub fn set_background_after(&self, after: Duration) {
         *self.background_after.lock().expect("runtime mutex") = after;
+    }
+
+    pub fn retained_ttl(&self) -> Duration {
+        *self.retained_ttl.lock().expect("runtime mutex")
+    }
+
+    pub fn set_retained_ttl(&self, ttl: Duration) {
+        *self.retained_ttl.lock().expect("runtime mutex") = ttl;
+    }
+
+    /// One retained-sweeper pass (issue #120): expire every entry
+    /// whose retained age reached the TTL, plus the oldest beyond
+    /// `RETAINED_CAP`, transitioning each through the
+    /// generation-guarded `expire_retained` and delivering the
+    /// failed report exactly once when still owed (a no-op for
+    /// inline-origin entries). A second tick finds nothing to
+    /// expire, so delivery is idempotent. Delivery goes through
+    /// the same `deliver_report` tail as a normal detached settle.
+    pub(crate) async fn expire_retained_tick(&self, supervisor: &Supervisor) {
+        let ttl = self.retained_ttl();
+        let now = Instant::now();
+        let mut retained: Vec<(Arc<DispatchedEntry>, u64, Instant)> = self
+            .entries
+            .lock()
+            .expect("registry mutex")
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .retained_snapshot()
+                    .map(|(generation, retained_at)| (entry.clone(), generation, retained_at))
+            })
+            .collect();
+        retained.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.label.cmp(&b.0.label)));
+        let over_cap = retained.len().saturating_sub(RETAINED_CAP);
+        for (index, (entry, generation, retained_at)) in retained.iter().enumerate() {
+            let ttl_expired = now.duration_since(*retained_at) >= ttl;
+            if !ttl_expired && index >= over_cap {
+                continue;
+            }
+            // The generation guard inside expire_retained is the
+            // race mechanism: a claim since the snapshot bumped
+            // the generation (Running), so this is a no-op and the
+            // claimed generation owns delivery instead.
+            if let Some((outcome, owed)) = entry.expire_retained(*generation)
+                && owed
+            {
+                deliver_report(supervisor, entry, &outcome, "").await;
+            }
+        }
+        self.prune();
     }
 
     /// The label for a new dispatch from its tool call (Go
@@ -1491,29 +1567,86 @@ fn run_dispatched(
         if !report {
             return;
         }
-        let mut report = report_for(&entry, &outcome, &stop_reason);
-        enrich_report(&supervisor, &entry, &mut report);
-        if !stop_reason.is_empty() {
-            // A stopped subagent's parent already knows it was
-            // stopped: record the outcome without starting a turn.
-            record_report(&supervisor, &entry, &report);
-            return;
+        deliver_report(&supervisor, &entry, &outcome, &stop_reason).await;
+    });
+}
+
+/// Delivers one settled run's report to its parent exactly once
+/// (Go `reportDispatchResult` tail): enriches the report, then
+/// wakes the parent with a report turn when it is idle or queues
+/// the report into the busy parent's turn (falling back to
+/// recording the report into the transcript only when delivery
+/// is refused or the wake fails before persisting; a stopped run
+/// records without waking, as in Go). Shared by the normal
+/// settle path (`run_dispatched`) and retained-expiry delivery
+/// (sweeper tick), so expiry reports ride identical dedup and
+/// fallback semantics; expiry passes an empty stop reason (a
+/// retained settle by construction has none).
+async fn deliver_report(
+    supervisor: &Supervisor,
+    entry: &DispatchedEntry,
+    outcome: &ChildOutcome,
+    stop_reason: &str,
+) {
+    let mut report = report_for(entry, outcome, stop_reason);
+    enrich_report(supervisor, entry, &mut report);
+    if !stop_reason.is_empty() {
+        // A stopped subagent's parent already knows it was
+        // stopped: record the outcome without starting a turn.
+        record_report(supervisor, entry, &report);
+        return;
+    }
+    match supervisor
+        .run_report_turn(&entry.parent_session_id, &report)
+        .await
+    {
+        // The wake turn persisted the report as its user
+        // message, or the parent was busy and the report
+        // queued for the active turn's next step/handoff:
+        // record only when delivery was refused (or the wake
+        // failed before persisting) and the report is not
+        // already in the transcript (Go `reportRecorded`
+        // dedup between the wake and the record fallback).
+        Ok(true) => {}
+        _ => {
+            if !supervisor.report_recorded(&entry.parent_session_id, &report) {
+                record_report(supervisor, entry, &report);
+            }
         }
-        match supervisor
-            .run_report_turn(&entry.parent_session_id, &report)
-            .await
-        {
-            // The wake turn persisted the report as its user
-            // message, or the parent was busy and the report
-            // queued for the active turn's next step/handoff:
-            // record only when delivery was refused (or the wake
-            // failed before persisting) and the report is not
-            // already in the transcript (Go `reportRecorded`
-            // dedup between the wake and the record fallback).
-            Ok(true) => {}
-            _ => {
-                if !supervisor.report_recorded(&entry.parent_session_id, &report) {
-                    record_report(&supervisor, &entry, &report);
+    }
+}
+
+/// Spawns the retained-TTL sweeper task (issue #120) for one
+/// workspace runtime; called once at `Supervisor::new` (the
+/// runtime construction site) — derived supervisors share the
+/// runtime, and each tick re-reads the attached supervisor
+/// handle, so the task always delivers through the current
+/// derivation. The loop exits when the workspace token is
+/// cancelled, delivering nothing further (a closing workspace
+/// owes no expiry reports). No-op outside a tokio runtime, like
+/// the other construction-time spawns.
+pub(crate) fn spawn_retained_sweeper(
+    runtime: Arc<SubagentRuntime>,
+    workspace_token: CancellationToken,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(RETAINED_SWEEP_INTERVAL_SECS));
+        // The first interval tick fires immediately; consume it so
+        // the first real sweep lands one interval after startup.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = workspace_token.cancelled() => break,
+                _ = interval.tick() => {
+                    if workspace_token.is_cancelled() {
+                        break;
+                    }
+                    if let Some(supervisor) = runtime.supervisor() {
+                        runtime.expire_retained_tick(&supervisor).await;
+                    }
                 }
             }
         }
@@ -1930,7 +2063,7 @@ pub async fn execute_subagent(
                 error_result(call, "context canceled")
             }
             _ = entry.wait_settled(generation) => {
-                inline_result(call, &entry)
+                inline_result(call, &entry, runtime.retained_ttl())
             }
         };
     }
@@ -1942,7 +2075,7 @@ pub async fn execute_subagent(
             error_result(call, "context canceled")
         }
         _ = entry.wait_settled(generation) => {
-            inline_result(call, &entry)
+            inline_result(call, &entry, runtime.retained_ttl())
         }
         _ = tokio::time::sleep(background_after) => {
             if entry.detach(generation) {
@@ -1959,7 +2092,7 @@ pub async fn execute_subagent(
                     metadata,
                 )
             } else {
-                inline_result(call, &entry)
+                inline_result(call, &entry, runtime.retained_ttl())
             }
         }
     }
@@ -1967,7 +2100,11 @@ pub async fn execute_subagent(
 
 /// The inline tool result for a settled run (Go `entry.result()` →
 /// `subAgentResponse`): the child's text, or its failure text.
-fn inline_result(call: &ToolCall, entry: &DispatchedEntry) -> proto::ToolResult {
+fn inline_result(
+    call: &ToolCall,
+    entry: &DispatchedEntry,
+    retained_ttl: Duration,
+) -> proto::ToolResult {
     let outcome = entry.outcome().unwrap_or(ChildOutcome {
         content: SUBAGENT_NO_OUTPUT.to_string(),
         is_error: true,
@@ -1980,7 +2117,9 @@ fn inline_result(call: &ToolCall, entry: &DispatchedEntry) -> proto::ToolResult 
             "{}\n\nThe subagent stopped before finishing, but its context is \
              retained and resumable: continue it with sessionID \"{}\" within {} \
              seconds.",
-            outcome.content, entry.session_id, RETAINED_TTL_SECS
+            outcome.content,
+            entry.session_id,
+            retained_ttl.as_secs()
         );
         let mut result = error_result(call, &content);
         result.metadata = metadata;
@@ -6502,5 +6641,518 @@ mod tests {
         let inner = entry.inner.lock().expect("entry mutex");
         assert!(inner.retained_at.is_some(), "TTL anchor recorded");
         assert!(inner.retained_report_owed, "detached settle owes a report");
+    }
+
+    // --- Retained TTL sweeper / expiry delivery / cap / races (#120 T2) -----
+
+    fn retained_error_child_step(message: &str) -> Vec<ProviderPart> {
+        vec![
+            ProviderPart::Text("partial findings".to_string()),
+            ProviderPart::Error(ProviderError::http(
+                429,
+                "Too Many Requests",
+                message.to_string(),
+                vec![],
+            )),
+        ]
+    }
+
+    /// Drives one detached (background=true) dispatch whose child
+    /// stops on a provider error; returns the entry once it settles
+    /// Retained. The caller queues the parent step (call_id) and
+    /// the child error step beforehand.
+    async fn drive_retained_detached_error(
+        h: &Harness,
+        call_id: &str,
+        run_id: &str,
+    ) -> Arc<DispatchedEntry> {
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                run_id,
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+        let results = tool_results(h, &h.parent_session);
+        let notice = results
+            .iter()
+            .find(|r| r["tool_call_id"] == call_id)
+            .expect("background notice persisted");
+        let meta: Value =
+            serde_json::from_str(notice["metadata"].as_str().expect("metadata")).expect("meta");
+        assert_eq!(meta["backgrounded"], Value::Bool(true), "{meta}");
+        let child_session_id = meta["session_id"].as_str().expect("session id").to_string();
+        let entry = h
+            .supervisor
+            .subagent_runtime()
+            .entry_by_session(&h.parent_session, &child_session_id)
+            .expect("entry registered");
+        wait_until(
+            || entry.state() == DispatchState::Retained,
+            "detached child to settle Retained",
+        )
+        .await;
+        entry
+    }
+
+    /// (a) A detached provider-error stop records nothing; a
+    /// detached resume by sessionID completes and delivers exactly
+    /// one report total (the success).
+    #[tokio::test]
+    async fn retained_detached_resume_after_error_reports_once() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(retained_error_child_step(
+                "provider returned 429 (Too Many Requests)",
+            ));
+        let h = harness("retained-detached-resume", provider.clone(), None);
+        let entry = drive_retained_detached_error(&h, "c1", "run-retained-a1").await;
+        assert!(
+            subagent_reports(&h, &h.parent_session).is_empty(),
+            "no report while retained"
+        );
+
+        // Resume detached again with a scripted success.
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(vec![
+                ProviderPart::Text("resumed detached success".to_string()),
+                ProviderPart::finish("end_turn"),
+            ]);
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_front((
+                tool_call_step(
+                    "c2",
+                    serde_json::json!({
+                        "description": "follow",
+                        "prompt": "continue",
+                        "sessionID": entry.session_id,
+                        "background": true,
+                    }),
+                ),
+                Duration::ZERO,
+            ));
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "resume delegate",
+                "run-retained-a2",
+            ),
+        )
+        .await
+        .expect("second parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+
+        wait_until(
+            || !subagent_reports(&h, &h.parent_session).is_empty(),
+            "resumed success report to land",
+        )
+        .await;
+        wait_until(
+            || !h.supervisor.is_busy(&h.parent_session),
+            "wake turn to finish",
+        )
+        .await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "exactly one report total: {reports:?}");
+        assert_eq!(reports[0]["output"], "resumed detached success");
+        assert_ne!(reports[0]["failed"], Value::Bool(true), "{reports:?}");
+        assert_eq!(entry.state(), DispatchState::Finished);
+    }
+
+    /// (b) TTL expiry of a detached retained entry delivers exactly
+    /// one failed report (original error content, status failed),
+    /// settles the entry Failed, is idempotent under a second tick,
+    /// and a post-expiry resume starts a fresh generation that
+    /// completes.
+    #[tokio::test]
+    async fn retained_ttl_expiry_detached_delivers_failed_report_once() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(retained_error_child_step(
+                "provider returned 429 (Too Many Requests)",
+            ));
+        let h = harness("retained-ttl-detached", provider.clone(), None);
+        let entry = drive_retained_detached_error(&h, "c1", "run-retained-b1").await;
+        assert!(subagent_reports(&h, &h.parent_session).is_empty());
+
+        // Zero TTL: the retained entry is immediately expirable.
+        h.supervisor.set_subagent_retained_ttl(Duration::ZERO);
+        let runtime = h.supervisor.subagent_runtime().clone();
+        runtime.expire_retained_tick(&h.supervisor).await;
+
+        assert_eq!(entry.state(), DispatchState::Failed);
+        assert_eq!(entry.reported_status(), "failed");
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(
+            reports.len(),
+            1,
+            "expiry delivers exactly one report: {reports:?}"
+        );
+        assert_eq!(reports[0]["status"], "failed", "{reports:?}");
+        assert_eq!(reports[0]["failed"], Value::Bool(true), "{reports:?}");
+        let output = reports[0]["output"].as_str().expect("report output");
+        assert!(output.contains("429"), "original error carried: {output}");
+        assert_eq!(
+            reports[0]["session_id"],
+            Value::String(entry.session_id.clone())
+        );
+
+        // Double-tick is idempotent: no second delivery.
+        runtime.expire_retained_tick(&h.supervisor).await;
+        assert_eq!(
+            subagent_reports(&h, &h.parent_session).len(),
+            1,
+            "second tick must not redeliver"
+        );
+
+        // Post-expiry resume: today's settled-resume semantics — a
+        // fresh generation on the same session completes.
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(vec![
+                ProviderPart::Text("fresh generation done".to_string()),
+                ProviderPart::finish("end_turn"),
+            ]);
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_front((
+                tool_call_step(
+                    "c2",
+                    serde_json::json!({
+                        "description": "follow",
+                        "prompt": "continue",
+                        "sessionID": entry.session_id,
+                        "background": true,
+                    }),
+                ),
+                Duration::ZERO,
+            ));
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "resume delegate",
+                "run-retained-b2",
+            ),
+        )
+        .await
+        .expect("resume parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+        wait_until(
+            || subagent_reports(&h, &h.parent_session).len() == 2,
+            "post-expiry resume report to land",
+        )
+        .await;
+        wait_until(
+            || !h.supervisor.is_busy(&h.parent_session),
+            "wake turn to finish",
+        )
+        .await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert_eq!(reports[1]["output"], "fresh generation done", "{reports:?}");
+        assert_ne!(reports[1]["failed"], Value::Bool(true), "{reports:?}");
+        assert_eq!(entry.state(), DispatchState::Finished);
+    }
+
+    /// (c) TTL expiry of an inline-origin retained entry settles it
+    /// Failed and records nothing (the inline caller already got
+    /// the resumable result).
+    #[tokio::test]
+    async fn retained_ttl_expiry_inline_origin_records_nothing() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "investigate", "prompt": "go"}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(retained_error_child_step(
+                "provider returned 429 (Too Many Requests)",
+            ));
+        let h = harness("retained-ttl-inline", provider.clone(), None);
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-retained-c1",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+        let child_session_id = provider.child_requests()[0].session_id.clone();
+        let runtime = h.supervisor.subagent_runtime().clone();
+        let entry = runtime
+            .entry_by_session(&h.parent_session, &child_session_id)
+            .expect("entry registered");
+        assert_eq!(entry.state(), DispatchState::Retained);
+
+        runtime.set_retained_ttl(Duration::ZERO);
+        runtime.expire_retained_tick(&h.supervisor).await;
+
+        assert_eq!(entry.state(), DispatchState::Failed);
+        assert!(
+            subagent_reports(&h, &h.parent_session).is_empty(),
+            "inline-origin expiry records no report"
+        );
+        // Idempotent: a second tick still records nothing.
+        runtime.expire_retained_tick(&h.supervisor).await;
+        assert!(subagent_reports(&h, &h.parent_session).is_empty());
+    }
+
+    /// (d) Retained cap: with 9 retained entries registered, one
+    /// tick expires + delivers the oldest (by retained_at), leaving
+    /// 8 Retained; prune still never removes a retained entry.
+    #[tokio::test]
+    async fn retained_cap_expires_oldest_and_delivers() {
+        use crate::supervisor::ChildRunOutcome;
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("unused".to_string()),
+        );
+        let h = harness("retained-cap", provider.clone(), None);
+        let runtime = h.supervisor.subagent_runtime().clone();
+        let mut entries = Vec::new();
+        for i in 0..9 {
+            let entry = retained_test_entry(&format!("cap{i}"));
+            let (_token, generation) = entry.claim().expect("claim");
+            entry.settle(
+                generation,
+                retained_outcome(ChildRunOutcome {
+                    error: format!("cap-error-{i}").to_string(),
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(entry.state(), DispatchState::Retained);
+            runtime.register(entry.clone());
+            entries.push(entry);
+        }
+
+        // Large TTL: only the cap can expire anything.
+        runtime.set_retained_ttl(Duration::from_secs(3600));
+        runtime.expire_retained_tick(&h.supervisor).await;
+
+        assert_eq!(entries[0].state(), DispatchState::Failed, "oldest expired");
+        for entry in &entries[1..] {
+            assert_eq!(entry.state(), DispatchState::Retained, "cap keeps 8");
+        }
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "owed expiry delivers once: {reports:?}");
+        let output = reports[0]["output"].as_str().expect("report output");
+        assert!(output.contains("cap-error-0"), "oldest delivered: {output}");
+
+        // Prune protection holds for the survivors.
+        runtime.prune();
+        for entry in &entries[1..] {
+            assert_eq!(entry.state(), DispatchState::Retained);
+            assert!(
+                runtime
+                    .entry_by_session(&h.parent_session, &entry.session_id)
+                    .is_some(),
+                "retained entry survives prune"
+            );
+        }
+    }
+
+    /// (e, claim-first arm): claiming the retained generation
+    /// (Running) makes the tick's generation-guarded expiry a
+    /// no-op — no report, no settle — and the claimed generation's
+    /// own settle delivers exactly once.
+    #[tokio::test]
+    async fn retained_race_claim_before_tick_blocks_expiry() {
+        use crate::supervisor::ChildRunOutcome;
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(retained_error_child_step(
+                "provider returned 429 (Too Many Requests)",
+            ));
+        let h = harness("retained-race-claim", provider.clone(), None);
+        let entry = drive_retained_detached_error(&h, "c1", "run-retained-e1").await;
+
+        let runtime = h.supervisor.subagent_runtime().clone();
+        runtime.set_retained_ttl(Duration::ZERO);
+        let (_token2, generation2) = entry.claim().expect("retained is claimable");
+        runtime.expire_retained_tick(&h.supervisor).await;
+        assert_eq!(
+            entry.state(),
+            DispatchState::Running,
+            "tick must not expire a running generation"
+        );
+        assert!(
+            subagent_reports(&h, &h.parent_session).is_empty(),
+            "tick after claim delivers nothing"
+        );
+
+        // The claimed generation completes detached: its settle
+        // snapshot reports and the shared delivery lands once.
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "gen2 finished".to_string(),
+            finish_reason: "end_turn".to_string(),
+            ..Default::default()
+        });
+        let (stop_reason, report) = entry.settle(generation2, outcome.clone());
+        assert!(report, "detached non-retained settle reports");
+        deliver_report(&h.supervisor, &entry, &outcome, &stop_reason).await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0]["output"], "gen2 finished");
+        runtime.expire_retained_tick(&h.supervisor).await;
+        assert_eq!(
+            subagent_reports(&h, &h.parent_session).len(),
+            1,
+            "no second expiry delivery for the claimed generation"
+        );
+    }
+
+    /// (e, tick-first arm): expiry wins generation 1 (exactly one
+    /// failed report for it); a later claim starts a fresh
+    /// generation whose success delivers its own single report —
+    /// never two reports for generation 1.
+    #[tokio::test]
+    async fn retained_race_tick_before_claim_expires_first() {
+        use crate::supervisor::ChildRunOutcome;
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(retained_error_child_step(
+                "provider returned 429 (Too Many Requests)",
+            ));
+        let h = harness("retained-race-tick", provider.clone(), None);
+        let entry = drive_retained_detached_error(&h, "c1", "run-retained-e2").await;
+
+        let runtime = h.supervisor.subagent_runtime().clone();
+        runtime.set_retained_ttl(Duration::ZERO);
+        runtime.expire_retained_tick(&h.supervisor).await;
+        assert_eq!(entry.state(), DispatchState::Failed);
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 1, "gen1 expiry delivers once: {reports:?}");
+        assert_eq!(reports[0]["status"], "failed");
+
+        let (_token2, generation2) = entry.claim().expect("post-expiry claim starts fresh");
+        assert_eq!(entry.state(), DispatchState::Running);
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "gen2 after expiry".to_string(),
+            finish_reason: "end_turn".to_string(),
+            ..Default::default()
+        });
+        let (stop_reason, report) = entry.settle(generation2, outcome.clone());
+        assert!(report);
+        deliver_report(&h.supervisor, &entry, &outcome, &stop_reason).await;
+        let reports = subagent_reports(&h, &h.parent_session);
+        assert_eq!(reports.len(), 2, "one report per generation: {reports:?}");
+        assert_eq!(reports[1]["output"], "gen2 after expiry");
+        assert_ne!(reports[1]["failed"], Value::Bool(true));
+    }
+
+    /// Parent-gone expiry: a retained entry whose parent session
+    /// does not exist settles Failed on tick expiry and delivery
+    /// fails soft (logged) instead of panicking.
+    #[tokio::test]
+    async fn retained_expiry_parent_gone_settles_failed() {
+        use crate::supervisor::ChildRunOutcome;
+        let provider = distinguishing(
+            "parent-1",
+            vec![],
+            ChildBehavior::Text("unused".to_string()),
+        );
+        let h = harness("retained-parent-gone", provider.clone(), None);
+        let runtime = h.supervisor.subagent_runtime().clone();
+        let entry = Arc::new(DispatchedEntry::new(
+            "orphan-agent".to_string(),
+            "child-orphan".to_string(),
+            "parent-gone".to_string(),
+            "read".to_string(),
+            "stub/model".to_string(),
+            h.supervisor.workspace_token(),
+        ));
+        let (_token, generation) = entry.claim().expect("claim");
+        entry.settle(
+            generation,
+            retained_outcome(ChildRunOutcome {
+                error: "provider returned 429".to_string(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(entry.state(), DispatchState::Retained);
+        runtime.register(entry.clone());
+
+        runtime.set_retained_ttl(Duration::ZERO);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.expire_retained_tick(&h.supervisor),
+        )
+        .await
+        .expect("tick completes against a gone parent");
+        assert_eq!(entry.state(), DispatchState::Failed);
     }
 }

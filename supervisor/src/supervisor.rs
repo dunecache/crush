@@ -1422,6 +1422,12 @@ impl Supervisor {
         // The registry's subagent executor dispatches child runs
         // through this handle (see `SubagentRuntime::attach`).
         subagent.attach(supervisor.clone());
+        // Retained-subagent TTL sweeper (issue #120): one task per
+        // runtime, exiting on workspace-token cancel. Spawned here
+        // (runtime construction completion) because derived
+        // supervisors share this runtime and each tick re-reads
+        // the attached handle.
+        crate::subagent::spawn_retained_sweeper(subagent.clone(), supervisor.workspace_token());
         // Start this workspace's MCP servers from the synced
         // snapshot (Go `ArmInit` + `Initialize` at app startup).
         // No-op without a runtime or without configured servers:
@@ -1955,6 +1961,14 @@ impl Supervisor {
     /// it). The default is `subAgentBackgroundAfter` (60s).
     pub fn set_subagent_background_after(&self, after: Duration) {
         self.subagent.set_background_after(after);
+    }
+
+    /// Sets how long a mid-generation-stopped subagent keeps its
+    /// retained context before the sweeper expires it (issue
+    /// #120). The default is `RETAINED_TTL_SECS` (600s); a field so
+    /// tests can shorten it, mirroring `set_subagent_background_after`.
+    pub fn set_subagent_retained_ttl(&self, ttl: Duration) {
+        self.subagent.set_retained_ttl(ttl);
     }
 
     /// The shared subagent dispatch runtime (entry registry); the
