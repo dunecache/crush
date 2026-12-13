@@ -16408,7 +16408,9 @@ mod tests {
         assert_eq!(
             provider.call_count(),
             3,
-            "step 1 + summary (small-model stub) + step 2"
+            "step 1 + summarize call + step 2 (one fixed ScriptedStepProvider \
+             fronts both large and small models; script sequencing proves the \
+             second call is the summarize)"
         );
 
         // The tool call dispatched (and its result persisted) before
@@ -16528,6 +16530,261 @@ mod tests {
         assert_eq!(rc.text, "done", "{rc:?}");
         assert_eq!(provider.call_count(), 2, "no summary call consumed");
         assert!(summary_messages(&h, "s1").is_empty(), "cw=0 never compacts");
+    }
+
+    #[tokio::test]
+    async fn budget_compaction_on_final_step_ends_turn_compacted() {
+        // Go pin (`internal/agent/agent.go:1462-1494`): `StopWhen`
+        // fires after an `end_turn` step too; post-loop the turn
+        // compacts via `summarize(Auto)` and, with no tool calls on
+        // the final assistant, finishes normally — no continuation,
+        // no step 2, no error.
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                text("final answer"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("FINAL SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetfinal",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        seed_session(&h, "s1");
+        // cw=300_000 (threshold 20_000): seeded remaining 21_000;
+        // the final step's usage (+2_000/+1_000) crosses it.
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-final",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget final-step run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "final answer", "final text stands: {rc:?}");
+        assert!(rc.error.is_empty(), "normal finish, no error: {rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "final step + summarize call; no step-2 provider request"
+        );
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        assert!(
+            super::message_text_content(&summaries[0]).contains("FINAL SUMMARY"),
+            "summary persisted: {:?}",
+            summaries[0].parts
+        );
+        let row = session_row(&h, "s1");
+        assert_eq!(
+            row.summary_message_id.as_deref(),
+            Some(summaries[0].id.as_str()),
+            "session points at the summary"
+        );
+        assert_eq!(row.prompt_tokens, 0, "prompt tokens reset like Go");
+        assert_eq!(row.completion_tokens, 7, "summary output rollup");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].prompt.contains("final answer"),
+            "summary input carries the final step's text: {:?}",
+            requests[1].prompt
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-budget-final").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-budget-final").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_disabled_flag_never_compacts() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![text("done"), ProviderPart::finish("end_turn")]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let mut config = budget_config(300_000);
+        config["options"]["disable_auto_summarize"] = serde_json::json!(true);
+        let h = harness_with_config("budgetdisabled", provider_dyn, Some(config), true);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        // Same crossing seed as the compaction tests: only the
+        // snapshot flag differs.
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "full history stays");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-disabled",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("disabled-flag run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done", "turn continues normally: {rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(provider.call_count(), 2, "no summarize call consumed");
+        assert_eq!(
+            dispatcher.seen.lock().expect("seen mutex").len(),
+            1,
+            "tool step dispatched as usual"
+        );
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "disable_auto_summarize blocks compaction"
+        );
+        let row = session_row(&h, "s1");
+        assert!(
+            row.summary_message_id.is_none(),
+            "session summary id untouched"
+        );
+        assert_eq!(row.prompt_tokens, 202_000, "totals not reset");
+        assert_eq!(row.completion_tokens, 80_000, "totals not reset");
+        assert!(
+            messages(&h, "s1")
+                .iter()
+                .any(|m| super::message_text_content(m).contains("full history stays")),
+            "full pre-existing history remains in the transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_summarize_failure_on_final_step_errors_run() {
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                text("final answer"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Fail(ProviderError::new("summary boom")),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetfail",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-fail",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget-failure run completes")
+        .expect("terminal payload");
+        assert!(
+            rc.error.contains("summary boom"),
+            "summarize failure surfaces as the run error: {rc:?}"
+        );
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "final step + failed summarize; no continuation"
+        );
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "no summary persisted"
+        );
+        let row = session_row(&h, "s1");
+        assert!(
+            row.summary_message_id.is_none(),
+            "totals rollup not applied"
+        );
+        assert_eq!(row.prompt_tokens, 202_000, "totals not reset on failure");
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-budget-fail").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-budget-fail").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
     }
 
     fn compact_deny_config() -> Value {
