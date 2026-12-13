@@ -3,8 +3,10 @@
 //! kills. The shell binary is resolved from the child's effective
 //! PATH (`bash`, then absolute fallbacks, then `sh`; see
 //! `resolve_shell`) and always run non-login with `-c`, so no
-//! profile/rc files execute — Go parity with the non-interactive
-//! interpreter (`interp.Interactive(false)`, `internal/shell/run.go`).
+//! profile/rc files execute (`BASH_ENV` is stripped too — Go's
+//! interpreter never sources startup files) — Go parity with the
+//! non-interactive interpreter (`interp.Interactive(false)`,
+//! `internal/shell/run.go`).
 //!
 //! Port of the Go `internal/shell` execution path (`ExecStream`,
 //! `exec_unix.go` escalation, `truncate.go` persist bounding):
@@ -479,11 +481,15 @@ fn apply_child_env(cmd: &mut Command, env: &[(String, String)], effective_path: 
     for key in PINENTRY_ASKPASS_ENV_KEYS {
         cmd.env_remove(key);
     }
+    // `bash -c` sources `$BASH_ENV` even non-interactively; Go's
+    // interpreter never sources startup files.
+    cmd.env_remove("BASH_ENV");
     if let Some(path) = effective_path {
         cmd.env("PATH", path);
     }
     for (key, value) in env {
-        if key != "PATH" && !is_herdr_key(key) && !is_pinentry_askpass_key(key) {
+        if key != "PATH" && key != "BASH_ENV" && !is_herdr_key(key) && !is_pinentry_askpass_key(key)
+        {
             cmd.env(key, value);
         }
     }
@@ -1305,7 +1311,16 @@ mod tests {
             "echo PROFILE_MARKER_SHOULD_NOT_APPEAR\n",
         )
         .expect("write .bash_profile");
-        let env = vec![("HOME".to_string(), home.to_string_lossy().into_owned())];
+        let bash_env = home.join("env.sh");
+        std::fs::write(&bash_env, "echo BASH_ENV_MARKER_SHOULD_NOT_APPEAR\n")
+            .expect("write BASH_ENV file");
+        let env = vec![
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            (
+                "BASH_ENV".to_string(),
+                bash_env.to_string_lossy().into_owned(),
+            ),
+        ];
         let outcome = Shell::new()
             .exec_stream(&token, "echo hi", &dir, &env, out.clone(), err.clone())
             .await;
@@ -1315,6 +1330,13 @@ mod tests {
             !out.string().contains("PROFILE_MARKER_SHOULD_NOT_APPEAR")
                 && !err.string().contains("PROFILE_MARKER_SHOULD_NOT_APPEAR"),
             "login profile marker leaked into non-login spawn: stdout={} stderr={}",
+            out.string(),
+            err.string()
+        );
+        assert!(
+            !out.string().contains("BASH_ENV_MARKER_SHOULD_NOT_APPEAR")
+                && !err.string().contains("BASH_ENV_MARKER_SHOULD_NOT_APPEAR"),
+            "BASH_ENV startup file leaked into non-login spawn: stdout={} stderr={}",
             out.string(),
             err.string()
         );
