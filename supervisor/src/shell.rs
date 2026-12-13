@@ -108,9 +108,10 @@ pub const CRUSH_ENV_MARKERS: [(&str, &str); 3] =
 /// `nonInteractiveEnvVars`, `internal/shell/run.go`): Crush shells are
 /// never interactive, so editors/pagers are neutralised instead of
 /// hanging on a nonexistent TTY. Always wins over inherited and
-/// caller-supplied values. Go also forces pinentry/ssh-askpass vars
-/// here (`withNonInteractiveEnv`); that part is deferred in P3 — see
-/// the limitations in `docs/plans/rust-execution-supervisor.md`.
+/// caller-supplied values. The pinentry/ssh-askpass keys Go unions into
+/// `withNonInteractiveEnv`'s override set are stripped outright here
+/// (see [`PINENTRY_ASKPASS_ENV_KEYS`]); wrapper-value injection is
+/// deferred.
 pub const NONINTERACTIVE_ENV: [(&str, &str); 8] = [
     ("TERM", "xterm-256color"),
     ("GIT_EDITOR", "false"),
@@ -131,6 +132,35 @@ pub const NONINTERACTIVE_ENV: [(&str, &str); 8] = [
 #[cfg(unix)]
 fn is_herdr_key(key: &str) -> bool {
     key.starts_with("HERDR_")
+}
+
+/// Env keys Go emits to redirect git/OpenSSH credential prompts to the
+/// integrated pinentry/askpass wrappers: `pinentry.GitWrapperEnv`
+/// (`internal/pinentry/integration.go:80-92`) and
+/// `sshaskpass.AskpassEnv` (`internal/sshaskpass/integration.go:57-68`).
+/// Go `withNonInteractiveEnv` (`internal/shell/run.go:281-313`) unions
+/// exactly these keys into its override set, so only the indexed `_0`
+/// pair is ever replaced; `GIT_CONFIG_KEY_1`/`GIT_CONFIG_VALUE_1` and
+/// other higher indexes are untouched there and survive here too
+/// (inert without `GIT_CONFIG_COUNT`, which is stripped). The Rust
+/// supervisor has no wrapper injection yet, so these keys are deleted
+/// from inherited and caller env rather than blanked — blanking would
+/// leave empty redirects (`SSH_ASKPASS=`, `GIT_CONFIG_KEY_0=`) that git
+/// and ssh would still attempt to honour.
+#[cfg(unix)]
+const PINENTRY_ASKPASS_ENV_KEYS: [&str; 7] = [
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "CRUSH_PINENTRY_SOCK",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "CRUSH_SSH_SOCK",
+];
+
+#[cfg(unix)]
+fn is_pinentry_askpass_key(key: &str) -> bool {
+    PINENTRY_ASKPASS_ENV_KEYS.contains(&key)
 }
 
 /// Validates `command` and `env` for NUL bytes. `Command::arg` and
@@ -405,12 +435,13 @@ impl Shell {
     }
 }
 
-/// Applies the child environment: inherited env minus `HERDR_*` keys,
-/// then caller entries (also minus `HERDR_*`), then the forced Crush
-/// markers and noninteractive vars (which always win). Go parity:
-/// `withoutHerdrEnv` + `CrushEnvMarkers` (`shell.go`) and
-/// `withNonInteractiveEnv`'s core list (`run.go`); the pinentry /
-/// ssh-askpass part of the latter is deferred in P3.
+/// Applies the child environment: inherited env minus `HERDR_*` keys
+/// and pinentry/askpass redirect keys, then caller entries (also minus
+/// both), then the forced Crush markers and noninteractive vars (which
+/// always win). Go parity: `withoutHerdrEnv` + `CrushEnvMarkers`
+/// (`shell.go`) and `withNonInteractiveEnv` (`run.go`), whose
+/// pinentry/askpass override keys are stripped here and whose wrapper
+/// values are not yet injected.
 #[cfg(unix)]
 fn apply_child_env(cmd: &mut Command, env: &[(String, String)]) {
     for (key, _) in std::env::vars_os() {
@@ -418,8 +449,11 @@ fn apply_child_env(cmd: &mut Command, env: &[(String, String)]) {
             cmd.env_remove(&key);
         }
     }
+    for key in PINENTRY_ASKPASS_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     for (key, value) in env {
-        if !is_herdr_key(key) {
+        if !is_herdr_key(key) && !is_pinentry_askpass_key(key) {
             cmd.env(key, value);
         }
     }
@@ -1236,6 +1270,85 @@ mod tests {
         assert!(
             !printed.contains("GIT_EDITOR=nvim"),
             "caller GIT_EDITOR must be overridden: {printed}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pinentry/askpass redirect keys emitted by Go
+    /// `pinentry.GitWrapperEnv` (`internal/pinentry/integration.go:80-92`)
+    /// and `sshaskpass.AskpassEnv` (`internal/sshaskpass/integration.go:57-68`)
+    /// must never reach a shell child, from inherited or caller env.
+    /// Go `withNonInteractiveEnv` (`internal/shell/run.go:281-313`) strips
+    /// exactly those keys before appending its own values; the Rust
+    /// supervisor has no wrapper injection yet, so the keys are removed
+    /// outright. Indexed `GIT_CONFIG_*_1` keys are not emitted by Go, so
+    /// they survive (inert without `GIT_CONFIG_COUNT`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_strips_pinentry_and_askpass_env() {
+        const KEYS: [&str; 7] = [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "CRUSH_PINENTRY_SOCK",
+            "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+            "CRUSH_SSH_SOCK",
+        ];
+        // SAFETY: same rationale as the HERDR test above; restored below.
+        for key in KEYS {
+            unsafe { std::env::set_var(key, "leaked-parent") };
+        }
+        unsafe { std::env::set_var("GIT_CONFIG_KEY_1", "user.key1") };
+        unsafe { std::env::set_var("GIT_CONFIG_VALUE_1", "user-value-1") };
+
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("pinentry");
+        let mut env: Vec<(String, String)> = KEYS
+            .iter()
+            .map(|k| ((*k).to_string(), "leaked-caller".to_string()))
+            .collect();
+        env.push(("GIT_EDITOR".to_string(), "nvim".to_string()));
+        env.push(("GIT_CONFIG_KEY_1".to_string(), "caller.key1".to_string()));
+        env.push((
+            "GIT_CONFIG_VALUE_1".to_string(),
+            "caller-value-1".to_string(),
+        ));
+        let outcome = Shell::new()
+            .exec_stream(&token, "printenv", &dir, &env, out.clone(), err.clone())
+            .await;
+
+        // SAFETY: see the set above; restore the original absence.
+        for key in KEYS {
+            unsafe { std::env::remove_var(key) };
+        }
+        unsafe { std::env::remove_var("GIT_CONFIG_KEY_1") };
+        unsafe { std::env::remove_var("GIT_CONFIG_VALUE_1") };
+
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        let printed = out.string();
+        for key in KEYS {
+            assert!(
+                !printed
+                    .lines()
+                    .any(|line| line == format!("{key}=leaked-parent")
+                        || line == format!("{key}=leaked-caller")
+                        || line.starts_with(&format!("{key}="))),
+                "pinentry/askpass key {key} leaked to child: {printed}"
+            );
+        }
+        assert!(
+            printed.contains("GIT_CONFIG_VALUE_1=caller-value-1\n"),
+            "indexed GIT_CONFIG_VALUE_1 must survive per Go parity: {printed}"
+        );
+        assert!(
+            printed.contains("GIT_CONFIG_KEY_1=caller.key1\n"),
+            "indexed GIT_CONFIG_KEY_1 must survive per Go parity: {printed}"
+        );
+        assert!(
+            printed.contains("GIT_EDITOR=false\n"),
+            "forced noninteractive vars must still win: {printed}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
