@@ -2313,8 +2313,9 @@ async fn post_agent_summarize(
 /// `POST .../agent/sessions/{sid}/shell`: runs a bang-mode shell
 /// command in the workspace, persists its result as a user message,
 /// and answers `{output, exit_code}` (Go `RunShellCommand`).
-/// `term_width` is accepted and ignored — the supervisor runs real
-/// `bash -lc` without a PTY. First-message titling sets the
+/// `term_width` is accepted and ignored — the supervisor runs a
+/// resolved real shell (`-c`, non-login) without a PTY.
+/// First-message titling sets the
 /// `"$ <command>"` placeholder title and spawns the detached
 /// small-model title generation (Go `GenerateTitle` with
 /// `"$ "+command`), which overwrites the placeholder when the

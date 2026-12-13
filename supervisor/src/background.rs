@@ -101,7 +101,7 @@ impl BackgroundShell {
         &self.id
     }
 
-    /// Command text the job runs under `bash -lc`.
+    /// Command text the job runs under the resolved shell (`-c`).
     pub fn command(&self) -> &str {
         &self.command
     }
@@ -274,8 +274,8 @@ impl BackgroundShellManager {
     }
 
     /// Like [`start`](Self::start) with extra environment entries
-    /// applied over the inherited environment (`bash -lc` runs with
-    /// the supervisor's env plus these, later wins — Go
+    /// applied over the inherited environment (the resolved shell
+    /// runs with the supervisor's env plus these, later wins — Go
     /// `RunShellCommand` workspace-env parity).
     pub fn start_with_env(
         &self,

@@ -1,11 +1,17 @@
-//! Shell process core: spawn `bash -lc` children in their own
-//! sessions, stream output into capped buffers, and escalate kills.
+//! Shell process core: spawn resolved-shell `-c` children in their
+//! own sessions, stream output into capped buffers, and escalate
+//! kills. The shell binary is resolved from the child's effective
+//! PATH (`bash`, then absolute fallbacks, then `sh`; see
+//! `resolve_shell`) and always run non-login with `-c`, so no
+//! profile/rc files execute — Go parity with the non-interactive
+//! interpreter (`interp.Interactive(false)`, `internal/shell/run.go`).
 //!
 //! Port of the Go `internal/shell` execution path (`ExecStream`,
 //! `exec_unix.go` escalation, `truncate.go` persist bounding):
 //!
-//! - The child runs under `bash -lc` with stdin null and piped stdio in
-//!   its own session (`pre_exec` `setsid`, Go `Setsid=true` parity in
+//! - The child runs under the resolved shell with `-c`, stdin null
+//!   and piped stdio in its own session (`pre_exec` `setsid`, Go
+//!   `Setsid=true` parity in
 //!   `exec_unix.go`): the new session drops the supervisor's
 //!   controlling terminal, so tty-reading commands (`sudo`, `ssh`,
 //!   interactive shells) cannot stop on SIGTTIN, and the child leads
@@ -205,7 +211,8 @@ impl Shell {
 
 #[cfg(unix)]
 impl Shell {
-    /// Runs `command` under `bash -lc` in `cwd` with `env` entries applied
+    /// Runs `command` under a resolved non-login shell (`-c`; see
+    /// `resolve_shell`) in `cwd` with `env` entries applied
     /// over the inherited environment, streaming stdout/stderr into the
     /// capped buffers until the leader process exits or `token` cancels
     /// (SIGINT to the process group, [`EXEC_GRACE`], then SIGKILL).
@@ -249,8 +256,21 @@ impl Shell {
             return ShellOutcome { exit_code: -1 };
         }
 
-        let mut cmd = Command::new("bash");
-        cmd.arg("-lc")
+        // Resolve the shell from the child's effective PATH (the
+        // single-source computation `apply_child_env` also applies),
+        // never a login shell: Go runs commands in a non-interactive
+        // interpreter that loads no profile (`run.go` `newRunner`).
+        let inherited_path =
+            std::env::var_os("PATH").map(|value| value.to_string_lossy().into_owned());
+        let effective_path = effective_path_env(inherited_path.as_deref(), env);
+        let path_env: &str = effective_path.as_deref().unwrap_or("");
+        let Some(shell) = resolve_shell(path_env, cwd) else {
+            stderr.write(NO_SHELL_ERROR.as_bytes());
+            return ShellOutcome { exit_code: -1 };
+        };
+
+        let mut cmd = Command::new(&shell);
+        cmd.arg("-c")
             .arg(command)
             .current_dir(cwd)
             .stdin(if stdin.is_some() {
@@ -287,7 +307,7 @@ impl Shell {
                 }
             });
         }
-        apply_child_env(&mut cmd, env);
+        apply_child_env(&mut cmd, env, effective_path.as_deref());
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -442,8 +462,15 @@ impl Shell {
 /// (`shell.go`) and `withNonInteractiveEnv` (`run.go`), whose
 /// pinentry/askpass override keys are stripped here and whose wrapper
 /// values are not yet injected.
+///
+/// `PATH` is applied separately from `effective_path` (computed once
+/// by the caller via [`effective_path_env`], the same value shell
+/// resolution searches), and caller `PATH` entries are skipped in the
+/// loop below, so the child's PATH and the resolution PATH can never
+/// disagree. When `effective_path` is `None` (PATH unset in both
+/// inherited and caller env) the child inherits that absence.
 #[cfg(unix)]
-fn apply_child_env(cmd: &mut Command, env: &[(String, String)]) {
+fn apply_child_env(cmd: &mut Command, env: &[(String, String)], effective_path: Option<&str>) {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("HERDR_") {
             cmd.env_remove(&key);
@@ -452,14 +479,119 @@ fn apply_child_env(cmd: &mut Command, env: &[(String, String)]) {
     for key in PINENTRY_ASKPASS_ENV_KEYS {
         cmd.env_remove(key);
     }
+    if let Some(path) = effective_path {
+        cmd.env("PATH", path);
+    }
     for (key, value) in env {
-        if !is_herdr_key(key) && !is_pinentry_askpass_key(key) {
+        if key != "PATH" && !is_herdr_key(key) && !is_pinentry_askpass_key(key) {
             cmd.env(key, value);
         }
     }
     for (key, value) in CRUSH_ENV_MARKERS.iter().chain(NONINTERACTIVE_ENV.iter()) {
         cmd.env(key, value);
     }
+}
+
+/// Spawn failure written when no shell can be resolved. Shape matches
+/// the other `failed to start shell: ...` strings at the spawn site.
+#[cfg(unix)]
+const NO_SHELL_ERROR: &str = "failed to start shell: no bash or sh found on PATH\n";
+
+/// Absolute `bash` fallbacks tried after the PATH search, in order.
+#[cfg(unix)]
+const SHELL_BASH_FALLBACKS: [&str; 3] =
+    ["/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"];
+
+/// Absolute `sh` fallbacks tried after the PATH `sh` search, in order.
+#[cfg(unix)]
+const SHELL_SH_FALLBACKS: [&str; 2] = ["/bin/sh", "/usr/bin/sh"];
+
+/// The PATH the child will run with: the caller's last `PATH` entry
+/// (subject to the same `HERDR_*`/pinentry-askpass filtering as the
+/// caller loop in [`apply_child_env`]) when one is provided, else the
+/// inherited process PATH. `None` means PATH is unset in both — the
+/// child inherits that absence, while resolution treats it like the
+/// empty list (see [`find_executable_in_path`]). Single source for
+/// both child-env application and shell resolution.
+#[cfg(unix)]
+fn effective_path_env(inherited: Option<&str>, caller: &[(String, String)]) -> Option<String> {
+    caller
+        .iter()
+        .rfind(|(key, _)| key == "PATH" && !is_herdr_key(key) && !is_pinentry_askpass_key(key))
+        .map(|(_, value)| value.clone())
+        .or_else(|| inherited.map(str::to_string))
+}
+
+/// True when `path` is an executable regular file (symlinks followed,
+/// matching Go `os.Stat` in mvdan's `checkStat`): a regular file with
+/// any execute bit set.
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// First executable regular file named `name` on `path_env`, in entry
+/// order. Empty-entry semantics mirror Go `interp.LookPathDir`
+/// (mvdan/sh `handler.go` `lookPathDir`, the lookup
+/// `internal/shell/exec_unix.go` uses against the child env): an
+/// empty PATH yields a single empty entry, and empty or `.` entries
+/// mean `./<name>` in the child's cwd. Other relative entries also
+/// resolve against the cwd (Go `checkStat` joins the handler dir).
+#[cfg(unix)]
+fn find_executable_in_path(path_env: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
+    // `split(':')` on "" yields one empty entry, matching mvdan's
+    // empty-list fallback to `[""]`.
+    for entry in path_env.split(':') {
+        let candidate = if entry.is_empty() || entry == "." {
+            cwd.join(name)
+        } else {
+            let dir = Path::new(entry);
+            if dir.is_absolute() {
+                dir.join(name)
+            } else {
+                cwd.join(dir).join(name)
+            }
+        };
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves the shell to spawn: `bash` on `path_env`, then the
+/// `bash_fallbacks` in order, then `sh` on `path_env`, then the
+/// `sh_fallbacks` in order. Fallbacks must be executable regular
+/// files too. `None` when nothing matches.
+#[cfg(unix)]
+fn resolve_shell_with_fallbacks(
+    path_env: &str,
+    cwd: &Path,
+    bash_fallbacks: &[PathBuf],
+    sh_fallbacks: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(bash) = find_executable_in_path(path_env, cwd, "bash") {
+        return Some(bash);
+    }
+    if let Some(bash) = bash_fallbacks.iter().find(|p| is_executable_file(p)) {
+        return Some(bash.clone());
+    }
+    if let Some(sh) = find_executable_in_path(path_env, cwd, "sh") {
+        return Some(sh);
+    }
+    sh_fallbacks.iter().find(|p| is_executable_file(p)).cloned()
+}
+
+/// Production resolution: the child's effective PATH plus the default
+/// absolute fallbacks. `$SHELL` is deliberately ignored — Go's
+/// interpreter grammar is bash-like regardless of the user's shell.
+#[cfg(unix)]
+fn resolve_shell(path_env: &str, cwd: &Path) -> Option<PathBuf> {
+    let bash_fallbacks: Vec<PathBuf> = SHELL_BASH_FALLBACKS.iter().map(PathBuf::from).collect();
+    let sh_fallbacks: Vec<PathBuf> = SHELL_SH_FALLBACKS.iter().map(PathBuf::from).collect();
+    resolve_shell_with_fallbacks(path_env, cwd, &bash_fallbacks, &sh_fallbacks)
 }
 
 /// Streams one pipe into a capped buffer in 64KiB chunks until EOF, the
@@ -1114,7 +1246,7 @@ mod tests {
     /// I1: the child must lead its own session (`setsid`, Go
     /// `Setsid=true`), so `sid == pid` — and, as a new session leader,
     /// `pgrp == pid` too, which is what `kill(-pid)` signalling relies
-    /// on. Deterministic without a ctty: `$$` is the `bash -lc` leader.
+    /// on. Deterministic without a ctty: `$$` is the resolved shell leader.
     #[cfg(unix)]
     #[tokio::test]
     async fn exec_stream_child_leads_own_session() {
@@ -1146,6 +1278,286 @@ mod tests {
             fields[2], fields[0]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `content` to `path` and marks it executable (0o755).
+    #[cfg(unix)]
+    fn write_executable(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).expect("write fake executable");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake executable");
+    }
+
+    /// Non-login spawn: a login profile must not run (Go parity:
+    /// `interp.Interactive(false)` in `newRunner`, `run.go:228-237`,
+    /// loads no profile/rc). Regression test for the old `bash -lc`
+    /// spawn, which sourced `~/.bash_profile` and leaked its marker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_non_login_skips_bash_profile() {
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("nonlogin-cwd");
+        let home = temp_dir("nonlogin-home");
+        std::fs::write(
+            home.join(".bash_profile"),
+            "echo PROFILE_MARKER_SHOULD_NOT_APPEAR\n",
+        )
+        .expect("write .bash_profile");
+        let env = vec![("HOME".to_string(), home.to_string_lossy().into_owned())];
+        let outcome = Shell::new()
+            .exec_stream(&token, "echo hi", &dir, &env, out.clone(), err.clone())
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(out.string().contains("hi"), "stdout: {}", out.string());
+        assert!(
+            !out.string().contains("PROFILE_MARKER_SHOULD_NOT_APPEAR")
+                && !err.string().contains("PROFILE_MARKER_SHOULD_NOT_APPEAR"),
+            "login profile marker leaked into non-login spawn: stdout={} stderr={}",
+            out.string(),
+            err.string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Resolution follows the child's effective PATH, not the
+    /// supervisor process PATH: the fake `bash` exists only in the
+    /// caller-supplied PATH dir (the process PATH has no such dir),
+    /// so only child-PATH resolution can run it. The fake records
+    /// its first argument, pinning the non-login `-c` spawn (the old
+    /// `-lc` would record `-lc`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_resolves_shell_via_caller_path_not_process_path() {
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("callerpath-cwd");
+        let fake_bin = temp_dir("callerpath-bin");
+        write_executable(
+            &fake_bin.join("bash"),
+            "#!/bin/sh\necho \"FAKE_BASH_MARKER args=$1\"\nexec /bin/sh \"$@\"\n",
+        );
+        let env = vec![("PATH".to_string(), fake_bin.to_string_lossy().into_owned())];
+        let outcome = Shell::new()
+            .exec_stream(
+                &token,
+                "echo real-output",
+                &dir,
+                &env,
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            out.string().contains("FAKE_BASH_MARKER"),
+            "fake bash from caller PATH did not run: stdout={} stderr={}",
+            out.string(),
+            err.string()
+        );
+        assert!(
+            out.string().contains("real-output"),
+            "command did not run under fake bash: {}",
+            out.string()
+        );
+        assert!(
+            out.string().contains("args=-c"),
+            "fake bash must be spawned non-login with -c: {}",
+            out.string()
+        );
+        assert!(
+            !out.string().contains("args=-lc"),
+            "fake bash spawned with login -lc: {}",
+            out.string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fake_bin);
+    }
+
+    /// Single-source effective PATH: caller entries beat inherited,
+    /// the last caller PATH wins (matching `Command::env` last-wins),
+    /// and unset-everywhere stays `None` (distinct from empty).
+    #[cfg(unix)]
+    #[test]
+    fn effective_path_env_caller_wins_last_wins() {
+        let caller = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        assert_eq!(
+            effective_path_env(Some("/inherited"), &[]),
+            Some("/inherited".to_string())
+        );
+        assert_eq!(
+            effective_path_env(Some("/inherited"), &caller(&[("PATH", "/caller")])),
+            Some("/caller".to_string())
+        );
+        assert_eq!(
+            effective_path_env(
+                Some("/inherited"),
+                &caller(&[("PATH", "/first"), ("PATH", "/second")])
+            ),
+            Some("/second".to_string())
+        );
+        assert_eq!(effective_path_env(None, &[]), None);
+        assert_eq!(
+            effective_path_env(Some(""), &[]),
+            Some(String::new()),
+            "present-but-empty inherited PATH stays Some(empty)"
+        );
+        assert_eq!(
+            effective_path_env(Some("/inherited"), &caller(&[("PATH", "")])),
+            Some(String::new()),
+            "empty caller PATH overrides inherited"
+        );
+    }
+
+    /// Resolution order, PATH leg: entries are searched in order for
+    /// an executable regular file named `bash`; directories and
+    /// non-executable files named `bash` are skipped.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_shell_searches_path_bash_in_order_skipping_nonexecutables() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("resolve-path");
+        let dir_dir = base.join("dir-entry");
+        std::fs::create_dir_all(dir_dir.join("bash")).expect("mkdir bash dir");
+        let dir_noexec = base.join("noexec");
+        std::fs::create_dir_all(&dir_noexec).expect("mkdir noexec");
+        std::fs::write(dir_noexec.join("bash"), "not executable\n").expect("write noexec bash");
+        std::fs::set_permissions(
+            dir_noexec.join("bash"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("chmod 644");
+        let dir_exec = base.join("exec");
+        std::fs::create_dir_all(&dir_exec).expect("mkdir exec");
+        write_executable(&dir_exec.join("bash"), "#!/bin/sh\n");
+        let dir_later = base.join("later");
+        std::fs::create_dir_all(&dir_later).expect("mkdir later");
+        write_executable(&dir_later.join("bash"), "#!/bin/sh\n");
+
+        let path_env = format!(
+            "{}:{}:{}:{}",
+            dir_dir.display(),
+            dir_noexec.display(),
+            dir_exec.display(),
+            dir_later.display()
+        );
+        assert_eq!(
+            resolve_shell_with_fallbacks(&path_env, &base, &[], &[]),
+            Some(dir_exec.join("bash"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Resolution order, fallback legs: absolute `bash` fallbacks
+    /// beat a PATH `sh`; a PATH `sh` beats the `sh` fallbacks.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_shell_fallback_order_bash_absolutes_then_path_sh() {
+        let base = temp_dir("resolve-fallbacks");
+        let path_dir = base.join("pathbin");
+        std::fs::create_dir_all(&path_dir).expect("mkdir pathbin");
+        write_executable(&path_dir.join("sh"), "#!/bin/sh\n");
+        let fb_bash_missing = base.join("missing-bash");
+        let fb_bash = base.join("fallback-bash");
+        write_executable(&fb_bash, "#!/bin/sh\n");
+        let fb_sh = base.join("fallback-sh");
+        write_executable(&fb_sh, "#!/bin/sh\n");
+        let path_env = path_dir.to_string_lossy().into_owned();
+
+        // Absolute bash fallback wins over PATH sh; missing fallback
+        // entries are skipped in order.
+        assert_eq!(
+            resolve_shell_with_fallbacks(
+                &path_env,
+                &base,
+                &[fb_bash_missing.clone(), fb_bash.clone()],
+                std::slice::from_ref(&fb_sh)
+            ),
+            Some(fb_bash.clone())
+        );
+        // No bash anywhere: PATH sh wins over sh fallbacks.
+        assert_eq!(
+            resolve_shell_with_fallbacks(&path_env, &base, &[], std::slice::from_ref(&fb_sh)),
+            Some(path_dir.join("sh"))
+        );
+        // No PATH sh either: sh fallbacks in order, missing skipped.
+        assert_eq!(
+            resolve_shell_with_fallbacks(
+                &base.join("empty").to_string_lossy(),
+                &base,
+                &[],
+                &[fb_bash_missing.clone(), fb_sh.clone()]
+            ),
+            Some(fb_sh)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Empty search: no PATH hit and no fallback roots resolves to
+    /// `None`, and the spawn error string names the failure in the
+    /// existing `failed to start shell: ...` shape.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_shell_no_match_returns_none_with_spawn_error_string() {
+        let base = temp_dir("resolve-none");
+        assert_eq!(
+            resolve_shell_with_fallbacks("", &base, &[], &[]),
+            None,
+            "empty PATH + empty roots must not resolve (cwd has no shell)"
+        );
+        assert_eq!(
+            NO_SHELL_ERROR,
+            "failed to start shell: no bash or sh found on PATH\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Empty PATH entries mean the child's cwd, per Go
+    /// `interp.LookPathDir` (`mvdan/sh` `handler.go` `lookPathDir`:
+    /// an empty PATH list becomes `[""]`, and `""`/`"."` entries map
+    /// to `./file` resolved against the handler dir). Relative
+    /// entries likewise resolve against the cwd, matching Go
+    /// `checkStat` joining the handler dir.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_shell_empty_and_dot_entries_mean_cwd() {
+        let base = temp_dir("resolve-cwd");
+        write_executable(&base.join("bash"), "#!/bin/sh\n");
+        let missing = base.join("missing").to_string_lossy().into_owned();
+        for path_env in [
+            String::new(),
+            format!("{missing}:."),
+            format!("{missing}::also-missing"),
+        ] {
+            assert_eq!(
+                resolve_shell_with_fallbacks(&path_env, &base, &[], &[]),
+                Some(base.join("bash")),
+                "PATH {path_env:?} must find cwd bash"
+            );
+        }
+        assert_eq!(
+            resolve_shell_with_fallbacks(&missing, &base, &[], &[]),
+            None,
+            "plain missing PATH entry must not find cwd bash"
+        );
+
+        let rel_bin = base.join("sub").join("bin");
+        std::fs::create_dir_all(&rel_bin).expect("mkdir sub bin");
+        write_executable(&rel_bin.join("bash"), "#!/bin/sh\n");
+        std::fs::remove_file(base.join("bash")).expect("remove cwd bash");
+        assert_eq!(
+            resolve_shell_with_fallbacks("sub/bin", &base, &[], &[]),
+            Some(rel_bin.join("bash")),
+            "relative PATH entry resolves against cwd"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// I2: a NUL byte in the command must fail fast with exit -1 and
