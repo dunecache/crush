@@ -16787,6 +16787,709 @@ mod tests {
         );
     }
 
+    /// Counts summarize calls on a [`ScriptedStepProvider`] by the
+    /// summary instruction in the request prompt (the marker the
+    /// gated-summary doubles key on): script sequencing alone
+    /// cannot tell a budget summarize from a step, but the prompt
+    /// can.
+    fn budget_summary_call_count(provider: &ScriptedStepProvider) -> usize {
+        provider
+            .requests()
+            .iter()
+            .filter(|r| r.prompt.contains("Provide a detailed summary"))
+            .count()
+    }
+
+    fn budget_deny_config() -> Value {
+        let mut config = budget_config(300_000);
+        config["hooks"] = serde_json::json!({"PreCompact": [
+            {"command": "cat >/dev/null; echo '{\"decision\":\"deny\",\"reason\":\"no compact\"}'"}
+        ]});
+        config
+    }
+
+    #[tokio::test]
+    async fn budget_compaction_fires_once_per_turn_even_if_totals_stay_over_threshold() {
+        // Loop bound (T1 flag, pinned here): the summarize rollup
+        // resets prompt to 0 and sets completion from the summary
+        // call's output usage (`summarize_inner`), so a summary
+        // stub reporting 290_000 output tokens leaves totals at
+        // 0 + 290_000 — still inside the 20_000 buffer of a
+        // 300_000 window. The predicate therefore still fires
+        // after the post-budget tool step, but the once-per-turn
+        // flag suppresses a second budget compaction this turn;
+        // the next turn (fresh flag) compacts again.
+        let provider = ScriptedStepProvider::new(vec![
+            // Turn 1, step 1: crossing tool step.
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            // Turn 1 budget summarize: huge output usage keeps
+            // post-rollup totals over the threshold.
+            StepCall::Parts(vec![
+                text("HUGE BUDGET SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 290_000,
+                        total_tokens: 290_004,
+                    },
+                },
+            ]),
+            // Turn 1 continuation: another tool step whose exit
+            // re-evaluates the (still-firing) predicate.
+            StepCall::Parts(vec![
+                shell_tool_call("c2"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1_000,
+                        total_tokens: 2_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("done turn one"),
+                ProviderPart::finish("end_turn"),
+            ]),
+            // Turn 2, step 1: crossing tool step again.
+            StepCall::Parts(vec![
+                shell_tool_call("c3"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1_000,
+                        total_tokens: 2_000,
+                    },
+                },
+            ]),
+            // Turn 2 budget summarize: ordinary output usage.
+            StepCall::Parts(vec![
+                text("SECOND TURN SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("done turn two"),
+                ProviderPart::finish("end_turn"),
+            ]),
+            // Slack for a hypothetical unbounded loop: lets a
+            // broken build terminate so the count asserts fail
+            // instead of hanging.
+            StepCall::Parts(vec![
+                text("unexpected extra"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetonce",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+
+        // Turn 1.
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-once-1",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("turn one completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done turn one", "turn completes: {rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            budget_summary_call_count(&provider),
+            1,
+            "exactly one budget summarize this turn"
+        );
+        assert_eq!(
+            provider.call_count(),
+            4,
+            "tool step + summarize + tool step + final, bounded"
+        );
+        assert_eq!(
+            summary_messages(&h, "s1").len(),
+            1,
+            "exactly one summary persisted this turn"
+        );
+        assert_eq!(
+            dispatcher.seen.lock().expect("seen mutex").len(),
+            2,
+            "both tool steps dispatched this turn"
+        );
+        // Premise pin: persisted totals still satisfy the
+        // predicate after turn 1 (prompt 1_000 from the c2 step on
+        // the reset base, completion 291_000), so suppression —
+        // not a cleared predicate — is what stopped a re-fire.
+        let row = session_row(&h, "s1");
+        assert_eq!(row.prompt_tokens, 1_000, "post-rollup prompt base");
+        assert_eq!(row.completion_tokens, 291_000, "huge summary rollup");
+        assert!(
+            budget_trigger(300_000, row.prompt_tokens, row.completion_tokens, false),
+            "totals remain over threshold after rollup"
+        );
+
+        // Turn 2 (same session, new run): the per-turn flag is
+        // fresh, so budget compaction may fire again.
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "second task",
+                "run-budget-once-2",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("turn two completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done turn two", "turn two completes: {rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            budget_summary_call_count(&provider),
+            2,
+            "one budget summarize per turn, two turns total"
+        );
+        assert_eq!(provider.call_count(), 7, "turn two bounded the same way");
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 2, "one summary per turn: {summaries:?}");
+        assert!(
+            super::message_text_content(&summaries[1]).contains("SECOND TURN SUMMARY"),
+            "second turn summary persisted: {:?}",
+            summaries[1].parts
+        );
+        let row = session_row(&h, "s1");
+        assert_eq!(row.prompt_tokens, 0, "second rollup resets prompt");
+        assert_eq!(row.completion_tokens, 7, "second summary output rollup");
+    }
+
+    #[tokio::test]
+    async fn budget_overflow_after_budget_compact_backstop_summarizes_once_more() {
+        // Backstop interaction: the budget flag and the overflow
+        // flag are independent per-turn bounds. After a budget
+        // compaction, a continuation step that overflows still
+        // gets the P5 overflow summarize (once) and retries from
+        // the new summary — 1 budget + 1 overflow summarize, no
+        // loop, turn completes.
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("BUDGET SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Fail(overflow_error()),
+            StepCall::Parts(vec![
+                text("OVERFLOW SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("recovered after overflow"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetoverflow",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-overflow",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget-then-overflow run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "recovered after overflow", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            5,
+            "tool step + budget summarize + overflow + overflow summarize + retry"
+        );
+        assert_eq!(
+            budget_summary_call_count(&provider),
+            2,
+            "1 budget + 1 overflow summarize, bounded"
+        );
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(
+            summaries.len(),
+            2,
+            "both summaries persisted: {summaries:?}"
+        );
+        assert!(
+            super::message_text_content(&summaries[0]).contains("BUDGET SUMMARY"),
+            "first summary is the budget one: {:?}",
+            summaries[0].parts
+        );
+        assert!(
+            super::message_text_content(&summaries[1]).contains("OVERFLOW SUMMARY"),
+            "second summary is the overflow one: {:?}",
+            summaries[1].parts
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].messages.first().map(|m| m.id.as_str()),
+            Some(summaries[0].id.as_str()),
+            "overflowing continuation started at the budget summary"
+        );
+        assert_eq!(
+            requests[4].messages.first().map(|m| m.id.as_str()),
+            Some(summaries[1].id.as_str()),
+            "retry starts at the overflow summary"
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-budget-overflow").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-budget-overflow").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn budget_precompact_deny_on_tool_step_errors_run() {
+        // PreCompact denial on the budget path (tool-dispatch
+        // site): the P5 overflow-path error text surfaces as the
+        // run error, no summary is persisted, and the step-2
+        // provider call never happens.
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("SHOULD NOT BE USED"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetdenytool",
+            provider_dyn,
+            Some(budget_deny_config()),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-deny-tool",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("denied budget run completes")
+        .expect("terminal payload");
+        assert!(
+            rc.error.contains("compaction blocked by hook") && rc.error.contains("no compact"),
+            "run finishes with the blocked-compaction error: {rc:?}"
+        );
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            1,
+            "tool step only; summarize and step-2 provider calls never ran"
+        );
+        assert_eq!(
+            budget_summary_call_count(&provider),
+            0,
+            "denied before any summarize provider call"
+        );
+        assert_eq!(
+            dispatcher.seen.lock().expect("seen mutex").len(),
+            1,
+            "tool dispatched before the budget evaluation"
+        );
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "no summary row persisted"
+        );
+        let row = session_row(&h, "s1");
+        assert!(row.summary_message_id.is_none(), "summary id untouched");
+        assert_eq!(row.prompt_tokens, 202_000, "totals not reset on denial");
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-budget-deny-tool").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-budget-deny-tool").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn budget_precompact_deny_on_final_step_errors_run() {
+        // Same denial on the final-answer site: a text-only
+        // crossing step compacts post-loop in Go's shape, so a
+        // PreCompact deny there errors the run the same way
+        // (P5 overflow-parity text, no summary row, one call).
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                text("final answer"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("SHOULD NOT BE USED"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetdenyfinal",
+            provider_dyn,
+            Some(budget_deny_config()),
+            true,
+        );
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let accepted = h.supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-deny-final",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("denied final-step run completes")
+        .expect("terminal payload");
+        assert!(
+            rc.error.contains("compaction blocked by hook") && rc.error.contains("no compact"),
+            "run finishes with the blocked-compaction error: {rc:?}"
+        );
+        assert!(!rc.cancelled, "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            1,
+            "final step only; summarize provider never called"
+        );
+        assert_eq!(budget_summary_call_count(&provider), 0);
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "no summary row persisted"
+        );
+        let row = session_row(&h, "s1");
+        assert!(row.summary_message_id.is_none(), "summary id untouched");
+        assert_eq!(row.prompt_tokens, 202_000, "totals not reset on denial");
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-budget-deny-final").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-budget-deny-final").len(),
+            1,
+            "exactly one terminal: {events:?}"
+        );
+    }
+
+    /// Provider double for the budget-cancel test: the first main
+    /// call is a crossing tool step, summary calls (keyed by the
+    /// summary instruction in the prompt) block on a release gate
+    /// so the test can cancel while the budget summarize is
+    /// provably in flight, and later main calls answer final text.
+    struct BudgetGatedSummaryProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+        summary_calls: AtomicU64,
+        main_calls: AtomicU64,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl BudgetGatedSummaryProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(BudgetGatedSummaryProvider {
+                requests: Mutex::new(Vec::new()),
+                summary_calls: AtomicU64::new(0),
+                main_calls: AtomicU64::new(0),
+                release: Arc::new(tokio::sync::Notify::new()),
+            })
+        }
+
+        fn release_summary(&self) {
+            self.release.notify_one();
+        }
+
+        fn summary_call_count(&self) -> u64 {
+            self.summary_calls.load(AtomicOrdering::SeqCst)
+        }
+
+        async fn wait_summary_entered(&self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.summary_call_count() < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "budget summary provider call never entered"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    impl Provider for BudgetGatedSummaryProvider {
+        fn stream<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: ProviderRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
+            >,
+        > {
+            let is_summary = req.prompt.contains("Provide a detailed summary");
+            self.requests.lock().expect("requests mutex").push(req);
+            let main_index = if is_summary {
+                None
+            } else {
+                Some(self.main_calls.fetch_add(1, AtomicOrdering::SeqCst))
+            };
+            Box::pin(async move {
+                if is_summary {
+                    self.summary_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    self.release.notified().await;
+                    return Ok(boxed_parts(vec![
+                        text("GATED BUDGET SUMMARY"),
+                        ProviderPart::Finish {
+                            reason: "end_turn".to_string(),
+                            usage: Usage {
+                                input_tokens: 2,
+                                output_tokens: 3,
+                                total_tokens: 5,
+                            },
+                        },
+                    ]));
+                }
+                if main_index == Some(0) {
+                    return Ok(boxed_parts(vec![
+                        shell_tool_call("c1"),
+                        ProviderPart::Finish {
+                            reason: "tool_use".to_string(),
+                            usage: Usage {
+                                input_tokens: 2_000,
+                                output_tokens: 1_000,
+                                total_tokens: 3_000,
+                            },
+                        },
+                    ]));
+                }
+                Ok(boxed_parts(vec![
+                    text("after budget summary"),
+                    ProviderPart::finish("end_turn"),
+                ]))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_cancel_during_summarize_yields_cancelled_terminal() {
+        // Cancel carried from the T1 review: the run token fires
+        // while the budget summarize provider call is in flight.
+        // `maybe_budget_compact` maps a cancelled summarize to
+        // `Cancelled` (checked before Blocked/Failed) and the
+        // tool-branch site ends the run cancelled — single
+        // cancelled terminal, no summary row, no hang (the
+        // overflow path's gated-cancel shape).
+        let provider = BudgetGatedSummaryProvider::new();
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetcancel",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        seed_message(&h, "s1", "user", "pre-summary history");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+
+        let sup = supervisor.clone();
+        let accepted = supervisor.begin_accepted("s1");
+        let token = supervisor.workspace_token();
+        let run = tokio::spawn(async move {
+            sup.run_accepted(
+                &token,
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-cancel",
+                false,
+                Vec::new(),
+            )
+            .await
+        });
+        provider.wait_summary_entered().await;
+        assert_eq!(
+            dispatcher.seen.lock().expect("seen mutex").len(),
+            1,
+            "tool dispatched before the budget summarize"
+        );
+
+        supervisor.cancel("s1");
+        let rc = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("cancelled run finishes promptly, no hang")
+            .expect("run task joins")
+            .expect("terminal payload");
+        assert!(rc.cancelled, "cancelled terminal: {rc:?}");
+        assert!(rc.error.is_empty(), "no compaction error surfaces: {rc:?}");
+        assert_eq!(provider.summary_call_count(), 1, "one gated summary call");
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "aborted compaction persisted no summary"
+        );
+        assert!(
+            session_row(&h, "s1").summary_message_id.is_none(),
+            "session summary id untouched"
+        );
+
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-budget-cancel").is_empty()
+        })
+        .await;
+        let completes = run_completes(&events, "run-budget-cancel");
+        assert_eq!(completes.len(), 1, "exactly one terminal: {events:?}");
+        assert_eq!(completes[0]["cancelled"], Value::Bool(true));
+        provider.release_summary();
+    }
+
     fn compact_deny_config() -> Value {
         serde_json::json!({
             "hooks": {"PreCompact": [
