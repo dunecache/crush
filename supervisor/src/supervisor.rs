@@ -6054,8 +6054,9 @@ impl Supervisor {
                             if let Ok(msgs) = rebuilt {
                                 history = msgs;
                                 step_messages.clear();
-                                synthetic_user = None;
                                 step_idx = step_idx.saturating_sub(1);
+                                synthetic_user =
+                                    compaction_synthetic_user(&user_msg, prompt, step_idx + 1);
                                 continue 'steps;
                             }
                         }
@@ -6294,8 +6295,9 @@ impl Supervisor {
                             Ok(msgs) => {
                                 history = msgs;
                                 step_messages.clear();
-                                synthetic_user = None;
                                 step_idx = step_idx.saturating_sub(1);
+                                synthetic_user =
+                                    compaction_synthetic_user(&user_msg, prompt, step_idx + 1);
                                 continue 'steps;
                             }
                             Err(err) => return error_complete(session_id, run_id, &err),
@@ -8419,6 +8421,38 @@ fn align_tool_results(
             }
         })
         .collect()
+}
+
+/// Go's rewritten continuation prompt after a mid-turn compaction
+/// (`internal/agent/agent.go`): the raw initial user request,
+/// embedded verbatim.
+fn rewritten_prompt(original: &str) -> String {
+    format!(
+        "The previous session was interrupted because it got too long, the initial user request was: `{original}`"
+    )
+}
+
+/// Synthetic user turn for a compaction continuation, or `None`
+/// when the continuation rides the step-1 prompt branch.
+/// `next_step_idx` is the branch step the continuation request
+/// will take after the loop-top increment: at or above 2 the
+/// request replays `synthetic_user` with an empty prompt, so
+/// the rewritten prompt is restored here; at 1 the request
+/// sends `effective_prompt` as its prompt and no synthetic
+/// turn may duplicate it.
+fn compaction_synthetic_user(
+    user_msg: &proto::Message,
+    original_prompt: &str,
+    next_step_idx: usize,
+) -> Option<proto::Message> {
+    if next_step_idx >= 2 {
+        Some(synthetic_user_message(
+            user_msg,
+            &rewritten_prompt(original_prompt),
+        ))
+    } else {
+        None
+    }
 }
 
 /// Builds the user turn replayed on steps after the first: the
@@ -16494,6 +16528,425 @@ mod tests {
             requests[2].prompt.contains("do the thing"),
             "original prompt rides the rebuilt request: {:?}",
             requests[2].prompt
+        );
+    }
+
+    fn expected_rewritten(original: &str) -> String {
+        format!(
+            "The previous session was interrupted because it got too long, the initial user request was: `{original}`"
+        )
+    }
+
+    fn assert_rewritten_continuation(
+        request: &ProviderRequest,
+        summary: &proto::Message,
+        summary_text: &str,
+        original: &str,
+    ) {
+        assert_eq!(
+            request.prompt, "",
+            "continuation prompt field empty: {:?}",
+            request.prompt
+        );
+        assert_eq!(
+            request.messages.len(),
+            2,
+            "summary + rewritten synthetic only: {:?}",
+            request
+                .messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            request.messages[0].id, summary.id,
+            "continuation starts at the summary"
+        );
+        assert!(
+            message_text_content(&request.messages[0]).contains(summary_text),
+            "summary text rides first: {:?}",
+            request.messages[0].parts
+        );
+        assert_eq!(request.messages[1].role, "user", "rewritten rides as user");
+        assert_eq!(
+            message_text_content(&request.messages[1]),
+            expected_rewritten(original),
+            "rewritten synthetic carries the raw original prompt verbatim"
+        );
+        let rewritten_count = request
+            .messages
+            .iter()
+            .filter(|m| {
+                message_text_content(m)
+                    .contains("The previous session was interrupted because it got too long")
+            })
+            .count();
+        assert_eq!(rewritten_count, 1, "exactly one rewritten synthetic");
+    }
+
+    #[tokio::test]
+    async fn budget_compaction_at_step3_reinjects_rewritten_prompt() {
+        const ORIGINAL: &str = "reinject the original request please";
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1_000,
+                        total_tokens: 2_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                shell_tool_call("c2"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1_000,
+                        total_tokens: 2_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                shell_tool_call("c3"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 4_000,
+                        output_tokens: 2_000,
+                        total_tokens: 6_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("BUDGET SUMMARY STEP3"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("continued after budget"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetreinject3",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        // cw=300_000, buffer 20_000: fires at total >= 280_000.
+        // Seed 270_000; step1 +2_000 = 272_000, step2 +2_000 = 274_000,
+        // step3 +6_000 = 280_000 crosses only at the step-3 record.
+        seed_session_tokens(&h, "s1", 270_000, 0);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                ORIGINAL,
+                "run-budget-reinject3",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget-reinject3 run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "continued after budget", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            5,
+            "3 steps + summarize + continuation"
+        );
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        assert_rewritten_continuation(
+            &requests[4],
+            &summaries[0],
+            "BUDGET SUMMARY STEP3",
+            ORIGINAL,
+        );
+    }
+
+    #[tokio::test]
+    async fn overflow_compaction_at_step3_reinjects_rewritten_prompt() {
+        const ORIGINAL: &str = "reinject the original request please";
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::finish("tool_use"),
+            ]),
+            StepCall::Parts(vec![
+                shell_tool_call("c2"),
+                ProviderPart::finish("tool_use"),
+            ]),
+            StepCall::Fail(overflow_error()),
+            StepCall::Parts(vec![
+                text("OVERFLOW SUMMARY STEP3"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("continued after overflow"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("overflowreinject3", provider_dyn);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                ORIGINAL,
+                "run-overflow-reinject3",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("overflow-reinject3 run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "continued after overflow", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(provider.call_count(), 5, "3 steps + summarize + retry");
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        assert_rewritten_continuation(
+            &requests[4],
+            &summaries[0],
+            "OVERFLOW SUMMARY STEP3",
+            ORIGINAL,
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_compaction_at_step1_keeps_effective_prompt_no_rewritten() {
+        const ORIGINAL: &str = "reinject the original request please";
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 2_000,
+                        output_tokens: 1_000,
+                        total_tokens: 3_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("BUDGET SUMMARY STEP1"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("continued after budget"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetreinject1",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        // Seed total 279_000; step1 +3_000 = 282_000 crosses (<= 20_000 left).
+        seed_session_tokens(&h, "s1", 200_000, 79_000);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                ORIGINAL,
+                "run-budget-reinject1",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget-reinject1 run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "continued after budget", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let continuation = &requests[2];
+        assert_eq!(
+            continuation.prompt, ORIGINAL,
+            "step-1 continuation rides effective_prompt verbatim"
+        );
+        assert_eq!(
+            continuation.messages.len(),
+            1,
+            "only the summary replays on the step-1 branch"
+        );
+        assert_eq!(continuation.messages[0].id, summaries[0].id);
+        assert!(
+            !continuation.messages.iter().any(|m| message_text_content(m)
+                .contains("The previous session was interrupted because it got too long")),
+            "no rewritten text anywhere in the dedup continuation"
+        );
+        assert!(
+            !continuation
+                .prompt
+                .contains("interrupted because it got too long"),
+            "no rewritten text in the prompt field"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_compaction_at_step2_reinjects_rewritten_prompt() {
+        const ORIGINAL: &str = "reinject the original request please";
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1_000,
+                        total_tokens: 2_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                shell_tool_call("c2"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 6_000,
+                        output_tokens: 2_000,
+                        total_tokens: 8_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("BUDGET SUMMARY STEP2"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("continued after budget"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetreinject2",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+        // Seed 270_000; step1 +2_000 = 272_000 (no fire),
+        // step2 +8_000 = 280_000 crosses exactly at the step-2 record.
+        seed_session_tokens(&h, "s1", 270_000, 0);
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                ORIGINAL,
+                "run-budget-reinject2",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("budget-reinject2 run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "continued after budget", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            4,
+            "2 steps + summarize + continuation"
+        );
+
+        let summaries = summary_messages(&h, "s1");
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4);
+        assert_rewritten_continuation(
+            &requests[3],
+            &summaries[0],
+            "BUDGET SUMMARY STEP2",
+            ORIGINAL,
         );
     }
 
