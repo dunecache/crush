@@ -1498,7 +1498,7 @@ async fn azure_chat_sends_api_key_canonical_path_and_no_api_version_without_env(
             "az": {"type": "azure", "api_key": "az-key", "base_url": base}
         }
     });
-    let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
+    let sel = serde_json::json!({"model": "gpt-3.5", "provider": "az"});
     let (cfg, provider) = {
         let _azure_env_guard = lock_azure_env();
         unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
@@ -1509,7 +1509,7 @@ async fn azure_chat_sends_api_key_canonical_path_and_no_api_version_without_env(
     assert!(cfg.azure, "type azure must mark the azure variant");
     assert!(
         !cfg.responses,
-        "gpt-4o-mini is not a Responses-prefix model"
+        "gpt-3.5 misses the IsResponsesModel port (not a list id, no generation-pattern hit)"
     );
     assert_eq!(cfg.base_url, base, "non-azure mock base passes through");
     assert!(
@@ -1535,7 +1535,7 @@ async fn azure_chat_sends_api_key_canonical_path_and_no_api_version_without_env(
     );
     assert_eq!(
         cap.body.get("model").and_then(serde_json::Value::as_str),
-        Some("gpt-4o-mini"),
+        Some("gpt-3.5"),
         "deployment-as-model rides in the body only"
     );
 }
@@ -1551,7 +1551,7 @@ async fn azure_chat_api_version_query_comes_from_env_at_resolution() {
             "az": {"type": "azure", "api_key": "az-key", "base_url": base}
         }
     });
-    let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
+    let sel = serde_json::json!({"model": "gpt-3.5", "provider": "az"});
     // Resolution (under the env lock) captures the query on the
     // provider; the HTTP exchange after the guard drops still
     // sends it.
@@ -1599,7 +1599,7 @@ async fn azure_bare_deployments_base_passes_through_for_nonazure_mock() {
             "az": {"type": "azure", "api_key": "az-key", "base_url": format!("{base}/openai/deployments")}
         }
     });
-    let sel = serde_json::json!({"model": "gpt-4o-mini", "provider": "az"});
+    let sel = serde_json::json!({"model": "gpt-3.5", "provider": "az"});
     let (cfg, provider) = {
         let _azure_env_guard = lock_azure_env();
         unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
@@ -2844,7 +2844,7 @@ async fn azure_chat_effort_high_sets_reasoning_effort() {
         }
     });
     let sel = serde_json::json!({
-        "model": "gpt-4o-mini",
+        "model": "gpt-3.5",
         "provider": "az",
         "reasoning_effort": "high",
     });

@@ -699,30 +699,120 @@ pub fn expand_env(template: &str) -> String {
     out
 }
 
-/// Whether a model id speaks only the Responses API, by the
-/// pinned prefix heuristic: model ids starting with `gpt-5`,
-/// `o1`, `o3`, or `o4` (case-insensitive) select Responses;
-/// everything else selects Chat. This is the fallback signal
-/// for the openai/azure kinds: an explicit
-/// `provider_options.api` and (for the openai kind) the
-/// per-model wire type from the snapshot's `models[].type`
-/// are consulted first (see [`resolve_provider_config`]);
-/// the id prefix decides only when neither is present. A
-/// documented deviation from Go's wider `IsResponsesModel`
-/// id list.
+/// Model ids that speak the Responses API, transcribed
+/// verbatim from Go `responsesModelIDs`
+/// (`internal/agent/liteprovider/openai/responses_options.go`):
+/// the 26 base ids followed by the 43
+/// `responsesReasoningModelIDs` appended to them there (69
+/// total, generated mechanically from the Go source; re-check
+/// against that list before editing).
+const RESPONSES_MODEL_IDS: &[&str] = &[
+    "gpt-4.1",
+    "gpt-4.1-2025-04-14",
+    "gpt-4.1-mini",
+    "gpt-4.1-mini-2025-04-14",
+    "gpt-4.1-nano",
+    "gpt-4.1-nano-2025-04-14",
+    "gpt-4o",
+    "gpt-4o-2024-05-13",
+    "gpt-4o-2024-08-06",
+    "gpt-4o-2024-11-20",
+    "gpt-4o-mini",
+    "gpt-4o-mini-2024-07-18",
+    "gpt-4-turbo",
+    "gpt-4-turbo-2024-04-09",
+    "gpt-4-turbo-preview",
+    "gpt-4-0125-preview",
+    "gpt-4-1106-preview",
+    "gpt-4",
+    "gpt-4-0613",
+    "gpt-4.5-preview",
+    "gpt-4.5-preview-2025-02-27",
+    "gpt-3.5-turbo-0125",
+    "gpt-3.5-turbo",
+    "gpt-3.5-turbo-1106",
+    "chatgpt-4o-latest",
+    "gpt-5-chat-latest",
+    "o1",
+    "o1-2024-12-17",
+    "o3-mini",
+    "o3-mini-2025-01-31",
+    "o3",
+    "o3-2025-04-16",
+    "o4-mini",
+    "o4-mini-2025-04-16",
+    "codex-mini-latest",
+    "gpt-5",
+    "gpt-5-2025-08-07",
+    "gpt-5-mini",
+    "gpt-5-mini-2025-08-07",
+    "gpt-5-nano",
+    "gpt-5-nano-2025-08-07",
+    "gpt-5-codex",
+    "gpt-5-chat",
+    "gpt-5-pro",
+    "gpt-5.1",
+    "gpt-5.1-codex",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-mini",
+    "gpt-5.1-chat",
+    "gpt-5.2",
+    "gpt-5.2-codex",
+    "gpt-5.3",
+    "gpt-5.3-codex",
+    "gpt-5.4",
+    "gpt-5.4-pro",
+    "gpt-5.4-mini",
+    "gpt-5.4-nano",
+    "gpt-5.4-codex",
+    "gpt-5.5",
+    "gpt-5.5-pro",
+    "gpt-5.5-mini",
+    "gpt-5.5-nano",
+    "gpt-5.5-codex",
+    "gpt-5.6",
+    "gpt-5.6-pro",
+    "gpt-5.6-mini",
+    "gpt-5.6-nano",
+    "gpt-5.6-codex",
+    "gpt-oss-120b",
+];
+
+/// Whether a model id speaks only the Responses API: a
+/// faithful port of Go `openai.IsResponsesModel`
+/// (`responses_options.go`): exact membership in
+/// [`RESPONSES_MODEL_IDS`] on the raw id (Go
+/// `slices.Contains`, case-sensitive), or the generation
+/// pattern `gpt-(?:[4-9]|[1-9]\d)` matched unanchored against
+/// the lowercased id. Consulted as the fallback signal for
+/// the openai/azure kinds (see [`resolve_provider_config`]).
 pub fn is_responses_model(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("gpt-5")
-        || model.starts_with("o1")
-        || model.starts_with("o3")
-        || model.starts_with("o4")
+    if RESPONSES_MODEL_IDS.contains(&model) {
+        return true;
+    }
+    let lowered = model.to_lowercase();
+    // Hand-rolled equivalent of the Go generation pattern:
+    // find `gpt-`, then require a digit 4-9, or a two-digit
+    // number whose first digit is 1-9. Unanchored: any
+    // occurrence in the lowercased id counts.
+    lowered.match_indices("gpt-").any(|(start, _)| {
+        let rest = &lowered[start + "gpt-".len()..];
+        let mut digits = rest.chars();
+        match (digits.next(), digits.next()) {
+            (Some('4'..='9'), _) => true,
+            (Some('1'..='9'), Some(second)) => second.is_ascii_digit(),
+            _ => false,
+        }
+    })
 }
 
 /// Whether the Responses API client is selected for `selected`
 /// (the selected-model object) and `model`: an explicit
 /// `selected.provider_options.api` of `"responses"`/`"chat"`
 /// wins; anything else falls back to the [`is_responses_model`]
-/// prefix heuristic.
+/// port. This is the azure kind's selection (Go azure wiring
+/// sets no wire-type responses func, so the wire type is never
+/// consulted there).
 pub fn use_responses_api(selected: &Value, model: &str) -> bool {
     match selected
         .get("provider_options")
@@ -889,14 +979,19 @@ fn explicit_api_choice(selected: &Value) -> Option<&str> {
 }
 
 /// Responses selection for the openai kind: the explicit
-/// `provider_options.api` wins; the `responses` wire type pins
-/// Responses; anything else falls back to the model-id prefix
-/// heuristic ([`is_responses_model`]).
+/// `provider_options.api` wins; a present (non-empty) effective
+/// wire type then decides alone (`responses` → Responses, any
+/// other value → Chat), mirroring Go's `WithResponsesAPIFunc`
+/// wiring (`wireType == TypeResponses`,
+/// `internal/agent/coordinator_build.go`); the
+/// [`is_responses_model`] port decides only when the wire
+/// type is empty/absent.
 fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) -> bool {
     match explicit_api_choice(selected) {
         Some("responses") => true,
         Some("chat") => false,
-        _ => wire_type == "responses" || is_responses_model(model),
+        _ if wire_type.is_empty() => is_responses_model(model),
+        _ => wire_type == "responses",
     }
 }
 
@@ -1047,9 +1142,12 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// client regardless of `type`; legacy client names in `type`
 /// alias for hand-written snapshots, and unknown ids fall back
 /// to the catwalk wire type (`messages`/`responses`/
-/// `completions`). The openai/azure kinds select the Responses
-/// client per [`use_responses_api`] (the openai kind also honors
-/// a `responses` wire type); an Azure Responses selection uses
+/// `completions`). Responses selection: the openai kind takes
+/// the explicit `provider_options.api`, else a present wire
+/// type alone (`responses` → Responses, anything else → Chat),
+/// else the [`is_responses_model`] port; the azure kind takes
+/// the explicit api choice, else the port (no wire consult,
+/// per [`use_responses_api`]); an Azure Responses selection uses
 /// the canonical `/openai/v1` base with no `api-version` query;
 /// Azure chat uses that same canonical base (with the env-only
 /// `api-version` above). A
@@ -2728,29 +2826,202 @@ mod tests {
     }
 
     #[test]
-    fn responses_selection_prefix_heuristic_and_provider_options_override() {
-        // Prefix heuristic (Global Constraints): gpt-5/o1/o3/o4 ->
-        // Responses, everything else -> Chat.
-        for model in ["gpt-5", "gpt-5-mini", "o1", "o1-mini", "o3", "o4-mini"] {
+    fn responses_selection_port_and_provider_options_override() {
+        // Go `IsResponsesModel` port: list hits (incl. gpt-4o,
+        // which the old prefix heuristic missed) -> Responses.
+        for model in [
+            "gpt-5",
+            "gpt-5-mini",
+            "o1",
+            "o3",
+            "o4-mini",
+            "gpt-4o",
+            "gpt-4o-mini",
+        ] {
             assert!(is_responses_model(model), "{model} must select Responses");
         }
-        for model in ["gpt-4o", "gpt-4o-mini", "claude-x", "gemini-x", ""] {
+        // `o1-mini` is not in Go's list (only `o1` and its dated
+        // variant are) and matches no generation pattern.
+        for model in ["o1-mini", "gpt-3.5", "claude-x", "gemini-x", ""] {
             assert!(!is_responses_model(model), "{model} must select Chat");
         }
-        // selected.provider_options.api wins over the heuristic.
+        // selected.provider_options.api wins over the port.
         let sel = serde_json::json!({"model": "gpt-5", "provider_options": {"api": "chat"}});
         assert!(!use_responses_api(&sel, "gpt-5"));
         let sel = serde_json::json!({"model": "gpt-4o", "provider_options": {"api": "responses"}});
         assert!(use_responses_api(&sel, "gpt-4o"));
-        // Unknown api values fall back to the heuristic.
+        // Unknown api values fall back to the port.
         let sel = serde_json::json!({"model": "gpt-5", "provider_options": {"api": "bogus"}});
         assert!(use_responses_api(&sel, "gpt-5"));
     }
 
     #[test]
-    fn resolve_provider_openai_kind_selects_responses_for_gpt5() {
+    fn responses_model_port_list_hits() {
+        // Exact-list arm (Go `slices.Contains(responsesModelIDs, id)`
+        // on the raw id): dated variants and reasoning-list ids
+        // transcribed verbatim from `responses_options.go`.
+        for model in [
+            "gpt-4o",
+            "gpt-4.1-mini-2025-04-14",
+            "chatgpt-4o-latest",
+            "gpt-3.5-turbo",
+            "gpt-4.1",
+            "gpt-5-chat-latest",
+            "o1",
+            "o3-mini-2025-01-31",
+            "o4-mini-2025-04-16",
+            "codex-mini-latest",
+            "gpt-oss-120b",
+            "gpt-5.4-codex",
+        ] {
+            assert!(is_responses_model(model), "{model} must select Responses");
+        }
+        // The port carries every Go id: 26 base + 43 reasoning.
+        assert_eq!(RESPONSES_MODEL_IDS.len(), 69);
+    }
+
+    #[test]
+    fn responses_model_port_regex_arm_and_case_semantics() {
+        // Generation-pattern arm: unanchored `gpt-(?:[4-9]|[1-9]\d)`
+        // on the lowercased id (Go `responsesGenerationPattern`).
+        for model in [
+            "gpt-5",
+            "x-gpt-9z",
+            "GPT-10",
+            "gpt-10",
+            "my-gpt-5x",
+            "x-gpt-4y",
+            // List arm is case-sensitive (raw id), so `GPT-4O`
+            // misses the list — but the regex arm lowercases and
+            // `gpt-4` matches as a substring: still Responses.
+            "GPT-4O",
+        ] {
+            assert!(is_responses_model(model), "{model} must select Responses");
+        }
+        // Neither arm: bare `gpt-3.5` is not a list id (its
+        // `-turbo` variants are) and `3` is outside `[4-9]` with
+        // no second digit for `[1-9]\d`.
+        for model in ["gpt-3.5", "gpt-3", "gpt-", "claude-x", "gemini-x", ""] {
+            assert!(!is_responses_model(model), "{model} must select Chat");
+        }
+        // Case-sensitive list arm pinned both ways: list-only ids
+        // in upper case miss every arm (`o1` has no `gpt-`
+        // substring; `gpt-3.5-turbo` uppercased lowercases to a
+        // non-matching generation).
+        for model in ["O1", "GPT-3.5-TURBO", "Codex-Mini-Latest"] {
+            assert!(
+                !is_responses_model(model),
+                "{model} must miss the case-sensitive list arm"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_openai_wire_type_pins_selection() {
+        // Wire present and not `responses` pins Chat, even for a
+        // Responses-class model id (Go `WithResponsesAPIFunc`
+        // wiring in `coordinator_build.go`).
         let snap = snapshot(serde_json::json!({
-            "openai": {"type": "openai", "api_key": "k"}
+            "openai": {"id": "openai", "type": "chat", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
+            .expect("openai chat-wire entry resolves");
+        assert!(!cfg.responses, "wire=chat pins Chat over gpt-5");
+
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "type": "completions", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o"))
+            .expect("openai completions-wire entry resolves");
+        assert!(!cfg.responses, "wire=completions pins Chat over gpt-4o");
+
+        // The per-model `models[].type` row is the effective wire
+        // type (Go `EffectiveType`): it pins Chat the same way.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "api_key": "k",
+                       "models": [{"id": "gpt-5", "type": "chat"}]}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
+            .expect("openai per-model chat-wire entry resolves");
+        assert!(!cfg.responses, "per-model wire=chat pins Chat over gpt-5");
+
+        // Wire `responses` pins Responses regardless of the id.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "type": "responses", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "claude-x"))
+            .expect("openai responses-wire entry resolves");
+        assert!(cfg.responses, "wire=responses pins Responses over claude-x");
+
+        // Wire absent: the full `IsResponsesModel` port decides.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "api_key": "k"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o"))
+            .expect("openai wire-absent entry resolves");
+        assert!(
+            cfg.responses,
+            "wire absent: gpt-4o selects Responses via port"
+        );
+        let cfg = resolve_provider_config(&snap, &selected("openai", "claude-x"))
+            .expect("openai wire-absent entry resolves");
+        assert!(!cfg.responses, "wire absent: claude-x selects Chat");
+
+        // Explicit `provider_options.api` still wins both ways.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "type": "chat", "api_key": "k"}
+        }));
+        let mut sel = selected("openai", "gpt-5");
+        sel["provider_options"] = serde_json::json!({"api": "responses"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert!(cfg.responses, "api=responses wins over wire=chat");
+
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "type": "responses", "api_key": "k"}
+        }));
+        let mut sel = selected("openai", "claude-x");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("resolves");
+        assert!(!cfg.responses, "api=chat wins over wire=responses");
+    }
+
+    #[test]
+    fn responses_azure_ignores_wire_type() {
+        let _azure_env_guard = lock_azure_env();
+        unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
+        // Go azure wiring sets no wire-type responses func
+        // (`coordinator_build.go` azure build): the azure kind
+        // consults only the explicit api choice and the
+        // `IsResponsesModel` port — a `responses` wire type with
+        // a non-matching id still selects Chat.
+        let snap = snapshot(serde_json::json!({
+            "azure": {"id": "azure", "type": "responses", "api_key": "k",
+                      "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("azure", "claude-x"))
+            .expect("azure responses-wire entry resolves");
+        assert!(cfg.azure && !cfg.responses, "azure ignores wire=responses");
+
+        // A `chat` wire type does not pin Chat either: the port
+        // decides, and `gpt-4o` is a list hit.
+        let snap = snapshot(serde_json::json!({
+            "azure": {"id": "azure", "type": "chat", "api_key": "k",
+                      "base_url": "myres.openai.azure.com"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("azure", "gpt-4o"))
+            .expect("azure chat-wire entry resolves");
+        assert!(
+            cfg.azure && cfg.responses,
+            "azure gpt-4o selects Responses via port"
+        );
+    }
+
+    #[test]
+    fn resolve_provider_openai_kind_selects_responses_for_gpt5() {
+        // Wire absent (no entry `type`): the `IsResponsesModel`
+        // port decides the openai kind's Responses selection.
+        let snap = snapshot(serde_json::json!({
+            "openai": {"id": "openai", "api_key": "k"}
         }));
         let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
             .expect("openai entry resolves");
@@ -2758,9 +3029,9 @@ mod tests {
         assert!(!cfg.azure);
         assert!(resolve_provider(&snap, &selected("openai", "gpt-5")).is_ok());
 
-        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
+        let cfg = resolve_provider_config(&snap, &selected("openai", "claude-x"))
             .expect("openai entry resolves");
-        assert!(!cfg.responses, "gpt-4o-mini stays on Chat");
+        assert!(!cfg.responses, "claude-x stays on Chat");
 
         // provider_options.api override rides through resolution.
         let mut sel = selected("openai", "gpt-5");
@@ -2780,7 +3051,9 @@ mod tests {
         let snap = snapshot(serde_json::json!({
             "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
         }));
-        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+        // `gpt-3.5` is neither a list id nor a generation-pattern
+        // hit, so the port keeps this fixture on the chat path.
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-3.5"))
             .expect("azure bare-host entry resolves");
         assert!(cfg.azure);
         assert!(!cfg.responses);
@@ -2790,7 +3063,7 @@ mod tests {
             "azure chat carries no api-version without the env var: {:?}",
             cfg.query
         );
-        assert!(resolve_provider(&snap, &selected("az", "gpt-4o-mini")).is_ok());
+        assert!(resolve_provider(&snap, &selected("az", "gpt-3.5")).is_ok());
 
         // A full deployment URL canonicalizes the same way (the
         // path's deployment segment is dropped; the selected
@@ -2820,9 +3093,10 @@ mod tests {
         let snap = snapshot(serde_json::json!({
             "az": {"type": "azure", "api_key": "k", "base_url": "myres.openai.azure.com"}
         }));
-        // Env set at resolution -> api-version=<value> on chat.
+        // Env set at resolution -> api-version=<value> on chat
+        // (`gpt-3.5` misses the port, so this stays a chat row).
         unsafe { std::env::set_var("AZURE_OPENAI_API_VERSION", "2024-10-21") }
-        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-4o-mini"))
+        let cfg = resolve_provider_config(&snap, &selected("az", "gpt-3.5"))
             .expect("azure chat entry resolves");
         assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
         assert_eq!(
@@ -3046,7 +3320,7 @@ mod tests {
             "azure": {"id": "azure", "type": "completions", "api_key": "k",
                       "base_url": "myres.openai.azure.com"}
         }));
-        let cfg = resolve_provider_config(&snap, &selected("azure", "gpt-4o-mini"))
+        let cfg = resolve_provider_config(&snap, &selected("azure", "gpt-3.5"))
             .expect("azure chat row resolves");
         assert!(cfg.azure && !cfg.responses && !cfg.anthropic && !cfg.google && !cfg.bedrock);
         assert_eq!(cfg.base_url, "https://myres.openai.azure.com/openai/v1");
@@ -3055,7 +3329,7 @@ mod tests {
             "azure chat carries no api-version without the env var: {:?}",
             cfg.query
         );
-        assert!(resolve_provider(&snap, &selected("azure", "gpt-4o-mini")).is_ok());
+        assert!(resolve_provider(&snap, &selected("azure", "gpt-3.5")).is_ok());
 
         // azure + Responses selection -> Go parseAzureURL canonical
         // base (`/openai/v1` on the resource host) with NO api-version
@@ -3083,8 +3357,9 @@ mod tests {
         assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
         assert!(resolve_provider(&snap, &selected("openai", "gpt-4o-mini")).is_ok());
 
-        // openai legacy type -> Chat for gpt-4o-mini, Responses for
-        // gpt-5 (heuristic; dedicated tests pin the override matrix).
+        // openai legacy type is a present non-`responses` wire
+        // value: it pins Chat for any id (dedicated tests pin the
+        // override matrix and the wire-absent port fallback).
         let snap = snapshot(serde_json::json!({
             "openai": {"type": "openai", "api_key": "k"}
         }));
@@ -3093,8 +3368,8 @@ mod tests {
         assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
         assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
         let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
-            .expect("openai legacy responses row resolves");
-        assert!(cfg.responses, "gpt-5 on the openai kind selects Responses");
+            .expect("openai legacy row resolves");
+        assert!(!cfg.responses, "present legacy wire pins Chat over gpt-5");
 
         // bedrock + completions -> Bedrock client (env-only
         // credentials; the default base names the us-east-1 host with
