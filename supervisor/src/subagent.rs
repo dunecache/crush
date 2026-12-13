@@ -1061,6 +1061,11 @@ impl DispatchedEntry {
         let stop_reason = inner.stop_reason.clone();
         // A retained settle delivers no report yet; expiry (or a
         // resumed generation's own settle) decides delivery later.
+        // This flag is the ONLY delivery signal run_dispatched may
+        // use: it is the snapshot of THIS generation at settle
+        // time, taken under the lock — callers must not re-read
+        // live entry state after settle, which a newer generation
+        // may already have overwritten (generation-unsafe).
         let report = !inner.inline && inner.state != DispatchState::Retained;
         drop(inner);
         done.notify_waiters();
@@ -1472,14 +1477,17 @@ fn run_dispatched(
             supervisor.add_session_cost(&entry.parent_session_id, delta);
         }
         let outcome = ChildOutcome::from_run(&rc);
+        // `report` is the generation-scoped snapshot captured by
+        // settle under the entry lock: a retained settle always
+        // returns false (no record, no wake — the entry stays
+        // resumable until a follow-up claim or TTL expiry), and a
+        // non-retained settle's delivery decision can never be
+        // revisited by a later generation's live state. Do not
+        // re-check `entry.state()` here: by the time this task
+        // resumes, a resumed generation may already have claimed
+        // and settled the entry again.
         let (stop_reason, report) = entry.settle(generation, outcome.clone());
         runtime.prune();
-        if entry.state() == DispatchState::Retained {
-            // Mid-generation stop: no report is recorded and the
-            // parent is not woken; the entry stays resumable until
-            // a follow-up claim or TTL expiry (issue #120).
-            return;
-        }
         if !report {
             return;
         }
@@ -6390,5 +6398,109 @@ mod tests {
                 "dangling tool_use {call_id} in resume request (results: {tool_result_ids:?})"
             );
         }
+    }
+
+    /// Detached suppression (fix round 1): a background dispatch
+    /// whose child stops mid-generation settles Retained and the
+    /// delivery path stands down entirely — no report part in the
+    /// parent transcript and no wake-turn provider request — via
+    /// settle's generation-scoped `report == false` snapshot.
+    #[tokio::test]
+    async fn retained_detached_error_suppresses_report_and_wake() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "bg", "prompt": "go", "background": true}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .push_back(vec![
+                ProviderPart::Text("partial findings".to_string()),
+                ProviderPart::Error(ProviderError::http(
+                    429,
+                    "Too Many Requests",
+                    "provider returned 429 (Too Many Requests)",
+                    vec![],
+                )),
+            ]);
+        let h = harness("retained-detached", provider.clone(), None);
+
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-retained-detached",
+            ),
+        )
+        .await
+        .expect("parent run completes")
+        .expect("terminal payload");
+        assert!(!rc.cancelled, "{rc:?}");
+
+        // The background notice named the child session.
+        let results = tool_results(&h, &h.parent_session);
+        let notice = results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c1")
+            .expect("background notice persisted");
+        let meta: Value =
+            serde_json::from_str(notice["metadata"].as_str().expect("metadata")).expect("meta");
+        assert_eq!(meta["backgrounded"], Value::Bool(true), "{meta}");
+        let child_session_id = meta["session_id"].as_str().expect("session id").to_string();
+
+        let entry = h
+            .supervisor
+            .subagent_runtime()
+            .entry_by_session(&h.parent_session, &child_session_id)
+            .expect("entry registered");
+        // Deterministic settle seam: the entry reaches Retained,
+        // which is recorded under the lock inside settle before
+        // run_dispatched reads the returned report flag.
+        wait_until(
+            || entry.state() == DispatchState::Retained,
+            "detached child to settle Retained",
+        )
+        .await;
+        wait_until(
+            || !h.supervisor.is_busy(&h.parent_session),
+            "parent idle after background notice",
+        )
+        .await;
+
+        // A detached retained settle owes its (failed) report on
+        // expiry, but must not record or wake now. The delivery
+        // decision is synchronous after settle (prune + flag check,
+        // no await), so any wrongful record/wake would land within
+        // this bounded window anchored on the settle event.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            assert!(
+                subagent_reports(&h, &h.parent_session).is_empty(),
+                "retained settle must record no report: {:?}",
+                subagent_reports(&h, &h.parent_session)
+            );
+            assert!(
+                !provider.requests().iter().any(|req| {
+                    req.session_id == h.parent_session && req.prompt.contains("<subagent-report")
+                }),
+                "retained settle must not wake the parent"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(entry.reported_status(), "retained");
+        let inner = entry.inner.lock().expect("entry mutex");
+        assert!(inner.retained_at.is_some(), "TTL anchor recorded");
+        assert!(inner.retained_report_owed, "detached settle owes a report");
     }
 }
