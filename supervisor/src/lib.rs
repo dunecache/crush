@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod anthropic_provider;
 pub mod background;
 pub mod bedrock_provider;
