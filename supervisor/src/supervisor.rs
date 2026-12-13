@@ -829,8 +829,12 @@ enum BudgetCompactOutcome {
     Compacted,
     /// A `PreCompact` hook blocked compaction.
     Blocked(String),
-    /// `summarize(Auto)` failed.
-    Failed(String),
+    /// `summarize(Auto)` failed. The bool is the retainable
+    /// classification for isolated child runs (#120): provider-
+    /// origin failures (the summarizer's own 429/reset) and
+    /// session-busy contention are transient; internal message
+    /// errors are deterministic and terminal.
+    Failed(String, bool),
     /// The run was cancelled while compacting.
     Cancelled,
 }
@@ -1331,6 +1335,11 @@ pub struct ChildRunOutcome {
     /// "content_filter", "max_tokens", "canceled", …), for the
     /// refused/truncated response mapping.
     pub finish_reason: String,
+    /// The run loop synthesized this error deterministically
+    /// (step-limit, hook halt/block, internal/setup failure)
+    /// rather than the provider failing transiently. Such
+    /// outcomes settle terminally — never retained (#120).
+    pub terminal_error: bool,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -4530,9 +4539,15 @@ impl Supervisor {
             }
         }
 
+        // Provider resolution failure is a deterministic setup/config
+        // error, not a provider call failure: map it to `Message` so
+        // the budget-compact path classifies it terminal (like the
+        // step loop's provider-build exit), while genuine call
+        // failures from `collect_provider_text` stay `Provider` and
+        // retainable (#120).
         let provider = self
             .provider_for_model(&self.small_model_value())
-            .map_err(SummarizeError::Provider)?;
+            .map_err(|err| SummarizeError::Message(err.to_string()))?;
         let (model_id, provider_id) = self.small_model();
         // System text demoted to leading prompt text (see
         // `system_with_prefix`): configured prefix, then the
@@ -5293,6 +5308,7 @@ impl Supervisor {
                     text: String::new(),
                     error: "workspace closing".to_string(),
                     cancelled: false,
+                    terminal_error: false,
                 };
                 guard.publish(&rc).await;
                 self.evict_terminal(&session_id, &run_id, guard.turn_uid);
@@ -5312,6 +5328,7 @@ impl Supervisor {
                         text,
                         error: String::new(),
                         cancelled: true,
+                        terminal_error: false,
                     },
                     Err(err) => proto::RunComplete {
                         session_id: session_id.clone(),
@@ -5320,6 +5337,7 @@ impl Supervisor {
                         text: String::new(),
                         error: err,
                         cancelled: true,
+                        terminal_error: false,
                     },
                 };
                 guard.publish(&rc).await;
@@ -5474,6 +5492,7 @@ impl Supervisor {
                             text: String::new(),
                             error: "agent run panicked".to_string(),
                             cancelled: false,
+                            terminal_error: false,
                         };
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             self.handoff_decide(session_id, run_token, &panic_rc)
@@ -5940,7 +5959,7 @@ impl Supervisor {
                     }
                 };
                 return self
-                    .finish_with_error(session_id, run_id, &assistant, &err)
+                    .finish_with_error_terminal(session_id, run_id, &assistant, &err)
                     .await;
             }
         };
@@ -6360,6 +6379,7 @@ impl Supervisor {
                     text: message_text_content(&assistant_msg),
                     error: String::new(),
                     cancelled: true,
+                    terminal_error: false,
                 };
             }
 
@@ -6417,6 +6437,7 @@ impl Supervisor {
                                 text: message_text_content(&assistant_msg),
                                 error: String::new(),
                                 cancelled: true,
+                                terminal_error: false,
                             };
                         }
                         Err(SummarizeError::Blocked(reason)) => {
@@ -6427,7 +6448,12 @@ impl Supervisor {
                                 format!("compaction blocked by hook: {reason}")
                             });
                             return self
-                                .finish_with_error(session_id, run_id, &assistant_msg, &blocked)
+                                .finish_with_error_terminal(
+                                    session_id,
+                                    run_id,
+                                    &assistant_msg,
+                                    &blocked,
+                                )
                                 .await;
                         }
                         Err(_) => {}
@@ -6525,6 +6551,7 @@ impl Supervisor {
                         text: message_text_content(&assistant_msg),
                         error: String::new(),
                         cancelled: true,
+                        terminal_error: false,
                     };
                 };
                 let results = gated.results;
@@ -6567,13 +6594,13 @@ impl Supervisor {
                     // word. (Go's `OnStepFinish` StopTurn conversion
                     // is superseded by this error-terminal shape
                     // for hook halts.)
+                    let halt_err = ProviderError::new(if halt_text.is_empty() {
+                        "hook halted the turn".to_string()
+                    } else {
+                        halt_text
+                    });
                     return self
-                        .finish_with_error(
-                            session_id,
-                            run_id,
-                            &assistant_msg,
-                            &ProviderError::new(halt_text),
-                        )
+                        .finish_with_error_terminal(session_id, run_id, &assistant_msg, &halt_err)
                         .await;
                 }
                 if stop_turn {
@@ -6591,11 +6618,12 @@ impl Supervisor {
                         text: message_text_content(&assistant_msg),
                         error: String::new(),
                         cancelled: false,
+                        terminal_error: false,
                     };
                 }
                 if step_idx >= max_steps {
                     return self
-                        .finish_with_error(
+                        .finish_with_error_terminal(
                             session_id,
                             run_id,
                             &assistant_msg,
@@ -6644,7 +6672,7 @@ impl Supervisor {
                     BudgetCompactOutcome::Blocked(reason) => {
                         eprintln!("PreCompact hook blocked compaction session_id={session_id}");
                         return self
-                            .finish_with_error(
+                            .finish_with_error_terminal(
                                 session_id,
                                 run_id,
                                 &assistant_msg,
@@ -6652,15 +6680,20 @@ impl Supervisor {
                             )
                             .await;
                     }
-                    BudgetCompactOutcome::Failed(message) => {
-                        return self
-                            .finish_with_error(
+                    BudgetCompactOutcome::Failed(message, retainable) => {
+                        let err = ProviderError::new(message);
+                        return if retainable {
+                            self.finish_with_error(session_id, run_id, &assistant_msg, &err)
+                                .await
+                        } else {
+                            self.finish_with_error_terminal(
                                 session_id,
                                 run_id,
                                 &assistant_msg,
-                                &ProviderError::new(message),
+                                &err,
                             )
-                            .await;
+                            .await
+                        };
                     }
                     BudgetCompactOutcome::Cancelled => {
                         append_finish_part(
@@ -6677,6 +6710,7 @@ impl Supervisor {
                             text: message_text_content(&assistant_msg),
                             error: String::new(),
                             cancelled: true,
+                            terminal_error: false,
                         };
                     }
                 }
@@ -6721,7 +6755,7 @@ impl Supervisor {
                 BudgetCompactOutcome::Blocked(reason) => {
                     eprintln!("PreCompact hook blocked compaction session_id={session_id}");
                     return self
-                        .finish_with_error(
+                        .finish_with_error_terminal(
                             session_id,
                             run_id,
                             &assistant_msg,
@@ -6729,15 +6763,15 @@ impl Supervisor {
                         )
                         .await;
                 }
-                BudgetCompactOutcome::Failed(message) => {
-                    return self
-                        .finish_with_error(
-                            session_id,
-                            run_id,
-                            &assistant_msg,
-                            &ProviderError::new(message),
-                        )
-                        .await;
+                BudgetCompactOutcome::Failed(message, retainable) => {
+                    let err = ProviderError::new(message);
+                    return if retainable {
+                        self.finish_with_error(session_id, run_id, &assistant_msg, &err)
+                            .await
+                    } else {
+                        self.finish_with_error_terminal(session_id, run_id, &assistant_msg, &err)
+                            .await
+                    };
                 }
                 BudgetCompactOutcome::Cancelled => {
                     append_finish_part(
@@ -6754,6 +6788,7 @@ impl Supervisor {
                         text: message_text_content(&assistant_msg),
                         error: String::new(),
                         cancelled: true,
+                        terminal_error: false,
                     };
                 }
             }
@@ -6772,6 +6807,7 @@ impl Supervisor {
                 text: message_text_content(&assistant_msg),
                 error: mapped.error_text(&reason),
                 cancelled: false,
+                terminal_error: false,
             };
         }
     }
@@ -6800,6 +6836,9 @@ impl Supervisor {
                     error: "subagent session is busy".to_string(),
                     cancelled: false,
                     finish_reason: "error".to_string(),
+                    // Belt-only path (claim guarantees idleness);
+                    // session-busy is transient, so retainable.
+                    terminal_error: false,
                 };
             }
             state.active.insert(
@@ -6852,17 +6891,48 @@ impl Supervisor {
             error: rc.error,
             cancelled: rc.cancelled,
             finish_reason,
+            terminal_error: rc.terminal_error,
         }
     }
 
     /// Records a provider error on the assistant message
     /// (`finish{error}`) and returns the errored terminal payload.
+    /// Provider-origin failures (429/reset/timeout/EOF) stay
+    /// retainable for resumed child runs (#120).
     async fn finish_with_error(
         &self,
         session_id: &str,
         run_id: &str,
         assistant_msg: &proto::Message,
         err: &ProviderError,
+    ) -> proto::RunComplete {
+        self.finish_with_error_tagged(session_id, run_id, assistant_msg, err, false)
+            .await
+    }
+
+    /// Like [`Self::finish_with_error`], but the error was
+    /// synthesized deterministically by the loop itself
+    /// (step-limit exhaustion, hook halt/block, provider
+    /// resolution failure): tagged `terminal_error` so isolated
+    /// child runs settle Failed instead of Retained (#120).
+    async fn finish_with_error_terminal(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        assistant_msg: &proto::Message,
+        err: &ProviderError,
+    ) -> proto::RunComplete {
+        self.finish_with_error_tagged(session_id, run_id, assistant_msg, err, true)
+            .await
+    }
+
+    async fn finish_with_error_tagged(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        assistant_msg: &proto::Message,
+        err: &ProviderError,
+        terminal: bool,
     ) -> proto::RunComplete {
         let mut msg = assistant_msg.clone();
         let title = if err.title.is_empty() {
@@ -6879,6 +6949,7 @@ impl Supervisor {
             text: message_text_content(&msg),
             error: err.message.clone(),
             cancelled: false,
+            terminal_error: terminal,
         }
     }
 
@@ -7045,7 +7116,10 @@ impl Supervisor {
             Ok(()) => BudgetCompactOutcome::Compacted,
             Err(_) if run_token.is_cancelled() => BudgetCompactOutcome::Cancelled,
             Err(SummarizeError::Blocked(reason)) => BudgetCompactOutcome::Blocked(reason),
-            Err(err) => BudgetCompactOutcome::Failed(err.to_string()),
+            Err(err) => {
+                let retainable = matches!(err, SummarizeError::Provider(_) | SummarizeError::Busy);
+                BudgetCompactOutcome::Failed(err.to_string(), retainable)
+            }
         }
     }
 
@@ -7742,6 +7816,7 @@ fn settled_run_complete(call: &QueuedCall) -> proto::RunComplete {
         text: String::new(),
         error: String::new(),
         cancelled: true,
+        terminal_error: false,
     }
 }
 
@@ -7834,6 +7909,7 @@ impl TerminalGuard {
                 text: String::new(),
                 error: format!("agent run panicked: {message}"),
                 cancelled: false,
+                terminal_error: false,
             };
             self.supervisor.publish_run_complete(&rc).await;
         }
@@ -7852,6 +7928,9 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn error_complete(session_id: &str, run_id: &str, error: &str) -> proto::RunComplete {
+    // Every caller is a deterministic internal/setup failure
+    // (session load, DB, persist, fold) — never a provider
+    // failure — so isolated child runs settle terminally (#120).
     proto::RunComplete {
         session_id: session_id.to_string(),
         run_id: run_id.to_string(),
@@ -7859,6 +7938,7 @@ fn error_complete(session_id: &str, run_id: &str, error: &str) -> proto::RunComp
         text: String::new(),
         error: error.to_string(),
         cancelled: false,
+        terminal_error: true,
     }
 }
 
@@ -13258,6 +13338,10 @@ mod tests {
         assert!(
             rc.error.contains("step limit"),
             "cap surfaces as an error terminal: {rc:?}"
+        );
+        assert!(
+            rc.terminal_error,
+            "step-limit is loop-synthesized: child runs settle Failed, not Retained (#120): {rc:?}"
         );
         assert!(!rc.cancelled, "{rc:?}");
         assert_eq!(

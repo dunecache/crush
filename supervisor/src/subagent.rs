@@ -852,7 +852,9 @@ impl ChildOutcome {
                 content: with_last_words(SUBAGENT_TRUNCATED, &rc.text),
                 is_error: true,
                 cancelled: false,
-                retainable: true,
+                // A loop-synthesized terminal tag always wins over
+                // the finish-reason taxonomy (#120).
+                retainable: !rc.terminal_error,
             },
             _ => {
                 if !rc.error.is_empty() {
@@ -860,14 +862,21 @@ impl ChildOutcome {
                         content: format!("Failed to generate response: {}", rc.error),
                         is_error: true,
                         cancelled: false,
-                        retainable: true,
+                        // Provider-origin failures (429/reset/
+                        // timeout/EOF) retain; loop-synthesized
+                        // deterministic errors (step-limit, hook
+                        // halt/block, summarize-internal, setup/
+                        // persist failures — tagged terminal_error
+                        // by the loop) settle terminally as
+                        // pre-#120 (#120 regression fix).
+                        retainable: !rc.terminal_error,
                     }
                 } else if rc.text.is_empty() {
                     ChildOutcome {
                         content: SUBAGENT_NO_OUTPUT.to_string(),
                         is_error: true,
                         cancelled: false,
-                        retainable: true,
+                        retainable: !rc.terminal_error,
                     }
                 } else {
                     ChildOutcome {
@@ -6300,6 +6309,52 @@ mod tests {
             ..Default::default()
         });
         assert!(!o.is_error && !o.retainable, "{o:?}");
+    }
+
+    /// Regression (CI #120): loop-synthesized deterministic errors
+    /// (step-limit exhaustion, hook halts/blocks) are tagged
+    /// `terminal_error` by the run loop and must settle terminally
+    /// Failed — never Retained — so the parent still receives the
+    /// failed report as pre-#120.
+    #[test]
+    fn retained_terminal_loop_errors_are_not_retainable() {
+        use crate::supervisor::ChildRunOutcome;
+        for message in [
+            "step limit exceeded after 50 steps",
+            "compaction blocked by hook: denied",
+            "hook halted the turn",
+        ] {
+            let outcome = retained_outcome(ChildRunOutcome {
+                error: message.to_string(),
+                terminal_error: true,
+                finish_reason: "error".to_string(),
+                ..Default::default()
+            });
+            assert!(outcome.is_error, "{message}: {outcome:?}");
+            assert!(!outcome.retainable, "{message} must be terminal");
+        }
+        // The terminal tag wins over every finish-reason arm too
+        // (cancelled/success paths are unaffected by construction).
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            error: "step limit exceeded after 50 steps".to_string(),
+            terminal_error: true,
+            finish_reason: "max_tokens".to_string(),
+            ..Default::default()
+        });
+        assert!(outcome.is_error && !outcome.retainable, "{outcome:?}");
+        // Step-limit settle: Failed (not Retained) and reportable.
+        let entry = retained_test_entry("steplimit");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            error: "step limit exceeded after 50 steps".to_string(),
+            terminal_error: true,
+            finish_reason: "error".to_string(),
+            ..Default::default()
+        });
+        let (_stop_reason, report) = entry.settle(generation, outcome);
+        assert!(report, "terminal settle still reports when detached");
+        assert_eq!(entry.state(), DispatchState::Failed);
     }
 
     #[test]

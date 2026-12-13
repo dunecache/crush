@@ -510,6 +510,13 @@ pub struct RunComplete {
     pub error: String,
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub cancelled: bool,
+    /// Internal only (never serialized): the error was synthesized
+    /// deterministically by the run loop itself (step-limit
+    /// exhaustion, hook halt/block, internal/setup failures)
+    /// rather than by the provider. Isolated child runs use it to
+    /// settle terminally instead of retained-resumable (#120).
+    #[serde(default, skip_serializing)]
+    pub terminal_error: bool,
 }
 
 // --- Session ----------------------------------------------------------------
