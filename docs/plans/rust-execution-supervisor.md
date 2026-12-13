@@ -262,6 +262,27 @@ Known limitations / follow-ons (honest status):
   change); and the deleted-before-first-discovery residual (an
   id deleted before this process ever discovered it has no
   tombstone, so a stale creation-snapshot entry for it stands).
+- Retained subagent context on mid-generation stops landed
+  (#120): a child stopped by a provider error (429/reset/timeout),
+  output-token exhaustion, empty output, or cancellation without
+  an explicit stop parks in a retained state instead of settling
+  terminally — sync calls return a resumable error naming the
+  `sessionID` and TTL, detached calls record no report and do
+  not wake the parent. A follow-up call with that `sessionID`
+  claims a fresh generation on the same child session and
+  continues from the persisted transcript (no new session row);
+  completion settles and reports exactly once as before, and a
+  parent-cancel of an already-retained entry is a no-op. A
+  30s-cadence sweeper expires retained entries after a 600s
+  default TTL (test-overridable) and caps retained entries at 8
+  per workspace (oldest first): expiry settles the entry failed,
+  delivering the failed report at expiry for detached-origin
+  runs (inline-origin runs record nothing). Residuals: retained
+  state is in-memory only — a supervisor restart loses retained
+  entries (DB transcripts persist, so post-restart resume keeps
+  today's settled-resume semantics with no live context), and
+  the terminal-immediately taxonomy exclusions stand
+  (`content_filter` refusals and explicit stops settle at once).
 - `POST agent/update` is a no-op in Rust: provider/tool/permission
   resolution happens fresh per run from the synced config snapshot,
   so there is nothing to reload (the route landed with the P4 gate
