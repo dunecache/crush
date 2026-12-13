@@ -236,7 +236,14 @@ fn is_null_token(token: &str) -> bool {
 }
 
 /// Strips a trailing ` #...` comment from a plain (unquoted) token.
+/// A token that is only a comment (`# ...` after trimming, i.e. the
+/// value position after `key:`) strips to empty — YAML null
+/// semantics (Go yaml.v3), so `description: # c` is a missing
+/// description, not the literal string `"# c"`.
 fn strip_plain_comment(token: &str) -> &str {
+    if token.trim_start().starts_with('#') {
+        return "";
+    }
     let bytes = token.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b'#' && i > 0 && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
@@ -385,9 +392,15 @@ fn parse_bool(raw: &str) -> Result<bool, String> {
     if is_null_token(token) {
         return Ok(false);
     }
-    match token.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "y" => Ok(true),
-        "false" | "no" | "off" | "n" => Ok(false),
+    // Exactly the yaml.v3 enumerated bool spellings (no free
+    // case-folding): anything else is a type error in Go.
+    match token {
+        "y" | "Y" | "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => {
+            Ok(true)
+        }
+        "n" | "N" | "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => {
+            Ok(false)
+        }
         _ => Err(format!("invalid boolean value {token:?}")),
     }
 }
@@ -529,9 +542,20 @@ fn parse_frontmatter(front: &str) -> Result<Frontmatter, String> {
         let value = after.trim_start();
         match key {
             "tools" => {
+                let raw_value = value.trim();
+                if raw_value.starts_with('[') {
+                    // Flow path: do NOT pre-strip comments — a `#`
+                    // inside a quoted flow item is data, and the
+                    // flow parser itself validates the tail after
+                    // the closing `]`.
+                    meta.tools = Some(parse_flow_list(raw_value)?);
+                    continue;
+                }
                 let plain = strip_plain_comment(value);
                 if plain.is_empty() || is_null_token(plain) {
                     // Block list (possibly empty comment-only tail).
+                    // Items may be indented OR indentless (column-0
+                    // `- item`): Go yaml.v3 accepts both.
                     let mut items = Vec::new();
                     while i < lines.len() {
                         let next = lines[i];
@@ -543,13 +567,13 @@ fn parse_frontmatter(front: &str) -> Result<Frontmatter, String> {
                             i += 1;
                             continue;
                         }
-                        if !next.starts_with(' ') {
-                            break;
-                        }
                         if !is_block_item(ntrim) {
-                            return Err(format!(
-                                "indented line {ntrim:?} under `tools` is outside the YAML subset"
-                            ));
+                            if next.starts_with(' ') {
+                                return Err(format!(
+                                    "indented line {ntrim:?} under `tools` is outside the YAML subset"
+                                ));
+                            }
+                            break;
                         }
                         let item_raw = ntrim[1..].trim_start();
                         items.push(scalar_to_string(parse_scalar(item_raw)?));
@@ -560,8 +584,6 @@ fn parse_frontmatter(front: &str) -> Result<Frontmatter, String> {
                     // stays Some(empty) via the flow branch.) Indented
                     // non-item lines above already errored.
                     meta.tools = if items.is_empty() { None } else { Some(items) };
-                } else if plain.starts_with('[') {
-                    meta.tools = Some(parse_flow_list(plain)?);
                 } else {
                     return Err(format!("`tools` must be a list, got scalar {plain:?}"));
                 }
@@ -584,13 +606,35 @@ fn parse_frontmatter(front: &str) -> Result<Frontmatter, String> {
                 }
             }
             _ => {
-                // Unknown keys are ignored (Go warns), but
-                // out-of-subset value shapes still error per-file.
-                let first = value.chars().next().unwrap_or_default();
-                if matches!(first, '|' | '>' | '&' | '*' | '!' | '{') {
-                    return Err(format!(
-                        "unsupported construct starting with {first:?} (outside the YAML subset)"
-                    ));
+                // Unknown keys are ignored wholesale (Go warns at
+                // `agents.go:73`, values never affect the parse):
+                // skip the key's indented block lines (nested maps,
+                // block lists/scalars — content lines belong to this
+                // key in YAML), plus column-0 `- item` lines when the
+                // value is empty/null (indentless sequence).
+                let plain_empty = {
+                    let p = strip_plain_comment(value);
+                    p.is_empty() || is_null_token(p)
+                };
+                while i < lines.len() {
+                    let next = lines[i];
+                    if next.contains('\t') {
+                        return Err("tabs are outside the YAML subset".to_string());
+                    }
+                    let ntrim = next.trim();
+                    if ntrim.is_empty() || ntrim.starts_with('#') {
+                        i += 1;
+                        continue;
+                    }
+                    if next.starts_with(' ') {
+                        i += 1;
+                        continue;
+                    }
+                    if plain_empty && is_block_item(ntrim) {
+                        i += 1;
+                        continue;
+                    }
+                    break;
                 }
             }
         }
@@ -926,11 +970,27 @@ fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
 /// Builtin base info from a snapshot `agents` entry. The wire shape
 /// carries no `base_prompt` (`json:"-"`), so the scaffold id is the
 /// builtin id itself (Go `SetupAgents` sets it identically).
+///
+/// `allowed_mcp` needs care: the Go field is
+/// `json:"allowed_mcp,omitempty"` (`internal/config/config.go`), and
+/// `encoding/json` omits EMPTY maps just like nil ones — so
+/// `task`/`plan`, whose Go value is the empty map ("no MCPs",
+/// `SetupAgents`), arrive with the key ABSENT, indistinguishable on
+/// the wire from `coder`'s nil ("all MCPs"). The Go values are
+/// deterministic per builtin, so absent restores per-id: task/plan
+/// → `Some({})`, coder → `None`. A present object is used verbatim.
 fn builtin_base(id: &str, snapshot_agents: &Value) -> Option<BaseInfo> {
     let obj = snapshot_agents.get(id)?.as_object()?;
+    let allowed_mcp = match obj.get("allowed_mcp").filter(|v| v.is_object()) {
+        Some(v) => Some(v.clone()),
+        None => match id {
+            "task" | "plan" => Some(Value::Object(Default::default())),
+            _ => None,
+        },
+    };
     Some(BaseInfo {
         allowed_tools: string_list(obj.get("allowed_tools")),
-        allowed_mcp: obj.get("allowed_mcp").filter(|v| v.is_object()).cloned(),
+        allowed_mcp,
         context_paths: string_list(obj.get("context_paths")).unwrap_or_default(),
         base_prompt: id.to_string(),
     })
@@ -947,9 +1007,16 @@ struct Candidate {
 /// and recursive base resolution against the snapshot builtins in
 /// `snapshot_agents` (the snapshot `agents` map, when present).
 /// Custom-on-custom base chains resolve to the builtin scaffold;
-/// cycles and unresolved bases skip the agent. With no snapshot (or a
-/// missing builtin), mode-default bases are unresolved and every
-/// candidate is skipped, mirroring Go `resolve` returning false.
+/// cycles and unresolved bases skip the agent.
+///
+/// Contract: callers MUST pass `Some(snapshot["agents"])` — Go's
+/// `SetupAgents` always provides the coder/task/plan builtins, and
+/// base resolution is meaningless without them. With `None`, or a
+/// map missing a builtin, the outcome carries a loud global
+/// [`DiscoveryError`] (key `"<snapshot>"`) naming the missing
+/// builtin(s), and candidates depending on a missing builtin are
+/// skipped (mirroring Go `resolve` returning false given those
+/// inputs); candidates on present builtins still resolve.
 pub fn discover(dirs: &[PathBuf], snapshot_agents: Option<&Value>) -> DiscoveryOutcome {
     discover_inner(dirs, snapshot_agents, MAX_FILES, MAX_FILE_BYTES)
 }
@@ -960,7 +1027,29 @@ fn discover_inner(
     max_files: usize,
     max_bytes: usize,
 ) -> DiscoveryOutcome {
-    let (files, errors) = discover_files_inner(dirs, max_files, max_bytes);
+    let (files, mut errors) = discover_files_inner(dirs, max_files, max_bytes);
+
+    // Loud contract check: builtins are guaranteed by Go SetupAgents,
+    // so a snapshot missing any of them is a caller bug — surface it
+    // as a global error instead of silently resolving nothing.
+    let missing: Vec<&str> = ["coder", "task", "plan"]
+        .into_iter()
+        .filter(|id| snapshot_agents.is_none_or(|snapshot| builtin_base(id, snapshot).is_none()))
+        .collect();
+    if !missing.is_empty() {
+        errors.insert(
+            0,
+            DiscoveryError {
+                key: "<snapshot>".to_string(),
+                path: PathBuf::new(),
+                message: format!(
+                    "snapshot agents missing builtin(s): {} — pass Some(snapshot[\"agents\"]); \
+                     custom agents depending on a missing builtin are skipped",
+                    missing.join(", ")
+                ),
+            },
+        );
+    }
 
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -1285,6 +1374,14 @@ disabled: false
 You are a reviewer. Be thorough.
 ";
 
+    fn effective_by_id<'a>(outcome: &'a DiscoveryOutcome, id: &str) -> &'a EffectiveAgent {
+        outcome
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("{id} missing in {outcome:?}"))
+    }
+
     fn parse(path: &Path, content: &str) -> Result<DiscoveredAgent, String> {
         parse_file(path, content.as_bytes())
     }
@@ -1426,10 +1523,6 @@ You are a reviewer. Be thorough.
             ("block scalar", "---\ndescription: |\n  multi\n---\nBody\n"),
             ("anchor", "---\nname: &a x\ndescription: D\n---\nBody\n"),
             ("alias", "---\nname: *a\ndescription: D\n---\nBody\n"),
-            (
-                "nested map",
-                "---\ndescription: D\nmeta:\n  x: y\n---\nBody\n",
-            ),
             ("flow map", "---\ndescription: {a: b}\n---\nBody\n"),
             (
                 "tab indent",
@@ -1457,6 +1550,128 @@ You are a reviewer. Be thorough.
         )
         .expect("disabled parses");
         assert!(got.disabled);
+    }
+
+    #[test]
+    fn parse_bool_yaml_variants_and_rejects_others() {
+        for (spelling, want) in [
+            ("y", true),
+            ("Y", true),
+            ("yes", true),
+            ("Yes", true),
+            ("YES", true),
+            ("true", true),
+            ("True", true),
+            ("TRUE", true),
+            ("on", true),
+            ("On", true),
+            ("ON", true),
+            ("n", false),
+            ("N", false),
+            ("no", false),
+            ("No", false),
+            ("NO", false),
+            ("false", false),
+            ("False", false),
+            ("FALSE", false),
+            ("off", false),
+            ("Off", false),
+            ("OFF", false),
+        ] {
+            let content = format!("---\ndescription: D\ndisabled: {spelling}\n---\nBody\n");
+            let got = parse(Path::new("/x/a.md"), &content)
+                .unwrap_or_else(|e| panic!("{spelling} should parse: {e}"));
+            assert_eq!(got.disabled, want, "{spelling}");
+        }
+        for spelling in ["tru", "yess", "1", "enabled", "tRue"] {
+            let content = format!("---\ndescription: D\ndisabled: {spelling}\n---\nBody\n");
+            let err = parse(Path::new("/x/a.md"), &content)
+                .err()
+                .unwrap_or_else(|| panic!("{spelling} should error"));
+            assert!(err.contains("invalid boolean"), "{spelling}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_comment_only_values_are_null() {
+        // I2: `key: # comment` is YAML null, per-field.
+        // description -> missing-required error.
+        let err = parse(
+            Path::new("/x/a.md"),
+            "---\ndescription: # just a note\n---\nBody\n",
+        )
+        .err()
+        .unwrap_or_else(|| panic!("comment-only description should error"));
+        assert!(err.contains("missing required description"), "{err}");
+        // name -> null -> filename-stem id fallback.
+        let got = parse(
+            Path::new("/x/stem-id.md"),
+            "---\nname: # c\ndescription: D\n---\nBody\n",
+        )
+        .expect("comment-only name falls back to stem");
+        assert_eq!(got.id, "stem-id");
+        // base/model -> empty strings (no unresolved-base, no
+        // invalid-model filtering downstream).
+        let got = parse(
+            Path::new("/x/a.md"),
+            "---\ndescription: D\nbase: # c\nmodel: # c\n---\nBody\n",
+        )
+        .expect("comment-only base/model parse empty");
+        assert_eq!(got.base, "");
+        assert_eq!(got.model_raw, "");
+        // tools -> block list may still follow.
+        let got = parse(
+            Path::new("/x/a.md"),
+            "---\ndescription: D\ntools: # c\n  - read\n---\nBody\n",
+        )
+        .expect("comment-only tools then block items");
+        assert_eq!(got.tools, Some(vec!["read".to_string()]));
+    }
+
+    #[test]
+    fn parse_flow_list_quoted_hash_not_truncated() {
+        // I2 minor: a `#` inside a quoted flow item is data; the
+        // tools flow path must not pre-strip comments.
+        let got = parse(
+            Path::new("/x/a.md"),
+            "---\ndescription: D\ntools: [\"a # b\", 'c # d']\n---\nBody\n",
+        )
+        .expect("quoted # in flow items");
+        assert_eq!(got.tools, Some(vec!["a # b".into(), "c # d".into()]));
+        // Trailing comment after the closing bracket still works.
+        let got = parse(
+            Path::new("/x/a.md"),
+            "---\ndescription: D\ntools: [read] # tail\n---\nBody\n",
+        )
+        .expect("flow list with trailing comment");
+        assert_eq!(got.tools, Some(vec!["read".into()]));
+    }
+
+    #[test]
+    fn parse_indentless_tools_block_list() {
+        // I1: Go yaml.v3 accepts column-0 block sequences.
+        let got = parse(
+            Path::new("/x/a.md"),
+            "---\ndescription: D\ntools:\n- read\n- write\nname: after\n---\nBody\n",
+        )
+        .expect("indentless block list");
+        assert_eq!(got.tools, Some(vec!["read".into(), "write".into()]));
+        // The key after the indentless items is still parsed.
+        assert_eq!(got.id, "after");
+    }
+
+    #[test]
+    fn parse_unknown_key_nested_block_skipped() {
+        // I4: unknown keys are ignored wholesale (Go warns only) —
+        // nested maps, indentless/indented lists, and block-scalar
+        // content under them must not error the file.
+        let got = parse(
+            Path::new("/x/keeper.md"),
+            "---\ndescription: D\nmeta:\n  author: x\n  tags:\n    - a\n    - b\nnotes: |\n  hello\n  world\nother:\n- one\n- two\nname: keeper\n---\nBody\n",
+        )
+        .expect("unknown nested blocks skipped");
+        assert_eq!(got.id, "keeper");
+        assert_eq!(got.description, "D");
     }
 
     // --- Discover (raw walk layer) --------------------------------------
@@ -1794,11 +2009,101 @@ You are a reviewer. Be thorough.
     fn discover_without_snapshot_skips_customs() {
         // No builtin bases to inherit from: mode-default bases are
         // unresolved, so every candidate is skipped (Go `resolve`
-        // returning false). Raw parse errors still surface.
+        // returning false). Raw parse errors still surface. And the
+        // missing builtins are LOUD (I3): one global error naming
+        // them, not a silent empty outcome.
         let dir = temp_dir("nobase");
         write(&dir, "m.md", "---\ndescription: D\n---\nBody\n");
         let outcome = discover(std::slice::from_ref(&dir), None);
         assert!(outcome.agents.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+        let err = &outcome.errors[0];
+        assert_eq!(err.key, "<snapshot>");
+        for id in ["coder", "task", "plan"] {
+            assert!(err.message.contains(id), "{err:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_missing_one_builtin_loud_error_others_resolve() {
+        // I3 partial: snapshot present but `plan` absent. The error
+        // names only the missing builtin; a default subagent-mode
+        // custom (base task, present) still resolves.
+        let dir = temp_dir("partialfix");
+        write(&dir, "m.md", "---\ndescription: D\n---\nBody\n");
+        let snapshot = json!({
+            "coder": {"allowed_tools": ["read"]},
+            "task": {"allowed_tools": ["read"]}
+        });
+        let outcome = discover(std::slice::from_ref(&dir), Some(&snapshot));
+        assert_eq!(outcome.agents.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+        let err = &outcome.errors[0];
+        assert_eq!(err.key, "<snapshot>");
+        assert!(err.message.contains("plan"), "{err:?}");
+        assert!(!err.message.contains("task"), "{err:?}");
+        assert!(!err.message.contains("coder"), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_task_plan_absent_allowed_mcp_is_empty_object() {
+        // C1 real-wire shape: Go `allowed_mcp,omitempty` omits BOTH
+        // nil (coder: all MCPs) and empty map (task/plan: no MCPs),
+        // so all three arrive with the key absent. task/plan must
+        // restore to Some({}) (no MCPs), coder to None (unrestricted).
+        let dir = temp_dir("mcpwire");
+        write(&dir, "def.md", "---\ndescription: D\n---\nBody\n");
+        write(
+            &dir,
+            "via-plan.md",
+            "---\ndescription: D\nbase: plan\n---\nBody\n",
+        );
+        write(
+            &dir,
+            "prim.md",
+            "---\ndescription: D\nmode: primary\n---\nBody\n",
+        );
+        let snapshot = json!({
+            "coder": {"allowed_tools": ["read", "write"]},
+            "task": {"allowed_tools": ["read"]},
+            "plan": {"allowed_tools": ["read"]}
+        });
+        let outcome = discover(std::slice::from_ref(&dir), Some(&snapshot));
+        assert!(outcome.errors.is_empty(), "{outcome:?}");
+        assert_eq!(
+            effective_by_id(&outcome, "def").allowed_mcp,
+            Some(json!({})),
+            "task base"
+        );
+        assert_eq!(
+            effective_by_id(&outcome, "via-plan").allowed_mcp,
+            Some(json!({})),
+            "plan base"
+        );
+        assert_eq!(
+            effective_by_id(&outcome, "prim").allowed_mcp,
+            None,
+            "coder base"
+        );
+
+        // Present values pass through verbatim (coder with a real
+        // allowlist is NOT forced to None).
+        let snapshot2 = json!({
+            "coder": {"allowed_tools": ["read"], "allowed_mcp": {"mock": ["echo"]}},
+            "task": {"allowed_tools": ["read"], "allowed_mcp": {"mock": []}},
+            "plan": {"allowed_tools": ["read"]}
+        });
+        let outcome2 = discover(std::slice::from_ref(&dir), Some(&snapshot2));
+        assert_eq!(
+            effective_by_id(&outcome2, "prim").allowed_mcp,
+            Some(json!({"mock": ["echo"]}))
+        );
+        assert_eq!(
+            effective_by_id(&outcome2, "def").allowed_mcp,
+            Some(json!({"mock": []}))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
