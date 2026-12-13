@@ -89,12 +89,17 @@ Known limitations / follow-ons (honest status):
   threshold, cancel/detach race resolution, `tool_progress` events),
   and the bang-mode `shell-command` endpoint (persisted
   `ShellCommand` part, exit code, stderr combined on failure).
-  Limitations: **real-bash deviation** — the core spawns the OS
-  `bash -lc` instead of Go's embedded shell interpreter, so the Go
-  shell dangerous-command **blocklist** and **turtle** semantics do
-  not apply (`execute` has since landed as its own tool — see the
-  P4 bullet; turtle remains an explicit non-port; the shell
-  *tool*'s blocklist scan landed in P4);
+  Limitations: **shell spawn parity, interpreter deviation
+  remains** — the core spawns a resolved shell (`bash` via the
+  child's effective PATH, then `/bin/bash`-style absolutes, then
+  `sh` last resort) with `-c` and no login profile (including
+  `BASH_ENV` stripping), matching Go's non-interactive
+  interpreter environment. Grammar still differs: bash-only
+  constructs run here that Go's embedded interpreter may reject,
+  Go shell builtins are absent, and **turtle** remains an
+  explicit non-port; the dangerous-command **blocklist** applies
+  at the shell-*tool* layer (P4), not in this core (`execute`
+  has since landed as its own tool — see the P4 bullet);
   **pinentry/askpass env stripped, wrapper wiring deferred** —
   Go's `withNonInteractiveEnv` replaces the integrated pinentry
   (`GitWrapperEnv`) and ssh askpass (`AskpassEnv`) variables on
