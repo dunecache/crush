@@ -1159,7 +1159,10 @@ pub struct Supervisor {
     max_steps: usize,
     /// Subagent dispatch state shared with the tool registry
     /// (entry registry, auto-background threshold, and the
-    /// supervisor handle child runs dispatch through).
+    /// supervisor handle child runs dispatch through). The
+    /// runtime's attached-supervisor slot closes an Arc cycle
+    /// back to this supervisor; `detach_supervisor` on the
+    /// runtime breaks it for orphan teardown (issue #124).
     subagent: Arc<crate::subagent::SubagentRuntime>,
     /// Per-workspace MCP manager (Task 2): started from the
     /// snapshot at construction when a runtime is available,
@@ -1506,7 +1509,29 @@ impl Supervisor {
         let mcp = self.mcp.clone();
         let token = self.workspace_token();
         handle.spawn(async move {
-            mcp.start_all_with_configs(&configs).await;
+            // Token-gated start (issue #124): a workspace token
+            // cancelled before this task polls (e.g. a race-loser
+            // candidate retired in the same turn it was built)
+            // must not start connecting servers nobody will serve.
+            // Residual window, traced: aborting drops the
+            // `start_all_with_configs` future, but per-server
+            // connect tasks it already spawned are detached
+            // JoinHandles with a fresh per-connect token — they
+            // run on. Their sessions are inserted into the
+            // manager map before the connect spawns, and
+            // `terminate_all_sync` (loser retire) bumps the
+            // episode + Closed + shutdown, which fences the
+            // commit: in-flight connects discard and their error
+            // paths reap the transport. A process whose child
+            // spawns after that terminate is reaped by the
+            // connect error path or, finally, by `kill_on_drop`
+            // when the manager/session drops after the retire
+            // frees the cycle — bounded, never a perpetual wake.
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {}
+                _ = mcp.start_all_with_configs(&configs) => {}
+            }
             spawn_mcp_list_changed_watchers(mcp, token);
         });
     }
@@ -1993,8 +2018,7 @@ impl Supervisor {
 
     /// The shared subagent dispatch runtime (entry registry); the
     /// tool registry dispatches through this same handle.
-    #[cfg(test)]
-    pub(crate) fn subagent_runtime(&self) -> &Arc<crate::subagent::SubagentRuntime> {
+    pub fn subagent_runtime(&self) -> &Arc<crate::subagent::SubagentRuntime> {
         &self.subagent
     }
 

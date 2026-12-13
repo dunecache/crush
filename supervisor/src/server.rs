@@ -122,6 +122,42 @@ fn fire_shutdown_inner(inner: &AppStateInner) {
     }
 }
 
+/// Retires a race-loser supervisor candidate that was never
+/// served (issue #124), in order:
+///
+/// 1. Cancel its workspace token — the retained sweeper, the
+///    channel router, the list-changed watchers, and the
+///    token-gated MCP start task all observe it and exit, so no
+///    new work spawns during teardown.
+/// 2. Detach the runtime's attached-supervisor slot — this is
+///    the step that actually breaks the
+///    Supervisor → tool registry → SubagentRuntime → slot →
+///    Supervisor Arc cycle. Token cancellation alone does NOT
+///    free the pair: the slot's clone keeps the supervisor
+///    (and vice versa) alive for the process lifetime.
+/// 3. Terminate the candidate's OWN MCP manager synchronously
+///    (bounded 3s, the `cancel_all` pattern) — reaps started
+///    and connecting server processes. Deliberately NOT
+///    `Supervisor::cancel_all`: the candidate was never served,
+///    and `cancel_all` reaches shared state keyed by workspace
+///    id (the process-global background-shell manager would
+///    cancel the winner's shells tagged with the same id). The
+///    manager is per-supervisor, so this touches only the
+///    loser's sessions. Order vs. step 2 is irrelevant to the
+///    manager instance (detach does not touch the candidate's
+///    own fields); detach first so the cycle is broken even if
+///    the terminate blocks for its full bound.
+/// 4. Drop the candidate (end of fn) — releases its clones;
+///    after the sweeper task observes the token and drops its
+///    runtime clone, both objects actually free.
+fn retire_loser_candidate(candidate: Supervisor) {
+    candidate.workspace_token().cancel();
+    candidate.subagent_runtime().detach_supervisor();
+    candidate
+        .mcp_manager()
+        .terminate_all_sync(std::time::Duration::from_secs(3));
+}
+
 impl AppState {
     /// Creates unbound state with no shutdown requested yet.
     /// Fail-closed for the cross-origin guard: the network is "tcp"
@@ -219,16 +255,12 @@ impl AppState {
 
     /// Installs `candidate` for `workspace_id` when no supervisor
     /// is installed yet and returns the installed supervisor. On
-    /// a lost insert race the candidate's workspace token is
-    /// cancelled before it drops (issue #124): its retained
-    /// sweeper and channel router observe the token and exit, so
-    /// the orphaned runtime/supervisor cycle frees instead of
-    /// waking every sweep interval forever. Token-only cancel,
-    /// deliberately NOT `cancel_all`: the candidate was never
-    /// served, and `cancel_all` reaches shared state keyed by
-    /// workspace id — the process-global background-shell
-    /// manager would cancel the winner's shells tagged with the
-    /// same id.
+    /// a lost insert race the candidate is retired via
+    /// `retire_loser_candidate` (token cancel + runtime detach +
+    /// own-MCP terminate, then drop) so its sweeper stops waking
+    /// every sweep interval forever, its Arc cycle actually
+    /// breaks, and any MCP processes it started are reaped —
+    /// without touching the winner's state (see the helper).
     fn insert_supervisor_candidate(&self, workspace_id: &str, candidate: Supervisor) -> Supervisor {
         let (inserted, installed) = {
             let mut map = self.supervisors.lock().expect("supervisors mutex");
@@ -241,7 +273,7 @@ impl AppState {
             }
         };
         if !installed {
-            candidate.workspace_token().cancel();
+            retire_loser_candidate(candidate);
         }
         inserted
     }
@@ -264,7 +296,7 @@ impl AppState {
         );
         // Install this candidate (or lose the race to an
         // already-installed winner, whose token stays live; the
-        // loser's token is cancelled inside the helper).
+        // loser is retired inside the helper).
         let inserted = self.insert_supervisor_candidate(workspace_id, supervisor);
         // Register the teardown hook for the winning entry.
         let hook_supervisor = inserted.clone();
@@ -3510,16 +3542,26 @@ mod tests {
         );
         let winner_token = winner.workspace_token();
         let loser_token = loser.workspace_token();
+        let loser_runtime = loser.subagent_runtime().clone();
+        assert!(
+            loser_runtime.supervisor().is_some(),
+            "candidate runtime slot holds the attached supervisor pre-retire"
+        );
         // Winner installs first; its token stays live.
         let inserted = state.insert_supervisor_candidate("ws-race", winner.clone());
         assert!(!inserted.workspace_token().is_cancelled());
         assert!(!winner_token.is_cancelled());
         // Loser insert: the returned supervisor is the winner, the
-        // loser token is cancelled, and the winner is untouched.
+        // loser token is cancelled, its runtime slot is detached
+        // (Arc cycle broken), and the winner is untouched.
         let loser_inserted = state.insert_supervisor_candidate("ws-race", loser);
         assert!(
             loser_token.is_cancelled(),
             "loser candidate workspace token must be cancelled"
+        );
+        assert!(
+            loser_runtime.supervisor().is_none(),
+            "loser runtime slot must be detached by retire"
         );
         assert!(
             !winner_token.is_cancelled(),
@@ -3533,6 +3575,143 @@ mod tests {
             .peek_supervisor("ws-race")
             .expect("winner installed in the map");
         assert!(!installed.workspace_token().is_cancelled());
+    }
+
+    /// Issue #124 fix round 1: retiring a race loser that started
+    /// MCP servers reaps its own mock server process, cancels its
+    /// token, detaches its runtime slot, frees the runtime Arc
+    /// once the sweeper task exits, and leaves the winner's
+    /// token live.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_retire_loser_reaps_mcp_process_and_detaches() {
+        let python_ok = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !python_ok {
+            return;
+        }
+        let aux = std::env::temp_dir().join(format!(
+            "crush-sup-retire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&aux).expect("aux dir");
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_mcp_server.py");
+        let config = serde_json::json!({
+            "mcp": {
+                "mock": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": [script],
+                    "env": {
+                        "MOCK_MCP_MODE": "normal",
+                        "MOCK_MCP_LOG": aux.join("requests.jsonl").display().to_string(),
+                        "MOCK_MCP_PIDFILE": aux.join("server.pid").display().to_string(),
+                    },
+                    "timeout": 5,
+                }
+            }
+        });
+        let registry = Registry::new(aux.clone());
+        let ws = registry
+            .create(proto::Workspace {
+                path: aux.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(config),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let state = AppState::new();
+        let winner = Supervisor::new(
+            ws.id.clone(),
+            registry.clone(),
+            Broker::new(),
+            state.provider.clone(),
+        );
+        let loser = Supervisor::new(
+            ws.id.clone(),
+            registry.clone(),
+            Broker::new(),
+            state.provider.clone(),
+        );
+        // Wait for the loser's mock server to become Ready (its
+        // pidfile write lands before the initialize reply).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if loser.mcp_manager().state("mock") == Some(McpState::Ready) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "loser mock MCP server never became Ready: {:?}",
+                loser.mcp_manager().server_state("mock")
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Per-manager pid (deterministic — the shared pidfile
+        // races between the winner's and loser's mock processes).
+        let pid: i32 = loser
+            .mcp_manager()
+            .pid("mock")
+            .expect("loser mock pid recorded by its manager")
+            .try_into()
+            .expect("mock pid fits i32");
+        // SAFETY: signal 0 probes existence only; no memory dereferenced.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "mock alive pre-retire");
+        let loser_token = loser.workspace_token();
+        let winner_token = winner.workspace_token();
+        let loser_runtime = loser.subagent_runtime().clone();
+
+        retire_loser_candidate(loser);
+
+        assert!(loser_token.is_cancelled(), "loser token cancelled");
+        assert!(
+            loser_runtime.supervisor().is_none(),
+            "loser runtime slot detached"
+        );
+        // The loser's own mock process must die (bounded poll).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // SAFETY: signal 0 probes existence only.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "loser mock MCP pid {pid} survived retire"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !winner_token.is_cancelled(),
+            "winner token untouched by loser retire"
+        );
+        // Runtime Arc frees to the test's clone once the sweeper
+        // task observes the token and exits (bounded poll).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if Arc::strong_count(&loser_runtime) == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "loser runtime not freed after retire (strong_count={})",
+                Arc::strong_count(&loser_runtime)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Cleanup: retire the winner too (reaps its mock server).
+        retire_loser_candidate(winner);
+        let _ = std::fs::remove_dir_all(&aux);
     }
 
     /// Fix round 1 (IMPORTANT): a refresh write-back store failure

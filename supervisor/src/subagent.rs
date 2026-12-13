@@ -1389,6 +1389,19 @@ impl SubagentRuntime {
         self.supervisor.lock().expect("runtime mutex").clone()
     }
 
+    /// Clears the attached supervisor handle (issue #124): the
+    /// runtime→supervisor slot edge of the Arc cycle
+    /// (Supervisor → tool registry → runtime → slot →
+    /// Supervisor), so dropping the supervisor's own clones
+    /// actually frees both objects once the sweeper task (which
+    /// holds a runtime clone until the workspace token fires)
+    /// exits. Token cancellation alone does NOT break this
+    /// cycle — the slot keeps its clone alive. Idempotent;
+    /// used by the race-loser retire path in `server.rs`.
+    pub fn detach_supervisor(&self) {
+        let _ = self.supervisor.lock().expect("runtime mutex").take();
+    }
+
     pub fn background_after(&self) -> Duration {
         *self.background_after.lock().expect("runtime mutex")
     }
@@ -6372,10 +6385,12 @@ mod tests {
 
     /// Issue #124 item 3: a supervisor constructed outside a tokio
     /// runtime gets no sweeper at construction (the spawn attempt
-    /// no-ops), but the lazy ensure — the same call `run_active`
-    /// makes at the entry of every production turn — spawns it
-    /// once inside a runtime, and a short-TTL retained entry then
-    /// expires with no manual tick and exactly one delivery.
+    /// no-ops), but the first production turns inside a runtime
+    /// spawn it via the `run_active` entry ensure, and a
+    /// short-TTL retained entry then expires with no manual tick
+    /// and exactly one delivery. (The sync-context no-op pin
+    /// calls ensure directly because `run_active` is async and
+    /// cannot run without a runtime at all.)
     #[test]
     fn retained_ensure_spawn_after_sync_construction_expires_without_manual_tick() {
         use crate::supervisor::ChildRunOutcome;
@@ -6413,12 +6428,28 @@ mod tests {
             .build()
             .expect("runtime");
         rt.block_on(async {
-            // Double-ensure spawns exactly one sweeper.
-            h.supervisor.ensure_retained_sweeper();
-            h.supervisor.ensure_retained_sweeper();
+            // Drive two real parent turns through the production
+            // choke point (`run` → `run_accepted` → `run_active`,
+            // whose entry ensures the sweeper): the ensure runs
+            // twice, the spawn happens exactly once.
+            for i in 1..=2 {
+                let rc = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    h.supervisor.run(
+                        &h.supervisor.workspace_token(),
+                        &h.parent_session,
+                        "ensure sweeper",
+                        &format!("run-ensure-{i}"),
+                    ),
+                )
+                .await
+                .expect("parent run completes")
+                .expect("terminal payload");
+                assert!(!rc.cancelled, "{rc:?}");
+            }
             assert!(
                 runtime.sweeper_spawned.load(Ordering::SeqCst),
-                "ensure inside a runtime spawns the sweeper"
+                "run_active ensure inside a runtime spawns the sweeper"
             );
             wait_until(
                 || entry.state() == DispatchState::Failed,
