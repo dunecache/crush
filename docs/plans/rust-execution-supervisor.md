@@ -582,11 +582,16 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   after an overflow compaction — the once-flags are independent);
   a `PreCompact` denial errors the run (`compaction blocked
   by hook[: reason]`, no summary row) rather than ending it
-  quietly. Re-injecting the original prompt on step>=2
-  continuations after a mid-turn budget compaction is follow-up
-  #122 (the same step>=2 prompt re-injection gap applies to the
-  overflow-path rebuild). Small-model titling uses synced config. Retry's overflow
-  exclusion depends on this existing.
+  quietly. Continuations at step>=2 after a mid-turn
+  compaction carry the Go rewritten initial-request message
+  (#122, both the budget-triggered rebuild and the overflow
+  backstop rebuild): the raw initial user prompt embedded
+  exactly as "The previous session was interrupted because it
+  got too long, the initial user request was: `<prompt>`".
+  Step-1 continuations are unchanged: no synthetic turn is
+  created and the request rides `effective_prompt`, so the
+  prompt is never duplicated. Small-model titling uses synced
+  config. Retry's overflow exclusion depends on this existing.
 - **Unsupported providers/transports:** per-workspace routing, not
   per-run. A workspace whose selected provider has no Rust client
   fails runs fast with a not-configured error (naming the provider
