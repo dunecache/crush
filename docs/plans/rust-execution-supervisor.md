@@ -164,9 +164,11 @@ Known limitations / follow-ons (honest status):
   parent-cancel cascade, per-variant tool filtering with
   `subagent` excluded from children); workspace create/detach grace
   timers and idle self-shutdown; orphan-subagent settle-on-read;
-  shutdown draining (no new runs accepted once closing); and manual/
-  auto compaction + summarization + small-model session titling in
-  the run loop. The default supervisor is now Rust off Windows
+  shutdown draining (no new runs accepted once closing); and manual
+  compaction, budget-triggered auto compaction at step boundaries
+  (#117) with the context-overflow error as backstop, +
+  summarization + small-model session titling in the run loop. The
+  default supervisor is now Rust off Windows
   (`CRUSH_SUPERVISOR` unset); `CRUSH_SUPERVISOR=go` retains the Go
   server as fallback for one release. Limitations: reasoning
   effort resolves by layer — the subagent `model` override's
@@ -558,9 +560,23 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   protocol is OpenAI/Anthropic-compatible HTTP+SSE; their interactive
   OAuth flows stay Go-client-side.
 - **Compaction/summarization/titling:** in Rust v1 — the run loop
-  owns summarize (auto on overflow error, manual via endpoint),
-  `PreCompact` hooks block as today, small-model titling uses synced
-  config. Retry's overflow exclusion depends on this existing.
+  owns summarize (manual via endpoint; auto budget-triggered at
+  step boundaries (#117) and as a context-overflow backstop). The
+  budget trigger is Go's `StopWhen` verbatim: fires when
+  `cw - (prompt + completion) <= threshold`, the threshold being a
+  20_000-token buffer for `cw > 200_000` and `int64(cw * 0.2)`
+  otherwise; `cw` is the selected model's `context_window` from
+  the snapshot provider catalogs (`models`, then
+  `chatgpt_models`, then `grok_models`), and `cw = 0`
+  (unknown/absent) never triggers; `disable_auto_summarize`
+  blocks it. Each trigger is bounded once per turn (the overflow
+  backstop still fires once after a budget compaction in the same
+  turn); a `PreCompact` denial errors the run (`compaction blocked
+  by hook[: reason]`, no summary row) rather than ending it
+  quietly. Re-injecting the original prompt on step>=2
+  continuations after a mid-turn budget compaction is follow-up
+  #122. Small-model titling uses synced config. Retry's overflow
+  exclusion depends on this existing.
 - **Unsupported providers/transports:** per-workspace routing, not
   per-run. A workspace whose selected provider has no Rust client
   fails runs fast with a not-configured error (naming the provider
