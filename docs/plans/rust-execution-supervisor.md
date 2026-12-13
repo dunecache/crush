@@ -211,12 +211,65 @@ Known limitations / follow-ons (honest status):
   ported). Summarization divergence: Rust summarizes with the
   configured small model (else large); Go summarizes with the
   large model.
+- Custom subagent discovery + live refresh landed (#121): the
+  Rust supervisor discovers custom agents from `agents_paths`
+  itself and refreshes them at every `subagent` dispatch via a
+  stat fingerprint (`(path, len, mtime)`; cache in-process only —
+  the directory list and a snapshot-agents content hash also key
+  the cache). The Go snapshot wire is unchanged (`mode`,
+  `source_path`, `system_prompt`, and `model_selection` still do
+  not cross it); discovery is supervisor-side. Directories: the
+  snapshot's `options.agents_paths` verbatim when present and
+  non-empty (relative entries anchored at the workspace path;
+  empty entries skipped), else the Go defaults — the
+  `CRUSH_AGENTS_DIR` override or `<home.Config()>/crush/agents`,
+  plus project `.crush/agents` directories walking from the
+  workspace up to the git root (root-first, later wins). The walk
+  is recursive (`.md` case-insensitive, symlinks followed with a
+  cycle guard) and honors frontmatter `model` (incl. `#effort`),
+  `tools`, body, `mode`, and `base`, with Go `mergeCustomAgents`
+  parity: reserved ids (`coder`/`task`/`plan`/`read`/`write`) and
+  `disabled` files skipped, invalid models skipped, mode parsed
+  Go-style (primary/`agent` rejected as subagents; unknown values
+  fall back to subagent), and base-chain inheritance of allowed
+  tools/MCP/context paths (file `tools` overrides when present;
+  cycles/unresolved bases skipped). Precedence: a discovered
+  definition wins same-id over the creation snapshot; an id
+  discovered earlier in this process but now absent is removed
+  from the effective snapshot via a tombstone keyed by the hash
+  of the snapshot entry it was taken against (a genuinely
+  re-added entry with different content stands); snapshot-only
+  ids stand unchanged. A malformed file dispatched by its
+  frontmatter id or filename stem errors naming the file and the
+  parse failure; other dispatches are unaffected. An explicit
+  dispatch `params.model` still wins over a file's model. Prompt
+  delivery is suffix-only: the body reaches the child as Go's
+  `<agent_instructions>` suffix block in its effective prompt,
+  but Go's base-scaffold rendering (the `coder`/`task`/`plan`
+  template text) and `WithSkills` prepend are **not** rendered
+  for any agent in Rust — a pre-existing prompt-architecture
+  divergence (the resolved `base_prompt` is carried but never
+  rendered). Residuals: a hand-rolled YAML subset parser
+  (anchors/aliases/tags, block scalars `|`/`>`, flow/nested maps
+  and continuation lines under known keys, tabs, and other
+  out-of-subset constructs are a per-file error; numeric/typed
+  scalars read as plain strings rather than yaml.v3-typed
+  values; duplicate keys last-wins; invalid UTF-8 is
+  lossy-decoded); scan caps (512 files total and 256 KiB per
+  file per pass — excess/oversize files are skipped with an
+  error, never a hang); fingerprint blindness (an edit preserving
+  both mtime and size is missed until a later stat-visible
+  change); and the deleted-before-first-discovery residual (an
+  id deleted before this process ever discovered it has no
+  tombstone, so a stale creation-snapshot entry for it stands).
 - `POST agent/update` is a no-op in Rust: provider/tool/permission
   resolution happens fresh per run from the synced config snapshot,
   so there is nothing to reload (the route landed with the P4 gate
   fix; unknown workspace 404s, pre-init 500s). Go's `UpdateModels`
-  rebuild — including custom-agent reconcile and ChatGPT/Grok
-  catalog refetch — has no Rust counterpart yet.
+  rebuild — including ChatGPT/Grok catalog refetch — has no Rust
+  counterpart yet (custom-agent reconcile is instead handled by
+  per-dispatch discovery + live refresh — see the #121 bullet
+  above).
 - `GET agent/default-small-model` is a bounded port (the route
   landed with the P4 gate fix): it returns the
   configured `models.small` when its provider matches the queried
