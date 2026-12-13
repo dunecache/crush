@@ -1957,6 +1957,13 @@ impl Supervisor {
         self.subagent.set_background_after(after);
     }
 
+    /// The shared subagent dispatch runtime (entry registry); the
+    /// tool registry dispatches through this same handle.
+    #[cfg(test)]
+    pub(crate) fn subagent_runtime(&self) -> &Arc<crate::subagent::SubagentRuntime> {
+        &self.subagent
+    }
+
     /// The workspace's synced config snapshot (see
     /// `config_snapshot_value`).
     pub(crate) fn snapshot_value(&self) -> Value {

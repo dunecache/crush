@@ -37,6 +37,12 @@ pub const QUESTION_TOOL_NAME: &str = "question";
 /// to the background.
 pub const SUBAGENT_BACKGROUND_AFTER: Duration = Duration::from_secs(60);
 
+/// How long a mid-generation-stopped subagent keeps its retained
+/// context (issue #120): after this the sweeper expires the entry
+/// to Failed and frees the live dispatch state. The runtime TTL
+/// field (Task 2) defaults to this value.
+pub(crate) const RETAINED_TTL_SECS: u64 = 600;
+
 /// Go `subAgentNoOutput`: child finished without any text.
 pub const SUBAGENT_NO_OUTPUT: &str = "Subagent completed but produced no text output.";
 /// Go `subAgentRefused`: the provider's safety classifier cut the
@@ -807,6 +813,11 @@ pub struct ChildOutcome {
     pub content: String,
     pub is_error: bool,
     pub cancelled: bool,
+    /// Whether the stopped child may be resumed in place: settle
+    /// parks a retainable outcome in `DispatchState::Retained`
+    /// (unless an explicit stop reason was recorded) instead of
+    /// closing the entry terminally (issue #120).
+    pub retainable: bool,
 }
 
 impl ChildOutcome {
@@ -818,6 +829,7 @@ impl ChildOutcome {
                 content: "Failed to generate response: context canceled".to_string(),
                 is_error: true,
                 cancelled: true,
+                retainable: true,
             };
         }
         match rc.finish_reason.as_str() {
@@ -825,11 +837,13 @@ impl ChildOutcome {
                 content: with_last_words(SUBAGENT_REFUSED, &rc.text),
                 is_error: true,
                 cancelled: false,
+                retainable: false,
             },
             "max_tokens" => ChildOutcome {
                 content: with_last_words(SUBAGENT_TRUNCATED, &rc.text),
                 is_error: true,
                 cancelled: false,
+                retainable: true,
             },
             _ => {
                 if !rc.error.is_empty() {
@@ -837,18 +851,21 @@ impl ChildOutcome {
                         content: format!("Failed to generate response: {}", rc.error),
                         is_error: true,
                         cancelled: false,
+                        retainable: true,
                     }
                 } else if rc.text.is_empty() {
                     ChildOutcome {
                         content: SUBAGENT_NO_OUTPUT.to_string(),
                         is_error: true,
                         cancelled: false,
+                        retainable: true,
                     }
                 } else {
                     ChildOutcome {
                         content: rc.text.clone(),
                         is_error: false,
                         cancelled: false,
+                        retainable: false,
                     }
                 }
             }
@@ -869,11 +886,16 @@ fn with_last_words(reason: &str, text: &str) -> String {
 
 /// Where a dispatched subagent is in its life (Go `dispatchState`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DispatchState {
+pub(crate) enum DispatchState {
     Running,
     Finished,
     Failed,
     Stopped,
+    /// Stopped mid-generation with resumable context (issue #120):
+    /// the outcome is preserved and no report has been delivered
+    /// yet; a follow-up claim continues the same child session, or
+    /// the TTL sweeper expires the entry to Failed.
+    Retained,
 }
 
 struct EntryInner {
@@ -885,6 +907,13 @@ struct EntryInner {
     ended: Option<Instant>,
     inline: bool,
     outcome: Option<ChildOutcome>,
+    /// When the entry entered `Retained` (the TTL anchor, equal to
+    /// `ended` at that settle); `None` in every other state.
+    retained_at: Option<Instant>,
+    /// Whether a detached retained run still owes the parent its
+    /// (failed) report on expiry; inline settles owe nothing (the
+    /// inline caller already received the resumable result).
+    retained_report_owed: bool,
     done: Arc<tokio::sync::Notify>,
     /// Child session cost already rolled up into the parent (Go
     /// `rolledUpCost`); each settle adds only the new delta.
@@ -902,6 +931,8 @@ impl Default for EntryInner {
             ended: None,
             inline: false,
             outcome: None,
+            retained_at: None,
+            retained_report_owed: false,
             done: Arc::new(tokio::sync::Notify::new()),
             rolled_up_cost: 0.0,
         }
@@ -992,6 +1023,8 @@ impl DispatchedEntry {
         inner.ended = None;
         inner.inline = false;
         inner.outcome = None;
+        inner.retained_at = None;
+        inner.retained_report_owed = false;
         inner.done = Arc::new(tokio::sync::Notify::new());
         Some((token, inner.generation))
     }
@@ -1004,21 +1037,31 @@ impl DispatchedEntry {
         if generation != inner.generation {
             return (String::new(), false);
         }
+        let now = Instant::now();
+        let retained = inner.stop_reason.is_empty() && out.retainable;
         inner.state = if !inner.stop_reason.is_empty() {
             DispatchState::Stopped
+        } else if retained {
+            DispatchState::Retained
         } else if out.is_error {
             DispatchState::Failed
         } else {
             DispatchState::Finished
         };
-        inner.ended = Some(Instant::now());
+        inner.ended = Some(now);
+        if retained {
+            inner.retained_at = Some(now);
+            inner.retained_report_owed = !inner.inline;
+        }
         inner.outcome = Some(out);
         if let Some(token) = &inner.token {
             token.cancel();
         }
         let done = inner.done.clone();
         let stop_reason = inner.stop_reason.clone();
-        let report = !inner.inline;
+        // A retained settle delivers no report yet; expiry (or a
+        // resumed generation's own settle) decides delivery later.
+        let report = !inner.inline && inner.state != DispatchState::Retained;
         drop(inner);
         done.notify_waiters();
         (stop_reason, report)
@@ -1062,6 +1105,38 @@ impl DispatchedEntry {
         self.inner.lock().expect("entry mutex").state == DispatchState::Running
     }
 
+    /// The entry's current dispatch state.
+    pub(crate) fn state(&self) -> DispatchState {
+        self.inner.lock().expect("entry mutex").state
+    }
+
+    /// Expires a retained generation (issue #120, Task 2 sweeper):
+    /// `Retained -> Failed` under the generation guard, keeping the
+    /// outcome and re-anchoring `ended` at the expiry instant.
+    /// Returns the preserved outcome and whether its report is
+    /// still owed to the parent, or `None` when the generation is
+    /// stale or the entry is not retained. Notifying waiters is
+    /// harmless here (the generation already settled once), so the
+    /// settle notification is repeated for late waiters.
+    // Consumed by the Task 2 TTL sweeper; unit-tested here.
+    #[allow(dead_code)]
+    pub(crate) fn expire_retained(&self, generation: u64) -> Option<(ChildOutcome, bool)> {
+        let mut inner = self.inner.lock().expect("entry mutex");
+        if generation != inner.generation || inner.state != DispatchState::Retained {
+            return None;
+        }
+        let outcome = inner.outcome.clone()?;
+        let owed = inner.retained_report_owed;
+        inner.state = DispatchState::Failed;
+        inner.retained_at = None;
+        inner.retained_report_owed = false;
+        inner.ended = Some(Instant::now());
+        let done = inner.done.clone();
+        drop(inner);
+        done.notify_waiters();
+        Some((outcome, owed))
+    }
+
     /// Whether run `generation` still has an inline caller (the
     /// parent-cancel watcher stops only inline runs; a detached
     /// run outlives the parent turn).
@@ -1102,6 +1177,7 @@ impl DispatchedEntry {
             DispatchState::Failed => "failed",
             DispatchState::Stopped => "stopped",
             DispatchState::Finished => "finished",
+            DispatchState::Retained => "retained",
         }
     }
 
@@ -1258,13 +1334,15 @@ impl SubagentRuntime {
     }
 
     /// Go `pruneDispatched`: forget all but the most recently
-    /// finished subagents (cap 8), never a running one.
+    /// finished subagents (cap 8), never a running one and never a
+    /// retained one (its context outlives the cap; the TTL sweeper
+    /// owns retained eviction).
     fn prune(&self) {
         const KEPT_FINISHED: usize = 8;
         let mut entries = self.entries.lock().expect("registry mutex");
         let mut idle: Vec<((String, String), Option<Instant>)> = entries
             .iter()
-            .filter(|(_, entry)| !entry.running())
+            .filter(|(_, entry)| !entry.running() && entry.state() != DispatchState::Retained)
             .map(|(key, entry)| (key.clone(), entry.ended()))
             .collect();
         if idle.len() <= KEPT_FINISHED {
@@ -1396,6 +1474,12 @@ fn run_dispatched(
         let outcome = ChildOutcome::from_run(&rc);
         let (stop_reason, report) = entry.settle(generation, outcome.clone());
         runtime.prune();
+        if entry.state() == DispatchState::Retained {
+            // Mid-generation stop: no report is recorded and the
+            // parent is not woken; the entry stays resumable until
+            // a follow-up claim or TTL expiry (issue #120).
+            return;
+        }
         if !report {
             return;
         }
@@ -1880,8 +1964,20 @@ fn inline_result(call: &ToolCall, entry: &DispatchedEntry) -> proto::ToolResult 
         content: SUBAGENT_NO_OUTPUT.to_string(),
         is_error: true,
         cancelled: false,
+        retainable: false,
     });
     let metadata = background_metadata(&entry.label, false, &entry.access, "", &entry.session_id);
+    if entry.state() == DispatchState::Retained {
+        let content = format!(
+            "{}\n\nThe subagent stopped before finishing, but its context is \
+             retained and resumable: continue it with sessionID \"{}\" within {} \
+             seconds.",
+            outcome.content, entry.session_id, RETAINED_TTL_SECS
+        );
+        let mut result = error_result(call, &content);
+        result.metadata = metadata;
+        return result;
+    }
     let mut result = if outcome.is_error {
         let mut result = error_result(call, &outcome.content);
         result.metadata = metadata;
@@ -5865,5 +5961,434 @@ mod tests {
             "coder-base child reached the mock: {logged}"
         );
         h.supervisor.cancel_all();
+    }
+
+    // --- Retained subagent state (#120) -------------------------------------
+
+    fn retained_test_entry(label: &str) -> Arc<DispatchedEntry> {
+        Arc::new(DispatchedEntry::new(
+            label.to_string(),
+            format!("child-{label}"),
+            "parent-1".to_string(),
+            "read".to_string(),
+            "stub/model".to_string(),
+            CancellationToken::new(),
+        ))
+    }
+
+    fn retained_outcome(rc: crate::supervisor::ChildRunOutcome) -> ChildOutcome {
+        ChildOutcome::from_run(&rc)
+    }
+
+    #[test]
+    fn retained_outcome_taxonomy_flags() {
+        use crate::supervisor::ChildRunOutcome;
+        // Provider error: retainable.
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            error: "provider returned 429".to_string(),
+            ..Default::default()
+        });
+        assert!(o.is_error && o.retainable, "{o:?}");
+        // Content filter: never retainable (retrying the same task
+        // on the same model is refused again by construction).
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "content_filter".to_string(),
+            ..Default::default()
+        });
+        assert!(o.is_error && !o.retainable, "{o:?}");
+        // Max tokens: retainable (resuming in smaller steps works).
+        let o = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "max_tokens".to_string(),
+            ..Default::default()
+        });
+        assert!(o.is_error && o.retainable, "{o:?}");
+        // Cancelled run without an explicit stop reason: retainable
+        // (settle's stop_reason gate excludes explicit stops).
+        let o = retained_outcome(ChildRunOutcome {
+            cancelled: true,
+            ..Default::default()
+        });
+        assert!(o.is_error && o.cancelled && o.retainable, "{o:?}");
+        // Empty output with no error: retainable.
+        let o = retained_outcome(ChildRunOutcome::default());
+        assert!(o.is_error && o.retainable, "{o:?}");
+        // Clean success: not retainable.
+        let o = retained_outcome(ChildRunOutcome {
+            text: "done".to_string(),
+            finish_reason: "end_turn".to_string(),
+            ..Default::default()
+        });
+        assert!(!o.is_error && !o.retainable, "{o:?}");
+    }
+
+    #[test]
+    fn retained_provider_error_settles_retained() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("perr");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            error: "provider returned 429".to_string(),
+            ..Default::default()
+        });
+        let (stop_reason, report) = entry.settle(generation, outcome.clone());
+        assert!(stop_reason.is_empty());
+        assert!(!report, "a retained settle never reports");
+        assert_eq!(entry.state(), DispatchState::Retained);
+        assert_eq!(entry.reported_status(), "retained");
+        assert_eq!(entry.outcome(), Some(outcome));
+        let inner = entry.inner.lock().expect("entry mutex");
+        assert!(inner.retained_at.is_some(), "TTL anchor recorded");
+        assert!(inner.retained_report_owed, "detached settle owes a report");
+    }
+
+    #[test]
+    fn retained_content_filter_settles_failed() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("filter");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "content_filter".to_string(),
+            ..Default::default()
+        });
+        let (_stop_reason, report) = entry.settle(generation, outcome);
+        assert!(report, "non-retainable detached settle still reports");
+        assert_eq!(entry.state(), DispatchState::Failed);
+        assert_eq!(entry.reported_status(), "failed");
+    }
+
+    #[test]
+    fn retained_max_tokens_settles_retained_inline_owes_no_report() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("maxtok");
+        let (_token, generation) = entry.claim().expect("claim");
+        entry.run_inline(generation);
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "partial".to_string(),
+            finish_reason: "max_tokens".to_string(),
+            ..Default::default()
+        });
+        let (_stop_reason, report) = entry.settle(generation, outcome);
+        assert!(!report);
+        assert_eq!(entry.state(), DispatchState::Retained);
+        let inner = entry.inner.lock().expect("entry mutex");
+        assert!(!inner.retained_report_owed, "inline settle owes no report");
+    }
+
+    #[test]
+    fn retained_success_settles_finished() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("ok");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            text: "done".to_string(),
+            finish_reason: "end_turn".to_string(),
+            ..Default::default()
+        });
+        let (_stop_reason, report) = entry.settle(generation, outcome);
+        assert!(report);
+        assert_eq!(entry.state(), DispatchState::Finished);
+    }
+
+    #[test]
+    fn retained_stop_reason_beats_retainable() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("stopped");
+        let (_token, generation) = entry.claim().expect("claim");
+        assert!(entry.stop("the parent turn was cancelled"));
+        let outcome = retained_outcome(ChildRunOutcome {
+            error: "provider returned 429".to_string(),
+            ..Default::default()
+        });
+        assert!(outcome.retainable);
+        let (stop_reason, _report) = entry.settle(generation, outcome);
+        assert_eq!(stop_reason, "the parent turn was cancelled");
+        assert_eq!(entry.state(), DispatchState::Stopped);
+        let inner = entry.inner.lock().expect("entry mutex");
+        assert!(inner.retained_at.is_none());
+        assert!(!inner.retained_report_owed);
+    }
+
+    #[test]
+    fn retained_stop_is_noop_and_expire_transitions() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("expire");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            error: "connection reset".to_string(),
+            ..Default::default()
+        });
+        entry.settle(generation, outcome.clone());
+        assert_eq!(entry.state(), DispatchState::Retained);
+
+        // Parent-cancel of an already-stopped retained entry: no-op.
+        assert!(!entry.stop("the parent turn was cancelled"));
+        assert_eq!(entry.state(), DispatchState::Retained);
+        assert_eq!(entry.outcome(), Some(outcome.clone()));
+
+        // Wrong generation: no-op.
+        assert!(entry.expire_retained(generation + 1).is_none());
+        assert_eq!(entry.state(), DispatchState::Retained);
+
+        // Expiry: Retained -> Failed, outcome kept, owed flag returned.
+        let expired = entry
+            .expire_retained(generation)
+            .expect("retained generation expires");
+        assert_eq!(expired, (outcome.clone(), true));
+        assert_eq!(entry.state(), DispatchState::Failed);
+        assert_eq!(entry.outcome(), Some(outcome));
+        let inner = entry.inner.lock().expect("entry mutex");
+        assert!(inner.retained_at.is_none());
+        assert!(!inner.retained_report_owed);
+        drop(inner);
+        // A second expiry is a no-op.
+        assert!(entry.expire_retained(generation).is_none());
+    }
+
+    #[test]
+    fn retained_claim_clears_retained_fields() {
+        use crate::supervisor::ChildRunOutcome;
+        let entry = retained_test_entry("reclaim");
+        let (_token, generation) = entry.claim().expect("claim");
+        let outcome = retained_outcome(ChildRunOutcome {
+            error: "provider returned 429".to_string(),
+            ..Default::default()
+        });
+        entry.settle(generation, outcome);
+        assert_eq!(entry.state(), DispatchState::Retained);
+
+        let (_token2, generation2) = entry.claim().expect("retained is claimable");
+        assert_eq!(generation2, generation + 1);
+        assert_eq!(entry.state(), DispatchState::Running);
+        assert!(entry.outcome().is_none());
+        let inner = entry.inner.lock().expect("entry mutex");
+        assert!(inner.retained_at.is_none());
+        assert!(!inner.retained_report_owed);
+    }
+
+    #[test]
+    fn retained_prune_skips_retained_entries() {
+        use crate::supervisor::ChildRunOutcome;
+        let runtime = Arc::new(SubagentRuntime::new());
+        let retained_entry = retained_test_entry("kept");
+        {
+            let (_token, generation) = retained_entry.claim().expect("claim");
+            retained_entry.settle(
+                generation,
+                retained_outcome(ChildRunOutcome {
+                    error: "provider returned 429".to_string(),
+                    ..Default::default()
+                }),
+            );
+        }
+        runtime.register(retained_entry);
+        for i in 0..9 {
+            let entry = retained_test_entry(&format!("done{i}"));
+            let (_token, generation) = entry.claim().expect("claim");
+            entry.settle(
+                generation,
+                retained_outcome(ChildRunOutcome {
+                    text: "done".to_string(),
+                    finish_reason: "end_turn".to_string(),
+                    ..Default::default()
+                }),
+            );
+            runtime.register(entry);
+        }
+        runtime.prune();
+        let entries = runtime.entries.lock().expect("registry mutex");
+        assert_eq!(entries.len(), 9, "8 finished kept + the retained entry");
+        assert!(
+            entries
+                .values()
+                .any(|e| e.state() == DispatchState::Retained),
+            "retained entry survives prune"
+        );
+    }
+
+    /// Sync e2e: the child reads a marker file (tool step), then the
+    /// provider drops mid-generation → inline result is an error
+    /// naming the resumable sessionID and the entry is Retained;
+    /// resuming by sessionID continues the same child session with
+    /// the step-1 tool result in the provider request.
+    #[tokio::test]
+    async fn retained_sync_error_is_resumable_and_resume_continues() {
+        let provider = distinguishing(
+            "parent-1",
+            vec![tool_call_step(
+                "c1",
+                serde_json::json!({"description": "investigate", "prompt": "read the marker"}),
+            )],
+            ChildBehavior::Text("must not run directly".to_string()),
+        );
+        provider
+            .child_steps
+            .lock()
+            .expect("child steps mutex")
+            .extend([
+                vec![
+                    ProviderPart::ToolCall {
+                        id: "cc1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "marker.txt"}).to_string(),
+                    },
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![
+                    ProviderPart::Text("partial findings".to_string()),
+                    ProviderPart::Error(ProviderError::http(
+                        429,
+                        "Too Many Requests",
+                        "provider returned 429 (Too Many Requests)",
+                        vec![],
+                    )),
+                ],
+                vec![
+                    ProviderPart::Text("resumed and finished".to_string()),
+                    ProviderPart::finish("end_turn"),
+                ],
+            ]);
+        let h = harness("retained-sync", provider.clone(), None);
+        std::fs::write(h.data_dir.join("marker.txt"), "marker-content").expect("marker fixture");
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "delegate",
+                "run-retained-1",
+            ),
+        )
+        .await
+        .expect("first parent run completes")
+        .expect("terminal payload");
+        assert!(!first.cancelled, "{first:?}");
+
+        let child_session_id = provider.child_requests()[0].session_id.clone();
+        let results = tool_results(&h, &h.parent_session);
+        let first_result = results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c1")
+            .expect("first subagent result persisted");
+        assert_eq!(
+            first_result["is_error"],
+            Value::Bool(true),
+            "{first_result}"
+        );
+        let content = first_result["content"].as_str().expect("result content");
+        assert!(content.contains("429"), "error text carried: {content}");
+        assert!(
+            content.contains(&child_session_id),
+            "resumable sessionID named: {content}"
+        );
+        assert!(content.contains("resumable"), "resumable marker: {content}");
+        assert!(content.contains("sessionID"), "sessionID marker: {content}");
+        // No report was recorded against the parent for the retained stop.
+        assert!(
+            subagent_reports(&h, &h.parent_session).is_empty(),
+            "retained settle records no report"
+        );
+
+        let runtime = h.supervisor.subagent_runtime().clone();
+        let entry = runtime
+            .entry_by_session(&h.parent_session, &child_session_id)
+            .expect("entry registered");
+        assert_eq!(entry.state(), DispatchState::Retained);
+        assert!(!entry.stop("the parent turn was cancelled"));
+        assert_eq!(entry.state(), DispatchState::Retained);
+
+        // Resume by sessionID with no model: continues the same
+        // child session and finishes.
+        provider
+            .parent_steps
+            .lock()
+            .expect("steps mutex")
+            .push_front((
+                tool_call_step(
+                    "c2",
+                    serde_json::json!({
+                        "description": "follow",
+                        "prompt": "continue",
+                        "sessionID": child_session_id,
+                    }),
+                ),
+                Duration::ZERO,
+            ));
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run(
+                &h.supervisor.workspace_token(),
+                &h.parent_session,
+                "continue delegate",
+                "run-retained-2",
+            ),
+        )
+        .await
+        .expect("second parent run completes")
+        .expect("terminal payload");
+        assert!(!second.cancelled, "{second:?}");
+
+        let results = tool_results(&h, &h.parent_session);
+        let second_result = results
+            .iter()
+            .find(|r| r["tool_call_id"] == "c2")
+            .expect("second subagent result persisted");
+        assert_eq!(
+            second_result["content"], "resumed and finished",
+            "{second_result}"
+        );
+        assert_ne!(
+            second_result["is_error"],
+            Value::Bool(true),
+            "{second_result}"
+        );
+        assert_eq!(entry.state(), DispatchState::Finished);
+
+        // Continuity + protocol validity of the resumed generation's
+        // first child request: the step-1 tool result is present and
+        // every tool call in the transcript has its result.
+        let child_requests = provider.child_requests();
+        assert!(
+            child_requests
+                .iter()
+                .all(|req| req.session_id == child_session_id),
+            "no new child session was created"
+        );
+        let resume_request = child_requests.last().expect("resume request");
+        let mut tool_call_ids: Vec<String> = Vec::new();
+        let mut tool_result_ids: Vec<String> = Vec::new();
+        let mut saw_marker_result = false;
+        for message in &resume_request.messages {
+            for part in &message.parts {
+                match part {
+                    proto::ContentPart::ToolCall(call) => {
+                        tool_call_ids.push(call.id.clone());
+                    }
+                    proto::ContentPart::ToolResult(result) => {
+                        tool_result_ids.push(result.tool_call_id.clone());
+                        if result.tool_call_id == "cc1" && result.content.contains("marker-content")
+                        {
+                            saw_marker_result = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_marker_result,
+            "resume request carries the step-1 tool result: calls={tool_call_ids:?} results={tool_result_ids:?}"
+        );
+        for call_id in &tool_call_ids {
+            assert!(
+                tool_result_ids.contains(call_id),
+                "dangling tool_use {call_id} in resume request (results: {tool_result_ids:?})"
+            );
+        }
     }
 }
