@@ -1189,6 +1189,296 @@ fn workspace_config_provider_key_malformed_json_is_400() {
 }
 
 #[test]
+fn workspace_config_provider_key_null_string_writes_empty_key() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go: explicit JSON null unmarshals into string as "" with no
+    // error (RawMessage("null")), so the write lands and answers 200.
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"string","api_key":null}"#,
+    );
+    assert_eq!(status, 200, "null string api_key: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["anthropic"]["api_key"], "",
+        "null string kind writes the empty key: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_null_oauth_writes_zero_token() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go: explicit null unmarshals into oauth.Token as the zero
+    // token; stored back out as the Token marshal (always-present
+    // access_token/expires_in/expires_at), and the non-openai
+    // api_key mirror is the empty access_token.
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"oauth","api_key":null}"#,
+    );
+    assert_eq!(status, 200, "null oauth api_key: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["anthropic"]["oauth"],
+        serde_json::json!({"access_token": "", "expires_in": 0, "expires_at": 0}),
+        "null oauth kind stores the zero-token marshal: {cfg}"
+    );
+    assert_eq!(
+        cfg["providers"]["anthropic"]["api_key"], "",
+        "non-openai zero token mirrors empty access_token: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_missing_api_key_is_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go: absent api_key leaves RawMessage nil; unmarshal fails
+    // with "unexpected end of JSON input" under either kind.
+    for (kind, expected) in [
+        (
+            "string",
+            "decode api key string: unexpected end of JSON input",
+        ),
+        (
+            "oauth",
+            "decode api key oauth token: unexpected end of JSON input",
+        ),
+    ] {
+        let body_in = format!(r#"{{"scope":0,"provider_id":"anthropic","kind":"{kind}"}}"#);
+        let (status, body) = post_provider_key(&server, &ws_id, &body_in);
+        assert_eq!(status, 400, "missing api_key ({kind}): {status} {body}");
+        assert_eq!(
+            json(&body)["message"],
+            expected,
+            "missing api_key ({kind}) text: {body}"
+        );
+    }
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_out_of_range_scope_lands_in_snapshot() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go: Scope is a plain int with no range validation; configPath
+    // defaults every non-workspace scope to the global file, so 99
+    // writes (globally) and answers 200. Rust lands it in the
+    // snapshot (documented accepted divergence).
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":99,"provider_id":"anthropic","kind":"string","api_key":"sk-99"}"#,
+    );
+    assert_eq!(status, 200, "scope 99 known workspace: {status} {body}");
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["anthropic"]["api_key"], "sk-99",
+        "scope 99 write landed: {cfg}"
+    );
+
+    // Unknown workspace beats scope: Go's backend lookup 404s
+    // before any scope handling.
+    let (status, body) = post_provider_key(
+        &server,
+        "no-such-workspace",
+        r#"{"scope":99,"provider_id":"anthropic","kind":"string","api_key":"sk-99"}"#,
+    );
+    assert_eq!(status, 404, "scope 99 unknown workspace: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "workspace not found",
+        "registry 404 shape: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_non_int_scope_is_decode_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go: unmarshal of a string into the int Scope fails the whole
+    // body decode.
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":"x","provider_id":"anthropic","kind":"string","api_key":"sk-x"}"#,
+    );
+    assert_eq!(status, 400, "non-int scope: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to decode request",
+        "Go body-decode text: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_token_wrong_type_fields_are_400() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go errors decoding a wrong-typed known oauth.Token field
+    // (and a non-object *OAuthClient) with the oauth decode text.
+    for token in [
+        r#"{"access_token":123}"#,
+        r#"{"expires_in":"x"}"#,
+        r#"{"client":"x"}"#,
+        r#"{"client":123}"#,
+    ] {
+        let body_in =
+            format!(r#"{{"scope":0,"provider_id":"anthropic","kind":"oauth","api_key":{token}}}"#);
+        let (status, body) = post_provider_key(&server, &ws_id, &body_in);
+        assert_eq!(status, 400, "wrong-typed token {token}: {status} {body}");
+        let message = json(&body)["message"]
+            .as_str()
+            .expect("error message")
+            .to_string();
+        assert!(
+            message.starts_with("decode api key oauth token: "),
+            "wrong-typed token {token}: {body}"
+        );
+    }
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_token_null_fields_accept_as_zero() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go: explicit nulls on known token fields are no-ops (zero
+    // values), so the token stores and the mirror is "".
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"oauth","api_key":{"access_token":null,"expires_in":null,"client":null}}"#,
+    );
+    assert_eq!(status, 200, "null token fields: {status} {body}");
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["anthropic"]["api_key"], "",
+        "null access_token mirrors empty: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_control_char_kind_uses_go_quoting() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Go %q escapes the control byte as \x01 (Rust {:?} would
+    // emit \u{1}); the error text must match Go's quoting.
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        "{\"scope\":0,\"provider_id\":\"anthropic\",\"kind\":\"a\\u0001b\",\"api_key\":\"sk\"}",
+    );
+    assert_eq!(status, 400, "control-char kind: {status} {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "unsupported api key kind \"a\\x01b\"",
+        "Go %q text: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_provider_key_publishes_config_changed_only_on_success() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    // A decode failure publishes nothing.
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"x","api_key":"sk"}"#,
+    );
+    assert_eq!(status, 400, "bad kind must fail: {status} {body}");
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("config_changed"),
+        "decode error publishes no config_changed: {drained:?}"
+    );
+
+    // A store success publishes exactly the config_changed frame.
+    let (status, body) = post_provider_key(
+        &server,
+        &ws_id,
+        r#"{"scope":0,"provider_id":"anthropic","kind":"string","api_key":"sk-sse"}"#,
+    );
+    assert_eq!(status, 200, "good provider-key: {status} {body}");
+    let frame = read_until(&mut sse, "config_changed", Duration::from_secs(5));
+    assert!(
+        frame.contains("data: {\"type\":\"config_changed\""),
+        "frame must be data: envelope: {frame:?}"
+    );
+    assert!(
+        frame.contains(&format!("\"workspace_id\":\"{ws_id}\"")),
+        "config_changed payload carries workspace_id: {frame:?}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
 fn explicit_server_refuses_idle_shutdown_and_keeps_workspaces() {
     // Go: `crush server` (no CRUSH_SPAWNED_SERVER) disables idle
     // shutdown; both control spellings decline even when idle.

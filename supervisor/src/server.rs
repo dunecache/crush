@@ -938,45 +938,103 @@ struct ConfigModelRequest {
     model: proto::SelectedModel,
 }
 
-/// `proto.ConfigProviderKeyRequest`: `kind` selects how the raw
-/// `api_key` JSON decodes (`string` or `oauth`), mirroring Go's
-/// `APIKeyKind`. `api_key` stays untyped here (Go `json.RawMessage`)
-/// so the decode step can reproduce `DecodeAPIKey`'s errors.
+/// `proto.ConfigProviderKeyRequest` core fields: `kind` selects
+/// how the raw `api_key` JSON decodes (`string` or `oauth`),
+/// mirroring Go's `APIKeyKind`. The `api_key` member itself is not
+/// decoded here: Go carries it as `json.RawMessage`, where an
+/// absent field (nil message, fails both kinds' unmarshal) differs
+/// from an explicit `"api_key":null` (present message, unmarshals
+/// to the zero value). The handler therefore decodes the body as a
+/// raw `Value` first and reads `api_key` presence off it.
 #[derive(Debug, Deserialize)]
 struct ConfigProviderKeyRequest {
-    #[serde(default)]
-    scope: i64,
+    /// Decoded for type parity only (a non-integer fails the body
+    /// decode); the value itself is never range-checked — see the
+    /// handler's scope note.
+    #[serde(default, rename = "scope")]
+    _scope: i64,
     #[serde(default, rename = "provider_id")]
     provider_id: String,
     #[serde(default)]
     kind: String,
-    #[serde(default)]
-    api_key: Option<Value>,
 }
 
 /// `oauth.Token` wire shape (`internal/oauth/token.go:29`), used
 /// only to validate an oauth-kind payload the way Go's
-/// `json.Unmarshal` into `oauth.Token` does (a wrong-typed known
-/// field is a decode error; unknown fields are ignored by both
-/// decoders). The stored snapshot value is the payload verbatim,
-/// so only `access_token` is ever read back.
+/// `json.Unmarshal` into `oauth.Token` does: a wrong-typed known
+/// field is a decode error, an explicit `null` on a known field is
+/// a no-op zero value (hence the `Option`s), and unknown fields are
+/// ignored by both decoders. The stored snapshot value is the
+/// payload verbatim, so only `access_token` is ever read back.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct OAuthTokenWire {
     #[serde(default)]
-    access_token: String,
+    access_token: Option<String>,
     #[serde(default)]
-    refresh_token: String,
+    refresh_token: Option<String>,
     #[serde(default)]
-    id_token: String,
+    id_token: Option<String>,
     #[serde(default)]
-    account_id: String,
+    account_id: Option<String>,
     #[serde(default)]
-    expires_in: i64,
+    expires_in: Option<i64>,
     #[serde(default)]
-    expires_at: i64,
+    expires_at: Option<i64>,
     #[serde(default)]
-    client: Option<Value>,
+    client: Option<OAuthClientWire>,
+}
+
+/// `oauth.OAuthClient` (`internal/oauth/token.go:20`): typed so a
+/// non-object `client` (or a wrong-typed client field) fails the
+/// oauth decode as Go's `*OAuthClient` unmarshal does, while an
+/// explicit `null` client or client field stays a zero value.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct OAuthClientWire {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    auth_url: Option<String>,
+    #[serde(default)]
+    token_url: Option<String>,
+    #[serde(default)]
+    auth_style: Option<i64>,
+}
+
+/// Go `%q` quoting for a string (`strconv.Quote`): double-quoted
+/// with Go escapes — `\"`, `\\`, `\n`, `\r`, `\t`, `\xNN` for
+/// control bytes (where Rust's `{:?}` would emit `\u{…}`),
+/// `\uXXXX`/`\UXXXXXXXX` for other non-printable runes, printable
+/// runes as-is. Used by `unsupported api key kind %q`.
+fn go_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() => {
+                let cp = c as u32;
+                if cp < 0x10000 {
+                    out.push_str(&format!("\\u{cp:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{cp:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// `ConfigProviderKeyRequest.DecodeAPIKey`
@@ -985,10 +1043,12 @@ struct OAuthTokenWire {
 /// `unsupported api key kind %q`. Error texts keep Go's prefixes
 /// (`decode api key string: …`, `decode api key oauth token: …`);
 /// the wrapped detail is this decoder's, where Go wraps
-/// `encoding/json`'s. A JSON `null` payload decodes to Go's zero
+/// `encoding/json`'s. `api_key` presence is the caller's raw
+/// extraction: `None` is an absent field (Go's nil `RawMessage`,
+/// which fails both kinds' unmarshal), while an explicit JSON
+/// `null` arrives as `Some(Value::Null)` and decodes to Go's zero
 /// value (empty string / zero token, which Go marshals back as
-/// the always-present token fields); an absent `api_key` fails
-/// as Go's empty-`RawMessage` unmarshal does.
+/// the always-present token fields).
 fn decode_provider_credential(
     kind: &str,
     api_key: Option<Value>,
@@ -1023,10 +1083,10 @@ fn decode_provider_credential(
                 .map_err(|e| format!("decode api key oauth token: {e}"))?;
             Ok(ProviderCredential::OAuth {
                 token: value,
-                access_token: wire.access_token,
+                access_token: wire.access_token.unwrap_or_default(),
             })
         }
-        other => Err(format!("unsupported api key kind {other:?}")),
+        other => Err(format!("unsupported api key kind {}", go_quote(other))),
     }
 }
 
@@ -1249,24 +1309,42 @@ async fn post_config_provider_key(
     AxumPath(id): AxumPath<String>,
     req: Request,
 ) -> Response {
-    let body: ConfigProviderKeyRequest = match read_json(req).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     // Go validation order (`handlePostWorkspaceConfigProviderKey`,
     // `internal/server/config.go:83`): decode the body (400
     // "failed to decode request"), then `DecodeAPIKey` (400 with
-    // its text), then the backend op. The scope check sits
-    // between the credential decode and the op, as on the sibling
-    // config endpoints; Go itself would only surface a bad scope
-    // from the store write.
-    let credential = match decode_provider_credential(&body.kind, body.api_key) {
+    // its text), then the backend op (workspace lookup 404s there,
+    // before any scope handling — `internal/backend/config.go:198`).
+    //
+    // The body decodes as a raw `Value` first so `api_key`
+    // *presence* survives: Go's `json.RawMessage` distinguishes an
+    // absent field (nil, fails both kinds' unmarshal) from an
+    // explicit `"api_key":null` (unmarshals to the zero value),
+    // which a typed `Option<Value>` field would collapse. The
+    // typed core decode then reproduces Go's body-decode failures
+    // (e.g. a non-integer `scope` fails the whole decode).
+    let raw: Value = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let body: ConfigProviderKeyRequest = match serde_json::from_value(raw.clone()) {
+        Ok(v) => v,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    let api_key = raw.get("api_key").cloned();
+    let credential = match decode_provider_credential(&body.kind, api_key) {
         Ok(c) => c,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg),
     };
-    if !valid_scope(body.scope) {
-        return error_response(StatusCode::BAD_REQUEST, "invalid scope");
-    }
+    // Scope mirrors Go exactly for this endpoint: `config.Scope`
+    // is a plain int with no unmarshal validation
+    // (`internal/config/scope.go:6`), and `configPath`
+    // (`store.go:373`) routes every non-`ScopeWorkspace` (1) int to
+    // the global file — so `scope:99` writes and answers 200, and
+    // an unknown workspace 404s in the op regardless of scope.
+    // Both scopes land in the one snapshot here (documented
+    // accepted divergence); a *non-integer* scope already failed
+    // the body decode above. The sibling config endpoints keep
+    // their `valid_scope` 400 (pre-existing divergence, unchanged).
     match state
         .registry
         .config_apply_provider_key(&id, &body.provider_id, credential)

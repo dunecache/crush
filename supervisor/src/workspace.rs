@@ -1319,7 +1319,7 @@ impl Registry {
     pub fn refresh_lock_for(&self, provider_id: &str) -> Arc<Mutex<()>> {
         self.refresh_locks
             .lock()
-            .expect("provider refresh lock map mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .entry(provider_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -1341,10 +1341,14 @@ impl Registry {
     ///   that field). The write runs under the per-provider
     ///   refresh lock (`withRefreshLock` parity).
     ///
-    /// Lock ordering: the refresh lock is always acquired BEFORE
-    /// the registry lock taken here (refresh-before-config-write);
-    /// the snapshot write itself is registry-internal, and no path
-    /// acquires a refresh lock while holding the registry lock.
+    /// Lock ordering: workspace existence is probed first (Go's
+    /// backend `GetWorkspace` 404s before the store write), then
+    /// the refresh lock is acquired (oauth branch) BEFORE the
+    /// registry lock taken for the write itself
+    /// (refresh-before-config-write); the snapshot write is
+    /// registry-internal, and no path acquires a refresh lock
+    /// while holding the registry lock. A workspace deleted
+    /// between probe and write still 404s at the write.
     ///
     /// Scope semantics (Go `SetConfigField(s)`/`RemoveConfigField`
     /// `store.go:402`): Go persists each field to the scope's
@@ -1377,17 +1381,24 @@ impl Registry {
         provider_id: &str,
         credential: ProviderCredential,
     ) -> Result<(), RegistryError> {
-        // Refresh-before-config-write ordering: the per-provider
-        // refresh lock is taken (oauth branch only, as in Go)
-        // before the registry lock inside the write below, and is
-        // held across that write.
+        // Lock-after-lookup ordering: probe workspace existence
+        // first (404 before any lock or scope handling, as in
+        // Go's backend), then take the per-provider refresh lock
+        // (oauth branch only, as in Go) before the registry lock
+        // of the write below, holding it across that write.
+        {
+            let inner = self.lock();
+            if !inner.workspaces.contains_key(workspace_id) {
+                return Err(RegistryError::NotFound);
+            }
+        }
         let refresh_lock = match &credential {
             ProviderCredential::OAuth { .. } => Some(self.refresh_lock_for(provider_id)),
             ProviderCredential::ApiKey(_) => None,
         };
         let _refresh_guard = refresh_lock
             .as_ref()
-            .map(|lock| lock.lock().expect("provider refresh mutex poisoned"));
+            .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
         let mut inner = self.lock();
         let ws = inner
             .workspaces
