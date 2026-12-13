@@ -110,7 +110,7 @@ pub const CRUSH_ENV_MARKERS: [(&str, &str); 3] =
 /// hanging on a nonexistent TTY. Always wins over inherited and
 /// caller-supplied values. The pinentry/ssh-askpass keys Go unions into
 /// `withNonInteractiveEnv`'s override set are stripped outright here
-/// (see [`PINENTRY_ASKPASS_ENV_KEYS`]); wrapper-value injection is
+/// (see `PINENTRY_ASKPASS_ENV_KEYS`); wrapper-value injection is
 /// deferred.
 pub const NONINTERACTIVE_ENV: [(&str, &str); 8] = [
     ("TERM", "xterm-256color"),
