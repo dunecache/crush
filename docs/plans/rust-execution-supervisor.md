@@ -43,16 +43,17 @@ Known limitations / follow-ons (honest status):
   `https://ai-gateway.vercel.sh/v1`) when no `base_url` is
   configured. The stub provider remains only behind
   `CRUSH_SUPERVISOR_STUB` for tests. Limitations: **Responses
-  selection is heuristic** — `provider_options.api`
-  (`responses`/`chat`) wins, else model-id prefixes (`gpt-5`, `o1`,
-  `o3`, `o4`) select Responses and everything else Chat. Per-model
-  wire routing uses the selected model's `models[].type` row from
-  the snapshot (Go `EffectiveType` parity, falling back to the
-  entry `type`), consulted for the opencode-zen/opencode-go
-  gateways and custom ids (and the openai kind's Responses pin);
-  the prefix heuristic above remains the fallback for the
-  openai/azure kinds when no wire type or `provider_options.api`
-  decides. **Vertex AI auth is deferred** —
+  selection follows Go per kind** — `provider_options.api`
+  (`responses`/`chat`) wins everywhere; the openai kind then
+  decides by per-model wire type (`models[].type` row wins over
+  entry `type`; any present non-`responses` wire pins Chat —
+  including legacy v2 names, which Go snapshots pre-normalize,
+  an accepted fixture-only divergence), falling back to a
+  faithful port of Go's
+  `IsResponsesModel` (69-id list + `gpt-(?:[4-9]|[1-9]\d)`
+  pattern) only when no wire type is present. Azure never
+  consults wire type (Go azure design: explicit api, else the
+  same `IsResponsesModel` port). **Vertex AI auth is deferred** —
   the `vertexai` provider id always fails fast as not-configured,
   as do gemini/google entries with oauth-only credentials or a
   Vertex-shaped (`projects/`) base; only the AI Studio API-key
