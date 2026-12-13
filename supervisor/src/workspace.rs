@@ -27,18 +27,42 @@ use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db, DbPool};
 use crate::proto;
 
-/// Shared outcome of one in-flight refresh-oauth attempt: every
-/// caller that joined the flight observes the same result (Go
+/// Typed outcome of one refresh-oauth flight, shared verbatim by
+/// the leader's supervised task and every joiner (Go
 /// `singleflight.Group` semantics in `RefreshOAuthToken`,
-/// `store.go:888`).
-pub type RefreshFlightResult = Result<(), String>;
+/// `store.go:888`). Write-back persistence failures stay typed so
+/// the server handler can map them through its
+/// `registry_err_response` (InvalidConfig → 400, NotFound → 404, …)
+/// exactly like the sibling config endpoints; the `failed to
+/// persist refreshed token: %w` wrap (Go `store.go:973`) is applied
+/// to the message at that boundary. Entry/exchange failures are the
+/// Go texts (`provider %s not found`, `provider %s does not have an
+/// OAuth token`, `failed to refresh OAuth token for provider %s:
+/// %w`) and map to 500 via `handleError` parity — except the
+/// workspace arm, which is 404.
+#[derive(Debug, Clone)]
+pub enum RefreshOutcome {
+    /// Exchange succeeded and the token was written back.
+    Ok,
+    /// Workspace missing (backend `GetWorkspace` 404).
+    WorkspaceNotFound,
+    /// Provider/entry/exchange failure text (500).
+    Failed(String),
+    /// Write-back store failure (mapped via `registry_err_response`
+    /// with the persist wrap on its message).
+    Persist(RegistryError),
+}
+
+/// Shared outcome of one in-flight refresh-oauth attempt.
+pub type RefreshFlightResult = RefreshOutcome;
 
 /// The single-flight cell one refresh attempt publishes into. The
 /// leader fills it once; joiners wait on it.
 pub type RefreshFlightCell = Arc<RefreshFlightCellInner>;
 
 /// One in-flight attempt's shared slot: the outcome plus the
-/// notification joiners wait on (set by the leader at completion).
+/// notification joiners wait on (set by the supervised flight task
+/// at completion — see `Registry::refresh_flight_begin`).
 pub struct RefreshFlightCellInner {
     result: std::sync::Mutex<Option<RefreshFlightResult>>,
     ready: tokio::sync::Notify,
@@ -58,20 +82,28 @@ impl RefreshFlightCellInner {
         self.ready.notify_waiters();
     }
 
-    /// Waits for the leader's outcome. Re-checks the slot after
-    /// every wakeup so a notification racing the publish cannot be
-    /// missed.
-    pub async fn wait_result(&self) -> Option<RefreshFlightResult> {
+    /// Waits for the supervised task's outcome. The notification is
+    /// enabled *before* the slot is re-checked (pin the `Notified`
+    /// future first, then read the slot, then await): a publish
+    /// racing the check can then neither be missed nor park the
+    /// waiter, since `enable` registers interest before the value
+    /// is read. Always resolves to the published outcome — the task
+    /// publishes on completion, on panic/cancel, and on drop-abort
+    /// alike (see `Registry::refresh_flight_finish` callers).
+    pub async fn wait_result(&self) -> RefreshFlightResult {
         loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(r) = self
                 .result
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
             {
-                return Some(r);
+                return r;
             }
-            self.ready.notified().await;
+            notified.await;
         }
     }
 }
@@ -445,17 +477,15 @@ pub struct Registry {
     /// A leaf lock: it is never held while acquiring another lock,
     /// so supervisors may mirror into it under their own lock.
     session_busy: Arc<Mutex<HashSet<(String, String)>>>,
-    /// Per-provider credential refresh locks (Go `withRefreshLock`):
-    /// one mutex per provider id, created on demand by
-    /// [`Registry::refresh_lock_for`]. A leaf lock map: the map
-    /// guard is dropped before the per-provider mutex is taken.
-    refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    /// Async twins of the per-provider refresh locks, for the
-    /// refresh-oauth exchange path (a network call must not block a
-    /// thread pool thread on a `std` mutex). Keyed identically to
-    /// `refresh_locks`; see [`Registry::refresh_lock_for_async`]
-    /// for the ordering between the two.
-    refresh_locks_async: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// THE per-provider credential refresh lock (Go
+    /// `withRefreshLock`): one `tokio` mutex per provider id,
+    /// created on demand by [`Registry::refresh_lock_for`], shared
+    /// by *both* credential writers — the provider-key oauth write
+    /// and the refresh-oauth exchange+write-back — so neither can
+    /// present or overwrite the other's token mid-cycle. A leaf
+    /// lock map: the map guard is dropped before the per-provider
+    /// mutex is taken.
+    refresh_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// In-flight refresh-oauth attempts, keyed by
     /// `workspace\0scope\0provider` (Go's singleflight key,
     /// `store.go:889`, widened with the workspace id because the
@@ -523,7 +553,6 @@ impl Registry {
             db_pool: Arc::new(DbPool::new()),
             session_busy: Arc::new(Mutex::new(HashSet::new())),
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
-            refresh_locks_async: Arc::new(Mutex::new(HashMap::new())),
             refresh_flights: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
         }
@@ -1398,57 +1427,44 @@ impl Registry {
         Ok(())
     }
 
-    /// The per-provider credential refresh lock (Go
+    /// The ONE per-provider credential refresh lock (Go
     /// `withRefreshLock` / `refreshLockPath` in
-    /// `internal/config/store.go`): one in-process mutex per
-    /// provider id, created on demand and shared by every clone of
-    /// this registry. The OAuth-token branch of
-    /// [`Registry::config_apply_provider_key`] holds it across the
-    /// credential write, and the refresh-oauth path reuses the same
-    /// locks around its token exchange, so a peer exchange cannot
-    /// land on top of a credential the user just stored
-    /// interactively. Unlike Go's cross-process flock (best-effort
-    /// deadlines: 10s on credential writes, 45s on refresh, running
-    /// the write anyway on timeout) this is process-local
-    /// coordination only: the mutex blocks until acquired and no
-    /// other supervisor process participates.
-    pub fn refresh_lock_for(&self, provider_id: &str) -> Arc<Mutex<()>> {
-        self.refresh_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(provider_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
-    /// Async twin of [`Registry::refresh_lock_for`] for the
-    /// refresh-oauth exchange path: one `tokio` mutex per provider
-    /// id, created on demand. Leaf lock map in the same pattern
-    /// (map guard dropped before the per-provider mutex is taken);
-    /// poisoned map mutexes recover via `into_inner`, matching the
-    /// sync map.
+    /// `internal/config/store.go`): one `tokio` mutex per provider
+    /// id, created on demand and shared by every clone of this
+    /// registry. Both credential writers take it:
     ///
-    /// Ordering between the twins: the sync lock (provider-key
-    /// oauth writes) and the async lock (refresh exchange + its
-    /// write-back) are never held at once by a single operation, and
-    /// the snapshot mutation itself is registry-internal — but the
-    /// two are *independent* mutexes, so a provider-key write can
-    /// still land while an exchange is in flight. The write-back at
-    /// exchange completion then overwrites `oauth` (and mirrors
-    /// `api_key` per the token-fields rule), which is exactly Go's
-    /// observable outcome when its best-effort flock times out and
-    /// the credential write runs anyway (`withRefreshLock`,
-    /// `store.go:1164`). Cross-process flock parity is not claimed:
-    /// Go's lock path derives from the global config data path
-    /// (`refreshLockPath`, `store.go:1181`:
-    /// `Dir(globalDataPath)/locks/<provider>.refresh.lock`), which
-    /// here would be the supervisor data dir — but the supervisor's
-    /// persisted-config store does not exist (snapshot-only, see
-    /// `config_apply_provider_key`), so there is no cross-process
-    /// disk token to adopt and no peer to exclude. In-process only,
-    /// documented divergence.
-    pub fn refresh_lock_for_async(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.refresh_locks_async
+    /// - the OAuth-token branch of
+    ///   [`Registry::config_apply_provider_key`] — acquired by the
+    ///   async server handler before the sync registry write (the
+    ///   handler *is* the async context; nothing blocks a runtime
+    ///   thread on a `std` mutex);
+    /// - the refresh-oauth exchange+write-back cycle — held across
+    ///   read–exchange–write by the supervised flight task.
+    ///
+    /// One shared instance means a provider-key oauth write cannot
+    /// land mid-exchange (the reuse/revocation hazard Go's
+    /// `withRefreshLock` exists to prevent): the write waits for the
+    /// exchange, or the exchange waits for the write and then reads
+    /// the fresh token. Lock ordering: the refresh lock is always
+    /// taken BEFORE the registry lock (refresh-before-config-write);
+    /// the snapshot read/write themselves are registry-internal and
+    /// brief. A leaf lock map: the map guard is dropped before the
+    /// per-provider mutex is taken; poisoned map mutexes recover via
+    /// `into_inner`.
+    ///
+    /// Unlike Go's cross-process flock (best-effort deadlines: 10s on
+    /// credential writes, 45s on refresh, running the write anyway on
+    /// timeout) this is process-local coordination only: it blocks
+    /// until acquired and no other supervisor process participates.
+    /// Cross-process flock parity is not claimed: Go's lock path
+    /// derives from the global config data path (`refreshLockPath`,
+    /// `store.go:1181`: `Dir(globalDataPath)/locks/<provider>.refresh.lock`),
+    /// but the supervisor's persisted-config store does not exist
+    /// (snapshot-only, see `config_apply_provider_key`), so there is
+    /// no cross-process disk token to adopt and no peer to exclude.
+    /// Documented divergence.
+    pub fn refresh_lock_for(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(provider_id.to_string())
@@ -1566,10 +1582,11 @@ impl Registry {
     /// post-login refetches). Hook-matcher validation with rollback,
     /// mirroring `config_apply_provider_key`.
     ///
-    /// The caller holds the per-provider async refresh lock and the
-    /// single flight across read–exchange–write, so this runs as
-    /// the last step of that cycle (refresh-before-config-write
-    /// ordering as in `config_apply_provider_key`).
+    /// The caller holds the per-provider refresh lock (the one
+    /// shared [`Registry::refresh_lock_for`] instance) across
+    /// read–exchange–write, so this runs as the last step of that
+    /// cycle (refresh-before-config-write ordering as in
+    /// `config_apply_provider_key`).
     pub fn config_apply_refreshed_token(
         &self,
         workspace_id: &str,
@@ -1617,12 +1634,15 @@ impl Registry {
     ///   the prior `api_key` (Go's token branch does *not* remove
     ///   `chatgpt_models` — the post-login catalog refetch owns
     ///   that field). The write runs under the per-provider
-    ///   refresh lock (`withRefreshLock` parity).
+    ///   refresh lock (`withRefreshLock` parity), acquired by the
+    ///   caller (the async server handler) before this call — the
+    ///   lock is a `tokio` mutex, so the sync write here must not
+    ///   take it itself.
     ///
     /// Lock ordering: workspace existence is probed first (Go's
     /// backend `GetWorkspace` 404s before the store write), then
-    /// the refresh lock is acquired (oauth branch) BEFORE the
-    /// registry lock taken for the write itself
+    /// the caller's refresh lock (oauth branch) is already held
+    /// BEFORE the registry lock taken for the write itself
     /// (refresh-before-config-write); the snapshot write is
     /// registry-internal, and no path acquires a refresh lock
     /// while holding the registry lock. A workspace deleted
@@ -1661,22 +1681,15 @@ impl Registry {
     ) -> Result<(), RegistryError> {
         // Lock-after-lookup ordering: probe workspace existence
         // first (404 before any lock or scope handling, as in
-        // Go's backend), then take the per-provider refresh lock
-        // (oauth branch only, as in Go) before the registry lock
-        // of the write below, holding it across that write.
+        // Go's backend). The per-provider refresh lock (oauth
+        // branch only, as in Go) is held by the caller across this
+        // call — see [`Registry::refresh_lock_for`].
         {
             let inner = self.lock();
             if !inner.workspaces.contains_key(workspace_id) {
                 return Err(RegistryError::NotFound);
             }
         }
-        let refresh_lock = match &credential {
-            ProviderCredential::OAuth { .. } => Some(self.refresh_lock_for(provider_id)),
-            ProviderCredential::ApiKey(_) => None,
-        };
-        let _refresh_guard = refresh_lock
-            .as_ref()
-            .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
         let mut inner = self.lock();
         let ws = inner
             .workspaces

@@ -32,7 +32,9 @@ use crush_supervisor::mcp::{McpError, McpState};
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
-use crush_supervisor::workspace::{ProviderCredential, RefreshOAuthError, Registry, RegistryError};
+use crush_supervisor::workspace::{
+    ProviderCredential, RefreshOAuthError, RefreshOutcome, Registry, RegistryError,
+};
 
 /// Message carried by every 501 fallback response.
 pub const NOT_IMPLEMENTED: &str = "not implemented in rust supervisor";
@@ -1339,6 +1341,25 @@ async fn post_config_provider_key(
     // accepted divergence); a *non-integer* scope already failed
     // the body decode above. The sibling config endpoints keep
     // their `valid_scope` 400 (pre-existing divergence, unchanged).
+    //
+    // The oauth branch takes the ONE shared per-provider refresh
+    // lock here, async (this handler is the async context; the sync
+    // registry write must not block on it), held across the write —
+    // the same lock instance the refresh-oauth exchange holds, so
+    // the two credential writers exclude each other exactly as Go's
+    // `withRefreshLock` flock does. Probe order is preserved: the
+    // registry op 404s an unknown workspace *after* the decode
+    // steps above, as Go's backend does; the guard is simply taken
+    // before the op runs (Go takes its flock inside the store op,
+    // after the backend's `GetWorkspace`).
+    let refresh_lock_arc;
+    let _refresh_guard = match &credential {
+        ProviderCredential::OAuth { .. } => {
+            refresh_lock_arc = state.registry.refresh_lock_for(&body.provider_id);
+            Some(refresh_lock_arc.lock().await)
+        }
+        ProviderCredential::ApiKey(_) => None,
+    };
     match state
         .registry
         .config_apply_provider_key(&id, &body.provider_id, credential)
@@ -1358,31 +1379,57 @@ async fn post_config_provider_key(
     }
 }
 
-/// One refresh-oauth attempt as the single-flight leader:
+/// [`RefreshOutcome`] → HTTP response. Publish-on-success stays
+/// the caller's job; `Ok` here is the empty 200 the handler then
+/// publishes over. Persist failures keep their typed status via
+/// `registry_err_response`, message carrying the Go
+/// `failed to persist refreshed token: ` wrap.
+fn refresh_outcome_response(outcome: RefreshOutcome) -> Response {
+    match outcome {
+        RefreshOutcome::Ok => Response::new(Body::empty()),
+        RefreshOutcome::WorkspaceNotFound => {
+            error_response(StatusCode::NOT_FOUND, "workspace not found")
+        }
+        RefreshOutcome::Failed(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        RefreshOutcome::Persist(err) => {
+            let wrapped = match &err {
+                RegistryError::InvalidConfig(msg) => RegistryError::InvalidConfig(format!(
+                    "failed to persist refreshed token: {msg}"
+                )),
+                RegistryError::Db(msg) => {
+                    RegistryError::Db(format!("failed to persist refreshed token: {msg}"))
+                }
+                // A unit variant carries no message to wrap; keep
+                // its typed status (a NotFound mid-write-back is a
+                // workspace deleted between read and write — still
+                // a 404).
+                RegistryError::NotFound => RegistryError::NotFound,
+                other => RegistryError::Db(format!("failed to persist refreshed token: {other}")),
+            };
+            registry_err_response(wrapped)
+        }
+    }
+}
+
+/// One refresh-oauth attempt (the supervised flight task body):
 /// read the stored refresh token, run the provider exchange, write
-/// the new token back — the whole cycle under the per-provider
-/// async refresh lock (Go holds its cross-process flock across the
-/// same cycle, `refreshOAuthTokenLocked` `store.go:899`; here the
-/// lock is in-process only, see
-/// [`Registry::refresh_lock_for_async`]). Errors carry the Go texts:
-/// `provider %s not found`, `provider %s does not have an OAuth
-/// token`, and exchange failures wrapped as `failed to refresh OAuth
-/// token for provider %s: %w` (`store.go:964`). Nothing is written
-/// and nothing publishes on error; the handler publishes only after
-/// a shared success, and only the leader's caller re-enters this
-/// function for the write-back's own registry errors (invalid hook
-/// matcher → 400, as on the sibling config endpoints).
+/// the new token back — the whole cycle under the ONE shared
+/// per-provider refresh lock (Go holds its cross-process flock
+/// across the same cycle, `refreshOAuthTokenLocked` `store.go:899`;
+/// here the lock is in-process only, see `Registry::refresh_lock_for`).
+/// Nothing is written on entry/exchange error paths; the handler
+/// publishes only after a shared `Ok`.
 async fn run_refresh_oauth_exchange(
     registry: &Registry,
     workspace_id: &str,
     provider_id: &str,
-) -> Result<(), String> {
-    let lock = registry.refresh_lock_for_async(provider_id);
+) -> RefreshOutcome {
+    let lock = registry.refresh_lock_for(provider_id);
     let _guard = lock.lock().await;
     let refresh_token = match registry.config_oauth_refresh_token(workspace_id, provider_id) {
         Ok(t) => t,
-        Err(RefreshOAuthError::WorkspaceNotFound) => return Err("workspace not found".to_string()),
-        Err(e) => return Err(e.to_string()),
+        Err(RefreshOAuthError::WorkspaceNotFound) => return RefreshOutcome::WorkspaceNotFound,
+        Err(e) => return RefreshOutcome::Failed(e.to_string()),
     };
     let token =
         match crush_supervisor::oauth_exchange::exchange_with_provider(provider_id, &refresh_token)
@@ -1390,15 +1437,14 @@ async fn run_refresh_oauth_exchange(
         {
             Ok(t) => t,
             Err(inner) => {
-                return Err(format!(
+                return RefreshOutcome::Failed(format!(
                     "failed to refresh OAuth token for provider {provider_id}: {inner}"
                 ));
             }
         };
     match registry.config_apply_refreshed_token(workspace_id, provider_id, &token) {
-        Ok(()) => Ok(()),
-        Err(RegistryError::NotFound) => Err("workspace not found".to_string()),
-        Err(e) => Err(e.to_string()),
+        Ok(()) => RefreshOutcome::Ok,
+        Err(e) => RefreshOutcome::Persist(e),
     }
 }
 
@@ -1425,24 +1471,48 @@ async fn post_config_refresh_oauth(
     // concurrent calls for the same (workspace, scope, provider)
     // share one exchange; the leader publishes the shared outcome
     // and every caller maps it the same way.
+    //
+    // The leader runs the attempt in a *supervised* task that
+    // outlives the leader's own handler future: a leader client
+    // disconnecting mid-exchange does NOT cancel the exchange for
+    // joiners (Go's `singleflight.Do` has no abandonment path at
+    // all — the caller's goroutine runs the fn to completion). The
+    // task publishes its outcome into the shared cell and removes
+    // the map entry on every exit path — normal completion, panic,
+    // or abort (a finisher awaiting the JoinHandle converts panic /
+    // cancellation into a shared `Err` outcome) — so joiners always
+    // wake and the key is always freed. The detached leader caller
+    // simply observes its own disconnect; joiners and later callers
+    // see the completed attempt (or start a fresh flight).
     let scope = body._scope;
     let (cell, is_leader) = state
         .registry
         .refresh_flight_begin(&id, scope, &body.provider_id);
-    let outcome: Result<(), String> = if is_leader {
-        let result = run_refresh_oauth_exchange(&state.registry, &id, &body.provider_id).await;
-        state
-            .registry
-            .refresh_flight_finish(&id, scope, &body.provider_id, &cell, result.clone());
-        result
-    } else {
-        match cell.wait_result().await {
-            Some(r) => r,
-            None => Err("refresh attempt lost".to_string()),
-        }
-    };
+    if is_leader {
+        let registry = state.registry.clone();
+        let ws_id = id.clone();
+        let provider_id = body.provider_id.clone();
+        let cell_t = cell.clone();
+        tokio::spawn(async move {
+            let join = tokio::spawn({
+                let registry = registry.clone();
+                let ws_id = ws_id.clone();
+                let provider_id = provider_id.clone();
+                async move { run_refresh_oauth_exchange(&registry, &ws_id, &provider_id).await }
+            });
+            let outcome = match join.await {
+                Ok(outcome) => outcome,
+                Err(e) if e.is_panic() => RefreshOutcome::Failed(
+                    "failed to refresh OAuth token for provider (exchange panicked)".to_string(),
+                ),
+                Err(_) => RefreshOutcome::Failed("refresh attempt lost".to_string()),
+            };
+            registry.refresh_flight_finish(&ws_id, scope, &provider_id, &cell_t, outcome);
+        });
+    }
+    let outcome = cell.wait_result().await;
     match outcome {
-        Ok(()) => {
+        RefreshOutcome::Ok => {
             // Success-only side effect, mirroring Go's
             // `Backend.RefreshOAuthToken` (`internal/backend/config.go:224`):
             // publish `config_changed` (Go also signals auth
@@ -1452,8 +1522,7 @@ async fn post_config_refresh_oauth(
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
         }
-        Err(ref msg) if msg == "workspace not found" => error_response(StatusCode::NOT_FOUND, msg),
-        Err(ref msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        other => refresh_outcome_response(other),
     }
 }
 
@@ -3397,6 +3466,35 @@ fn socket_addr_abstract(name: &str) -> (libc::sockaddr_un, libc::socklen_t) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fix round 1 (IMPORTANT): a refresh write-back store failure
+    /// maps through `registry_err_response` (InvalidConfig → 400)
+    /// with Go's `failed to persist refreshed token: %w` wrap
+    /// (store.go:973) — not a stringified 500. The e2e ingress
+    /// paths all validate first, so this branch is pinned here at
+    /// the mapper construction site.
+    #[tokio::test]
+    async fn refresh_persist_failure_maps_typed_with_wrap() {
+        let resp = refresh_outcome_response(RefreshOutcome::Persist(RegistryError::InvalidConfig(
+            "hook PreToolUse[0]: invalid matcher regex \"[\": error parsing regexp: missing closing ]: `[`"
+                .to_string(),
+        )));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("failed to persist refreshed token: hook PreToolUse[0]:"),
+            "persist wrap text: {body}"
+        );
+
+        let resp = refresh_outcome_response(RefreshOutcome::Persist(RegistryError::NotFound));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let resp = refresh_outcome_response(RefreshOutcome::WorkspaceNotFound);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
 
     /// `serve` re-binding: an unbound (fail-closed `new()`) state must
     /// guard a TCP listener; raw `router(new())` must already reject

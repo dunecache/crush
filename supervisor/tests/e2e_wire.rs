@@ -2139,6 +2139,347 @@ fn workspace_config_refresh_oauth_concurrent_collapses_to_one_exchange() {
     server.shutdown_and_wait();
 }
 
+/// Raw HTTP request on a fresh unix connection whose stream the
+/// caller keeps (to drop it mid-flight, simulating a client
+/// disconnect). Returns the stream after writing the request.
+fn raw_request_stream(server: &Server, path: &str, body: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(&server.sock).expect("connect");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    stream
+}
+
+#[test]
+fn workspace_config_refresh_oauth_leader_disconnect_joiner_still_completes() {
+    // Fix round 1 (CRITICAL 1): the flight leader runs in a
+    // supervised task that outlives the leader's handler future.
+    // Dropping the leader's connection mid-exchange must not wedge
+    // joiners: the joiner observes the completed attempt, and a
+    // later call starts a fresh flight.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        true,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    let path = format!("/v1/workspaces/{ws_id}/config/refresh-oauth");
+    let body = refresh_oauth_body(0, "hyper");
+
+    // Leader: raw request whose stream we drop while the exchange
+    // is gated at the mock.
+    let leader_stream = raw_request_stream(&server, &path, &body);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mock.hit_count() == 0 {
+        assert!(Instant::now() < deadline, "exchange never reached the mock");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Joiner on its own thread; the leader disconnect lands while
+    // both are parked on the gated exchange.
+    let sock = server.sock.clone();
+    let (path_c, body_c) = (path.clone(), body.clone());
+    let joiner = std::thread::spawn(move || {
+        http_on(&sock, "POST", &path_c, Some(&body_c)).expect("joiner refresh")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    drop(leader_stream);
+
+    // Releasing the gate lets the supervised task finish; the
+    // joiner must wake with the shared success, not hang.
+    mock.release_gate();
+    let (status, resp) = joiner.join().expect("joiner thread");
+    assert_eq!(
+        status, 200,
+        "joiner completes after leader drop: {status} {resp}"
+    );
+    assert_eq!(mock.hit_count(), 1, "still exactly one exchange");
+
+    // The flight entry is gone: a fresh call starts a new flight
+    // and exchanges again (now with the rotated refresh token).
+    let (status, resp) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(
+        status, 200,
+        "fresh flight after leader drop: {status} {resp}"
+    );
+    assert_eq!(mock.hit_count(), 2, "later call ran a fresh exchange");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_blocked_behind_provider_key_write() {
+    // Fix round 1 (CRITICAL 2): ONE shared per-provider lock for
+    // both credential writers. A refresh that arrives while a
+    // provider-key oauth write is in progress must present the
+    // *written* refresh token, never the pre-write one.
+    //
+    // Ordering seam: the provider-key handler acquires the lock
+    // asynchronously before its write; to observe the window we
+    // instead hold the exchange at the gated mock and issue the
+    // provider-key write concurrently — the write must wait for
+    // the exchange (same lock), and the *second* refresh must
+    // present the provider-key-written token.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-refreshed","refresh_token":"rt-refreshed","expires_in":3600}"#,
+        true,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+
+    // First refresh: gated mid-exchange, holding the shared lock.
+    let sock = server.sock.clone();
+    let path = format!("/v1/workspaces/{ws_id}/config/refresh-oauth");
+    let body = refresh_oauth_body(0, "hyper");
+    let (sock_c, path_c, body_c) = (sock.clone(), path.clone(), body.clone());
+    let first = std::thread::spawn(move || {
+        http_on(&sock_c, "POST", &path_c, Some(&body_c)).expect("first refresh")
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mock.hit_count() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "first exchange never reached the mock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Provider-key oauth write with a NEW refresh token: must block
+    // behind the in-flight exchange (shared lock), not land now.
+    let sock2 = server.sock.clone();
+    let ws2 = ws_id.clone();
+    let writer = std::thread::spawn(move || {
+        let body = r#"{"scope":0,"provider_id":"hyper","kind":"oauth","api_key":{"access_token":"at-written","refresh_token":"rt-written","expires_in":3600,"expires_at":9999999999}}"#;
+        http_on(
+            &sock2,
+            "POST",
+            &format!("/v1/workspaces/{ws2}/config/provider-key"),
+            Some(body),
+        )
+        .expect("provider-key write")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Release the first exchange; the writer then lands, and a
+    // second refresh must present rt-written (not rt-refreshed).
+    mock.release_gate();
+    let (status, resp) = first.join().expect("first refresh thread");
+    assert_eq!(status, 200, "first refresh: {status} {resp}");
+    let (status, resp) = writer.join().expect("writer thread");
+    assert_eq!(status, 200, "provider-key write: {status} {resp}");
+
+    let (status, resp) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 200, "second refresh: {status} {resp}");
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 2, "two exchanges total: {hits:?}");
+    assert!(
+        hits[1].contains(r#""refresh_token":"rt-written""#),
+        "second refresh presents the provider-key-written token: {}",
+        hits[1]
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_persist_failure_is_400_with_wrap() {
+    // Fix round 1 (IMPORTANT): write-back store errors map through
+    // `registry_err_response` (InvalidConfig → 400) with Go's
+    // `failed to persist refreshed token: %w` wrap (store.go:973).
+    // Every ingress (create, config/set, provider-key, refresh
+    // write-back) validates hook matchers, so an invalid matcher
+    // cannot be present in a live snapshot to make the write-back
+    // itself fail — the wrapped-400 branch is pinned at the mapper
+    // by the server.rs unit test
+    // `refresh_persist_failure_maps_typed_with_wrap`. This e2e pins
+    // the reachable half of the contract: the invalid matcher is
+    // refused at set time (400), the snapshot stays valid, and a
+    // refresh over it succeeds and writes back normally.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "hyper",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/set"),
+        Some(r#"{"scope":0,"key":"hooks","value":{"PreToolUse":[{"matcher":"[","hooks":[]}]}}"#),
+    )
+    .expect("seed invalid hook");
+    assert_eq!(
+        status, 400,
+        "invalid matcher refused at set time: {status} {body}"
+    );
+    assert!(
+        json(&body)["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("invalid matcher regex")),
+        "validation text: {body}"
+    );
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 200, "refresh over valid snapshot: {status} {body}");
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(cfg["providers"]["hyper"]["oauth"]["access_token"], "at-new");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_hyper_mistyped_token_fields_error() {
+    // Fix round 1 (minor): hyper unmarshals directly into
+    // oauth.Token — a wrong-typed known field is an unmarshal
+    // error (`unmarshal response: %w`), not a coercion to zero.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":"soon"}"#,
+        false,
+    );
+    let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
+    let ws_id = create_ws(&server);
+    let old_token =
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#;
+    seed_oauth_token(&server, &ws_id, "hyper", old_token);
+    let before = get_workspace_config(&server, &ws_id);
+
+    let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
+    assert_eq!(status, 500, "mistyped hyper fields: {status} {body}");
+    let msg = json(&body)["message"]
+        .as_str()
+        .expect("message")
+        .to_string();
+    assert!(
+        msg.contains("failed to refresh OAuth token for provider hyper: unmarshal response:"),
+        "Go unmarshal-error shape: {msg}"
+    );
+
+    let after = get_workspace_config(&server, &ws_id);
+    assert_eq!(before, after, "snapshot unchanged on unmarshal failure");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_refresh_oauth_openai_jwt_account_fallback_rules() {
+    // Fix round 1 (minor): account extraction mirrors Go —
+    // fallback to the access token only when the ID token fails to
+    // parse; a parseable ID token without an account claim yields
+    // an empty account (no fallback); a JWT must have exactly 3
+    // segments.
+    fn b64url(s: &str) -> String {
+        use std::io::Write as _;
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let bytes = s.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            if chunk.len() > 1 {
+                out.push(T[(n >> 6) as usize & 63] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(T[n as usize & 63] as char);
+            }
+        }
+        let _ = std::io::stdout().flush();
+        out
+    }
+    let jwt = |payload: &str| format!("h.{}.s", b64url(payload));
+
+    // Case A: ID token unparseable (2 segments) → access-token
+    // fallback extracts the account.
+    let id_bad = "only.two";
+    let access_good = jwt(r#"{"chatgpt_account_id":"acct-access"}"#);
+    let mock_a = TokenMock::spawn(
+        200,
+        &format!(r#"{{"access_token":"{access_good}","id_token":"{id_bad}","expires_in":3600}}"#),
+        false,
+    );
+    let mut server_a = spawn_with_token_env(
+        "CRUSH_OPENAI_TOKEN_URL",
+        &format!("{}/oauth/token", mock_a.base_url),
+    );
+    let ws_a = create_ws(&server_a);
+    seed_oauth_token(
+        &server_a,
+        &ws_a,
+        "openai",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+    let (status, body) = post_refresh_oauth(&server_a, &ws_a, &refresh_oauth_body(0, "openai"));
+    assert_eq!(status, 200, "case A: {status} {body}");
+    let cfg_a = get_workspace_config(&server_a, &ws_a);
+    assert_eq!(
+        cfg_a["providers"]["openai"]["oauth"]["account_id"], "acct-access",
+        "unparseable ID token falls back to access token: {cfg_a}"
+    );
+    server_a.shutdown_and_wait();
+
+    // Case B: ID token parses but has no account claim → empty
+    // account, NO fallback (even though the access token has one).
+    let id_no_claim = jwt(r#"{"sub":"user-1"}"#);
+    let access_with_claim = jwt(r#"{"chatgpt_account_id":"acct-access"}"#);
+    let mock_b = TokenMock::spawn(
+        200,
+        &format!(
+            r#"{{"access_token":"{access_with_claim}","id_token":"{id_no_claim}","expires_in":3600}}"#
+        ),
+        false,
+    );
+    let mut server_b = spawn_with_token_env(
+        "CRUSH_OPENAI_TOKEN_URL",
+        &format!("{}/oauth/token", mock_b.base_url),
+    );
+    let ws_b = create_ws(&server_b);
+    seed_oauth_token(
+        &server_b,
+        &ws_b,
+        "openai",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
+    );
+    let (status, body) = post_refresh_oauth(&server_b, &ws_b, &refresh_oauth_body(0, "openai"));
+    assert_eq!(status, 200, "case B: {status} {body}");
+    let cfg_b = get_workspace_config(&server_b, &ws_b);
+    assert!(
+        cfg_b["providers"]["openai"]["oauth"]
+            .get("account_id")
+            .is_none(),
+        "parseable ID token without claim yields no account (omitempty): {cfg_b}"
+    );
+    server_b.shutdown_and_wait();
+}
+
 #[test]
 fn workspace_config_refresh_oauth_malformed_json_is_400() {
     let mut server = Server::spawn();

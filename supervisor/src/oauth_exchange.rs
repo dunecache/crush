@@ -174,8 +174,25 @@ fn client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-async fn read_body(resp: reqwest::Response) -> String {
-    resp.text().await.unwrap_or_default()
+/// Go bounds every token-response read at 1MiB
+/// (`io.LimitReader(resp.Body, 1<<20)`) and surfaces read failures
+/// as exchange errors (`read token response: %w`,
+/// `openai/oauth.go:165`; hyper `read response: %w`).
+const MAX_TOKEN_BODY: usize = 1 << 20;
+
+async fn read_body(resp: reqwest::Response) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    use futures_util::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("read token response: {e}"))?;
+        if buf.len() + chunk.len() > MAX_TOKEN_BODY {
+            buf.extend_from_slice(&chunk[..MAX_TOKEN_BODY - buf.len()]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Form-grant refresh shared by openai and xai (Go `requestToken` in
@@ -213,7 +230,7 @@ async fn form_refresh(
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let body = read_body(resp).await;
+    let body = read_body(resp).await?;
     if status != 200 {
         return Err(exchange_error(status, &body));
     }
@@ -270,30 +287,39 @@ fn form_encode(s: &str) -> String {
 /// Go `openai.ParseJWTClaims` + `ExtractAccountID`
 /// (`openai/oauth.go:209`): decode the JWT payload segment without
 /// verifying; `chatgpt_account_id` wins over the nested
-/// `https://api.openai.com/auth` claim. The ID token is tried first,
-/// the access token as fallback.
+/// `https://api.openai.com/auth` claim. The ID token is tried first;
+/// the access token is the fallback *only* when ID-token parsing
+/// fails (Go: `if err != nil || claims == nil` — a successfully
+/// parsed ID token with no account claim yields an empty account
+/// and does NOT fall back).
 fn extract_openai_account_id(id_token: &str, access_token: &str) -> String {
-    for tok in [id_token, access_token] {
-        if let Some(acct) = jwt_account_id(tok) {
-            return acct;
-        }
+    match jwt_claims(id_token) {
+        Some(claims) => account_from_claims(&claims),
+        None => match jwt_claims(access_token) {
+            Some(claims) => account_from_claims(&claims),
+            None => String::new(),
+        },
     }
-    String::new()
 }
 
-fn jwt_account_id(token: &str) -> Option<String> {
-    let mut parts = token.splitn(3, '.');
-    let _header = parts.next()?;
-    let payload_b64 = parts.next()?;
-    if payload_b64.is_empty() || parts.next().is_none() {
+/// Parses a JWT's payload claims, mirroring Go `ParseJWTClaims`:
+/// the token must split into exactly 3 dot-separated segments with
+/// a non-empty payload; the payload is base64url-decoded (RawURLEncoding,
+/// then URLEncoding) and JSON-unmarshalled.
+fn jwt_claims(token: &str) -> Option<Value> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 || parts[1].is_empty() {
         return None;
     }
-    let payload = decode_base64url(payload_b64)?;
-    let claims: Value = serde_json::from_slice(&payload).ok()?;
+    let payload = decode_base64url(parts[1])?;
+    serde_json::from_slice(&payload).ok()
+}
+
+fn account_from_claims(claims: &Value) -> String {
     if let Some(v) = claims.get("chatgpt_account_id").and_then(Value::as_str)
         && !v.is_empty()
     {
-        return Some(v.to_string());
+        return v.to_string();
     }
     claims
         .get("https://api.openai.com/auth")
@@ -301,6 +327,7 @@ fn jwt_account_id(token: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
+        .unwrap_or_default()
 }
 
 fn decode_base64url(s: &str) -> Option<Vec<u8>> {
@@ -329,33 +356,48 @@ async fn hyper_exchange(refresh_token: &str) -> Result<Value, String> {
         .await
         .map_err(|e| format!("execute request: {e}"))?;
     let status = resp.status().as_u16();
-    let text = read_body(resp).await;
+    let text = read_body(resp).await?;
     if status != 200 {
         return Err(exchange_error(status, &text));
     }
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("unmarshal response: {e}"))?;
-    let get_str = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
-    let expires_at_in = v.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+    // Go unmarshals directly into `oauth.Token`: a wrong-typed known
+    // field is an unmarshal error, not a silent zero. Decode through
+    // a typed wire struct (nulls accept as zero, unknown fields are
+    // ignored by both decoders) and re-marshal with struct order.
+    #[derive(serde::Deserialize)]
+    struct HyperTokenWire {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        id_token: Option<String>,
+        #[serde(default)]
+        account_id: Option<String>,
+        #[serde(default)]
+        expires_in: Option<i64>,
+        #[serde(default)]
+        expires_at: Option<i64>,
+        #[serde(default)]
+        client: Option<Value>,
+    }
+    let wire: HyperTokenWire =
+        serde_json::from_str(&text).map_err(|e| format!("unmarshal response: {e}"))?;
+    let expires_in = wire.expires_in.unwrap_or(0);
+    let expires_at_in = wire.expires_at.unwrap_or(0);
     let expires_at = set_expires_at(expires_in, expires_at_in);
-    let client = v.get("client").filter(|c| !c.is_null()).cloned();
     let mut tok = match token_value(
-        &get_str("access_token"),
-        &get_str("refresh_token"),
-        &get_str("id_token"),
-        &get_str("account_id"),
+        &wire.access_token.unwrap_or_default(),
+        &wire.refresh_token.unwrap_or_default(),
+        &wire.id_token.unwrap_or_default(),
+        &wire.account_id.unwrap_or_default(),
         expires_in,
         expires_at,
     ) {
         Value::Object(m) => m,
         _ => unreachable!(),
     };
-    if let Some(client) = client {
+    if let Some(client) = wire.client {
         tok.insert("client".to_string(), client);
     }
     Ok(Value::Object(tok))
@@ -385,7 +427,7 @@ async fn copilot_exchange(github_token: &str) -> Result<Value, String> {
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let text = read_body(resp).await;
+    let text = read_body(resp).await?;
     if status == 403 {
         return Err("github copilot not available".to_string());
     }
