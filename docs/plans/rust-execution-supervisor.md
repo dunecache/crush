@@ -94,12 +94,21 @@ Known limitations / follow-ons (honest status):
   not apply (`execute` has since landed as its own tool — see the
   P4 bullet; turtle remains an explicit non-port; the shell
   *tool*'s blocklist scan landed in P4);
-  **pinentry/askpass env deferred** — Go's `withNonInteractiveEnv`
-  also forces the integrated pinentry (`GitWrapperEnv`) and ssh
-  askpass (`AskpassEnv`) variables on every shell execution; the
-  Rust core ports only the noninteractive core list plus the Crush
-  markers and `HERDR_*` stripping, so those pinentry/askpass
-  overrides are not applied yet; the shell ***tool* dispatch** over
+  **pinentry/askpass env stripped, wrapper wiring deferred** —
+  Go's `withNonInteractiveEnv` replaces the integrated pinentry
+  (`GitWrapperEnv`) and ssh askpass (`AskpassEnv`) variables on
+  every shell execution when its integrations are enabled (in the
+  Go app/TUI process, whose dialogs serve the prompts over Go's
+  own wire); the Rust core strips exactly those seven redirect
+  keys from inherited and caller env (deletion, not blanking;
+  indexed `GIT_CONFIG_*_1+` survive inert without
+  `GIT_CONFIG_COUNT`, Go parity), so stale redirects from a
+  parent Go process never leak into Rust-spawned shells (hooks
+  included, via the same shell core). The wrapper/dialog wiring
+  itself (pinentry/askpass servers + hidden subcommands) is not
+  ported — the supervisor receives no integration state; prompts
+  in Rust-served shells use the system gpg/ssh defaults. The
+  shell ***tool* dispatch** over
   this runner landed in P4; first-message titling on the
   shell path falls back to **title-only** (`"$ <command>"` on an
   untitled session) when small-model titling (landed in P5) yields
