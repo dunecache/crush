@@ -562,20 +562,30 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
 - **Compaction/summarization/titling:** in Rust v1 — the run loop
   owns summarize (manual via endpoint; auto budget-triggered at
   step boundaries (#117) and as a context-overflow backstop). The
-  budget trigger is Go's `StopWhen` verbatim: fires when
+  budget trigger's predicate is Go's `StopWhen` verbatim: fires when
   `cw - (prompt + completion) <= threshold`, the threshold being a
   20_000-token buffer for `cw > 200_000` and `int64(cw * 0.2)`
-  otherwise; `cw` is the selected model's `context_window` from
+  otherwise; `cw` is the RUN model's `context_window` from
   the snapshot provider catalogs (`models`, then
-  `chatgpt_models`, then `grok_models`), and `cw = 0`
-  (unknown/absent) never triggers; `disable_auto_summarize`
-  blocks it. Each trigger is bounded once per turn (the overflow
-  backstop still fires once after a budget compaction in the same
-  turn); a `PreCompact` denial errors the run (`compaction blocked
+  `chatgpt_models`, then `grok_models`) — the workspace selected
+  model's, or a subagent override model's own catalog window
+  threaded through its run options (`Some(0)` for an unknown
+  override window never triggers and does not fall back to the
+  workspace window) — and `cw = 0` (unknown/absent) never
+  triggers; `disable_auto_summarize` blocks it. The predicate's
+  inputs are the session's cumulative persisted prompt+completion
+  totals (Rust accumulates per-step usage where Go's
+  `updateSessionTokenCounters` assigns it; assign-semantics parity
+  is follow-up #123). Each trigger is bounded once per turn (the
+  overflow backstop still fires once after a budget compaction in
+  the same turn, and a budget compaction may likewise still fire
+  after an overflow compaction — the once-flags are independent);
+  a `PreCompact` denial errors the run (`compaction blocked
   by hook[: reason]`, no summary row) rather than ending it
   quietly. Re-injecting the original prompt on step>=2
   continuations after a mid-turn budget compaction is follow-up
-  #122. Small-model titling uses synced config. Retry's overflow
+  #122 (the same step>=2 prompt re-injection gap applies to the
+  overflow-path rebuild). Small-model titling uses synced config. Retry's overflow
   exclusion depends on this existing.
 - **Unsupported providers/transports:** per-workspace routing, not
   per-run. A workspace whose selected provider has no Rust client
