@@ -991,7 +991,21 @@ fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) ->
         Some("responses") => true,
         Some("chat") => false,
         _ if wire_type.is_empty() => is_responses_model(model),
-        _ => wire_type == "responses",
+        // Legacy v2 type names normalize first (Go
+        // `NormalizeProviderType`, `internal/config/load.go:44-54`):
+        // `openai`/`azure` mean responses; the compat/gateway
+        // legacy names mean completions.
+        _ => {
+            let normalized = match wire_type {
+                "openai" | "azure" => "responses",
+                "openai-compat" | "openrouter" | "vercel" | "google" | "google-vertex" => {
+                    "completions"
+                }
+                "anthropic" | "bedrock" => "messages",
+                other => other,
+            };
+            normalized == "responses"
+        }
     }
 }
 
@@ -3357,19 +3371,20 @@ mod tests {
         assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
         assert!(resolve_provider(&snap, &selected("openai", "gpt-4o-mini")).is_ok());
 
-        // openai legacy type is a present non-`responses` wire
-        // value: it pins Chat for any id (dedicated tests pin the
-        // override matrix and the wire-absent port fallback).
+        // openai legacy type normalizes to responses (Go
+        // `NormalizeProviderType`): it pins Responses for any id
+        // (dedicated tests pin the override matrix and the
+        // wire-absent port fallback).
         let snap = snapshot(serde_json::json!({
             "openai": {"type": "openai", "api_key": "k"}
         }));
         let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-4o-mini"))
-            .expect("openai chat row resolves");
-        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && !cfg.responses);
-        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
-        let cfg = resolve_provider_config(&snap, &selected("openai", "gpt-5"))
             .expect("openai legacy row resolves");
-        assert!(!cfg.responses, "present legacy wire pins Chat over gpt-5");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock && cfg.responses);
+        assert_eq!(cfg.base_url, OPENAI_DEFAULT_BASE_URL);
+        let cfg = resolve_provider_config(&snap, &selected("openai", "claude-x"))
+            .expect("openai legacy row resolves for any id");
+        assert!(cfg.responses, "legacy openai wire normalizes to responses over any id");
 
         // bedrock + completions -> Bedrock client (env-only
         // credentials; the default base names the us-east-1 host with
