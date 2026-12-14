@@ -233,7 +233,8 @@ Known limitations / follow-ons (honest status):
   forwarding has landed for the OpenAI Responses and Anthropic
   clients (server-tool advertise/decode/replay, provider-executed
   parts never dispatched locally; Bedrock shares the decode/replay
-  path but never advertises, as in Go); no production wiring registers
+  path but its tools builder never advertises a supplied def —
+  no production wiring registers
   a provider-defined tool today, so nothing advertises it
   unprompted — parity with Go.
   Limitations: the MCP host (#115) has landed (stdio lifecycle,

@@ -759,8 +759,9 @@ impl ChunkState {
         };
         let mut parts = Vec::new();
         // Provider-executed web_search pairs ride before the
-        // local function calls (Go emits content in item order;
-        // text already streamed immediate, calls land here).
+        // local function calls unconditionally (text already
+        // streamed immediate, calls land here; Go's Generate
+        // path likewise defers function calls to the end).
         for (id, action) in &self.web_search {
             parts.push(ProviderPart::ToolCall {
                 id: id.clone(),
