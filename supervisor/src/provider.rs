@@ -2000,7 +2000,14 @@ pub fn provider_from_resolved_config(
             AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
                 .with_auth_style(cfg.anthropic_auth)
                 .with_request_timeout(cfg.request_timeout)
-                .with_effort(cfg.effort.clone());
+                // Go keys vertexai options as `google`
+                // (`servingProvider`, coordinator_options.go), so
+                // the delegated Anthropic client never sees an
+                // effort (`prepareParams` reads only the
+                // `anthropic` options key): the vertex publisher
+                // route drops effort, every other anthropic
+                // route (incl. copilot messages-wire) keeps it.
+                .with_effort(if cfg.vertex { None } else { cfg.effort.clone() });
         if cfg.vertex {
             // Anthropic publisher route: same resolved SA
             // credentials/project/location as the Gemini route

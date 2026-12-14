@@ -4316,3 +4316,87 @@ async fn vertex_claude_token_failure_is_clean_error() {
         "no publisher request is sent without a token"
     );
 }
+
+#[tokio::test]
+async fn vertex_claude_route_drops_reasoning_effort_like_go() {
+    // Go keys vertexai options as `google` (servingProvider), so
+    // the delegated Anthropic client never sees an effort: the
+    // publisher body carries no output_config/thinking even when
+    // the selected model carries reasoning_effort.
+    // NOTE: GOOGLE_APPLICATION_CREDENTIALS / CRUSH_GOOGLE_TOKEN_URL
+    // are process-wide; no other test in this binary reads them
+    // (vertex tests construct clients with explicit token URIs),
+    // and both are restored below before the assertions.
+    let (token_base, _token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(3600)],
+        1,
+        None,
+    )
+    .await;
+    let (base, cap) = spawn_mock(200, vec![], vec![vertex_anthropic_sse_body()]).await;
+    // SAFETY: serialized by COPILOT_TOKEN_ENV_LOCK; restored below.
+    unsafe { std::env::set_var("CRUSH_GOOGLE_TOKEN_URL", format!("{token_base}/token")) }
+    let pem = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vertex_test_private.pem"
+    ))
+    .expect("read test SA private key fixture");
+    let sa_path = std::env::temp_dir().join(format!(
+        "crush-vertex-effort-sa-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &sa_path,
+        serde_json::json!({
+            "type": "service_account",
+            "client_email": "vertex-effort@test.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": format!("{token_base}/token"),
+            "project_id": "proj",
+        })
+        .to_string(),
+    )
+    .expect("write SA fixture");
+    unsafe {
+        std::env::set_var(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            sa_path.display().to_string(),
+        )
+    }
+    let snap = serde_json::json!({
+        "providers": {
+            "vertexai": {"id": "vertexai", "type": "completions", "base_url": base}
+        },
+        "models": {"large": {"model": "claude-x", "provider": "vertexai"}}
+    });
+    let sel = serde_json::json!({
+        "model": "claude-x", "provider": "vertexai", "reasoning_effort": "high"
+    });
+    let provider = resolve_provider(&snap, &sel).expect("vertexai claude resolves");
+    let parts = collect_dyn_ctx(&provider, request("hello"), &ctx()).await;
+    unsafe {
+        std::env::remove_var("CRUSH_GOOGLE_TOKEN_URL");
+        std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+    }
+    let _ = std::fs::remove_file(&sa_path);
+    assert!(
+        parts
+            .iter()
+            .any(|part| matches!(part, ProviderPart::Text(text) if text.contains("Hel"))),
+        "claude vertex streams: {parts:?}"
+    );
+    let cap = cap.lock().expect("publisher capture");
+    assert!(
+        cap.request_line
+            .contains("publishers/anthropic/models/claude-x:streamRawPredict"),
+        "anthropic publisher route: {}",
+        cap.request_line
+    );
+    assert!(
+        cap.body.get("output_config").is_none() && cap.body.get("thinking").is_none(),
+        "no effort fields on the vertex-claude body (Go parity): {}",
+        cap.body
+    );
+}
