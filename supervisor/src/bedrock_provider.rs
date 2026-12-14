@@ -11,14 +11,14 @@
 //!
 //! A port of Go's `internal/agent/liteprovider/anthropic`
 //! `sendBedrock` + `sseTranslatingBody`, narrowed to the
-//! supervisor contract: credentials resolve through the local
-//! legs of the AWS credential chain Go uses
+//! supervisor contract: credentials resolve through the full
+//! AWS credential chain Go uses
 //! ([`BedrockCredentials::resolve_chain`]: snapshot bearer,
 //! env bearer, env static keys, shared-profile static keys,
-//! profile `credential_process`). The remote legs (SSO,
-//! container credentials, IMDS) are not read yet (#112 T2
-//! slots them into the leg order documented on
-//! [`CredentialLeg`]).
+//! SSO portal exchange, profile `credential_process`,
+//! container credentials endpoint, IMDS role credentials —
+//! remote legs bounded by one shared deadline, leg order
+//! documented on [`CredentialLeg`]).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -186,7 +186,7 @@ fn resolve_chain_with_ctx(ctx: &mut CredentialChainCtx) -> Option<BedrockCredent
 ///   over the config file's same-profile fields (SDK
 ///   `mergeSections`, `shared_config.go:824-925`).
 /// - `Sso`: IAM Identity Center portal exchange
-///   ([`resolve_sso_credentials`]). In the SDK order this
+///   ([`resolve_sso_leg`]). In the SDK order this
 ///   sits between profile static keys and
 ///   `credential_process` (`resolve_credentials.go:165-178`);
 ///   note Crush clears the SDK bearer-token provider, so an
@@ -197,7 +197,7 @@ fn resolve_chain_with_ctx(ctx: &mut CredentialChainCtx) -> Option<BedrockCredent
 ///   (`~/.aws/login/cache`, sha256-named), a token file
 ///   embedding temporary credentials directly, and a
 ///   DPoP-signed refresh against the signin service — none
-///   of the SSO shapes above, so T2 leaves it unimplemented
+///   of the SSO shapes above, so it stays unimplemented
 ///   (documented residual). SDK order position is between
 ///   SSO and `credential_process` (`resolve_credentials.go:
 ///   176-179`).
@@ -206,12 +206,12 @@ fn resolve_chain_with_ctx(ctx: &mut CredentialChainCtx) -> Option<BedrockCredent
 ///   180-184`), executed per the process-credentials
 ///   protocol on [`run_credential_process`].
 /// - `ContainerCredentials`: ECS/EKS container endpoint
-///   ([`resolve_container_credentials`]). In the SDK order
+///   ([`resolve_container_leg`]). In the SDK order
 ///   this follows the process leg inside profile resolution
 ///   (`resolve_credentials.go:188-196`: relative URI, then
 ///   full URI).
 /// - `Imds`: EC2 instance metadata role credentials
-///   ([`resolve_imds_credentials`]), the SDK profile
+///   ([`resolve_imds_leg`]), the SDK profile
 ///   fallthrough (`resolve_credentials.go:198-202`).
 #[derive(Clone, Copy, Debug)]
 enum CredentialLeg {
@@ -553,6 +553,39 @@ fn container_auth_token() -> Option<String> {
     Some(token)
 }
 
+/// Which container endpoint source the env selected
+/// (relative joined to the link-local base, or a full URI
+/// still to be validated inside the worker).
+enum ContainerSource {
+    Relative(String),
+    Full(String),
+}
+
+/// Validates a FULL_URI inside the remote worker: scheme
+/// must be http/https, and http hosts must pass the
+/// allowlist (loopback/ECS/EKS link-locals, DNS-resolved
+/// hostnames included — `resolveLocalHTTPCredProvider`,
+/// `resolve_credentials.go:312-337`). Runs on the spawned
+/// worker thread so hostname DNS resolution (which can
+/// stall on a broken resolver for the OS timeout) is
+/// bounded by the shared `recv_timeout` deadline like
+/// every other remote-leg cost; the IP-literal fast path
+/// never touches DNS either way.
+fn validate_full_uri(url: &str) -> Option<()> {
+    let (scheme, hostname) = parse_scheme_host(url)?;
+    match scheme.as_str() {
+        "http" => {
+            if host_is_allowed(&hostname)? {
+                Some(())
+            } else {
+                None
+            }
+        }
+        "https" => Some(()),
+        _ => None,
+    }
+}
+
 /// Container leg: relative URI (joined to the ECS
 /// link-local endpoint, no host validation — the host is
 /// hardcoded) wins over full URI (host-validated for http;
@@ -560,35 +593,43 @@ fn container_auth_token() -> Option<String> {
 /// `resolve_credentials.go:312-337`), then a GET with the
 /// optional `Authorization` token header (endpointcreds
 /// client middleware). SDK order: relative, then full
-/// (`resolve_credentials.go:188-196`).
+/// (`resolve_credentials.go:188-196`). The sync part only
+/// picks the source; FULL_URI validation (incl. DNS) and
+/// the auth-token file read run inside the worker so the
+/// shared deadline bounds them.
 fn resolve_container_leg(ctx: &mut CredentialChainCtx) -> Option<BedrockCredentials> {
-    let url = match non_empty_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
-        Some(relative) => container_endpoint_url(&relative),
-        None => {
-            let full = non_empty_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")?;
-            let (scheme, hostname) = parse_scheme_host(&full)?;
-            if scheme == "http" && !host_is_allowed(&hostname)? {
-                return None;
-            }
-            if scheme != "http" && scheme != "https" {
-                return None;
-            }
-            full
+    let source = match non_empty_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+        Some(relative) => ContainerSource::Relative(container_endpoint_url(&relative)),
+        None => ContainerSource::Full(non_empty_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")?),
+    };
+    ctx.run_remote(move |budget| fetch_container_credentials(&source, budget))
+}
+
+/// Worker body for the container leg (see
+/// [`resolve_container_leg`]): validates a full URI, reads
+/// the auth token, GETs, and parses endpoint credentials.
+fn fetch_container_credentials(
+    source: &ContainerSource,
+    budget: Duration,
+) -> Option<SigV4Credentials> {
+    let url = match source {
+        ContainerSource::Relative(url) => url.as_str(),
+        ContainerSource::Full(url) => {
+            validate_full_uri(url)?;
+            url.as_str()
         }
     };
     let auth_token = container_auth_token()?;
-    ctx.run_remote(move |budget| {
-        let client = remote_client(budget)?;
-        let mut request = client.get(&url);
-        if !auth_token.is_empty() {
-            request = request.header("Authorization", &auth_token);
-        }
-        let reply = http_do(request)?;
-        if reply.status != 200 {
-            return None;
-        }
-        parse_endpoint_credentials(&reply.body)
-    })
+    let client = remote_client(budget)?;
+    let mut request = client.get(url);
+    if !auth_token.is_empty() {
+        request = request.header("Authorization", &auth_token);
+    }
+    let reply = http_do(request)?;
+    if reply.status != 200 {
+        return None;
+    }
+    parse_endpoint_credentials(&reply.body)
 }
 
 /// IMDS leg gate: `AWS_EC2_METADATA_DISABLED=true`
@@ -619,7 +660,10 @@ const IMDS_TOKEN_TTL_SECS: &str = "300";
 /// (first line is the role name), GET role credentials.
 /// The SDK's retryer is not reproduced (deadline-bounded
 /// single attempts; deviation documented at
-/// [`REMOTE_CRED_TIMEOUT`]).
+/// [`REMOTE_CRED_TIMEOUT`]). The credentials payload
+/// must carry `Code` equal-folding "Success" — anything
+/// else (including absent) is an error response
+/// (`ec2rolecreds/requestCred`, `provider.go:224`).
 fn fetch_imds_credentials(
     endpoint: &str,
     v1_disabled: bool,
@@ -665,6 +709,23 @@ fn fetch_imds_credentials(
     }
     let creds = http_do(creds_request)?;
     if creds.status != 200 {
+        return None;
+    }
+    // `Code` must equal-fold "Success" (absent fails too):
+    // `ec2rolecreds/requestCred` errors with the body's
+    // Code/Message otherwise (`provider.go:224-231`). The
+    // container endpoint shape has no such requirement, so
+    // the check lives here, not in the shared parser.
+    let code_ok = serde_json::from_slice::<serde_json::Value>(&creds.body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("Code")
+                .and_then(serde_json::Value::as_str)
+                .map(|code| code.eq_ignore_ascii_case("Success"))
+        })
+        .unwrap_or(false);
+    if !code_ok {
         return None;
     }
     parse_endpoint_credentials(&creds.body)
@@ -853,7 +914,12 @@ fn sso_refresh(
     // Write back: tmp file beside the cache, original mode
     // preserved where the platform exposes it, then rename
     // over the cache (SDK `storeCachedToken`).
-    let tmp_path = format!("{cache_path}.tmp-{}", std::process::id());
+    // Unique per attempt (pid + monotonic counter): two
+    // resolutions refreshing concurrently must not share one
+    // tmp path (SDK suffixes a nanosecond timestamp).
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let attempt = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp_path = format!("{cache_path}.tmp-{}-{attempt}", std::process::id());
     let serialized = serde_json::to_string(token_file).ok()?;
     std::fs::write(&tmp_path, serialized).ok()?;
     #[cfg(unix)]
@@ -3381,7 +3447,7 @@ mod tests {
             (
                 200,
                 vec![],
-                "{\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"imds-token\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+                "{\"Code\":\"Success\",\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"imds-token\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
             ),
         ]);
         env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &base);
@@ -3632,7 +3698,7 @@ mod tests {
             (
                 200,
                 vec![],
-                "{\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+                "{\"Code\":\"Success\",\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
             ),
         ]);
         env.set(
@@ -3679,7 +3745,7 @@ mod tests {
             (
                 200,
                 vec![],
-                "{\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+                "{\"Code\":\"Success\",\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
             ),
         ]);
         env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &base);
@@ -3731,6 +3797,69 @@ mod tests {
         // shape (logincreds): the leg stays stubbed.
         env.write("config", "[default]\nlogin_session = my-login\n");
         assert_eq!(BedrockCredentials::resolve_chain(None), None);
+    }
+
+    #[test]
+    fn container_full_uri_disallowed_ip_literal_falls_through_bounded() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("container-disallowed");
+        // Non-loopback public IP literal: the allowlist
+        // rejects inside the worker (no DNS, no HTTP
+        // attempt) and resolution falls through promptly.
+        env.set(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "http://10.0.0.1/creds",
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(BedrockCredentials::resolve_chain(None), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "disallowed FULL_URI must fall through promptly: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn imds_code_failure_yields_none_code_success_yields_creds() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("imds-code");
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+        let put = (
+            200,
+            vec![(
+                "x-aws-ec2-metadata-token-ttl-seconds".to_string(),
+                "300".to_string(),
+            )],
+            "tok".to_string(),
+        );
+        let (base, captured) = spawn_mock_http(vec![
+            put.clone(),
+            (200, vec![], "my-role\n".to_string()),
+            (
+                200,
+                vec![],
+                "{\"Code\":\"Failure\",\"Message\":\"boom\",\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+            ),
+            put,
+            (200, vec![], "my-role\n".to_string()),
+            (
+                200,
+                vec![],
+                "{\"Code\":\"Success\",\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+            ),
+        ]);
+        env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &base);
+        // Code:"Failure" (even with keys present) is an
+        // error response (`ec2rolecreds` requires Success).
+        let mut ctx = CredentialChainCtx::new(None);
+        assert_eq!(CredentialLeg::Imds.resolve(&mut ctx), None);
+        // Code:"Success" yields the credentials.
+        let mut ctx = CredentialChainCtx::new(None);
+        assert_eq!(
+            CredentialLeg::Imds.resolve(&mut ctx),
+            Some(sigv4("AKIDIMDS", "imds-secret", Some("t")))
+        );
+        assert_eq!(captured.lock().expect("capture mutex").len(), 6);
     }
 
     #[test]
