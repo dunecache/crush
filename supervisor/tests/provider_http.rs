@@ -4323,10 +4323,12 @@ async fn vertex_claude_route_drops_reasoning_effort_like_go() {
     // the delegated Anthropic client never sees an effort: the
     // publisher body carries no output_config/thinking even when
     // the selected model carries reasoning_effort.
-    // NOTE: GOOGLE_APPLICATION_CREDENTIALS / CRUSH_GOOGLE_TOKEN_URL
-    // are process-wide; no other test in this binary reads them
-    // (vertex tests construct clients with explicit token URIs),
-    // and both are restored below before the assertions.
+    // NOTE: GOOGLE_APPLICATION_CREDENTIALS is process-wide; no
+    // other test in this binary reads it (vertex tests construct
+    // clients with explicit token URIs), and it is restored
+    // below before the assertions. The SA fixture's token_uri
+    // already points at the mock, so no env override seam is
+    // needed here.
     let (token_base, _token_cap) = spawn_mock_n(
         200,
         vec![("content-type".to_string(), "application/json".to_string())],
@@ -4336,8 +4338,6 @@ async fn vertex_claude_route_drops_reasoning_effort_like_go() {
     )
     .await;
     let (base, cap) = spawn_mock(200, vec![], vec![vertex_anthropic_sse_body()]).await;
-    // SAFETY: serialized by COPILOT_TOKEN_ENV_LOCK; restored below.
-    unsafe { std::env::set_var("CRUSH_GOOGLE_TOKEN_URL", format!("{token_base}/token")) }
     let pem = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/vertex_test_private.pem"
@@ -4377,7 +4377,6 @@ async fn vertex_claude_route_drops_reasoning_effort_like_go() {
     let provider = resolve_provider(&snap, &sel).expect("vertexai claude resolves");
     let parts = collect_dyn_ctx(&provider, request("hello"), &ctx()).await;
     unsafe {
-        std::env::remove_var("CRUSH_GOOGLE_TOKEN_URL");
         std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
     }
     let _ = std::fs::remove_file(&sa_path);
