@@ -409,6 +409,8 @@ struct AccumulatingBlock {
 pub(crate) struct EventState {
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
     blocks: HashMap<i64, AccumulatingBlock>,
     /// Latest non-empty `stop_reason` from `message_delta`,
     /// retained until `message_stop` emits the finish.
@@ -434,13 +436,34 @@ impl EventState {
         let mut parts = Vec::new();
         match event.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_start" => {
-                if let Some(input_tokens) = event
+                // Go liteprovider anthropic stream: the whole
+                // `message_start` usage (input + the disjoint
+                // cache buckets) is retained; `message_delta`
+                // later overwrites only the output count.
+                let usage = event
                     .get("message")
                     .and_then(|message| message.get("usage"))
+                    .cloned();
+                if let Some(input_tokens) = usage
+                    .as_ref()
                     .and_then(|usage| usage.get("input_tokens"))
                     .and_then(Value::as_i64)
                 {
                     self.input_tokens = input_tokens;
+                }
+                if let Some(cache_read_tokens) = usage
+                    .as_ref()
+                    .and_then(|usage| usage.get("cache_read_input_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    self.cache_read_tokens = cache_read_tokens;
+                }
+                if let Some(cache_creation_tokens) = usage
+                    .as_ref()
+                    .and_then(|usage| usage.get("cache_creation_input_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    self.cache_creation_tokens = cache_creation_tokens;
                 }
             }
             "content_block_start" => {
@@ -581,10 +604,17 @@ impl EventState {
         }
         parts.push(ProviderPart::Finish {
             reason: map_stop_reason(&stop_reason),
+            // Go anthropic `toFantasy`: total spans the input,
+            // output, and both disjoint cache buckets.
             usage: Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
-                total_tokens: self.input_tokens + self.output_tokens,
+                total_tokens: self.input_tokens
+                    + self.output_tokens
+                    + self.cache_read_tokens
+                    + self.cache_creation_tokens,
+                cache_read_tokens: self.cache_read_tokens,
+                cache_creation_tokens: self.cache_creation_tokens,
             },
         });
         parts
@@ -878,7 +908,7 @@ mod tests {
         let mut state = EventState::default();
         assert!(consume_parts(
             &mut state,
-            r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}"#,
         )
         .is_empty());
         // A still-open tool block (no content_block_stop) and two
@@ -914,10 +944,14 @@ mod tests {
                 },
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
+                    // Total spans input + output + both cache
+                    // buckets (Go anthropic `toFantasy`): 7+9+3+2.
                     usage: Usage {
                         input_tokens: 7,
                         output_tokens: 9,
-                        total_tokens: 16,
+                        total_tokens: 21,
+                        cache_read_tokens: 3,
+                        cache_creation_tokens: 2,
                     },
                 },
             ]

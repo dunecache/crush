@@ -821,6 +821,34 @@ pub(crate) fn budget_trigger(
     remaining <= threshold && !disabled
 }
 
+/// Go `contextTokens` (`internal/agent/agent.go`): the size of
+/// the prompt the provider processed for a step. Providers with
+/// disjoint cache buckets report them outside `input_tokens`
+/// (see [`Usage`]); the OpenAI chat client leaves the cache
+/// fields zero because its `prompt_tokens` already include
+/// cached tokens, so the sum counts every prompt token once.
+pub(crate) fn context_tokens(usage: &Usage) -> i64 {
+    usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens
+}
+
+/// Go `updateSessionTokenCounters` nonzero-only assign: the
+/// completion counter takes the step's output iff it is nonzero,
+/// and the prompt counter takes [`context_tokens`] iff nonzero.
+/// A zero-usage step leaves both counters intact.
+fn assign_token_counters(
+    last_prompt_tokens: &mut i64,
+    last_completion_tokens: &mut i64,
+    usage: &Usage,
+) {
+    if usage.output_tokens != 0 {
+        *last_completion_tokens = usage.output_tokens;
+    }
+    let prompt_tokens = context_tokens(usage);
+    if prompt_tokens != 0 {
+        *last_prompt_tokens = prompt_tokens;
+    }
+}
+
 /// Outcome of one step-boundary budget-compaction evaluation.
 enum BudgetCompactOutcome {
     /// Predicate false (or already compacted this turn).
@@ -6140,6 +6168,15 @@ impl Supervisor {
         // the Go `StopWhen` predicate fires at most once per turn
         // here (Go compacts once, after its loop breaks).
         let mut budget_compacted = false;
+        // Last-step token counters for the budget predicate (Go
+        // `updateSessionTokenCounters` assign semantics): each
+        // finished step assigns nonzero prompt/completion counts
+        // here instead of accumulating session totals, so the
+        // predicate approximates current-context occupancy. Reset
+        // from the summary rollup after a successful compaction
+        // (the two compact-success sites below).
+        let mut last_prompt_tokens: i64 = 0;
+        let mut last_completion_tokens: i64 = 0;
 
         'steps: loop {
             step_idx += 1;
@@ -6446,13 +6483,21 @@ impl Supervisor {
                         .await
                     {
                         Ok(()) => {
+                            // Carry the rollup totals out with the
+                            // rebuild so the budget counters reset
+                            // to the post-compact session values
+                            // (Go's summary-rollup overwrite).
                             let rebuilt = match self.with_db(|db| db.get_session(session_id)) {
-                                Ok(Some(fresh)) => self.messages_from_summary(&fresh),
+                                Ok(Some(fresh)) => self.messages_from_summary(&fresh).map(|msgs| {
+                                    (fresh.prompt_tokens, fresh.completion_tokens, msgs)
+                                }),
                                 Ok(None) => Err("session not found".to_string()),
                                 Err(err) => Err(err),
                             };
-                            if let Ok(msgs) = rebuilt {
+                            if let Ok((prompt_tokens, completion_tokens, msgs)) = rebuilt {
                                 history = msgs;
+                                last_prompt_tokens = prompt_tokens;
+                                last_completion_tokens = completion_tokens;
                                 step_messages.clear();
                                 step_idx = step_idx.saturating_sub(1);
                                 synthetic_user =
@@ -6525,6 +6570,11 @@ impl Supervisor {
             if usage.input_tokens != 0 || usage.output_tokens != 0 || usage.total_tokens != 0 {
                 self.add_session_usage(session_id, &usage);
             }
+            // Go assigns the per-step counters in `OnStepFinish`
+            // (`updateSessionUsage`) before the `StopWhen`
+            // predicate runs; mirror that here so the budget
+            // evaluations below see this step's usage.
+            assign_token_counters(&mut last_prompt_tokens, &mut last_completion_tokens, &usage);
 
             // Tool dispatch is gated on a tool_use finish: tool calls
             // streamed in a step that ends any other way never run.
@@ -6688,6 +6738,8 @@ impl Supervisor {
                         session_id,
                         run_token,
                         budget_compacted,
+                        last_prompt_tokens,
+                        last_completion_tokens,
                         opts.context_window,
                     )
                     .await
@@ -6695,14 +6747,22 @@ impl Supervisor {
                     BudgetCompactOutcome::NotDue => {}
                     BudgetCompactOutcome::Compacted => {
                         budget_compacted = true;
+                        // Carry the rollup totals out with the
+                        // rebuild so the budget counters reset to
+                        // the post-compact session values (Go's
+                        // summary-rollup overwrite).
                         let rebuilt = match self.with_db(|db| db.get_session(session_id)) {
-                            Ok(Some(fresh)) => self.messages_from_summary(&fresh),
+                            Ok(Some(fresh)) => self
+                                .messages_from_summary(&fresh)
+                                .map(|msgs| (fresh.prompt_tokens, fresh.completion_tokens, msgs)),
                             Ok(None) => Err("session not found".to_string()),
                             Err(err) => Err(err),
                         };
                         match rebuilt {
-                            Ok(msgs) => {
+                            Ok((prompt_tokens, completion_tokens, msgs)) => {
                                 history = msgs;
+                                last_prompt_tokens = prompt_tokens;
+                                last_completion_tokens = completion_tokens;
                                 step_messages.clear();
                                 step_idx = step_idx.saturating_sub(1);
                                 synthetic_user =
@@ -6791,7 +6851,14 @@ impl Supervisor {
             // PreCompact block or a summarize failure ends the run as
             // an error instead.
             match self
-                .maybe_budget_compact(session_id, run_token, budget_compacted, opts.context_window)
+                .maybe_budget_compact(
+                    session_id,
+                    run_token,
+                    budget_compacted,
+                    last_prompt_tokens,
+                    last_completion_tokens,
+                    opts.context_window,
+                )
                 .await
             {
                 BudgetCompactOutcome::NotDue | BudgetCompactOutcome::Compacted => {}
@@ -7115,9 +7182,11 @@ impl Supervisor {
         ConfigSnapshot::from_value(self.config_snapshot_value()).disable_auto_summarize()
     }
 
-    /// Evaluates the budget predicate against the session's persisted
-    /// prompt/completion totals and, when it fires (and compaction has
-    /// not already run this turn), compacts once via
+    /// Evaluates the budget predicate against the run's last-step
+    /// prompt/completion counters (Go `StopWhen` over the assigned
+    /// session counters, not the cumulative persisted totals, which
+    /// remain display/cost state) and, when it fires (and compaction
+    /// has not already run this turn), compacts once via
     /// `summarize_inner(Auto)` under the run token — the overflow
     /// path's calling pattern (no busy registration: the turn is
     /// already active). Callers invoke this after the step's usage is
@@ -7130,16 +7199,13 @@ impl Supervisor {
         session_id: &str,
         run_token: &CancellationToken,
         already_compacted: bool,
+        prompt_tokens: i64,
+        completion_tokens: i64,
         run_context_window: Option<i64>,
     ) -> BudgetCompactOutcome {
         if already_compacted {
             return BudgetCompactOutcome::NotDue;
         }
-        let (prompt_tokens, completion_tokens) = match self.with_db(|db| db.get_session(session_id))
-        {
-            Ok(Some(session)) => (session.prompt_tokens, session.completion_tokens),
-            _ => return BudgetCompactOutcome::NotDue,
-        };
         // The run model's window: an override child's catalog window
         // when present (`Some(0)` = unknown, never fires), else the
         // workspace selected model's (Go `call.Model`).
@@ -16609,6 +16675,8 @@ mod tests {
                         input_tokens: 10,
                         output_tokens: 5,
                         total_tokens: 15,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -16700,6 +16768,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -16842,31 +16912,6 @@ mod tests {
         }
     }
 
-    fn seed_session_tokens(h: &Harness, id: &str, prompt_tokens: i64, completion_tokens: i64) {
-        h.registry
-            .with_db(&h.ws_id, |db: &Db| {
-                let session = db
-                    .get_session(id)
-                    .map_err(|e| RegistryError::Db(e.to_string()))?
-                    .expect("session");
-                db.update_session(&db::UpdateSessionParams {
-                    id: session.id.clone(),
-                    parent_session_id: session.parent_session_id.clone(),
-                    title: session.title.clone(),
-                    message_count: session.message_count,
-                    prompt_tokens,
-                    completion_tokens,
-                    cost: session.cost,
-                    summary_message_id: session.summary_message_id.clone(),
-                    channel: session.channel.clone(),
-                    directory: session.directory.clone(),
-                })
-                .map_err(|e| RegistryError::Db(e.to_string()))?;
-                Ok(())
-            })
-            .expect("seed session tokens");
-    }
-
     fn budget_config(context_window: i64) -> Value {
         serde_json::json!({
             "models": {"large": {"model": "m1", "provider": "p1"}},
@@ -16885,9 +16930,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -16899,6 +16946,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -16920,9 +16969,9 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        // cw=300_000 (>200_000, threshold 20_000): seeded total 279_000
-        // leaves 21_000; step 1 usage (+2_000/+1_000) crosses it.
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        // cw=300_000 (>200_000, threshold 20_000): step 1's last-step
+        // usage (279_000 + 1_000 = 280_000) leaves exactly 20_000 and
+        // crosses the budget predicate at the step-1 boundary.
         let old_user = seed_message(&h, "s1", "user", "pre-summary history");
 
         let accepted = supervisor.begin_accepted("s1");
@@ -17078,6 +17127,8 @@ mod tests {
                         input_tokens: 1_000,
                         output_tokens: 1_000,
                         total_tokens: 2_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17089,6 +17140,8 @@ mod tests {
                         input_tokens: 1_000,
                         output_tokens: 1_000,
                         total_tokens: 2_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17097,9 +17150,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 4_000,
-                        output_tokens: 2_000,
-                        total_tokens: 6_000,
+                        input_tokens: 279_000,
+                        output_tokens: 1_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17111,6 +17166,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17132,10 +17189,10 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        // cw=300_000, buffer 20_000: fires at total >= 280_000.
-        // Seed 270_000; step1 +2_000 = 272_000, step2 +2_000 = 274_000,
-        // step3 +6_000 = 280_000 crosses only at the step-3 record.
-        seed_session_tokens(&h, "s1", 270_000, 0);
+        // cw=300_000, buffer 20_000: the predicate fires when a
+        // step's last-step counters reach 280_000. Steps 1-2 report
+        // 2_000 each (no fire); step 3 reports 280_000 and crosses
+        // only at the step-3 boundary.
 
         let accepted = supervisor.begin_accepted("s1");
         let rc = tokio::time::timeout(
@@ -17194,6 +17251,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17252,9 +17311,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17266,6 +17327,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17287,8 +17350,8 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        // Seed total 279_000; step1 +3_000 = 282_000 crosses (<= 20_000 left).
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        // Step 1 reports 280_000 last-step tokens: remaining 20_000
+        // crosses (<= 20_000 left) at the step-1 boundary.
 
         let accepted = supervisor.begin_accepted("s1");
         let rc = tokio::time::timeout(
@@ -17349,6 +17412,8 @@ mod tests {
                         input_tokens: 1_000,
                         output_tokens: 1_000,
                         total_tokens: 2_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17357,9 +17422,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 6_000,
-                        output_tokens: 2_000,
-                        total_tokens: 8_000,
+                        input_tokens: 279_000,
+                        output_tokens: 1_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17371,6 +17438,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17392,9 +17461,8 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        // Seed 270_000; step1 +2_000 = 272_000 (no fire),
-        // step2 +8_000 = 280_000 crosses exactly at the step-2 record.
-        seed_session_tokens(&h, "s1", 270_000, 0);
+        // Step 1 reports 2_000 last-step tokens (no fire); step 2
+        // reports 280_000 and crosses exactly at the step-2 boundary.
 
         let accepted = supervisor.begin_accepted("s1");
         let rc = tokio::time::timeout(
@@ -17443,6 +17511,8 @@ mod tests {
                         input_tokens: 900_000,
                         output_tokens: 900_000,
                         total_tokens: 1_800_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17465,7 +17535,6 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 999_999, 999_999);
         seed_message(&h, "s1", "user", "original request");
 
         let accepted = supervisor.begin_accepted("s1");
@@ -17502,9 +17571,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "end_turn".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17516,6 +17587,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17528,9 +17601,8 @@ mod tests {
             true,
         );
         seed_session(&h, "s1");
-        // cw=300_000 (threshold 20_000): seeded remaining 21_000;
-        // the final step's usage (+2_000/+1_000) crosses it.
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        // cw=300_000 (threshold 20_000): the final step's last-step
+        // usage (279_000 + 1_000) crosses it.
         seed_message(&h, "s1", "user", "pre-summary history");
         let mut sub = h.broker.subscribe(&h.ws_id);
 
@@ -17602,9 +17674,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17620,9 +17694,8 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        // Same crossing seed as the compaction tests: only the
-        // snapshot flag differs.
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
+        // Same crossing step usage as the compaction tests: only
+        // the snapshot flag differs.
         seed_message(&h, "s1", "user", "full history stays");
 
         let accepted = supervisor.begin_accepted("s1");
@@ -17658,8 +17731,8 @@ mod tests {
             row.summary_message_id.is_none(),
             "session summary id untouched"
         );
-        assert_eq!(row.prompt_tokens, 202_000, "totals not reset");
-        assert_eq!(row.completion_tokens, 80_000, "totals not reset");
+        assert_eq!(row.prompt_tokens, 279_000, "totals not reset");
+        assert_eq!(row.completion_tokens, 1_000, "totals not reset");
         assert!(
             messages(&h, "s1")
                 .iter()
@@ -17676,9 +17749,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "end_turn".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17692,7 +17767,6 @@ mod tests {
             true,
         );
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
         seed_message(&h, "s1", "user", "pre-summary history");
         let mut sub = h.broker.subscribe(&h.ws_id);
 
@@ -17731,7 +17805,7 @@ mod tests {
             row.summary_message_id.is_none(),
             "totals rollup not applied"
         );
-        assert_eq!(row.prompt_tokens, 202_000, "totals not reset on failure");
+        assert_eq!(row.prompt_tokens, 279_000, "totals not reset on failure");
 
         let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
             !run_completes(e, "run-budget-fail").is_empty()
@@ -17770,10 +17844,11 @@ mod tests {
         // Loop bound (T1 flag, pinned here): the summarize rollup
         // resets prompt to 0 and sets completion from the summary
         // call's output usage (`summarize_inner`), so a summary
-        // stub reporting 290_000 output tokens leaves totals at
-        // 0 + 290_000 — still inside the 20_000 buffer of a
-        // 300_000 window. The predicate therefore still fires
-        // after the post-budget tool step, but the once-per-turn
+        // stub reporting 290_000 output tokens leaves the reset
+        // last-step counters at 0 + 290_000 — still inside the
+        // 20_000 buffer of a 300_000 window. The post-budget tool
+        // step also reports crossing last-step usage, so the
+        // predicate fires again after it — but the once-per-turn
         // flag suppresses a second budget compaction this turn;
         // the next turn (fresh flag) compacts again.
         let provider = ScriptedStepProvider::new(vec![
@@ -17783,9 +17858,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17799,19 +17876,24 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 290_000,
                         total_tokens: 290_004,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
-            // Turn 1 continuation: another tool step whose exit
-            // re-evaluates the (still-firing) predicate.
+            // Turn 1 continuation: another tool step reporting
+            // crossing last-step usage, whose exit re-evaluates
+            // the (still-firing) predicate.
             StepCall::Parts(vec![
                 shell_tool_call("c2"),
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 1_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 2_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17825,9 +17907,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 1_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 2_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17840,6 +17924,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17868,7 +17954,6 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
         seed_message(&h, "s1", "user", "pre-summary history");
 
         // Turn 1.
@@ -17912,11 +17997,11 @@ mod tests {
             "both tool steps dispatched this turn"
         );
         // Premise pin: persisted totals still satisfy the
-        // predicate after turn 1 (prompt 1_000 from the c2 step on
-        // the reset base, completion 291_000), so suppression —
+        // predicate after turn 1 (prompt 279_000 from the c2 step
+        // on the reset base, completion 291_000), so suppression —
         // not a cleared predicate — is what stopped a re-fire.
         let row = session_row(&h, "s1");
-        assert_eq!(row.prompt_tokens, 1_000, "post-rollup prompt base");
+        assert_eq!(row.prompt_tokens, 279_000, "post-rollup prompt base");
         assert_eq!(row.completion_tokens, 291_000, "huge summary rollup");
         assert!(
             budget_trigger(300_000, row.prompt_tokens, row.completion_tokens, false),
@@ -17976,9 +18061,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -17990,6 +18077,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -18002,6 +18091,8 @@ mod tests {
                         input_tokens: 4,
                         output_tokens: 7,
                         total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -18023,7 +18114,6 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
         seed_message(&h, "s1", "user", "pre-summary history");
         let mut sub = h.broker.subscribe(&h.ws_id);
 
@@ -18109,9 +18199,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -18133,7 +18225,6 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
         seed_message(&h, "s1", "user", "pre-summary history");
         let mut sub = h.broker.subscribe(&h.ws_id);
 
@@ -18179,7 +18270,7 @@ mod tests {
         );
         let row = session_row(&h, "s1");
         assert!(row.summary_message_id.is_none(), "summary id untouched");
-        assert_eq!(row.prompt_tokens, 202_000, "totals not reset on denial");
+        assert_eq!(row.prompt_tokens, 279_000, "totals not reset on denial");
 
         let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
             !run_completes(e, "run-budget-deny-tool").is_empty()
@@ -18205,9 +18296,11 @@ mod tests {
                 ProviderPart::Finish {
                     reason: "end_turn".to_string(),
                     usage: Usage {
-                        input_tokens: 2_000,
+                        input_tokens: 279_000,
                         output_tokens: 1_000,
-                        total_tokens: 3_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
                     },
                 },
             ]),
@@ -18224,7 +18317,6 @@ mod tests {
             true,
         );
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
         seed_message(&h, "s1", "user", "pre-summary history");
         let mut sub = h.broker.subscribe(&h.ws_id);
 
@@ -18261,7 +18353,7 @@ mod tests {
         );
         let row = session_row(&h, "s1");
         assert!(row.summary_message_id.is_none(), "summary id untouched");
-        assert_eq!(row.prompt_tokens, 202_000, "totals not reset on denial");
+        assert_eq!(row.prompt_tokens, 279_000, "totals not reset on denial");
 
         let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
             !run_completes(e, "run-budget-deny-final").is_empty()
@@ -18345,6 +18437,8 @@ mod tests {
                                 input_tokens: 2,
                                 output_tokens: 3,
                                 total_tokens: 5,
+                                cache_read_tokens: 0,
+                                cache_creation_tokens: 0,
                             },
                         },
                     ]));
@@ -18355,9 +18449,11 @@ mod tests {
                         ProviderPart::Finish {
                             reason: "tool_use".to_string(),
                             usage: Usage {
-                                input_tokens: 2_000,
+                                input_tokens: 279_000,
                                 output_tokens: 1_000,
-                                total_tokens: 3_000,
+                                total_tokens: 280_000,
+                                cache_read_tokens: 0,
+                                cache_creation_tokens: 0,
                             },
                         },
                     ]));
@@ -18393,7 +18489,6 @@ mod tests {
             .clone()
             .with_tool_dispatcher(dispatcher.clone());
         seed_session(&h, "s1");
-        seed_session_tokens(&h, "s1", 200_000, 79_000);
         seed_message(&h, "s1", "user", "pre-summary history");
         let mut sub = h.broker.subscribe(&h.ws_id);
 
@@ -18445,6 +18540,326 @@ mod tests {
         assert_eq!(completes.len(), 1, "exactly one terminal: {events:?}");
         assert_eq!(completes[0]["cancelled"], Value::Bool(true));
         provider.release_summary();
+    }
+
+    #[tokio::test]
+    async fn budget_many_small_steps_never_compact_on_cumulative_totals() {
+        // Acceptance (#123): Go's `StopWhen` sees per-step assigned
+        // counters, not cumulative session totals. Thirty tool
+        // steps each reporting 10_000 prompt + 1_000 output tokens
+        // accumulate 330_000 in the DB row (crossing the 280_000
+        // trigger for cw=300_000), but every step's last-step
+        // counters leave 289_000 remaining — far above the 20_000
+        // buffer — so no budget compaction may fire.
+        let mut script: Vec<StepCall> = (0..30)
+            .map(|i| {
+                StepCall::Parts(vec![
+                    shell_tool_call(&format!("c{i}")),
+                    ProviderPart::Finish {
+                        reason: "tool_use".to_string(),
+                        usage: Usage {
+                            input_tokens: 10_000,
+                            output_tokens: 1_000,
+                            total_tokens: 11_000,
+                            cache_read_tokens: 0,
+                            cache_creation_tokens: 0,
+                        },
+                    },
+                ])
+            })
+            .collect();
+        script.push(StepCall::Parts(vec![
+            text("done after small steps"),
+            ProviderPart::finish("end_turn"),
+        ]));
+        let provider = ScriptedStepProvider::new(script);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetsmallsteps",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-small-steps",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("small-steps run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done after small steps", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            31,
+            "30 tool steps + final step; no summarize call consumed"
+        );
+        assert_eq!(
+            dispatcher.seen.lock().expect("seen mutex").len(),
+            30,
+            "every tool step dispatched"
+        );
+        assert!(
+            summary_messages(&h, "s1").is_empty(),
+            "cumulative DB totals alone never compact"
+        );
+        // The DB row still accumulates for display/cost consumers.
+        let row = session_row(&h, "s1");
+        assert_eq!(row.prompt_tokens, 300_000, "cumulative prompt display");
+        assert_eq!(
+            row.completion_tokens, 30_000,
+            "cumulative completion display"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_zero_usage_step_keeps_counters_bounded_once_per_turn() {
+        // Zero-usage retention (Go `updateSessionTokenCounters`
+        // nonzero-only assign): step 1 reports crossing usage and
+        // compacts; the summary stub's 290_000 output tokens leave
+        // the reset counters at 0 + 290_000 (still due). The
+        // continuation tool step reports all-zero usage, which
+        // leaves those counters intact — the predicate is due
+        // again at its boundary, and only the once-per-turn bound
+        // stops a second compaction.
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 279_000,
+                        output_tokens: 1_000,
+                        total_tokens: 280_000,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("HUGE SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 290_000,
+                        total_tokens: 290_004,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                    },
+                },
+            ]),
+            // Continuation tool step with all-zero usage.
+            StepCall::Parts(vec![
+                shell_tool_call("c2"),
+                ProviderPart::finish("tool_use"),
+            ]),
+            StepCall::Parts(vec![
+                text("done after zero step"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetzerostep",
+            provider_dyn,
+            Some(budget_config(300_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-zero-step",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("zero-step run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "done after zero step", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            4,
+            "tool step + summarize + zero-usage tool step + final"
+        );
+        assert_eq!(
+            budget_summary_call_count(&provider),
+            1,
+            "exactly one budget summarize despite retained due counters"
+        );
+        assert_eq!(summary_messages(&h, "s1").len(), 1);
+        assert_eq!(dispatcher.seen.lock().expect("seen mutex").len(), 2);
+    }
+
+    #[test]
+    fn budget_assign_counters_nonzero_only_and_cache_counted_once() {
+        // Go `updateSessionTokenCounters` + `contextTokens`:
+        // disjoint cache buckets count into the prompt counter
+        // exactly once; a zero-usage step (or an output-only /
+        // prompt-only step) leaves the other counter intact.
+        let mut prompt: i64 = 0;
+        let mut completion: i64 = 0;
+        assign_token_counters(
+            &mut prompt,
+            &mut completion,
+            &Usage {
+                input_tokens: 70_000,
+                output_tokens: 0,
+                total_tokens: 80_000,
+                cache_read_tokens: 9_000,
+                cache_creation_tokens: 1_000,
+            },
+        );
+        assert_eq!(prompt, 80_000, "input + cache buckets, once each");
+        assert_eq!(completion, 0, "zero output does not assign");
+        assert!(
+            budget_trigger(100_000, prompt, completion, false),
+            "80_000 of 100_000 leaves the 20_000 ratio threshold"
+        );
+        // All-zero step: counters retained verbatim.
+        assign_token_counters(&mut prompt, &mut completion, &Usage::default());
+        assert_eq!(
+            (prompt, completion),
+            (80_000, 0),
+            "zero step assigns nothing"
+        );
+        // Output-only step: prompt retained, completion assigned.
+        assign_token_counters(
+            &mut prompt,
+            &mut completion,
+            &Usage {
+                input_tokens: 0,
+                output_tokens: 7,
+                total_tokens: 7,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+            },
+        );
+        assert_eq!((prompt, completion), (80_000, 7));
+        // A fresh small step replaces both counters (assign, not add).
+        assign_token_counters(
+            &mut prompt,
+            &mut completion,
+            &Usage {
+                input_tokens: 10_000,
+                output_tokens: 1_000,
+                total_tokens: 11_000,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+            },
+        );
+        assert_eq!((prompt, completion), (10_000, 1_000));
+        assert!(!budget_trigger(100_000, prompt, completion, false));
+    }
+
+    #[tokio::test]
+    async fn budget_cache_tokens_count_into_prompt_counter() {
+        // Boundary arithmetic at cw=100_000 (ratio threshold
+        // 20_000): the step reports 70_000 uncached input plus
+        // 9_000 cache-read plus 1_000 cache-creation tokens. The
+        // prompt counter is 80_000, leaving exactly 20_000, so
+        // compaction fires at this tool-step boundary. Counting
+        // only the uncached input (70_000) would not fire.
+        let provider = ScriptedStepProvider::new(vec![
+            StepCall::Parts(vec![
+                shell_tool_call("c1"),
+                ProviderPart::Finish {
+                    reason: "tool_use".to_string(),
+                    usage: Usage {
+                        input_tokens: 70_000,
+                        output_tokens: 0,
+                        total_tokens: 80_000,
+                        cache_read_tokens: 9_000,
+                        cache_creation_tokens: 1_000,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("CACHE SUMMARY"),
+                ProviderPart::Finish {
+                    reason: "end_turn".to_string(),
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 7,
+                        total_tokens: 11,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                    },
+                },
+            ]),
+            StepCall::Parts(vec![
+                text("after cache summary"),
+                ProviderPart::finish("end_turn"),
+            ]),
+        ]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness_with_config(
+            "budgetcache",
+            provider_dyn,
+            Some(budget_config(100_000)),
+            true,
+        );
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s1");
+
+        let accepted = supervisor.begin_accepted("s1");
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "do the thing",
+                "run-budget-cache",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("cache-boundary run completes")
+        .expect("terminal payload");
+        assert_eq!(rc.text, "after cache summary", "{rc:?}");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "tool step + summarize + continuation"
+        );
+        assert_eq!(summary_messages(&h, "s1").len(), 1);
     }
 
     fn compact_deny_config() -> Value {
@@ -18597,6 +19012,8 @@ mod tests {
                             input_tokens: 3,
                             output_tokens: 2,
                             total_tokens: 5,
+                            cache_read_tokens: 0,
+                            cache_creation_tokens: 0,
                         },
                     },
                 ]))
@@ -18871,6 +19288,8 @@ mod tests {
                                 input_tokens: 2,
                                 output_tokens: 3,
                                 total_tokens: 5,
+                                cache_read_tokens: 0,
+                                cache_creation_tokens: 0,
                             },
                         },
                     ]));

@@ -692,6 +692,11 @@ fn map_usage(usage: Option<&Value>) -> Usage {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
+        // Cached tokens were subtracted from `input` above; carry
+        // them here so the prompt size counts them exactly once
+        // (Go responsesUsage `CacheReadTokens`).
+        cache_read_tokens: cached,
+        cache_creation_tokens: 0,
     }
 }
 
@@ -737,6 +742,10 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 4,
                 total_tokens: 16,
+                // The 2 cached tokens subtracted from input are
+                // carried here so context size counts them once.
+                cache_read_tokens: 2,
+                cache_creation_tokens: 0
             }
         );
         // Reasoning above output only happens in the disjoint
@@ -752,6 +761,8 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 8,
                 total_tokens: 18,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0
             }
         );
         // Total-only reports fall back to the total_tokens field.
@@ -798,6 +809,8 @@ mod tests {
                         input_tokens: 9,
                         output_tokens: 5,
                         total_tokens: 14,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0
                     },
                 },
             ]

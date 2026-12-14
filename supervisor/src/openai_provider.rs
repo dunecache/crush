@@ -426,6 +426,11 @@ impl ChunkState {
             return Consume::Error(ProviderError::new(message));
         }
         if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
+            // OpenAI reports `prompt_tokens` inclusive of cached
+            // tokens, so they are already counted in the input:
+            // the cache fields stay zero here (unlike the Go
+            // liteprovider split) so context size never counts
+            // them twice.
             self.usage = Usage {
                 input_tokens: usage
                     .get("prompt_tokens")
@@ -439,6 +444,8 @@ impl ChunkState {
                     .get("total_tokens")
                     .and_then(Value::as_i64)
                     .unwrap_or(0),
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
             };
         }
         let mut parts = Vec::new();

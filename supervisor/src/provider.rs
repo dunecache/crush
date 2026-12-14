@@ -33,11 +33,23 @@ use crate::supervisor::CancellationToken;
 use crate::transport::{Transport, validate_provider_url};
 
 /// Token usage carried by a [`ProviderPart::Finish`].
+///
+/// `cache_read_tokens` / `cache_creation_tokens` carry only the
+/// cache tokens NOT already counted in `input_tokens`, so the
+/// prompt size a step occupied is always their sum total (Go
+/// `contextTokens`, `internal/agent/agent.go`): the OpenAI chat
+/// client reports `prompt_tokens` inclusive of cached tokens and
+/// leaves both fields zero, the Responses client subtracts cached
+/// tokens from the input count and reports them as cache-read,
+/// and the Anthropic/Bedrock and Google clients report their
+/// disjoint cache buckets here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
 }
 
 /// One tool call streamed by a provider step.
@@ -1713,6 +1725,14 @@ fn script_usage(value: &Value) -> Option<Usage> {
             .get("total_tokens")
             .and_then(Value::as_i64)
             .unwrap_or(0),
+        cache_read_tokens: value
+            .get("cache_read_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cache_creation_tokens: value
+            .get("cache_creation_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
     })
 }
 
@@ -1736,6 +1756,8 @@ mod tests {
                     input_tokens: 3,
                     output_tokens: 2,
                     total_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             }
         );

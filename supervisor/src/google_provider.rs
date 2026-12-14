@@ -677,6 +677,11 @@ fn map_usage(usage: &Map<String, Value>) -> Usage {
         input_tokens: prompt,
         output_tokens: output,
         total_tokens: total,
+        // Go mapUsage carries `cachedContentTokenCount` as
+        // CacheReadTokens alongside PromptTokenCount as input;
+        // context size sums both (see `context_tokens`).
+        cache_read_tokens: field("cachedContentTokenCount"),
+        cache_creation_tokens: 0,
     }
 }
 
@@ -764,6 +769,7 @@ mod tests {
                 "promptTokenCount": 10,
                 "candidatesTokenCount": 5,
                 "thoughtsTokenCount": 3,
+                "cachedContentTokenCount": 4,
                 "totalTokenCount": 15,
             })
             .as_object()
@@ -776,6 +782,10 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 total_tokens: 15,
+                // Go mapUsage: cached content rides as cache-read
+                // alongside the prompt count as input.
+                cache_read_tokens: 4,
+                cache_creation_tokens: 0
             }
         );
         // Thoughts disjoint (10 + 5 + 3 == 18): folded into output.
@@ -796,6 +806,8 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 8,
                 total_tokens: 18,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0
             }
         );
         // No thoughts reported: plain passthrough.
@@ -832,6 +844,8 @@ mod tests {
                     input_tokens: 10,
                     output_tokens: 5,
                     total_tokens: 15,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             }]
         );

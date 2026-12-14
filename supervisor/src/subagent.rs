@@ -3691,6 +3691,17 @@ mod tests {
     async fn spawn_child_capture_server(
         gate: Option<Arc<tokio::sync::Notify>>,
     ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        spawn_child_capture_server_usage(gate, None).await
+    }
+
+    /// Like [`spawn_child_capture_server`], but every reply also
+    /// carries an OpenAI usage chunk (the `usage` object is sent
+    /// verbatim) so step-boundary budget predicates driven by
+    /// reported usage see the same counters on every call.
+    async fn spawn_child_capture_server_usage(
+        gate: Option<Arc<tokio::sync::Notify>>,
+        usage: Option<Value>,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -3743,7 +3754,14 @@ mod tests {
                 let payload = serde_json::json!({
                     "choices": [{"delta": {"content": "child answer"}, "finish_reason": "stop"}]
                 });
-                let body = format!("data: {payload}\n\ndata: [DONE]\n\n");
+                let body = match &usage {
+                    Some(usage) => {
+                        format!(
+                            "data: {payload}\n\ndata: {{\"usage\":{usage}}}\n\ndata: [DONE]\n\n"
+                        )
+                    }
+                    None => format!("data: {payload}\n\ndata: [DONE]\n\n"),
+                };
                 let resp = format!(
                     "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -3933,9 +3951,10 @@ mod tests {
     //
     // Same real-resolution loopback drive as the effort-resume tests,
     // with snapshot catalog `context_window` entries. The child
-    // session is pre-seeded (linked to the parent) with token totals;
-    // the loopback reply reports no usage, so the seeded totals are
-    // exactly what the step-boundary predicate sees.
+    // session is pre-seeded (linked to the parent) with zero token
+    // totals; the loopback replies report 9_000 prompt tokens per
+    // call, so the step's last-step usage is exactly what the
+    // step-boundary predicate sees.
     struct BudgetOverrideDrive {
         runtime: Arc<SubagentRuntime>,
         ws_id: String,
@@ -3947,7 +3966,15 @@ mod tests {
 
     async fn budget_override_drive(tag: &str, parent_cw: i64) -> BudgetOverrideDrive {
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
-        let (base, captured) = spawn_child_capture_server(None).await;
+        let (base, captured) = spawn_child_capture_server_usage(
+            None,
+            Some(serde_json::json!({
+                "prompt_tokens": 9_000,
+                "completion_tokens": 1,
+                "total_tokens": 9_001,
+            })),
+        )
+        .await;
         let config = serde_json::json!({
             "providers": {
                 "openai": {
@@ -4061,13 +4088,14 @@ mod tests {
     #[tokio::test]
     async fn budget_child_uses_override_model_context_window() {
         // Workspace cw=300_000 (threshold 20_000) would never fire at
-        // 9_000 seeded tokens; the override model's cw=10_000
-        // (threshold 2_000, remaining 1_000) must fire instead — Go
-        // reads cw from the run's model (`call.Model`, agent.go:978,
-        // :1334), which for an override child is the override model.
+        // the step's 9_000 reported prompt tokens; the override
+        // model's cw=10_000 (threshold 2_000, remaining 999) must
+        // fire instead — Go reads cw from the run's model
+        // (`call.Model`, agent.go:978, :1334), which for an
+        // override child is the override model.
         let h = budget_override_drive("override", 300_000).await;
         let child_id = agent_tool_session_id("msg-effort", "call-1");
-        seed_budget_child(&h, &child_id, 9_000);
+        seed_budget_child(&h, &child_id, 0);
 
         let result = drive_budget_call(
             &h,
@@ -4110,13 +4138,13 @@ mod tests {
 
     #[tokio::test]
     async fn budget_child_unknown_override_cw_never_triggers() {
-        // Inverse: workspace cw=10_000 WOULD fire at the seeded
-        // totals, but the override model has no catalog entry
-        // (cw=0) — Some(0) semantics: never trigger, no fallback to
-        // the workspace window.
+        // Inverse: workspace cw=10_000 WOULD fire at the step's
+        // 9_000 reported prompt tokens, but the override model has
+        // no catalog entry (cw=0) — Some(0) semantics: never
+        // trigger, no fallback to the workspace window.
         let h = budget_override_drive("unknown-override", 10_000).await;
         let child_id = agent_tool_session_id("msg-effort", "call-1");
-        seed_budget_child(&h, &child_id, 9_000);
+        seed_budget_child(&h, &child_id, 0);
 
         let result = drive_budget_call(
             &h,
@@ -4143,7 +4171,10 @@ mod tests {
             row.summary_message_id.is_none(),
             "override cw=0 never compacts: {row:?}"
         );
-        assert_eq!(row.prompt_tokens, 9_000, "totals untouched");
+        assert_eq!(
+            row.prompt_tokens, 9_000,
+            "step usage accumulated, no rollup"
+        );
     }
 
     #[tokio::test]
@@ -4762,6 +4793,8 @@ mod tests {
                     input_tokens: 11,
                     output_tokens: 7,
                     total_tokens: 18,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
                 },
             },
         );

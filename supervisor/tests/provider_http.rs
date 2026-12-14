@@ -288,6 +288,8 @@ async fn openai_text_chunks_stream_text_then_finish_with_usage() {
                     input_tokens: 3,
                     output_tokens: 2,
                     total_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -485,6 +487,8 @@ async fn anthropic_text_events_stream_text_then_finish_with_usage() {
                     input_tokens: 7,
                     output_tokens: 5,
                     total_tokens: 12,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -520,6 +524,8 @@ async fn anthropic_tool_use_block_flushes_joined_input_before_finish() {
                     input_tokens: 3,
                     output_tokens: 4,
                     total_tokens: 7,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -613,6 +619,8 @@ async fn anthropic_request_carries_headers_transcript_and_max_tokens() {
                     input_tokens: 1,
                     output_tokens: 1,
                     total_tokens: 2,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -802,6 +810,8 @@ async fn anthropic_open_tool_block_flushes_on_message_stop() {
                     input_tokens: 3,
                     output_tokens: 6,
                     total_tokens: 9,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -1196,6 +1206,8 @@ async fn google_text_chunks_stop_and_usage_finish() {
                     input_tokens: 10,
                     output_tokens: 5,
                     total_tokens: 15,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -1719,6 +1731,8 @@ async fn azure_responses_model_uses_api_key_header_and_responses_path() {
                     input_tokens: 3,
                     output_tokens: 1,
                     total_tokens: 4,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -1755,11 +1769,14 @@ async fn responses_text_deltas_then_completed_end_turn_with_usage() {
             ProviderPart::Finish {
                 reason: "end_turn".to_string(),
                 // Go responsesUsage: cached input subtracted,
-                // total = raw input + output.
+                // total = raw input + output; the 2 cached
+                // tokens ride as cache-read.
                 usage: Usage {
                     input_tokens: 10,
                     output_tokens: 4,
                     total_tokens: 16,
+                    cache_read_tokens: 2,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -1819,6 +1836,8 @@ async fn responses_function_call_deltas_join_before_tool_use_finish() {
                     input_tokens: 9,
                     output_tokens: 5,
                     total_tokens: 14,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -1971,6 +1990,8 @@ async fn responses_incomplete_max_output_tokens_maps_to_max_tokens() {
                     input_tokens: 9,
                     output_tokens: 5,
                     total_tokens: 14,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
@@ -2180,6 +2201,8 @@ async fn bedrock_sigv4_request_and_chunk_events_stream_text_then_finish() {
                     input_tokens: 7,
                     output_tokens: 5,
                     total_tokens: 12,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
                 },
             },
         ]
