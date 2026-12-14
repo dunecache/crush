@@ -671,10 +671,12 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   override window never triggers and does not fall back to the
   workspace window) — and `cw = 0` (unknown/absent) never
   triggers; `disable_auto_summarize` blocks it. The predicate's
-  inputs are the session's cumulative persisted prompt+completion
-  totals (Rust accumulates per-step usage where Go's
-  `updateSessionTokenCounters` assigns it; assign-semantics parity
-  is follow-up #123). Each trigger is bounded once per turn (the
+  inputs are last-step assigned counters (Go
+  `updateSessionTokenCounters` parity: prompt =
+  input+cache_read+cache_creation, nonzero-only assignment per
+  finished step, reset from the summary rollup after compaction;
+  DB totals stay cumulative for display/cost). Each trigger is
+  bounded once per turn (the
   overflow backstop still fires once after a budget compaction in
   the same turn, and a budget compaction may likewise still fire
   after an overflow compaction — the once-flags are independent);
