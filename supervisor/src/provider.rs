@@ -3215,6 +3215,12 @@ mod tests {
             std::env::remove_var("AWS_ACCESS_KEY");
             std::env::remove_var("AWS_SECRET_KEY");
             std::env::remove_var("AWS_SESSION_TOKEN");
+            // Remote legs are covered end-to-end in
+            // `bedrock_provider` tests; here they must never
+            // dial a developer's container/IMDS endpoints.
+            std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
+            std::env::remove_var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+            std::env::remove_var("AWS_CONTAINER_CREDENTIALS_FULL_URI");
         }
         guard
     }

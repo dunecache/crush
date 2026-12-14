@@ -127,20 +127,34 @@ impl BedrockCredentials {
     ///    `AWS_SECRET_KEY`, optional `AWS_SESSION_TOKEN`),
     /// 4. shared-profile static keys (credentials file wins
     ///    credential fields over the config file),
-    /// 5. profile `credential_process`.
+    /// 5. SSO portal exchange (profile SSO configuration +
+    ///    cached token, refreshed only when a cached
+    ///    registration is present),
+    /// 6. profile `credential_process`,
+    /// 7. container credentials endpoint (relative/full URI),
+    /// 8. EC2 instance metadata (IMDS v2 with IMDSv1
+    ///    fallback).
     ///
-    /// The remote legs (SSO, container credentials, IMDS)
-    /// return `None` here for #112 T2 to fill in. `None` when
-    /// no leg yields credentials.
+    /// Remote legs run on a spawned thread under one shared
+    /// deadline ([`REMOTE_CRED_TIMEOUT`]); any error or
+    /// timeout falls through to the next leg. `None` when no
+    /// leg yields credentials.
     pub fn resolve_chain(snapshot_bearer: Option<&str>) -> Option<Self> {
         let mut ctx = CredentialChainCtx::new(snapshot_bearer);
-        for leg in CredentialLeg::ORDER {
-            if let Some(credentials) = leg.resolve(&mut ctx) {
-                return Some(credentials);
-            }
-        }
-        None
+        resolve_chain_with_ctx(&mut ctx)
     }
+}
+
+/// Walks [`CredentialLeg::ORDER`] against `ctx`, first hit
+/// wins (the body of [`BedrockCredentials::resolve_chain`];
+/// tests drive it with endpoint/timeout seams set on `ctx`).
+fn resolve_chain_with_ctx(ctx: &mut CredentialChainCtx) -> Option<BedrockCredentials> {
+    for leg in CredentialLeg::ORDER {
+        if let Some(credentials) = leg.resolve(ctx) {
+            return Some(credentials);
+        }
+    }
+    None
 }
 
 /// One leg of the Bedrock credential chain
@@ -171,25 +185,34 @@ impl BedrockCredentials {
 ///   147-153`). The credentials file's credential fields win
 ///   over the config file's same-profile fields (SDK
 ///   `mergeSections`, `shared_config.go:824-925`).
-/// - `Sso`: remote, not implemented yet (#112 T2). In the SDK
-///   order this sits between profile static keys and
+/// - `Sso`: IAM Identity Center portal exchange
+///   ([`resolve_sso_credentials`]). In the SDK order this
+///   sits between profile static keys and
 ///   `credential_process` (`resolve_credentials.go:165-178`);
 ///   note Crush clears the SDK bearer-token provider, so an
 ///   SSO *bearer* is never sent to Bedrock (`bedrock.go:82`) —
-///   T2 resolves SSO to SigV4 credentials.
-/// - `Login`: remote, not implemented yet (#112 T2 stub). In
-///   the SDK order this sits between SSO and
-///   `credential_process` (`resolve_credentials.go:176-179`,
-///   the `login_session` profile key).
+///   this leg resolves SSO to SigV4 credentials.
+/// - `Login`: stubbed `None`. `aws login` sessions
+///   (`credentials/logincreds`) use a different cache
+///   (`~/.aws/login/cache`, sha256-named), a token file
+///   embedding temporary credentials directly, and a
+///   DPoP-signed refresh against the signin service — none
+///   of the SSO shapes above, so T2 leaves it unimplemented
+///   (documented residual). SDK order position is between
+///   SSO and `credential_process` (`resolve_credentials.go:
+///   176-179`).
 /// - `CredentialProcess`: the selected profile's
 ///   `credential_process` command (`resolve_credentials.go:
 ///   180-184`), executed per the process-credentials
 ///   protocol on [`run_credential_process`].
-/// - `ContainerCredentials`, `Imds`: remote, not implemented
-///   yet (#112 T2). In the SDK order these follow the process
-///   leg inside profile resolution (`resolve_credentials.go:
-///   188-202`: container relative URI, container full URI,
-///   then EC2 role / IMDS).
+/// - `ContainerCredentials`: ECS/EKS container endpoint
+///   ([`resolve_container_credentials`]). In the SDK order
+///   this follows the process leg inside profile resolution
+///   (`resolve_credentials.go:188-196`: relative URI, then
+///   full URI).
+/// - `Imds`: EC2 instance metadata role credentials
+///   ([`resolve_imds_credentials`]), the SDK profile
+///   fallthrough (`resolve_credentials.go:198-202`).
 #[derive(Clone, Copy, Debug)]
 enum CredentialLeg {
     SnapshotBearer,
@@ -219,7 +242,8 @@ impl CredentialLeg {
 
     /// Resolves this leg, or `None` when the leg has no
     /// credentials (absent source, partial profile, failed
-    /// process). Remote legs return `None` until #112 T2.
+    /// process). Remote-leg HTTP errors and timeouts also
+    /// fall through silently, like every other leg.
     fn resolve(self, ctx: &mut CredentialChainCtx) -> Option<BedrockCredentials> {
         match self {
             Self::SnapshotBearer => ctx
@@ -245,32 +269,55 @@ impl CredentialLeg {
                     session_token: profile.session_token.clone(),
                 }))
             }),
-            // #112 T2: SSO SigV4 credentials (never the SSO
-            // bearer; `bedrock.go:82` clears that provider).
-            Self::Sso => None,
-            // #112 T2: `login_session` profile credentials.
+            Self::Sso => resolve_sso_leg(ctx),
+            // Stubbed (see the enum docs): `aws login` uses a
+            // distinct cache+DPoP shape, not SSO's.
             Self::Login => None,
             Self::CredentialProcess => ctx
                 .profile()
                 .and_then(|profile| profile.credential_process.as_deref())
                 .and_then(run_credential_process)
                 .map(BedrockCredentials::SigV4),
-            // #112 T2: ECS/EKS container credentials endpoint.
-            Self::ContainerCredentials => None,
-            // #112 T2: EC2 instance metadata (IMDS) role.
-            Self::Imds => None,
+            Self::ContainerCredentials => resolve_container_leg(ctx),
+            Self::Imds => resolve_imds_leg(ctx),
         }
     }
 }
 
+/// Total wall-clock budget for the remote legs (SSO,
+/// container, IMDS) of one resolution: the first remote leg
+/// arms the deadline at `now + REMOTE_CRED_TIMEOUT` and every
+/// later remote leg shares it (a hanging SSO portal cannot
+/// starve the remaining budget, and a slow IMDS cannot
+/// outlive it). The SDK's per-provider timeouts differ
+/// (IMDS request retries, endpointcreds retryer); the
+/// supervisor resolution path is synchronous per run, so one
+/// documented bound replaces them (deviation: no retries —
+/// the next run retries).
+pub const REMOTE_CRED_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Snapshot-bearer input plus the lazily loaded shared
-/// profile for one [`BedrockCredentials::resolve_chain`]
-/// walk. The profile loads at most once per walk (file reads
-/// are cheap, but `credential_process` execution is not
-/// repeated across legs).
+/// profile and the shared remote-leg deadline for one
+/// [`BedrockCredentials::resolve_chain`] walk. The profile
+/// loads at most once per walk (file reads are cheap, but
+/// `credential_process` execution is not repeated across
+/// legs).
 struct CredentialChainCtx<'a> {
     snapshot_bearer: Option<&'a str>,
     profile: Option<Option<SharedProfile>>,
+    /// Shared remote-leg deadline, armed by the first remote
+    /// leg at `now + remote_timeout`.
+    remote_deadline: Option<std::time::Instant>,
+    /// Budget armed into `remote_deadline`
+    /// ([`REMOTE_CRED_TIMEOUT`] in production; tests shrink
+    /// it through this field).
+    remote_timeout: Duration,
+    /// Test seams: portal/OIDC base-URL overrides replacing
+    /// the region-derived `https://portal.sso.{region}...` /
+    /// `https://oidc.{region}...` defaults (production always
+    /// `None` — the SDK has no env override for SSO endpoints).
+    sso_portal_base: Option<String>,
+    sso_oidc_base: Option<String>,
 }
 
 impl<'a> CredentialChainCtx<'a> {
@@ -278,6 +325,10 @@ impl<'a> CredentialChainCtx<'a> {
         CredentialChainCtx {
             snapshot_bearer,
             profile: None,
+            remote_deadline: None,
+            remote_timeout: REMOTE_CRED_TIMEOUT,
+            sso_portal_base: None,
+            sso_oidc_base: None,
         }
     }
 
@@ -286,6 +337,654 @@ impl<'a> CredentialChainCtx<'a> {
             .get_or_insert_with(load_shared_profile)
             .as_ref()
     }
+
+    /// Runs one remote leg's HTTP work on a spawned std
+    /// thread under the shared deadline: `work` receives the
+    /// remaining budget (per-request reqwest timeout), the
+    /// thread reports over a channel, and the caller waits
+    /// with `recv_timeout` — never blocking on a detached
+    /// thread past the bound, never touching the async
+    /// runtime (the blocking client is built and used wholly
+    /// on the spawned thread). Timeout or worker failure
+    /// falls through (`None`) like every other leg.
+    fn run_remote(
+        &mut self,
+        work: impl FnOnce(Duration) -> Option<SigV4Credentials> + Send + 'static,
+    ) -> Option<BedrockCredentials> {
+        let deadline = self
+            .remote_deadline
+            .get_or_insert_with(|| std::time::Instant::now() + self.remote_timeout);
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Option<SigV4Credentials>>();
+        std::thread::spawn(move || {
+            let _ = sender.send(work(remaining));
+        });
+        receiver
+            .recv_timeout(remaining)
+            .ok()
+            .flatten()
+            .map(BedrockCredentials::SigV4)
+    }
+}
+
+/// Upper bound on one remote-leg HTTP response body. A
+/// credentials payload is a few hundred bytes; the cap
+/// keeps a misbehaving endpoint from buffering unboundedly
+/// in the resolution path.
+const REMOTE_MAX_BODY: usize = 1024 * 1024;
+
+/// One completed remote HTTP exchange.
+struct HttpReply {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Builds the blocking reqwest client for one remote leg.
+/// The client is created and used entirely on the spawned
+/// worker thread (see [`CredentialChainCtx::run_remote`]) —
+/// reqwest-blocking must never run on the async runtime.
+/// `budget` bounds each request; the channel deadline in
+/// `run_remote` bounds the leg as a whole.
+fn remote_client(budget: Duration) -> Option<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(budget)
+        .build()
+        .ok()
+}
+
+/// Sends one built request and reads its body capped at
+/// [`REMOTE_MAX_BODY`] (`None` on transport error or
+/// oversize). Status handling stays with the caller (IMDS
+/// token fallback depends on it).
+fn http_do(request: reqwest::blocking::RequestBuilder) -> Option<HttpReply> {
+    use std::io::Read;
+    let response = request.send().ok()?;
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    response
+        .take(REMOTE_MAX_BODY as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() > REMOTE_MAX_BODY {
+        return None;
+    }
+    Some(HttpReply { status, body })
+}
+
+/// Current Unix time in seconds (0 before the epoch).
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Whether an RFC 3339 `Expiration` string is already past
+/// (`None` when malformed — the SDK surfaces that as a
+/// parse error; the chain falls through).
+fn expiration_is_expired(text: &str) -> Option<bool> {
+    parse_rfc3339_unix_secs(text).map(|expires| expires <= unix_now_secs())
+}
+
+/// Parses the shared endpoint-credentials JSON shape
+/// (`AccessKeyId`/`SecretAccessKey` required, `Token`
+/// optional session token, `Expiration` honored):
+/// endpointcreds (`provider.go:30-56,129-148`), IMDS role
+/// credentials (`ec2rolecreds/provider.go` resp body), both
+/// with `Code`/`Message` error variants on failure status.
+/// An expired `Expiration` yields `None` (fallthrough): the
+/// SDK returns expiring creds for its cache to refresh, but
+/// a fresh per-run resolution has no cache to refresh into
+/// (same pin as the process leg).
+fn parse_endpoint_credentials(body: &[u8]) -> Option<SigV4Credentials> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let access_key_id = value
+        .get("AccessKeyId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let secret_access_key = value
+        .get("SecretAccessKey")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    if let Some(expiration) = value.get("Expiration").filter(|v| !v.is_null()) {
+        let expiration = expiration.as_str()?;
+        if expiration_is_expired(expiration)? {
+            return None;
+        }
+    }
+    Some(SigV4Credentials {
+        access_key_id: access_key_id.to_string(),
+        secret_access_key: secret_access_key.to_string(),
+        session_token: value
+            .get("Token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string),
+    })
+}
+
+/// ECS container credentials endpoint for a relative URI:
+/// the SDK concatenates the link-local base verbatim
+/// (`ecsContainerURI`, `resolve_credentials.go:258-260`;
+/// base at `:56`).
+fn container_endpoint_url(relative_uri: &str) -> String {
+    format!("http://169.254.170.2{relative_uri}")
+}
+
+/// Whether an IP is an allowed container-full-URI http host:
+/// loopback, ECS `169.254.170.2`, EKS `169.254.170.23`, or
+/// EKS IPv6 `fd00:ec2::23` (`isIPAllowed`,
+/// `resolve_credentials.go:305-310`).
+fn is_allowed_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4 == Ipv4Addr::new(169, 254, 170, 2)
+                || v4 == Ipv4Addr::new(169, 254, 170, 23)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23)
+        }
+    }
+}
+
+/// Splits an absolute URL into (lowercase scheme, hostname)
+/// for the FULL_URI host validation. `None` on any shape
+/// without a scheme separator or host.
+fn parse_scheme_host(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let hostname = match hostport.strip_prefix('[') {
+        Some(stripped) => &stripped[..stripped.find(']')?],
+        None => hostport.split(':').next()?,
+    };
+    if hostname.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), hostname.to_string()))
+}
+
+/// Mirrors `isAllowedHost` (`resolve_credentials.go:
+/// 286-303`): IP literals check directly; hostnames resolve
+/// and *every* resolved address must be allowed. `None`
+/// when resolution itself fails (the SDK errors the leg).
+fn host_is_allowed(host: &str) -> Option<bool> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(is_allowed_ip(ip));
+    }
+    use std::net::ToSocketAddrs;
+    let addrs = (host, 80_u16).to_socket_addrs().ok()?;
+    for addr in addrs {
+        if !is_allowed_ip(addr.ip()) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// The container authorization token: the file named by
+/// `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` wins over
+/// `AWS_CONTAINER_AUTHORIZATION_TOKEN` (the SDK's file
+/// provider replaces the static token,
+/// `resolve_credentials.go:344-354`), read trimmed (a
+/// trailing newline is file framing, not credential). A
+/// token still containing CR/LF after trimming fails the
+/// leg (`resolveAuthToken`, endpointcreds `provider.go:
+/// 145-155`); an unreadable file also fails it (`None`
+/// outer), distinct from an absent token (empty string).
+fn container_auth_token() -> Option<String> {
+    if let Some(path) = non_empty_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
+        let contents = std::fs::read_to_string(&path).ok()?;
+        let token = contents.trim().to_string();
+        if token.contains(['\r', '\n']) {
+            return None;
+        }
+        return Some(token);
+    }
+    let token = non_empty_env("AWS_CONTAINER_AUTHORIZATION_TOKEN").unwrap_or_default();
+    if token.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(token)
+}
+
+/// Container leg: relative URI (joined to the ECS
+/// link-local endpoint, no host validation — the host is
+/// hardcoded) wins over full URI (host-validated for http;
+/// https unchecked, mirroring `resolveLocalHTTPCredProvider`,
+/// `resolve_credentials.go:312-337`), then a GET with the
+/// optional `Authorization` token header (endpointcreds
+/// client middleware). SDK order: relative, then full
+/// (`resolve_credentials.go:188-196`).
+fn resolve_container_leg(ctx: &mut CredentialChainCtx) -> Option<BedrockCredentials> {
+    let url = match non_empty_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+        Some(relative) => container_endpoint_url(&relative),
+        None => {
+            let full = non_empty_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")?;
+            let (scheme, hostname) = parse_scheme_host(&full)?;
+            if scheme == "http" && !host_is_allowed(&hostname)? {
+                return None;
+            }
+            if scheme != "http" && scheme != "https" {
+                return None;
+            }
+            full
+        }
+    };
+    let auth_token = container_auth_token()?;
+    ctx.run_remote(move |budget| {
+        let client = remote_client(budget)?;
+        let mut request = client.get(&url);
+        if !auth_token.is_empty() {
+            request = request.header("Authorization", &auth_token);
+        }
+        let reply = http_do(request)?;
+        if reply.status != 200 {
+            return None;
+        }
+        parse_endpoint_credentials(&reply.body)
+    })
+}
+
+/// IMDS leg gate: `AWS_EC2_METADATA_DISABLED=true`
+/// (case-insensitive) disables the leg outright
+/// (`env_config.go:509-518` via `setEC2IMDSClientEnableState`).
+fn resolve_imds_leg(ctx: &mut CredentialChainCtx) -> Option<BedrockCredentials> {
+    if non_empty_env("AWS_EC2_METADATA_DISABLED")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let endpoint = non_empty_env("AWS_EC2_METADATA_SERVICE_ENDPOINT")
+        .unwrap_or_else(|| "http://169.254.169.254".to_string());
+    let v1_disabled = non_empty_env("AWS_EC2_METADATA_V1_DISABLED")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    ctx.run_remote(move |budget| fetch_imds_credentials(&endpoint, v1_disabled, budget))
+}
+
+/// IMDS token TTL requested on the PUT. The Go SDK default
+/// is 5 minutes (`imds/token_provider.go:22`
+/// `defaultTokenTTL`) — not the 6h IMDSv2 maximum.
+const IMDS_TOKEN_TTL_SECS: &str = "300";
+
+/// The IMDS flow (`ec2rolecreds.Retrieve`): PUT token
+/// (any failure → IMDSv1 fallback, or leg failure when
+/// `AWS_EC2_METADATA_V1_DISABLED` is set — SDK
+/// `token_provider.go:150-195` fallback pin), GET role list
+/// (first line is the role name), GET role credentials.
+/// The SDK's retryer is not reproduced (deadline-bounded
+/// single attempts; deviation documented at
+/// [`REMOTE_CRED_TIMEOUT`]).
+fn fetch_imds_credentials(
+    endpoint: &str,
+    v1_disabled: bool,
+    budget: Duration,
+) -> Option<SigV4Credentials> {
+    let client = remote_client(budget)?;
+    let base = endpoint.trim_end_matches('/');
+    let token: Option<String> = {
+        let attempt = http_do(
+            client
+                .put(format!("{base}/latest/api/token"))
+                .header("x-aws-ec2-metadata-token-ttl-seconds", IMDS_TOKEN_TTL_SECS),
+        );
+        match attempt {
+            Some(reply) if reply.status == 200 => {
+                let text = String::from_utf8_lossy(&reply.body).trim().to_string();
+                if text.is_empty() { None } else { Some(text) }
+            }
+            _ => None,
+        }
+    };
+    if token.is_none() && v1_disabled {
+        return None;
+    }
+    let mut list_request = client.get(format!("{base}/latest/meta-data/iam/security-credentials/"));
+    if let Some(token) = &token {
+        list_request = list_request.header("x-aws-ec2-metadata-token", token);
+    }
+    let list = http_do(list_request)?;
+    if list.status != 200 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&list.body);
+    let role = text.lines().next()?.trim_end_matches('\r').trim();
+    if role.is_empty() {
+        return None;
+    }
+    let mut creds_request = client.get(format!(
+        "{base}/latest/meta-data/iam/security-credentials/{role}"
+    ));
+    if let Some(token) = &token {
+        creds_request = creds_request.header("x-aws-ec2-metadata-token", token);
+    }
+    let creds = http_do(creds_request)?;
+    if creds.status != 200 {
+        return None;
+    }
+    parse_endpoint_credentials(&creds.body)
+}
+
+/// SSO cached-token file path for `key`:
+/// `$HOME/.aws/sso/cache/<sha1-hex(key)>.json`
+/// (`ssocreds.StandardCachedTokenFilepath`,
+/// `sso_cached_token.go:27-44`).
+fn sso_cache_path(home: &str, key: &str) -> String {
+    format!("{home}/.aws/sso/cache/{}.json", sha1_hex(key))
+}
+
+/// Formats Unix seconds as an RFC 3339 UTC timestamp (the
+/// cache write-back `expiresAt` shape).
+fn format_rfc3339_utc(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let tod = unix_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// SSO leg: IAM Identity Center role credentials via the
+/// cached-token portal exchange. Two profile shapes (SDK
+/// `resolveSSOCredentials`, `resolve_credentials.go:
+/// 209-255`): session form (`sso_session` + `[sso-session]`
+/// section; cache key = session name; expired tokens may
+/// refresh) and legacy form (`sso_start_url`/`sso_region`
+/// on the profile; cache key = start URL; expired tokens
+/// never refresh — `ssocreds` Provider errors
+/// `InvalidTokenError`). Account/role always come from the
+/// profile. Crush clears the SDK bearer provider
+/// (`bedrock.go:82`), so this leg produces SigV4 creds,
+/// never a bearer presentation.
+fn resolve_sso_leg(ctx: &mut CredentialChainCtx) -> Option<BedrockCredentials> {
+    let profile = ctx.profile()?.clone();
+    let (sso_region, cache_key, session_form) =
+        if let (Some(session), Some(start_url), Some(region)) = (
+            &profile.sso_session_name,
+            &profile.sso_session_start_url,
+            &profile.sso_session_region,
+        ) {
+            let _ = start_url;
+            (region.clone(), session.clone(), true)
+        } else if let (Some(start_url), Some(region)) =
+            (&profile.sso_start_url, &profile.sso_region)
+        {
+            (region.clone(), start_url.clone(), false)
+        } else {
+            return None;
+        };
+    let account_id = profile.sso_account_id.clone()?;
+    let role_name = profile.sso_role_name.clone()?;
+    let home = non_empty_env("HOME")?;
+    let cache_path = sso_cache_path(&home, &cache_key);
+    let raw = std::fs::read(&cache_path).ok()?;
+    let mut token_file: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let access_token = token_file
+        .get("accessToken")?
+        .as_str()
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let expires_at = parse_rfc3339_unix_secs(token_file.get("expiresAt")?.as_str()?)?;
+    let string_field = |name: &str| {
+        token_file
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let registration = if session_form && expires_at <= unix_now_secs() {
+        Some((
+            string_field("clientId")?,
+            string_field("clientSecret")?,
+            string_field("refreshToken")?,
+        ))
+    } else {
+        None
+    };
+    let expired = expires_at <= unix_now_secs();
+    if expired && session_form && registration.is_none() {
+        // Expired without a cached registration: clean
+        // fallthrough — never present the stale token.
+        return None;
+    }
+    if expired && !session_form {
+        return None;
+    }
+    let portal_base = ctx
+        .sso_portal_base
+        .clone()
+        .unwrap_or_else(|| format!("https://portal.sso.{sso_region}.amazonaws.com"));
+    let oidc_base = ctx
+        .sso_oidc_base
+        .clone()
+        .unwrap_or_else(|| format!("https://oidc.{sso_region}.amazonaws.com"));
+    ctx.run_remote(move |budget| {
+        let mut token = access_token;
+        if let Some((client_id, client_secret, refresh_token)) = registration {
+            token = sso_refresh(
+                &oidc_base,
+                &client_id,
+                &client_secret,
+                &refresh_token,
+                &cache_path,
+                &mut token_file,
+                budget,
+            )?;
+        }
+        sso_portal_exchange(&portal_base, &account_id, &role_name, &token, budget)
+    })
+}
+
+/// SSO token refresh grant (OIDC CreateToken,
+/// `service/ssooidc` `POST /token`): requires the full
+/// cached registration (`clientId`/`clientSecret`/
+/// `refreshToken` in the cache file — `SSOTokenProvider.
+/// refreshToken`, `sso_token_provider.go:119-147`). On
+/// success the new `accessToken`/`expiresAt` (now +
+/// `expiresIn`) and any rotated `refreshToken` are written
+/// back to the cache file (tmp + rename, original mode
+/// preserved; unknown fields retained via the parsed JSON
+/// object — SDK `storeCachedToken`). Cross-process
+/// flock/disk-adoption (smithy TokenCache) is not ported;
+/// resolution is per-run in-process (documented residual).
+fn sso_refresh(
+    oidc_base: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+    cache_path: &str,
+    token_file: &mut serde_json::Value,
+    budget: Duration,
+) -> Option<String> {
+    let client = remote_client(budget)?;
+    let request_body = serde_json::json!({
+        "clientId": client_id,
+        "clientSecret": client_secret,
+        "grantType": "refresh_token",
+        "refreshToken": refresh_token,
+    })
+    .to_string();
+    let reply = http_do(
+        client
+            .post(format!("{}/token", oidc_base.trim_end_matches('/')))
+            .header("content-type", "application/json")
+            .body(request_body),
+    )?;
+    if reply.status != 200 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&reply.body).ok()?;
+    let new_token = value
+        .get("accessToken")?
+        .as_str()
+        .filter(|token| !token.is_empty())?
+        .to_string();
+    let expires_in = value
+        .get("expiresIn")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let object = token_file.as_object_mut()?;
+    object.insert(
+        "accessToken".to_string(),
+        serde_json::Value::String(new_token.clone()),
+    );
+    object.insert(
+        "expiresAt".to_string(),
+        serde_json::Value::String(format_rfc3339_utc(unix_now_secs() + expires_in)),
+    );
+    if let Some(rotated) = value
+        .get("refreshToken")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
+        object.insert(
+            "refreshToken".to_string(),
+            serde_json::Value::String(rotated.to_string()),
+        );
+    }
+    // Write back: tmp file beside the cache, original mode
+    // preserved where the platform exposes it, then rename
+    // over the cache (SDK `storeCachedToken`).
+    let tmp_path = format!("{cache_path}.tmp-{}", std::process::id());
+    let serialized = serde_json::to_string(token_file).ok()?;
+    std::fs::write(&tmp_path, serialized).ok()?;
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(cache_path) {
+        let _ = std::fs::set_permissions(&tmp_path, metadata.permissions());
+    }
+    std::fs::rename(&tmp_path, cache_path).ok()?;
+    Some(new_token)
+}
+
+/// SSO portal exchange (`service/sso` GetRoleCredentials):
+/// `GET /federation/credentials?account_id=&role_name=`
+/// with the `x-amz-sso_bearer_token` header (smithy
+/// schemas). The JSON `roleCredentials.expiration` is
+/// epoch milliseconds; expired role credentials fall
+/// through like the other legs' pins.
+fn sso_portal_exchange(
+    portal_base: &str,
+    account_id: &str,
+    role_name: &str,
+    token: &str,
+    budget: Duration,
+) -> Option<SigV4Credentials> {
+    let client = remote_client(budget)?;
+    let url = format!(
+        "{}/federation/credentials?account_id={}&role_name={}",
+        portal_base.trim_end_matches('/'),
+        percent_encode_segment(account_id),
+        percent_encode_segment(role_name)
+    );
+    let reply = http_do(client.get(&url).header("x-amz-sso_bearer_token", token))?;
+    if reply.status != 200 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&reply.body).ok()?;
+    let role = value.get("roleCredentials")?;
+    let access_key_id = role
+        .get("accessKeyId")?
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let secret_access_key = role
+        .get("secretAccessKey")?
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let expiration_ms = role
+        .get("expiration")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if expiration_ms <= unix_now_secs() * 1000 {
+        return None;
+    }
+    Some(SigV4Credentials {
+        access_key_id: access_key_id.to_string(),
+        secret_access_key: secret_access_key.to_string(),
+        session_token: role
+            .get("sessionToken")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string),
+    })
+}
+
+/// SHA-1 hex digest (the SSO cache filename key,
+/// `sso_cached_token.go:27-44`). Hand-rolled: the crate
+/// set has no SHA-1 (only SHA-2/HMAC), and the SSO cache
+/// naming is the one place the chain needs it.
+fn sha1_hex(data: &str) -> String {
+    sha1(data.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sha1(message: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let bit_len = (message.len() as u64) * 8;
+    let mut data = message.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for block in data.chunks(64) {
+        debug_assert_eq!(block.len(), 64);
+        let mut w = [0_u32; 80];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            *slot = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        // Indexed schedule expansion: each word reads four
+        // earlier words (the `iter_mut` slot form cannot
+        // borrow them back).
+        #[allow(clippy::needless_range_loop)]
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0_u8; 20];
+    for (index, word) in h.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 /// Env static credentials: first non-empty of each alias pair
@@ -320,6 +1019,18 @@ struct SharedProfile {
     session_token: Option<String>,
     credential_process: Option<String>,
     region: Option<String>,
+    /// Legacy SSO profile fields (`sso_start_url`,
+    /// `sso_region`, `sso_account_id`, `sso_role_name`).
+    sso_start_url: Option<String>,
+    sso_region: Option<String>,
+    sso_account_id: Option<String>,
+    sso_role_name: Option<String>,
+    /// `sso_session` profile key (session-form SSO).
+    sso_session_name: Option<String>,
+    /// `sso_start_url`/`sso_region` from the config file's
+    /// `[sso-session <name>]` section (session form only).
+    sso_session_start_url: Option<String>,
+    sso_session_region: Option<String>,
 }
 
 impl std::fmt::Debug for SharedProfile {
@@ -345,6 +1056,13 @@ impl std::fmt::Debug for SharedProfile {
                 &self.credential_process.as_ref().map(|_| "[redacted]"),
             )
             .field("region", &self.region)
+            .field("sso_start_url", &self.sso_start_url)
+            .field("sso_region", &self.sso_region)
+            .field("sso_account_id", &self.sso_account_id)
+            .field("sso_role_name", &self.sso_role_name)
+            .field("sso_session_name", &self.sso_session_name)
+            .field("sso_session_start_url", &self.sso_session_start_url)
+            .field("sso_session_region", &self.sso_session_region)
             .finish()
     }
 }
@@ -457,8 +1175,18 @@ fn load_shared_profile() -> Option<SharedProfile> {
                 }
             }
         }
-        // Per-key overrides, empty values included.
-        for key in ["region", "credential_process"] {
+        // Per-key overrides, empty values included. The SSO
+        // keys are in the SDK's merged string-key list too
+        // (`shared_config.go:875-912`).
+        for key in [
+            "region",
+            "credential_process",
+            "sso_start_url",
+            "sso_region",
+            "sso_account_id",
+            "sso_role_name",
+            "sso_session",
+        ] {
             if let Some(value) = credentials_values.get(key) {
                 values.insert(key.to_string(), value.clone());
             }
@@ -468,11 +1196,34 @@ fn load_shared_profile() -> Option<SharedProfile> {
     let access_key_id = non_empty_value(values.get("aws_access_key_id")).map(str::to_string);
     let secret_access_key =
         non_empty_value(values.get("aws_secret_access_key")).map(str::to_string);
+    let sso_session_name = non_empty_value(values.get("sso_session")).map(str::to_string);
+    // Session-form SSO reads its start URL/region from the
+    // config file's `[sso-session <name>]` section (SDK
+    // `SSOSession` resolution, `shared_config.go:170-190`).
+    let (sso_session_start_url, sso_session_region) = match (&sso_session_name, &config_path) {
+        (Some(session), Some(path)) => {
+            match read_ini_sections(path, |name| {
+                name.strip_prefix("sso-session ").map(str::to_string)
+            }) {
+                Some(sections) => match sections.get(session) {
+                    Some(section) => (
+                        non_empty_value(section.get("sso_start_url")).map(str::to_string),
+                        non_empty_value(section.get("sso_region")).map(str::to_string),
+                    ),
+                    None => (None, None),
+                },
+                None => (None, None),
+            }
+        }
+        _ => (None, None),
+    };
     if access_key_id.is_none()
         && secret_access_key.is_none()
         && non_empty_value(values.get("credential_process")).is_none()
         && non_empty_value(values.get("region")).is_none()
         && non_empty_value(values.get("aws_session_token")).is_none()
+        && non_empty_value(values.get("sso_start_url")).is_none()
+        && sso_session_name.is_none()
     {
         // No section carried anything usable: treat as no
         // profile (the SDK's profile-not-exist error shape,
@@ -485,6 +1236,13 @@ fn load_shared_profile() -> Option<SharedProfile> {
         session_token: non_empty_value(values.get("aws_session_token")).map(str::to_string),
         credential_process: non_empty_value(values.get("credential_process")).map(str::to_string),
         region: non_empty_value(values.get("region")).map(str::to_string),
+        sso_start_url: non_empty_value(values.get("sso_start_url")).map(str::to_string),
+        sso_region: non_empty_value(values.get("sso_region")).map(str::to_string),
+        sso_account_id: non_empty_value(values.get("sso_account_id")).map(str::to_string),
+        sso_role_name: non_empty_value(values.get("sso_role_name")).map(str::to_string),
+        sso_session_name,
+        sso_session_start_url,
+        sso_session_region,
     })
 }
 
@@ -1676,8 +2434,8 @@ mod tests {
         saved: Vec<(&'static str, Option<String>)>,
     }
 
-    /// Every env var the local chain reads.
-    const AWS_CHAIN_VARS: [&str; 13] = [
+    /// Every env var the local + remote chains read.
+    const AWS_CHAIN_VARS: [&str; 20] = [
         "HOME",
         "AWS_CONFIG_FILE",
         "AWS_SHARED_CREDENTIALS_FILE",
@@ -1691,6 +2449,13 @@ mod tests {
         "AWS_DEFAULT_REGION",
         "AWS_PROFILE",
         "AWS_DEFAULT_PROFILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+        "AWS_EC2_METADATA_DISABLED",
+        "AWS_EC2_METADATA_V1_DISABLED",
     ];
 
     impl AwsChainEnv {
@@ -1719,6 +2484,11 @@ mod tests {
                         std::env::remove_var(name);
                     }
                 }
+                // IMDS off by default in tests: fallthrough
+                // rows must not burn the remote budget against
+                // the real link-local endpoint. IMDS tests
+                // re-enable it explicitly.
+                std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
             }
             env
         }
@@ -2370,12 +3140,597 @@ mod tests {
             session_token: Some("token-value".to_string()),
             credential_process: Some("run --password hunter2".to_string()),
             region: Some("eu-west-1".to_string()),
+            sso_start_url: None,
+            sso_region: None,
+            sso_account_id: None,
+            sso_role_name: None,
+            sso_session_name: None,
+            sso_session_start_url: None,
+            sso_session_region: None,
         };
         let rendered = format!("{profile:?}");
         for secret in ["AKIDEXAMPLE", "secret-value", "token-value", "hunter2"] {
             assert!(!rendered.contains(secret), "{rendered}");
         }
         assert!(rendered.contains("eu-west-1"), "{rendered}");
+    }
+
+    /// One HTTP request captured by [`spawn_mock_http`].
+    #[derive(Debug)]
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl CapturedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// Spawns a sync loopback mock HTTP server on a std
+    /// thread: each queued `(status, headers, body)` reply
+    /// answers one accepted connection in order; requests are
+    /// captured for assertions. The thread is detached when
+    /// the queue empties (or the test process exits).
+    /// One queued mock reply: (status, headers, body).
+    type MockReply = (u16, Vec<(String, String)>, String);
+
+    fn spawn_mock_http(
+        replies: Vec<MockReply>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<CapturedRequest>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().expect("mock addr");
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            for (status, reply_headers, reply_body) in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                // Read the full request: headers up to the
+                // blank line, then Content-Length body bytes.
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break raw.len(),
+                        Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() - header_end < content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let request_line = head.lines().next().unwrap_or_default().to_string();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let headers = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    })
+                    .collect();
+                let request_body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+                recorded
+                    .lock()
+                    .expect("capture mutex")
+                    .push(CapturedRequest {
+                        method,
+                        path,
+                        headers,
+                        body: request_body,
+                    });
+                let mut response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    reply_body.len()
+                );
+                for (name, value) in &reply_headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                response.push_str(&reply_body);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    #[test]
+    fn container_full_uri_loopback_creds_and_auth_header() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("container-full");
+        let (base, captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"AccessKeyId\":\"AKIDCONT\",\"SecretAccessKey\":\"cont-secret\",\"Token\":\"cont-token\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+        )]);
+        env.set(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            &format!("{base}/creds"),
+        );
+        env.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "tok123");
+        // A profile exists but carries no usable source: the
+        // container leg (last-resort profile fallthrough in
+        // SDK order) supplies the credentials.
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDCONT", "cont-secret", Some("cont-token")))
+        );
+        let requests = captured.lock().expect("capture mutex");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/creds");
+        assert_eq!(requests[0].header("authorization"), Some("tok123"));
+    }
+
+    #[test]
+    fn container_auth_token_file_wins_and_is_trimmed() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("container-token-file");
+        let token_file = env.write("auth-token", "file-tok\n");
+        let (base, captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"AccessKeyId\":\"AKIDCONT\",\"SecretAccessKey\":\"cont-secret\"}".to_string(),
+        )]);
+        env.set(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            &format!("{base}/creds"),
+        );
+        env.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "env-tok");
+        env.set(
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            &token_file.display().to_string(),
+        );
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDCONT", "cont-secret", None))
+        );
+        let requests = captured.lock().expect("capture mutex");
+        assert_eq!(requests[0].header("authorization"), Some("file-tok"));
+    }
+
+    #[test]
+    fn imds_token_put_then_role_then_credentials_flow() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("imds-flow");
+        let (base, captured) = spawn_mock_http(vec![
+            (
+                200,
+                vec![(
+                    "x-aws-ec2-metadata-token-ttl-seconds".to_string(),
+                    "300".to_string(),
+                )],
+                "token-abc".to_string(),
+            ),
+            (200, vec![], "my-role\n".to_string()),
+            (
+                200,
+                vec![],
+                "{\"Code\":\"Success\",\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"imds-token\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+            ),
+        ]);
+        env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &base);
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDIMDS", "imds-secret", Some("imds-token")))
+        );
+        let requests = captured.lock().expect("capture mutex");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].path, "/latest/api/token");
+        assert_eq!(
+            requests[0].header("x-aws-ec2-metadata-token-ttl-seconds"),
+            Some("300")
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].path,
+            "/latest/meta-data/iam/security-credentials/"
+        );
+        assert_eq!(
+            requests[1].header("x-aws-ec2-metadata-token"),
+            Some("token-abc")
+        );
+        assert_eq!(
+            requests[2].path,
+            "/latest/meta-data/iam/security-credentials/my-role"
+        );
+        assert_eq!(
+            requests[2].header("x-aws-ec2-metadata-token"),
+            Some("token-abc")
+        );
+    }
+
+    #[test]
+    fn imds_token_failure_falls_back_to_v1_without_token() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("imds-v1-fallback");
+        let (base, captured) = spawn_mock_http(vec![
+            (403, vec![], String::new()),
+            (200, vec![], "my-role\n".to_string()),
+            (
+                200,
+                vec![],
+                "{\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"imds-token\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+            ),
+        ]);
+        env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &base);
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDIMDS", "imds-secret", Some("imds-token")))
+        );
+        let requests = captured.lock().expect("capture mutex");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[1].header("x-aws-ec2-metadata-token"), None);
+        assert_eq!(requests[2].header("x-aws-ec2-metadata-token"), None);
+    }
+
+    #[test]
+    fn imds_unreachable_endpoint_falls_through_bounded() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("imds-down");
+        // A bound-then-dropped listener yields a refused port:
+        // connection fails fast, the leg falls through to the
+        // clean no-credentials outcome well within the bound.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        env.set(
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            &format!("http://{addr}"),
+        );
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+        let started = std::time::Instant::now();
+        assert_eq!(BedrockCredentials::resolve_chain(None), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "unreachable IMDS must fall through promptly: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn sha1_known_vectors() {
+        assert_eq!(sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn container_relative_uri_joins_link_local_endpoint() {
+        assert_eq!(
+            container_endpoint_url("/v2/credentials/abc123"),
+            "http://169.254.170.2/v2/credentials/abc123"
+        );
+    }
+
+    /// Writes an SSO token cache file for `key` (start URL
+    /// for the legacy form, session name for the session
+    /// form) under the isolated home.
+    fn write_sso_cache(env: &AwsChainEnv, key: &str, body: &str) -> std::path::PathBuf {
+        let dir = env.dir.join(".aws").join("sso").join("cache");
+        std::fs::create_dir_all(&dir).expect("create sso cache dir");
+        let path = dir.join(format!("{}.json", sha1_hex(key)));
+        std::fs::write(&path, body).expect("write sso cache");
+        path
+    }
+
+    #[test]
+    fn sso_legacy_non_expired_token_portal_exchange() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("sso-legacy");
+        env.write(
+            "config",
+            "[profile dev]\nsso_start_url = https://example.awsapps.com/start\nsso_region = us-east-1\nsso_account_id = 123456789012\nsso_role_name = DevRole\n",
+        );
+        env.set("AWS_PROFILE", "dev");
+        write_sso_cache(
+            &env,
+            "https://example.awsapps.com/start",
+            "{\"accessToken\":\"cached-token\",\"expiresAt\":\"2999-01-01T00:00:00Z\"}",
+        );
+        let (portal, captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"roleCredentials\":{\"accessKeyId\":\"AKIDSSO\",\"secretAccessKey\":\"sso-secret\",\"sessionToken\":\"sso-token\",\"expiration\":4102444800000}}".to_string(),
+        )]);
+        let mut ctx = CredentialChainCtx::new(None);
+        ctx.sso_portal_base = Some(portal);
+        let result = CredentialLeg::Sso.resolve(&mut ctx);
+        assert_eq!(
+            result,
+            Some(sigv4("AKIDSSO", "sso-secret", Some("sso-token")))
+        );
+        let requests = captured.lock().expect("capture mutex");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            "/federation/credentials?account_id=123456789012&role_name=DevRole"
+        );
+        assert_eq!(
+            requests[0].header("x-amz-sso_bearer_token"),
+            Some("cached-token")
+        );
+    }
+
+    #[test]
+    fn sso_session_expired_token_refreshes_then_exchanges() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("sso-refresh");
+        env.write(
+            "config",
+            "[default]\nsso_session = my-session\nsso_account_id = 123456789012\nsso_role_name = DevRole\n[sso-session my-session]\nsso_start_url = https://example.awsapps.com/start\nsso_region = eu-west-1\n",
+        );
+        let cache_path = write_sso_cache(
+            &env,
+            "my-session",
+            "{\"accessToken\":\"stale-token\",\"expiresAt\":\"2001-01-01T00:00:00Z\",\"refreshToken\":\"old-refresh\",\"clientId\":\"client-1\",\"clientSecret\":\"secret-1\"}",
+        );
+        let (oidc, oidc_captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"accessToken\":\"new-token\",\"expiresIn\":3600,\"refreshToken\":\"new-refresh\"}"
+                .to_string(),
+        )]);
+        let (portal, portal_captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"roleCredentials\":{\"accessKeyId\":\"AKIDSSO\",\"secretAccessKey\":\"sso-secret\",\"sessionToken\":\"sso-token\",\"expiration\":4102444800000}}".to_string(),
+        )]);
+        let mut ctx = CredentialChainCtx::new(None);
+        ctx.sso_portal_base = Some(portal);
+        ctx.sso_oidc_base = Some(oidc);
+        let result = CredentialLeg::Sso.resolve(&mut ctx);
+        assert_eq!(
+            result,
+            Some(sigv4("AKIDSSO", "sso-secret", Some("sso-token")))
+        );
+        let oidc_requests = oidc_captured.lock().expect("capture mutex");
+        assert_eq!(oidc_requests.len(), 1, "{oidc_requests:?}");
+        assert_eq!(oidc_requests[0].method, "POST");
+        assert_eq!(oidc_requests[0].path, "/token");
+        for fragment in [
+            "\"grantType\":\"refresh_token\"",
+            "\"refreshToken\":\"old-refresh\"",
+            "\"clientId\":\"client-1\"",
+            "\"clientSecret\":\"secret-1\"",
+        ] {
+            assert!(
+                oidc_requests[0].body.contains(fragment),
+                "{fragment} in {}",
+                oidc_requests[0].body
+            );
+        }
+        drop(oidc_requests);
+        let portal_requests = portal_captured.lock().expect("capture mutex");
+        assert_eq!(
+            portal_requests[0].header("x-amz-sso_bearer_token"),
+            Some("new-token")
+        );
+        drop(portal_requests);
+        // The refreshed token is written back to the cache file.
+        let updated = std::fs::read_to_string(&cache_path).expect("read updated cache");
+        assert!(updated.contains("\"new-token\""), "{updated}");
+        assert!(updated.contains("\"new-refresh\""), "{updated}");
+    }
+
+    #[test]
+    fn sso_expired_without_registration_makes_no_portal_call() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("sso-expired");
+        let (portal, captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"roleCredentials\":{\"accessKeyId\":\"AKIDSSO\",\"secretAccessKey\":\"sso-secret\",\"sessionToken\":\"sso-token\",\"expiration\":4102444800000}}".to_string(),
+        )]);
+        // Session form, expired, no client registration in
+        // the cache file: clean fallthrough, portal untouched.
+        env.write(
+            "config",
+            "[default]\nsso_session = my-session\nsso_account_id = 123456789012\nsso_role_name = DevRole\n[sso-session my-session]\nsso_start_url = https://example.awsapps.com/start\nsso_region = eu-west-1\n",
+        );
+        write_sso_cache(
+            &env,
+            "my-session",
+            "{\"accessToken\":\"stale-token\",\"expiresAt\":\"2001-01-01T00:00:00Z\"}",
+        );
+        let mut ctx = CredentialChainCtx::new(None);
+        ctx.sso_portal_base = Some(portal.clone());
+        assert_eq!(CredentialLeg::Sso.resolve(&mut ctx), None);
+        // Legacy form, expired: the SDK legacy path never
+        // refreshes either.
+        env.write(
+            "config",
+            "[profile dev]\nsso_start_url = https://example.awsapps.com/start\nsso_region = us-east-1\nsso_account_id = 123456789012\nsso_role_name = DevRole\n",
+        );
+        env.set("AWS_PROFILE", "dev");
+        write_sso_cache(
+            &env,
+            "https://example.awsapps.com/start",
+            "{\"accessToken\":\"stale-token\",\"expiresAt\":\"2001-01-01T00:00:00Z\",\"refreshToken\":\"r\",\"clientId\":\"c\",\"clientSecret\":\"s\"}",
+        );
+        let mut ctx = CredentialChainCtx::new(None);
+        ctx.sso_portal_base = Some(portal);
+        assert_eq!(CredentialLeg::Sso.resolve(&mut ctx), None);
+        let requests = captured.lock().expect("capture mutex");
+        assert!(
+            requests.is_empty(),
+            "no portal call may carry a stale token: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn chain_order_sso_beats_container_beats_imds() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("chain-order-remote");
+        // SSO (session form, valid token) + container + IMDS
+        // all configured: SSO wins, later mocks untouched.
+        env.write(
+            "config",
+            "[default]\nsso_session = my-session\nsso_account_id = 123456789012\nsso_role_name = DevRole\n[sso-session my-session]\nsso_start_url = https://example.awsapps.com/start\nsso_region = eu-west-1\n",
+        );
+        write_sso_cache(
+            &env,
+            "my-session",
+            "{\"accessToken\":\"cached-token\",\"expiresAt\":\"2999-01-01T00:00:00Z\"}",
+        );
+        let (portal, _portal_captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"roleCredentials\":{\"accessKeyId\":\"AKIDSSO\",\"secretAccessKey\":\"sso-secret\",\"sessionToken\":\"sso-token\",\"expiration\":4102444800000}}".to_string(),
+        )]);
+        let (container_base, container_captured) = spawn_mock_http(vec![(
+            200,
+            vec![],
+            "{\"AccessKeyId\":\"AKIDCONT\",\"SecretAccessKey\":\"cont-secret\"}".to_string(),
+        )]);
+        let (imds_base, imds_captured) = spawn_mock_http(vec![
+            (
+                200,
+                vec![(
+                    "x-aws-ec2-metadata-token-ttl-seconds".to_string(),
+                    "300".to_string(),
+                )],
+                "tok".to_string(),
+            ),
+            (200, vec![], "role\n".to_string()),
+            (
+                200,
+                vec![],
+                "{\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+            ),
+        ]);
+        env.set(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            &format!("{container_base}/creds"),
+        );
+        env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &imds_base);
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+
+        let mut ctx = CredentialChainCtx::new(None);
+        ctx.sso_portal_base = Some(portal);
+        assert_eq!(
+            resolve_chain_with_ctx(&mut ctx),
+            Some(sigv4("AKIDSSO", "sso-secret", Some("sso-token")))
+        );
+        assert_eq!(container_captured.lock().expect("capture mutex").len(), 0);
+        assert_eq!(imds_captured.lock().expect("capture mutex").len(), 0);
+
+        // No SSO profile: container beats IMDS.
+        env.write("config", "[default]\noutput = json\n");
+        let mut ctx = CredentialChainCtx::new(None);
+        assert_eq!(
+            resolve_chain_with_ctx(&mut ctx),
+            Some(sigv4("AKIDCONT", "cont-secret", None))
+        );
+        assert_eq!(imds_captured.lock().expect("capture mutex").len(), 0);
+
+        // No container env: IMDS supplies the credentials.
+        env.remove("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+        let mut ctx = CredentialChainCtx::new(None);
+        assert_eq!(
+            resolve_chain_with_ctx(&mut ctx),
+            Some(sigv4("AKIDIMDS", "imds-secret", Some("t")))
+        );
+    }
+
+    #[test]
+    fn imds_v1_fallback_disabled_blocks_tokenless_flow() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("imds-v1-disabled");
+        let (base, captured) = spawn_mock_http(vec![
+            (403, vec![], String::new()),
+            (200, vec![], "my-role\n".to_string()),
+            (
+                200,
+                vec![],
+                "{\"AccessKeyId\":\"AKIDIMDS\",\"SecretAccessKey\":\"imds-secret\",\"Token\":\"t\",\"Expiration\":\"2999-01-01T00:00:00Z\"}".to_string(),
+            ),
+        ]);
+        env.set("AWS_EC2_METADATA_SERVICE_ENDPOINT", &base);
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+        env.set("AWS_EC2_METADATA_V1_DISABLED", "true");
+        let mut ctx = CredentialChainCtx::new(None);
+        assert_eq!(CredentialLeg::Imds.resolve(&mut ctx), None);
+        // Only the token PUT was attempted; no IMDSv1 GETs.
+        assert_eq!(captured.lock().expect("capture mutex").len(), 1);
+    }
+
+    #[test]
+    fn imds_hanging_endpoint_bounded_by_ctx_budget() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("imds-hang");
+        // Accept connections and never respond.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind hanging listener");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(30));
+                    drop(stream);
+                });
+            }
+        });
+        env.set(
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            &format!("http://{addr}"),
+        );
+        env.set("AWS_EC2_METADATA_DISABLED", "false");
+        let mut ctx = CredentialChainCtx::new(None);
+        ctx.remote_timeout = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        assert_eq!(CredentialLeg::Imds.resolve(&mut ctx), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "hanging IMDS must be bounded by the ctx budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn login_session_profile_stays_stubbed_none() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("login-stub");
+        // `aws login` sessions use a distinct cache+DPoP
+        // shape (logincreds): the leg stays stubbed.
+        env.write("config", "[default]\nlogin_session = my-login\n");
+        assert_eq!(BedrockCredentials::resolve_chain(None), None);
     }
 
     #[test]
