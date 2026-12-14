@@ -1295,6 +1295,11 @@ pub struct RunOptions {
     /// for top-level runs (their minting derives from the
     /// resolution itself) and non-copilot children.
     pub copilot_mint_provider: Option<String>,
+    /// The selected-model value the 401 remint must re-resolve
+    /// after minting (the child's own override selection, set
+    /// alongside `copilot_mint_provider` at dispatch). `None`
+    /// re-resolves the workspace selected model (top-level runs).
+    pub copilot_mint_selected: Option<Value>,
     /// True for a subagent child run: PreToolUse hooks are
     /// suppressed for the child's own tool calls (Go
     /// `wrapToolsWithHooks(..., isSubAgent=true)`).
@@ -5645,6 +5650,7 @@ impl Supervisor {
             effort_override: None,
             context_window: None,
             copilot_mint_provider: None,
+            copilot_mint_selected: None,
             is_subagent: false,
             // A wake turn (or a queued report successor) carries
             // its report part; ordinary turns carry none.
@@ -6346,6 +6352,7 @@ impl Supervisor {
                                 .try_copilot_401_remint(
                                     mint_provider_id,
                                     opts.effort_override.as_deref(),
+                                    opts.copilot_mint_selected.as_ref(),
                                 )
                                 .await
                             {
@@ -6477,6 +6484,7 @@ impl Supervisor {
                             .try_copilot_401_remint(
                                 mint_provider_id,
                                 opts.effort_override.as_deref(),
+                                opts.copilot_mint_selected.as_ref(),
                             )
                             .await
                         {
@@ -7651,7 +7659,12 @@ impl Supervisor {
                 return Ok(false);
             }
         }
-        let token = crate::oauth_exchange::exchange_with_provider(provider_id, &refresh_token)
+        // Exchange dispatch keys on the literal provider kind
+        // (`"copilot"`), not the snapshot map key: an entry
+        // carried under a custom key with `id: "copilot"` must
+        // still mint (its snapshot entry is located above by
+        // map key, the exchange is kind-scoped).
+        let token = crate::oauth_exchange::exchange_with_provider("copilot", &refresh_token)
             .await
             .map_err(|inner| {
                 ProviderError::new(format!(
@@ -7685,13 +7698,23 @@ impl Supervisor {
         &self,
         provider_id: &str,
         effort_override: Option<&str>,
+        selected_override: Option<&Value>,
     ) -> Result<Option<Arc<dyn Provider>>, ProviderError> {
         if !self.mint_copilot_token(provider_id, true).await? {
             return Ok(None);
         }
+        // Rebuild from the RUN's selected value: an override
+        // child's own model selection when carried on the
+        // run options, else the workspace selection (top-level
+        // runs) — resolving the workspace selection for an
+        // override child would silently switch models.
+        let selected = match selected_override {
+            Some(value) => value.clone(),
+            None => self.selected_model_value(),
+        };
         let cfg = resolve_provider_config_with_effort(
             &self.config_snapshot_value(),
-            &self.selected_model_value(),
+            &selected,
             effort_override,
         )?;
         Ok(Some(provider_from_resolved_config(cfg)?))
@@ -15948,8 +15971,9 @@ mod tests {
     /// Serializes the copilot loop-mint tests: they share the
     /// process-wide `CRUSH_COPILOT_TOKEN_URL` exchange-endpoint
     /// override seam (`oauth_exchange::copilot_token_url` reads
-    /// the env per call).
-    static COPILOT_MINT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// the env per call). Shared with the subagent child-mint
+    /// tests via `oauth_exchange::COPILOT_TOKEN_ENV_LOCK`.
+    use crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK as COPILOT_MINT_ENV_LOCK;
 
     fn test_now_unix() -> i64 {
         std::time::SystemTime::now()
@@ -16160,6 +16184,62 @@ mod tests {
         assert_eq!(entry["api_key"], "minted-tok", "api_key mirror: {entry}");
         assert_eq!(entry["oauth"]["access_token"], "minted-tok", "{entry}");
         assert_eq!(entry["oauth"]["refresh_token"], "gh-tok", "{entry}");
+    }
+
+    #[tokio::test]
+    async fn copilot_custom_key_entry_mints_under_literal_kind() {
+        // Entry-id dispatch: a copilot entry carried under a
+        // custom map key (`id: "copilot"`) resolves as copilot
+        // and its expired token mints — the exchange dispatches
+        // on the literal kind, not the snapshot map key.
+        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let mint_expires_at = test_now_unix() + 1800;
+        let (exchange_base, exchange_cap) = spawn_mock_upstream(
+            200,
+            format!(r#"{{"token":"minted-tok","expires_at":{mint_expires_at}}}"#),
+        )
+        .await;
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("{exchange_base}/copilot_internal/v2/token"),
+            )
+        }
+        let (chat_base, chat_cap) = spawn_mock_upstream(200, COPILOT_CHAT_OK.to_string()).await;
+        let config = serde_json::json!({
+            "providers": {
+                "my-copilot": {
+                    "id": "copilot", "type": "completions",
+                    "api_key": "stale-tok", "base_url": chat_base,
+                    "oauth": {"access_token": "stale-tok", "refresh_token": "gh-tok",
+                              "expires_in": 1800, "expires_at": 1}
+                }
+            },
+            "models": {"large": {"model": "gpt-x", "provider": "my-copilot"}}
+        });
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config("copilot-mint-custom-key", injected, Some(config), false);
+        let rc = run_one_copilot_turn(&h).await;
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        assert!(
+            !rc.cancelled && rc.error.is_empty(),
+            "custom-key copilot mint ok: {rc:?}"
+        );
+        let hits = exchange_cap.lock().expect("capture mutex");
+        assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+        let chat = chat_cap.lock().expect("capture mutex");
+        let auth = chat[0]
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auth, Some("Bearer minted-tok"), "serves minted: {chat:?}");
+        let snap = h.supervisor.config_snapshot_value();
+        assert_eq!(
+            snap["providers"]["my-copilot"]["api_key"], "minted-tok",
+            "write-back lands under the custom map key: {snap}"
+        );
     }
 
     #[tokio::test]

@@ -2015,6 +2015,9 @@ pub async fn execute_subagent(
     // though the provider is pre-resolved here (Go mints per
     // agent run regardless of how the provider was built).
     let mut copilot_mint_provider: Option<String> = None;
+    // The child's own selected-model value for 401-remint
+    // provider rebuilds (set alongside the mint id above).
+    let mut copilot_mint_selected: Option<Value> = None;
     // Catalog context window of the override model (real-resolution
     // path only; stub/fixed dispatch keeps `None`): the child's
     // budget trigger reads the override model's window, Go parity
@@ -2074,6 +2077,7 @@ pub async fn execute_subagent(
                                 });
                                 if mintable {
                                     copilot_mint_provider = Some(provider.clone());
+                                    copilot_mint_selected = Some(selected.clone());
                                     let expired = oauth.as_ref().is_some_and(|oauth| {
                                         crate::provider::oauth_token_is_expired(
                                             oauth,
@@ -2186,6 +2190,9 @@ pub async fn execute_subagent(
         if let Some(stored_mint) = stored.copilot_mint_provider.clone() {
             copilot_mint_provider = Some(stored_mint);
         }
+        if let Some(stored_selected) = stored.copilot_mint_selected.clone() {
+            copilot_mint_selected = Some(stored_selected);
+        }
         model_display = entry.model_display();
     }
 
@@ -2243,6 +2250,7 @@ pub async fn execute_subagent(
         effort_override,
         context_window,
         copilot_mint_provider,
+        copilot_mint_selected,
         is_subagent: true,
         report_part: None,
         channel: None,
@@ -4025,6 +4033,7 @@ mod tests {
     async fn copilot_child_dispatch_mints_expired_token_before_first_request() {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _copilot_env_guard = crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK.lock().await;
         // SAFETY: same rationale as the stub-env removal above;
         // restored at the end of the test.
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
@@ -4165,6 +4174,219 @@ mod tests {
             hits.load(Ordering::SeqCst),
             1,
             "unexpired minted token is reused, no second exchange"
+        );
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Copilot child 401 remint rebuilds the CHILD's selected
+    /// model, not the workspace selection: an unexpired token
+    /// gets a 401 on the first chat request, the loop force-mints
+    /// once and retries on the rebuilt child provider.
+    #[tokio::test]
+    async fn copilot_child_401_remints_and_rebuilds_child_model() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _copilot_env_guard = crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK.lock().await;
+        // SAFETY: same env-test rationale as above; restored below.
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        // Exchange mock: mints minted-{n} per hit.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind exchange mock");
+        let exchange_addr = listener.local_addr().expect("exchange addr");
+        {
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let expires = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                        + 1800;
+                    let body = format!(r#"{{"token":"minted-{n}","expires_at":{expires}}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("http://{exchange_addr}/token"),
+            )
+        }
+        // Chat capture with scripted statuses: 401 first, then SSE ok.
+        let chat_hits = Arc::new(AtomicUsize::new(0));
+        let chat_heads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let chat_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let chat_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chat mock");
+        let chat_addr = chat_listener.local_addr().expect("chat addr");
+        {
+            let chat_hits = chat_hits.clone();
+            let chat_heads = chat_heads.clone();
+            let chat_bodies = chat_bodies.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = chat_listener.accept().await {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break buf.len(),
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf
+                                    .windows(4)
+                                    .position(|window| window == b"\r\n\r\n")
+                                    .map(|pos| pos + 4)
+                                {
+                                    break pos;
+                                }
+                            }
+                        }
+                    };
+                    let head =
+                        String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+                    let mut content_length = 0usize;
+                    for line in head.lines() {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < head_end.min(buf.len()) + content_length {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let hit = chat_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    chat_heads.lock().expect("heads mutex").push(head);
+                    chat_bodies.lock().expect("bodies mutex").push(
+                        serde_json::from_slice(&buf[head_end.min(buf.len())..])
+                            .unwrap_or(Value::Null),
+                    );
+                    let resp = if hit == 1 {
+                        let body = r#"{"error":{"message":"bad token"}}"#;
+                        format!(
+                            "HTTP/1.1 401 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"child answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        format!(
+                            "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + 1800;
+        let config = serde_json::json!({
+            "providers": {
+                "copilot": {
+                    "id": "copilot", "type": "completions",
+                    "base_url": format!("http://{chat_addr}"),
+                    "oauth": {"access_token": "stale-tok", "refresh_token": "gh-tok",
+                              "expires_at": future_exp, "expires_in": 1800}
+                },
+                "openai": {"type": "openai", "api_key": "test-key",
+                           "base_url": format!("http://{chat_addr}")}
+            },
+            "models": {
+                "large": {"model": "parent-model", "provider": "openai"}
+            },
+        });
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let data_dir =
+            std::env::temp_dir().join(format!("crush-sup-copilot-401-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(config),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let parent_session = "parent-1".to_string();
+        registry
+            .with_db(&ws.id, |db: &Db| {
+                let mut params = CreateSessionParams::new(parent_session.clone(), "Parent");
+                params.directory = Some(data_dir.display().to_string());
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed parent session");
+        let injected: Arc<dyn Provider> = Arc::new(NotConfiguredProvider);
+        let supervisor = Supervisor::new(ws.id.clone(), registry, Broker::new(), injected);
+        supervisor.set_interactive(false);
+        let runtime = Arc::new(SubagentRuntime::new());
+        runtime.attach(supervisor);
+        let drive = EffortResumeDrive {
+            runtime,
+            ws_id: ws.id.clone(),
+            data_dir: data_dir.clone(),
+            parent_session,
+            captured: Arc::new(Mutex::new(Vec::new())),
+        };
+        let first = drive_effort_call(
+            &drive,
+            "call-1",
+            serde_json::json!({
+                "description": "copilot child",
+                "prompt": "inspect the workspace",
+                "model": "copilot/gpt-x",
+            }),
+        )
+        .await;
+        assert!(
+            !first.is_error,
+            "child completes after 401 remint: {first:?}"
+        );
+        assert!(first.content.contains("child answer"), "{first:?}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "exactly one forced exchange for the 401"
+        );
+        assert_eq!(chat_hits.load(Ordering::SeqCst), 2, "chat retried once");
+        let heads = chat_heads.lock().expect("heads mutex").clone();
+        assert!(
+            heads[1].contains("minted-1"),
+            "retry carries the minted token: {}",
+            heads[1]
+        );
+        let bodies = chat_bodies.lock().expect("bodies mutex").clone();
+        assert_eq!(
+            bodies[1]["model"], "gpt-x",
+            "remint rebuilt the CHILD model, not the workspace selection: {}",
+            bodies[1]
         );
         unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
         let _ = std::fs::remove_dir_all(&data_dir);
