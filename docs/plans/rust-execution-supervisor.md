@@ -102,7 +102,10 @@ Known limitations / follow-ons (honest status):
   is present and `X-Initiator` is user/agent per built wire;
   minted Copilot tokens expire in ~30 min and are re-minted
   serve-time on expiry/401 from the stored GitHub refresh token
-  under the shared refresh lock, mirroring Go's coordinator).
+  under the shared refresh lock, mirroring Go's coordinator;
+  `messages`-wire models route to the Anthropic client at the
+  copilot base with the merged headers and no initiator
+  decoration).
   `POST …/config/import-copilot` mirrors Go: it reads the single
   plaintext disk source `$HOME/.config/github-copilot/apps.json`
   (key `github.com:Iv1.b507a08c87ecfe98` → `oauth_token`),
@@ -256,9 +259,10 @@ Known limitations / follow-ons (honest status):
   configured via env/file is required on TCP, loopback included);
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
   OpenRouter/Vercel defaults) have since landed — see the P2 bullet
-  for the remaining provider limitations (Responses heuristic,
-  Vertex/Copilot/Hyper unsupported, Bedrock credential-chain
-  residuals, thought signatures carried/replayed).
+  for the remaining provider limitations (Vertex/Hyper
+  unsupported, Bedrock credential-chain residuals, thought
+  signatures carried/replayed; Responses selection and Copilot
+  since landed — see their bullets).
   Fan-out: consecutive `subagent` calls in one step are gated
   serially (hooks/permissions per call), then executed
   concurrently with results in call order; non-subagent tools
