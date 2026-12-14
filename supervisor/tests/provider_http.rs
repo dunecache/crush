@@ -4034,3 +4034,153 @@ async fn vertex_token_exchange_500_is_clean_non_retryable_error() {
         "no Gemini request is sent without a token"
     );
 }
+
+#[tokio::test]
+async fn vertex_projectless_sa_credentials_stream() {
+    // Fix round 1 (I1): an SA file with no project_id/quota parses
+    // (the project requirement moved post-sourcing); with the
+    // project supplied by configuration the stream works end to end.
+    use crush_supervisor::google_provider::VertexCredentials;
+    let sa_json = serde_json::json!({
+        "type": "service_account",
+        "private_key_id": "test-key-id",
+        "private_key": VERTEX_TEST_PRIVATE_KEY_PEM,
+        "client_email": "svc@proj.iam.gserviceaccount.com",
+        "token_uri": "https://oauth2.googleapis.com/token",
+    })
+    .to_string();
+    let mut creds = VertexCredentials::parse_json(&sa_json).expect("projectless SA JSON parses");
+    assert_eq!(creds.sa_project(), "");
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(3600)],
+        1,
+        None,
+    )
+    .await;
+    creds.token_uri = format!("{token_base}/token");
+    let (gemini_base, gemini_cap) = spawn_mock(200, vec![], vec![vertex_sse_body()]).await;
+    let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
+        .with_vertex(creds, "env-proj".to_string(), "us-central1".to_string());
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(parts[0], ProviderPart::Text("Hel".to_string()));
+    assert_eq!(token_cap.lock().expect("token captures").len(), 1);
+    let gemini_cap = gemini_cap.lock().expect("gemini capture");
+    assert!(
+        gemini_cap
+            .request_line
+            .contains("/projects/env-proj/locations/us-central1/"),
+        "configured project rides the path: {}",
+        gemini_cap.request_line
+    );
+}
+
+#[tokio::test]
+async fn vertex_token_singleflight_failure_retries_serially_per_waiter() {
+    // Fix round 1 (I3): single-flight covers the SUCCESS path only.
+    // On exchange failure nothing is cached (Go ReuseTokenSource
+    // parity, no negative cache), so each queued waiter re-exchanges
+    // serially under the lock: two concurrent first streams against
+    // a gated 500 endpoint exchange exactly twice, both surfacing
+    // clean non-retryable errors without hanging.
+    let gate = Arc::new(MockGate::new());
+    let (token_base, token_cap) = spawn_mock_n(
+        500,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![b"{\"error\":\"boom\"}".to_vec()],
+        2,
+        Some(gate.clone()),
+    )
+    .await;
+    let (gemini_base, gemini_cap) =
+        spawn_mock_n(200, vec![], vec![vertex_sse_body()], 2, None).await;
+    let provider = Arc::new(
+        GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string()).with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        ),
+    );
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let provider = provider.clone();
+        handles.push(tokio::spawn(async move {
+            match provider.stream(&ctx(), request("hello")).await {
+                Ok(_) => panic!("failing exchange must surface as an error"),
+                Err(err) => err,
+            }
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_arrived())
+        .await
+        .expect("first token exchange arrives");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        token_cap.lock().expect("token captures").len(),
+        1,
+        "the second waiter is still serialized behind the gated exchange"
+    );
+    gate.release();
+    for handle in handles {
+        let err = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("no hang on the failure path")
+            .expect("stream task joins");
+        assert!(
+            err.message.contains("token exchange"),
+            "clean exchange error: {}",
+            err.message
+        );
+        assert!(!err.transport_retryable);
+    }
+    assert_eq!(
+        token_cap.lock().expect("token captures").len(),
+        2,
+        "failure caches nothing: each waiter re-exchanges exactly once"
+    );
+    assert!(
+        gemini_cap.lock().expect("gemini captures").is_empty(),
+        "no Gemini request is sent without a token"
+    );
+}
+
+#[tokio::test]
+async fn vertex_token_exchange_oversize_body_is_clean_error() {
+    // Fix round 1 (minor b): the token response read is capped at
+    // 1 MiB (Go io.LimitReader(resp.Body, 1<<20)); an oversize body
+    // is a clean exchange error, never a parse of unbounded input.
+    let oversize = format!(
+        "{{\"access_token\":\"x\",\"expires_in\":3600,\"pad\":\"{}\"}}",
+        "a".repeat(1 << 20)
+    )
+    .into_bytes();
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![oversize],
+        1,
+        None,
+    )
+    .await;
+    let (gemini_base, gemini_cap) =
+        spawn_mock_n(200, vec![], vec![vertex_sse_body()], 1, None).await;
+    let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
+        .with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    let err = match provider.stream(&ctx(), request("hello")).await {
+        Ok(_) => panic!("oversize token body must surface as an exchange error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message.contains("token exchange"),
+        "clean exchange error: {}",
+        err.message
+    );
+    assert!(!err.transport_retryable);
+    assert_eq!(token_cap.lock().expect("token captures").len(), 1);
+    assert!(gemini_cap.lock().expect("gemini captures").is_empty());
+}

@@ -99,8 +99,8 @@ impl GoogleProvider {
     }
 
     /// Puts the provider in Vertex mode: service-account Bearer
-    /// auth (lazy JWT exchange, cached with single-flight refresh;
-    /// see [`VertexMode`]) against the `publishers/google` Gemini
+    /// auth (lazy JWT exchange, cached; success-path single-flight
+    /// refresh — see [`VertexMode`]) against the `publishers/google` Gemini
     /// path under `project`/`location`. The `base_url` stays the
     /// request prefix (resolution defaults it to
     /// [`vertex_base_url`]`(location)`); an explicit
@@ -195,17 +195,17 @@ impl Provider for GoogleProvider {
         }
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
         // Vertex mode swaps only auth + URL (Go `send`): the Bearer
-        // token mints lazily inside the async block (single-flight
-        // cache; exchange failures surface here, never at
-        // resolution) and the path gains the
-        // projects/locations/publishers prefix.
+        // token mints lazily inside the async block (success-path
+        // single-flight cache — see `vertex_access_token`;
+        // exchange failures surface here, never at resolution)
+        // and the path gains the projects/locations/publishers prefix.
         let vertex = self.vertex.clone();
         let vertex_base = self.base_url.clone();
         let vertex_model = self.model.clone();
         Box::pin(async move {
             let (url, headers) = match &vertex {
                 Some(mode) => {
-                    let access = vertex_access_token(mode, &transport, &token).await?;
+                    let access = vertex_access_token(mode, &token).await?;
                     (
                         vertex_gemini_url(
                             &vertex_base,
@@ -264,10 +264,44 @@ pub const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// `oauth2/jwt`: `urn:ietf:params:oauth:grant-type:jwt-bearer`).
 const VERTEX_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-/// Google's default OAuth2 token URL (`google.JWTTokenURL`); only
-/// used as documentation here — SA files must carry `token_uri`
-/// (resolution requires it, stricter than Go's defaulting).
+/// Google's default OAuth2 token URL: Go `google.JWTTokenURL`
+/// (`golang.org/x/oauth2/google/google.go:36`), used when the SA
+/// file carries no `token_uri` (`jwtConfig` defaults `TokenURL`
+/// to it — mirrored at exchange time by
+/// [`effective_vertex_token_uri`]).
 pub const VERTEX_DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Test/proxy seam overriding the Vertex token endpoint (wins
+/// over the SA `token_uri` when set non-empty). Production never
+/// sets it; tests point it at a mock token endpoint. (Added in
+/// the fix round — the T1 brief named this seam but the exchange
+/// initially read only the SA `token_uri`.)
+pub const VERTEX_TOKEN_URL_ENV: &str = "CRUSH_GOOGLE_TOKEN_URL";
+
+/// The effective token endpoint for an exchange: the
+/// `CRUSH_GOOGLE_TOKEN_URL` override when set non-empty, else the
+/// SA `token_uri`, else Go's [`VERTEX_DEFAULT_TOKEN_URL`]. The
+/// JWT `aud` claim follows the same value (Go `aud` = TokenURL).
+pub(crate) fn effective_vertex_token_uri(
+    credentials: &VertexCredentials,
+    override_env: Option<&str>,
+) -> String {
+    if let Some(value) = override_env.filter(|value| !value.is_empty()) {
+        return value.to_string();
+    }
+    if !credentials.token_uri.is_empty() {
+        return credentials.token_uri.clone();
+    }
+    VERTEX_DEFAULT_TOKEN_URL.to_string()
+}
+
+/// The process-environment form of [`effective_vertex_token_uri`]'s
+/// override (read once per exchange; empty counts as unset).
+fn vertex_token_url_override_from_env() -> Option<String> {
+    std::env::var(VERTEX_TOKEN_URL_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
 
 /// Refresh the cached access token this many seconds before its
 /// expiry (controller pin; Go's `ReuseTokenSource` refreshes at
@@ -295,13 +329,19 @@ pub struct VertexCredentials {
 impl VertexCredentials {
     /// Parses service-account JSON into credentials, proving the
     /// source exists and parses (resolution-grade check): `type`
-    /// must be `service_account` and `client_email`, `private_key`,
-    /// `token_uri`, and a project (`project_id`, else
-    /// `quota_project_id`) must be present non-empty strings. The
-    /// RSA key itself is parsed lazily at signing time (Go parses
-    /// it inside `jwtSource.Token()`, never at
-    /// `FindDefaultCredentials` time), so a malformed key surfaces
-    /// as a clean signing error at the first request, not here.
+    /// must be `service_account` and `client_email`/`private_key`
+    /// present non-empty strings. `project_id`/`quota_project_id`
+    /// and `token_uri` are optional here (fix round 1, I1): the
+    /// project requirement is enforced **post-sourcing** at
+    /// resolution (base/entry/`VERTEXAI_PROJECT`/SA, in
+    /// `crate::provider`), never parse-time — a projectless SA file
+    /// with `VERTEXAI_PROJECT` set must resolve — and an absent
+    /// `token_uri` defaults to Go's `JWTTokenURL` at exchange time
+    /// (see [`effective_vertex_token_uri`]). The RSA key itself is
+    /// parsed lazily at signing time (Go parses it inside
+    /// `jwtSource.Token()`, never at `FindDefaultCredentials`
+    /// time), so a malformed key surfaces as a clean signing
+    /// error at the first request, not here.
     ///
     /// Only `service_account` is supported in this subset: Go's
     /// `FindDefaultCredentials` also accepts `authorized_user`
@@ -351,21 +391,13 @@ impl VertexCredentials {
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
         }
-        let project_id = optional(obj, "project_id");
-        let quota_project_id = optional(obj, "quota_project_id");
-        if project_id.is_none() && quota_project_id.is_none() {
-            return Err(
-                "Vertex service-account credentials are missing required field \"project_id\""
-                    .to_string(),
-            );
-        }
         Ok(VertexCredentials {
             client_email: required(obj, "client_email")?,
             private_key: required(obj, "private_key")?,
             private_key_id: optional(obj, "private_key_id"),
-            token_uri: required(obj, "token_uri")?,
-            project_id: project_id.unwrap_or_default(),
-            quota_project_id,
+            token_uri: optional(obj, "token_uri").unwrap_or_default(),
+            project_id: optional(obj, "project_id").unwrap_or_default(),
+            quota_project_id: optional(obj, "quota_project_id"),
         })
     }
 
@@ -486,10 +518,12 @@ pub fn well_known_adc_path(appdata: &str) -> String {
 }
 
 /// Vertex mode state shared by every stream of one provider:
-/// credentials, the resolved project/location, and the
-/// single-flight token cache. The cache lock is held across the
-/// token exchange (tokio `Mutex`), so concurrent first calls
-/// share exactly one exchange; a failed exchange caches nothing.
+/// credentials, the resolved project/location, and the token
+/// cache. The cache lock is held across the token exchange
+/// (tokio `Mutex`): on success concurrent first calls share
+/// exactly one exchange; on failure nothing is cached and each
+/// queued waiter re-exchanges serially (Go `ReuseTokenSource`
+/// parity — see `vertex_access_token`).
 pub struct VertexMode {
     pub credentials: VertexCredentials,
     pub project: String,
@@ -619,13 +653,16 @@ fn vertex_rsa_key_pair(
 /// Signs the self-signed JWT assertion for the token exchange
 /// (Go `oauth2/jwt` + `jws`): header `{alg: RS256, typ: JWT}` plus
 /// the SA `kid` when present; claims `iss` = client_email,
-/// `scope` = [`VERTEX_SCOPE`], `aud` = token_uri (the SA file's
-/// `audience` stays empty in practice, so Go's aud = TokenURL
-/// stands), `iat` = now − 10s and `exp` = iat + 3600s (the Go
-/// `ClaimSet.encode` defaults). Signature: RSASSA-PKCS1-v1_5 with
-/// SHA-256 over `header.claims`, base64url segments.
+/// `scope` = [`VERTEX_SCOPE`], `aud` = `token_uri` — the
+/// **effective** endpoint from [`effective_vertex_token_uri`]
+/// (the SA file's `audience` stays empty in practice, so Go's
+/// aud = TokenURL stands), `iat` = now − 10s and `exp` = iat +
+/// 3600s (the Go `ClaimSet.encode` defaults). Signature:
+/// RSASSA-PKCS1-v1_5 with SHA-256 over `header.claims`,
+/// base64url segments.
 pub(crate) fn sign_vertex_jwt(
     credentials: &VertexCredentials,
+    token_uri: &str,
     now_unix: i64,
 ) -> Result<String, ProviderError> {
     let iat = now_unix - 10;
@@ -641,7 +678,7 @@ pub(crate) fn sign_vertex_jwt(
     let claims = json!({
         "iss": credentials.client_email,
         "scope": VERTEX_SCOPE,
-        "aud": credentials.token_uri,
+        "aud": token_uri,
         "iat": iat,
         "exp": exp,
     });
@@ -665,13 +702,19 @@ pub(crate) fn sign_vertex_jwt(
 
 /// Returns a usable access token for `mode`, fetching only when
 /// the cache is empty or within [`VERTEX_TOKEN_REFRESH_BUFFER_SECS`]
-/// of expiry. The tokio mutex is held across the exchange
-/// (single-flight): concurrent first calls share one exchange,
-/// and a failed exchange caches nothing so the next call retries
-/// exactly once more (no storm inside one stream attempt).
+/// of expiry. The tokio mutex is held across the exchange.
+///
+/// Single-flight scope (fix round 1, I3 — the T1 wording claimed
+/// unconditionally one shared exchange): on the **success** path
+/// concurrent first calls share exactly one exchange (waiters
+/// observe the cached token). On **failure** nothing is cached
+/// (explicit decision: no negative cache/backoff), so each queued
+/// waiter re-exchanges serially in turn — exact Go
+/// `ReuseTokenSource` parity, where a failed `Token()` likewise
+/// leaves the source empty for the next waiter. One stream
+/// attempt never storms: a waiter exchanges at most once.
 async fn vertex_access_token(
     mode: &VertexMode,
-    transport: &Transport,
     cancel: &crate::supervisor::CancellationToken,
 ) -> Result<String, ProviderError> {
     let mut guard = mode.cache.lock().await;
@@ -681,31 +724,58 @@ async fn vertex_access_token(
     {
         return Ok(token.clone());
     }
-    let (token, expires_at) = exchange_vertex_token(&mode.credentials, transport, cancel).await?;
+    let (token, expires_at) = exchange_vertex_token(&mode.credentials, cancel).await?;
     *guard = Some((token.clone(), expires_at));
     Ok(token)
 }
 
+/// Per-exchange request timeout, mirroring the oauth exchange
+/// client's builder (`oauth_exchange::client`: 30s).
+const VERTEX_TOKEN_EXCHANGE_TIMEOUT_SECS: u64 = 30;
+
+/// Token-response body cap, mirroring Go's
+/// `io.LimitReader(resp.Body, 1<<20)` in the JWT exchange (and
+/// `oauth_exchange::MAX_TOKEN_BODY`): an oversize body is a clean
+/// exchange error, never parsed unbounded.
+const VERTEX_MAX_TOKEN_BODY: usize = 1 << 20;
+
+/// The exchange HTTP client: a dedicated reqwest client with the
+/// 30s overall timeout (the shared transport client carries no
+/// timeout; exchanges are rare thanks to the cache, so building
+/// one per exchange — the `oauth_exchange::client` pattern — is
+/// immaterial). Falls back to the default client if the builder
+/// itself fails, as there.
+fn vertex_exchange_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(VERTEX_TOKEN_EXCHANGE_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// One self-signed-JWT exchange (Go `jwtSource.Token`): POST
-/// `grant_type` + `assertion` as form data to `token_uri`, accept
-/// `{access_token, expires_in}`. Failures are clean non-retryable
-/// provider errors naming only the exchange (status when the
-/// endpoint answered); response bodies and OS errors never leak.
+/// `grant_type` + `assertion` as form data to the effective token
+/// endpoint ([`effective_vertex_token_uri`]), accept
+/// `{access_token, expires_in}`. The returned expiry is anchored
+/// at **receipt** time (captured when the response arrives,
+/// before the body read/parse — fix round 1, minor a), not at
+/// send time. Failures are clean non-retryable provider errors
+/// naming only the exchange (status when the endpoint answered);
+/// response bodies and OS errors never leak.
 async fn exchange_vertex_token(
     credentials: &VertexCredentials,
-    transport: &Transport,
     cancel: &crate::supervisor::CancellationToken,
 ) -> Result<(String, i64), ProviderError> {
+    let token_uri =
+        effective_vertex_token_uri(credentials, vertex_token_url_override_from_env().as_deref());
     let now = unix_now_secs();
-    let assertion = sign_vertex_jwt(credentials, now)?;
+    let assertion = sign_vertex_jwt(credentials, &token_uri, now)?;
     let body = format!(
         "grant_type={}&assertion={}",
         form_encode(VERTEX_GRANT_TYPE),
         form_encode(&assertion)
     );
-    let send = transport
-        .client
-        .post(&credentials.token_uri)
+    let send = vertex_exchange_client()
+        .post(&token_uri)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
         .send();
@@ -721,6 +791,8 @@ async fn exchange_vertex_token(
             })?
         }
     };
+    // Receipt time: the expiry anchor (before body read/parse).
+    let received_at = unix_now_secs();
     let status = response.status();
     if !status.is_success() {
         return Err(ProviderError::new(format!(
@@ -728,10 +800,21 @@ async fn exchange_vertex_token(
             status.as_u16()
         )));
     }
-    let text = response
-        .text()
-        .await
-        .map_err(|_| ProviderError::new("Vertex AI token exchange request failed"))?;
+    // Bounded body read: accumulate chunks, aborting cleanly the
+    // moment the 1 MiB cap is exceeded (never allocate unbounded).
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|_| ProviderError::new("Vertex AI token exchange request failed"))?;
+        if buf.len() + chunk.len() > VERTEX_MAX_TOKEN_BODY {
+            return Err(ProviderError::new(
+                "Vertex AI token exchange returned an invalid response",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| ProviderError::new("Vertex AI token exchange returned an invalid response"))?;
     let access_token = value
@@ -741,7 +824,7 @@ async fn exchange_vertex_token(
         .ok_or_else(|| ProviderError::new("Vertex AI token exchange returned an invalid response"))?
         .to_string();
     let expires_in = value.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
-    Ok((access_token, now + expires_in))
+    Ok((access_token, received_at + expires_in))
 }
 
 /// Builds the wire `contents`: transcript turns as user/model
@@ -1629,21 +1712,86 @@ mod tests {
 
     #[test]
     fn vertex_sa_parse_rejects_missing_fields_by_name() {
-        for (field, drop_key) in [
-            ("client_email", "client_email"),
-            ("token_uri", "token_uri"),
-            ("project_id", "project_id"),
-        ] {
-            let mut value: Value =
-                serde_json::from_str(&vertex_sa_json(json!({}))).expect("fixture parses");
-            value.as_object_mut().expect("object").remove(drop_key);
-            let err = VertexCredentials::parse_json(&value.to_string())
-                .expect_err("missing required field must not resolve");
-            assert!(
-                err.contains(field),
-                "missing {field} error names the field: {err}"
-            );
-        }
+        // client_email (and private_key, covered above) are the
+        // parse-time requirements. token_uri and project_id are
+        // deliberately NOT in this list: token_uri defaults to
+        // Go's JWTTokenURL at exchange time and the project is
+        // enforced post-sourcing at resolution (fix round 1, I1) —
+        // see `vertex_sa_parse_allows_missing_project_and_token_uri`.
+        let mut value: Value =
+            serde_json::from_str(&vertex_sa_json(json!({}))).expect("fixture parses");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("client_email");
+        let err = VertexCredentials::parse_json(&value.to_string())
+            .expect_err("missing required field must not resolve");
+        assert!(
+            err.contains("client_email"),
+            "missing client_email error names the field: {err}"
+        );
+    }
+
+    #[test]
+    fn vertex_sa_parse_allows_missing_project_and_token_uri() {
+        // Fix round 1 (I1): project and token_uri are not parse-time
+        // requirements — the project is enforced post-sourcing at
+        // resolution and token_uri defaults to Go's JWTTokenURL at
+        // exchange time, so a projectless/tokenless SA file parses.
+        let mut value: Value =
+            serde_json::from_str(&vertex_sa_json(json!({}))).expect("fixture parses");
+        value.as_object_mut().expect("object").remove("project_id");
+        value.as_object_mut().expect("object").remove("token_uri");
+        let creds = VertexCredentials::parse_json(&value.to_string())
+            .expect("projectless/tokenless SA JSON parses");
+        assert_eq!(creds.project_id, "");
+        assert_eq!(creds.token_uri, "");
+        assert_eq!(creds.sa_project(), "");
+    }
+
+    #[test]
+    fn vertex_token_uri_resolution_precedence_and_go_default() {
+        use base64::Engine;
+        let mut creds = VertexCredentials::parse_json(&vertex_sa_json(json!({})))
+            .expect("service-account JSON parses");
+        creds.token_uri = "https://example.test/token".to_string();
+        assert_eq!(
+            effective_vertex_token_uri(&creds, Some("http://127.0.0.1/token")),
+            "http://127.0.0.1/token",
+            "env override wins over the SA token_uri (test seam)"
+        );
+        assert_eq!(
+            effective_vertex_token_uri(&creds, None),
+            "https://example.test/token",
+            "SA token_uri wins over the Go default"
+        );
+        creds.token_uri = String::new();
+        assert_eq!(
+            effective_vertex_token_uri(&creds, Some("http://127.0.0.1/token")),
+            "http://127.0.0.1/token",
+            "absent token_uri + env override -> override used"
+        );
+        assert_eq!(
+            effective_vertex_token_uri(&creds, None),
+            "https://oauth2.googleapis.com/token",
+            "absent both -> Go JWTTokenURL (oauth2/google/google.go:36)"
+        );
+        assert_eq!(
+            effective_vertex_token_uri(&creds, Some("")),
+            "https://oauth2.googleapis.com/token",
+            "an empty env override counts as unset"
+        );
+        // The JWT aud follows the effective endpoint (Go aud=TokenURL).
+        let effective = effective_vertex_token_uri(&creds, None);
+        let assertion = sign_vertex_jwt(&creds, &effective, 1_700_000_000).expect("JWT signs");
+        let claims_segment = assertion.split('.').nth(1).expect("claims segment");
+        let claims: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(claims_segment)
+                .expect("claims decode"),
+        )
+        .expect("claims JSON");
+        assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
     }
 
     #[test]
@@ -1703,7 +1851,7 @@ mod tests {
         let creds = VertexCredentials::parse_json(&vertex_sa_json(json!({})))
             .expect("service-account JSON parses");
         let now = 1_700_000_000_i64;
-        let assertion = sign_vertex_jwt(&creds, now).expect("JWT signs");
+        let assertion = sign_vertex_jwt(&creds, &creds.token_uri.clone(), now).expect("JWT signs");
         let parts: Vec<&str> = assertion.split('.').collect();
         assert_eq!(parts.len(), 3);
         let decode = |segment: &str| {

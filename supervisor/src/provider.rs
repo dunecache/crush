@@ -2976,6 +2976,60 @@ mod tests {
     }
 
     #[test]
+    fn resolve_provider_vertexai_projectless_sa_with_env_project_resolves() {
+        // Fix round 1 (I1): a projectless SA file parses; the project
+        // requirement is enforced post-sourcing, so VERTEXAI_PROJECT
+        // alone satisfies it (previously the parse rejected the file
+        // before env sourcing was ever consulted).
+        let _vertex_env_guard = lock_vertex_env();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&vertex_sa_fixture("https://oauth2.googleapis.com/token"))
+                .expect("fixture parses");
+        value.as_object_mut().expect("object").remove("project_id");
+        let sa_path = write_vertex_sa_file("projectless-env", &value.to_string());
+        set_vertex_sa_env(&sa_path);
+        unsafe { std::env::set_var("VERTEXAI_PROJECT", "env-proj") }
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("projectless SA + VERTEXAI_PROJECT resolves");
+        assert!(cfg.vertex);
+        assert_eq!(cfg.vertex_project, "env-proj");
+        unsafe { std::env::remove_var("VERTEXAI_PROJECT") }
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_projectless_sa_without_project_source_is_not_configured() {
+        // Fix round 1 (I1): with no project from base/entry/env/SA,
+        // resolution fails post-sourcing naming the project gap.
+        let _vertex_env_guard = lock_vertex_env();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&vertex_sa_fixture("https://oauth2.googleapis.com/token"))
+                .expect("fixture parses");
+        value.as_object_mut().expect("object").remove("project_id");
+        let sa_path = write_vertex_sa_file("projectless-none", &value.to_string());
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect_err("projectless SA with no other project source must not resolve");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("vertexai"),
+            "names the provider: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("VERTEXAI_PROJECT"),
+            "names the project gap: {}",
+            err.message
+        );
+        assert!(!err.transport_retryable);
+    }
+
+    #[test]
     fn resolve_provider_vertexai_env_project_location_beat_sa_project() {
         // Go load.go sources project/location from VERTEXAI_PROJECT /
         // VERTEXAI_LOCATION (ExtraParams, not serialized into the
