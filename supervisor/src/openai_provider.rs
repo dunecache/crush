@@ -66,17 +66,21 @@ pub struct OpenAiProvider {
 /// The `X-Initiator` value for one request (Go
 /// `copilot.initiatorTransport`, `internal/oauth/copilot/
 /// client.go`): `agent` when the run is a subagent run or the
-/// outgoing request carries any assistant-role message, else
-/// `user`. Go scans the SERIALIZED body with the regex
-/// `"role"\s*:\s*"assistant"`; this message-scan is the
-/// provider-layer equivalent for normally-shaped histories
-/// (see the task report for the two known divergences:
-/// assistant-role text inside tool-result content is a Go
-/// false positive this scan avoids, while a Responses-wire
-/// assistant tool-call-only history has no `role` field for
-/// Go's regex to match but still scans `agent` here).
-pub fn copilot_initiator(messages: &[Message], is_subagent: bool) -> &'static str {
-    if is_subagent || messages.iter().any(|message| message.role == "assistant") {
+/// BUILT wire messages carry any assistant-role entry, else
+/// `user`. Scanning the built wire values (post-drop) mirrors
+/// Go's serialized-body regex `"role"\s*:\s*"assistant"`:
+/// assistant turns the wire builder drops (empty text, no
+/// calls) stay `user` exactly as in Go, and assistant-role
+/// TEXT inside tool-result/user content no longer
+/// false-positives (the wire entry's own `role` field is
+/// what scans). For the Responses wire, assistant text items
+/// carry `role: "assistant"` while `function_call` items do
+/// not — Go's regex sees the same split.
+pub fn copilot_initiator(wire_messages: &[Value], is_subagent: bool) -> &'static str {
+    let has_assistant = wire_messages
+        .iter()
+        .any(|message| message.get("role").and_then(Value::as_str) == Some("assistant"));
+    if is_subagent || has_assistant {
         "agent"
     } else {
         "user"
@@ -260,8 +264,17 @@ impl Provider for OpenAiProvider {
         let token = ctx.token.clone();
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let query = self.query.clone();
+        let wire_messages = build_messages(&req.messages, &req.prompt);
         let mut headers: Vec<(String, String)> = Vec::new();
-        if !self.api_key.is_empty() {
+        // M6: a snapshot `Authorization` in the merged
+        // extra_headers suppresses the generated auth header
+        // (Go sets Authorization only when absent from the
+        // configured headers); the snapshot value rides alone.
+        let snapshot_auth = self
+            .extra_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        if !self.api_key.is_empty() && !snapshot_auth {
             match self.auth {
                 AuthStyle::Bearer => headers.push((
                     "authorization".to_string(),
@@ -277,17 +290,18 @@ impl Provider for OpenAiProvider {
             // Go's transport `Header.Set` overwrites any
             // snapshot-supplied `X-Initiator`; mirror that by
             // dropping snapshot values before stamping ours.
+            // The scan runs on the BUILT wire messages (M2).
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-initiator"));
             headers.push((
                 "x-initiator".to_string(),
-                copilot_initiator(&req.messages, ctx.is_subagent).to_string(),
+                copilot_initiator(&wire_messages, ctx.is_subagent).to_string(),
             ));
         }
         let mut body = json!({
             "model": self.model,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "messages": build_messages(&req.messages, &req.prompt),
+            "messages": wire_messages,
         });
         if !req.tools.is_empty() {
             body["tools"] = json!(
@@ -644,40 +658,34 @@ mod tests {
     use crate::proto::TextContent;
 
     #[test]
-    fn copilot_initiator_scans_assistant_role_and_subagent_flag() {
-        let user_only = vec![Message {
-            role: "user".to_string(),
-            parts: vec![ContentPart::Text(TextContent {
-                text: "q".to_string(),
-                hidden: false,
-            })],
-            ..Default::default()
-        }];
+    fn copilot_initiator_scans_built_wire_messages_and_subagent_flag() {
+        // The scan runs on BUILT wire values (M2): the entry's
+        // own `role` field decides, so assistant-role TEXT
+        // inside a user/tool entry's content does not flip it,
+        // and assistant turns the wire builder dropped never
+        // appear at all.
+        let user_only = vec![json!({"role": "user", "content": "q"})];
         assert_eq!(copilot_initiator(&user_only, false), "user");
         assert_eq!(copilot_initiator(&user_only, true), "agent");
         assert_eq!(copilot_initiator(&[], false), "user");
         assert_eq!(copilot_initiator(&[], true), "agent");
 
-        // Assistant-role TEXT inside a tool-result/user message
-        // does not flip the scan (Go's serialized-body regex
-        // false-positives on exactly this shape; accepted,
-        // documented divergence).
-        let mut tricky = user_only.clone();
-        tricky[0].parts = vec![ContentPart::Text(TextContent {
-            text: r#"{"role": "assistant"}"#.to_string(),
-            hidden: false,
-        })];
+        let tricky = vec![json!({"role": "user", "content": r#"{"role": "assistant"}"#})];
         assert_eq!(copilot_initiator(&tricky, false), "user");
 
-        let with_assistant = vec![Message {
-            role: "assistant".to_string(),
-            parts: vec![ContentPart::Text(TextContent {
-                text: "a".to_string(),
-                hidden: false,
-            })],
-            ..Default::default()
-        }];
+        let with_assistant = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "a"}),
+        ];
         assert_eq!(copilot_initiator(&with_assistant, false), "agent");
+
+        // Responses-wire shape: function_call items carry no
+        // `role` (Go's serialized regex sees the same split).
+        let responses_calls = vec![json!({
+            "type": "function_call", "call_id": "c1", "name": "shell",
+            "arguments": "{\"command\":\"ls\"}",
+        })];
+        assert_eq!(copilot_initiator(&responses_calls, false), "user");
     }
 
     #[test]

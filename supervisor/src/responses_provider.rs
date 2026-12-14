@@ -141,8 +141,17 @@ impl Provider for ResponsesProvider {
         let token = ctx.token.clone();
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
         let query = self.query.clone();
+        let wire_input = build_input(&req.messages, &req.prompt);
         let mut headers: Vec<(String, String)> = Vec::new();
-        if !self.api_key.is_empty() {
+        // M6: a snapshot `Authorization` in the merged
+        // extra_headers suppresses the generated auth header
+        // (Go sets Authorization only when absent from the
+        // configured headers); the snapshot value rides alone.
+        let snapshot_auth = self
+            .extra_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        if !self.api_key.is_empty() && !snapshot_auth {
             match self.auth {
                 AuthStyle::Bearer => headers.push((
                     "authorization".to_string(),
@@ -158,15 +167,16 @@ impl Provider for ResponsesProvider {
             // Go's transport `Header.Set` overwrites any
             // snapshot-supplied `X-Initiator`; mirror that by
             // dropping snapshot values before stamping ours.
+            // The scan runs on the BUILT wire input (M2).
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-initiator"));
             headers.push((
                 "x-initiator".to_string(),
-                copilot_initiator(&req.messages, ctx.is_subagent).to_string(),
+                copilot_initiator(&wire_input, ctx.is_subagent).to_string(),
             ));
         }
         let mut body = json!({
             "model": self.model,
-            "input": build_input(&req.messages, &req.prompt),
+            "input": wire_input,
             "stream": true,
         });
         if !req.tools.is_empty() {

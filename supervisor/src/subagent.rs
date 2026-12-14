@@ -2009,6 +2009,12 @@ pub async fn execute_subagent(
     // validation — is skipped, as before).
     let mut provider_override: Option<Arc<dyn Provider>> = None;
     let mut effort_override: Option<String> = None;
+    // Copilot loop-mint id for this child (set when the resolved
+    // kind is copilot with a stored oauth refresh token): rides
+    // `RunOptions` so the step loop can force-mint on a 401 even
+    // though the provider is pre-resolved here (Go mints per
+    // agent run regardless of how the provider was built).
+    let mut copilot_mint_provider: Option<String> = None;
     // Catalog context window of the override model (real-resolution
     // path only; stub/fixed dispatch keeps `None`): the child's
     // budget trigger reads the override model's window, Go parity
@@ -2038,12 +2044,71 @@ pub async fn execute_subagent(
                         "provider": provider,
                         "model": model,
                     });
-                    match crate::provider::resolve_provider_with_effort(
-                        &snapshot,
-                        &selected,
-                        effort_override.as_deref(),
-                    ) {
-                        Ok(resolved_provider) => provider_override = Some(resolved_provider),
+                    // Config-first resolution so a copilot entry
+                    // can expiry-mint BEFORE the serving provider
+                    // is built (Go `refreshTokenIfExpired` runs
+                    // per agent run, children included); the
+                    // minted token is written back and the
+                    // config re-resolved so the built provider
+                    // carries it.
+                    let resolve_cfg = |snap: &Value| {
+                        crate::provider::resolve_provider_config_with_effort(
+                            snap,
+                            &selected,
+                            effort_override.as_deref(),
+                        )
+                    };
+                    match resolve_cfg(&snapshot) {
+                        Ok(mut cfg) => {
+                            if cfg.copilot {
+                                let oauth = snapshot
+                                    .get("providers")
+                                    .and_then(|providers| providers.get(&provider))
+                                    .and_then(|entry| entry.get("oauth"))
+                                    .cloned();
+                                let mintable = oauth.as_ref().is_some_and(|oauth| {
+                                    oauth
+                                        .get("refresh_token")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|token| !token.is_empty())
+                                });
+                                if mintable {
+                                    copilot_mint_provider = Some(provider.clone());
+                                    let expired = oauth.as_ref().is_some_and(|oauth| {
+                                        crate::provider::oauth_token_is_expired(
+                                            oauth,
+                                            now_millis() / 1000,
+                                        )
+                                    });
+                                    if expired {
+                                        match supervisor.mint_copilot_token(&provider, false).await
+                                        {
+                                            // Re-resolve from the
+                                            // registry snapshot (the
+                                            // write-back already
+                                            // landed there; the
+                                            // dispatch-time clone
+                                            // above is stale).
+                                            Ok(_) => match resolve_cfg(
+                                                &supervisor.config_snapshot_value(),
+                                            ) {
+                                                Ok(fresh) => cfg = fresh,
+                                                Err(err) => {
+                                                    return error_result(call, &err.message);
+                                                }
+                                            },
+                                            Err(err) => return error_result(call, &err.message),
+                                        }
+                                    }
+                                }
+                            }
+                            match crate::provider::provider_from_resolved_config(cfg) {
+                                Ok(resolved_provider) => {
+                                    provider_override = Some(resolved_provider)
+                                }
+                                Err(err) => return error_result(call, &err.message),
+                            }
+                        }
                         Err(err) => return error_result(call, &err.message),
                     }
                     context_window = Some(
@@ -2118,6 +2183,9 @@ pub async fn execute_subagent(
         if let Some(stored_cw) = stored.context_window {
             context_window = Some(stored_cw);
         }
+        if let Some(stored_mint) = stored.copilot_mint_provider.clone() {
+            copilot_mint_provider = Some(stored_mint);
+        }
         model_display = entry.model_display();
     }
 
@@ -2174,6 +2242,7 @@ pub async fn execute_subagent(
         provider_override,
         effort_override,
         context_window,
+        copilot_mint_provider,
         is_subagent: true,
         report_part: None,
         channel: None,
@@ -3945,6 +4014,160 @@ mod tests {
                 && resumed.contains("continue the inspection"),
             "resume ran in the same child transcript: {resumed}"
         );
+    }
+
+    /// Copilot child dispatch mints an expired oauth token before
+    /// the first request (Go pre-run `refreshTokenIfExpired`
+    /// runs per agent, children included): one exchange hit, the
+    /// minted token persisted (oauth + api_key mirror), and a
+    /// no-model resume reuses it without a second exchange.
+    #[tokio::test]
+    async fn copilot_child_dispatch_mints_expired_token_before_first_request() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // SAFETY: same rationale as the stub-env removal above;
+        // restored at the end of the test.
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        // Token-exchange mock: counts hits, captures Authorization.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind exchange mock");
+        let exchange_addr = listener.local_addr().expect("exchange addr");
+        {
+            let hits = hits.clone();
+            let auths = auths.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    auths.lock().expect("auth mutex").push(head);
+                    let expires = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                        + 1800;
+                    let body = format!(r#"{{"token":"minted-tok","expires_at":{expires}}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("http://{exchange_addr}/token"),
+            )
+        }
+        let (base, captured) = spawn_child_capture_server(None).await;
+        let config = serde_json::json!({
+            "providers": {
+                "copilot": {
+                    "id": "copilot", "type": "completions", "base_url": base,
+                    "oauth": {"access_token": "stale-tok", "refresh_token": "gh-tok",
+                              "expires_at": 1, "expires_in": 1800}
+                },
+                "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
+            },
+            "models": {
+                "large": {"model": "parent-model", "provider": "openai"}
+            },
+        });
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let data_dir =
+            std::env::temp_dir().join(format!("crush-sup-copilot-mint-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let registry = Registry::new(data_dir.clone());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: data_dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                config: Some(config),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let parent_session = "parent-1".to_string();
+        registry
+            .with_db(&ws.id, |db: &Db| {
+                let mut params = CreateSessionParams::new(parent_session.clone(), "Parent");
+                params.directory = Some(data_dir.display().to_string());
+                db.create_session(&params)
+                    .map_err(|e| crate::workspace::RegistryError::Db(e.to_string()))?;
+                Ok::<(), crate::workspace::RegistryError>(())
+            })
+            .expect("seed parent session");
+        let injected: Arc<dyn Provider> = Arc::new(NotConfiguredProvider);
+        let supervisor = Supervisor::new(ws.id.clone(), registry, Broker::new(), injected);
+        supervisor.set_interactive(false);
+        let runtime = Arc::new(SubagentRuntime::new());
+        runtime.attach(supervisor.clone());
+        let drive = EffortResumeDrive {
+            runtime,
+            ws_id: ws.id.clone(),
+            data_dir: data_dir.clone(),
+            parent_session,
+            captured,
+        };
+        let child_id = agent_tool_session_id("msg-effort", "call-1");
+        let first = drive_effort_call(
+            &drive,
+            "call-1",
+            serde_json::json!({
+                "description": "copilot child",
+                "prompt": "inspect the workspace",
+                "model": "copilot/gpt-x",
+            }),
+        )
+        .await;
+        assert!(!first.is_error, "first dispatch ok: {first:?}");
+        assert!(first.content.contains("child answer"), "{first:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one exchange at dispatch");
+        let seen_auth = auths.lock().expect("auth mutex").clone();
+        assert!(
+            seen_auth.len() == 1 && seen_auth[0].contains("gh-tok"),
+            "exchange presented the stored GitHub token: {seen_auth:?}"
+        );
+        let snap = supervisor.config_snapshot_value();
+        assert_eq!(
+            snap["providers"]["copilot"]["api_key"], "minted-tok",
+            "mint persisted to the api_key mirror: {snap}"
+        );
+        assert_eq!(
+            snap["providers"]["copilot"]["oauth"]["access_token"], "minted-tok",
+            "mint persisted to oauth.access_token: {snap}"
+        );
+        assert_eq!(
+            snap["providers"]["copilot"]["oauth"]["refresh_token"], "gh-tok",
+            "GitHub refresh token preserved: {snap}"
+        );
+
+        let second = drive_effort_call(
+            &drive,
+            "call-2",
+            serde_json::json!({
+                "description": "copilot child resume",
+                "prompt": "continue the inspection",
+                "sessionID": child_id,
+            }),
+        )
+        .await;
+        assert!(!second.is_error, "resume ok: {second:?}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "unexpired minted token is reused, no second exchange"
+        );
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     // --- Budget trigger uses the child run model's context window --

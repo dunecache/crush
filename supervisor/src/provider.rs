@@ -598,13 +598,14 @@ pub struct ResolvedProviderConfig {
     /// transport) plus the merged `extra_headers` below.
     pub copilot: bool,
     /// Extra request headers for the copilot kind only: Go
-    /// `copilot.Headers()` merged UNDER the snapshot entry's
-    /// `extra_headers` (snapshot wins per-key, mirroring Go's
-    /// `SetupGitHubCopilot` stamping at token-set/load time —
-    /// merging under snapshot headers is idempotent when the
-    /// snapshot already carries the stamped defaults). Empty
-    /// for the other kinds (their snapshot `extra_headers`
-    /// stay unread, as before this kind landed).
+    /// `copilot.Headers()` stamped OVER the snapshot entry's
+    /// `extra_headers` (defaults win per-key, mirroring Go's
+    /// `SetupGitHubCopilot` `maps.Copy` at token-set/load
+    /// time), but only when the entry carries an oauth token
+    /// (Go's load-time condition); api-key-only entries ride
+    /// their snapshot headers verbatim. Empty for the other
+    /// kinds (their snapshot `extra_headers` stay unread, as
+    /// before this kind landed).
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -695,8 +696,9 @@ pub const COPILOT_DEFAULT_BASE_URL: &str = "https://api.githubcopilot.com";
 /// Go `copilot.Headers()` (`internal/oauth/copilot/http.go`):
 /// the editor-impersonation headers stamped into the provider's
 /// `ExtraHeaders` by `SetupGitHubCopilot` at token-set/load
-/// time. Resolution merges these UNDER the snapshot entry's
-/// `extra_headers` (snapshot wins per-key).
+/// time. Resolution stamps these OVER the snapshot entry's
+/// `extra_headers` (defaults win per-key) when the entry
+/// carries an oauth token; api-key-only entries are unstamped.
 pub const COPILOT_DEFAULT_HEADERS: [(&str, &str); 4] = [
     ("User-Agent", "GitHubCopilotChat/0.32.4"),
     ("Editor-Version", "vscode/1.105.1"),
@@ -704,35 +706,66 @@ pub const COPILOT_DEFAULT_HEADERS: [(&str, &str); 4] = [
     ("Copilot-Integration-Id", "vscode-chat"),
 ];
 
-/// The copilot kind's merged request headers: the Go
-/// `copilot.Headers()` defaults UNDER the snapshot entry's
-/// `extra_headers` object (string values only). A snapshot key
-/// replaces a default case-insensitively (header names are
-/// case-insensitive on the wire; Go's `maps.Copy` into the
-/// `ExtraHeaders` map is exact-key, but a case-variant snapshot
-/// key would otherwise ride as a second, duplicate header).
+/// The copilot kind's merged request headers, mirroring Go's
+/// `SetupGitHubCopilot` stamping (`maps.Copy(c.ExtraHeaders,
+/// copilot.Headers())`, `internal/config/config.go:212`):
+/// the `copilot.Headers()` defaults OVERWRITE same-key
+/// snapshot `extra_headers` values. Go copies exact-key; the
+/// dedup here is case-insensitive (header names are
+/// case-insensitive on the wire, so a case-variant snapshot
+/// key must not ride as a second, duplicate header — the
+/// default's casing and value win). Stamping is conditional
+/// exactly as Go's call sites: `load.go` stamps only when the
+/// entry carries an OAuth token (`OAuthToken != nil`), and
+/// the store token-set paths always carry one — so an
+/// api-key-only entry (no `oauth` object) gets NO defaults
+/// and its snapshot `extra_headers` ride verbatim (string
+/// values only; non-strings skipped).
 fn copilot_merged_headers(entry: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let snapshot_headers: Vec<(String, String)> = entry
+        .get("extra_headers")
+        .and_then(Value::as_object)
+        .map(|extra| {
+            extra
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (name.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !entry.get("oauth").is_some_and(|value| !value.is_null()) {
+        return snapshot_headers;
+    }
     let mut headers: Vec<(String, String)> = COPILOT_DEFAULT_HEADERS
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
-    if let Some(extra) = entry.get("extra_headers").and_then(Value::as_object) {
-        for (name, value) in extra {
-            let Some(value) = value.as_str() else {
-                continue;
-            };
-            match headers
-                .iter_mut()
-                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
-            {
-                Some(slot) => {
-                    *slot = (name.clone(), value.to_string());
-                }
-                None => headers.push((name.clone(), value.to_string())),
-            }
+    for (name, value) in snapshot_headers {
+        if headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+        {
+            continue;
         }
+        headers.push((name, value));
     }
     headers
+}
+
+/// Go `oauth.Token.IsExpired` (`internal/oauth/token.go`):
+/// the proactive buffer is `max(expires_in/10, 30s)` and the
+/// token is expired iff `now >= expires_at - buffer`.
+/// Missing/non-integer fields read as 0 — and `expires_at: 0`
+/// (Go `SetExpiresAt` marks unusable expiry information as 0,
+/// forcing a refresh) therefore reads expired.
+pub fn oauth_token_is_expired(oauth: &Value, now_unix: i64) -> bool {
+    let expires_at = oauth.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+    let expires_in = oauth.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+    let buffer = (expires_in / 10).max(30);
+    now_unix >= expires_at - buffer
 }
 /// Anthropic `max_tokens` when the selected model carries none (or a
 /// non-positive one).
@@ -1274,9 +1307,12 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// resolves as the openai-kind chat/Responses selection at
 /// the copilot base with Bearer auth (snapshot `api_key`, or
 /// the oauth mirror's access token — Go mints the Copilot
-/// token into `api_key` at store/refresh time and never
-/// exchanges at serve time), copilot default headers merged
-/// under snapshot `extra_headers`, and `X-Initiator`
+/// token into `api_key` at store/refresh time; the serving
+/// transport never exchanges, but the coordinator DOES
+/// re-mint expired tokens before a run and on 401 (the
+/// supervisor loop ports both triggers), copilot default
+/// headers stamped over snapshot `extra_headers` (oauth
+/// entries only), and `X-Initiator`
 /// decoration; with no usable credential it fails fast as
 /// not-configured naming the provider. The `hyper` id always
 /// fails fast as not-configured naming the unsupported
@@ -1411,7 +1447,16 @@ pub fn resolve_provider_config_with_effort(
         // vertexai id never resolves a client here.
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
-    let anthropic = kind == ProviderKind::Anthropic;
+    let copilot_kind = kind == ProviderKind::Copilot;
+    // Go `buildProvider` copilot case: a `messages` effective
+    // wire type serves via the Anthropic Messages API (the
+    // `/v1` suffix trim happens in the anthropic client's
+    // endpoint composition). An explicit `provider_options.api`
+    // still wins over the wire (the openai-kind selection rule
+    // this kind shares), so the route applies only with no
+    // explicit choice.
+    let anthropic = kind == ProviderKind::Anthropic
+        || (copilot_kind && wire_type == "messages" && explicit_api_choice(selected).is_none());
     // MiniMax rows authenticate Bearer (Go `buildAnthropicProvider`
     // minimax ids); every other Anthropic row rides x-api-key.
     let anthropic_auth = if matches!(provider_id, "minimax" | "minimax-china")
@@ -1481,6 +1526,12 @@ pub fn resolve_provider_config_with_effort(
         }
     } else if bedrock {
         format!("https://bedrock-runtime.{bedrock_region}.amazonaws.com")
+    } else if copilot_kind {
+        // Before the anthropic arm: the copilot `messages`
+        // route sets `anthropic` but keeps the copilot base
+        // (Go serves the entry base through its Anthropic
+        // builder, endpoint composition appends `/v1/messages`).
+        COPILOT_DEFAULT_BASE_URL.to_string()
     } else if anthropic {
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
     } else if google {
@@ -1489,8 +1540,6 @@ pub fn resolve_provider_config_with_effort(
         OPENROUTER_DEFAULT_BASE_URL.to_string()
     } else if kind == ProviderKind::Vercel {
         VERCEL_DEFAULT_BASE_URL.to_string()
-    } else if kind == ProviderKind::Copilot {
-        COPILOT_DEFAULT_BASE_URL.to_string()
     } else if matches!(kind, ProviderKind::OpenAi | ProviderKind::WireResponses) {
         // The OpenAI default base serves only the openai kind
         // and responses-wire cases: an unknown-id completions
@@ -1696,6 +1745,18 @@ pub fn resolve_provider_with_effort(
     effort_override: Option<&str>,
 ) -> Result<Arc<dyn Provider>, ProviderError> {
     let cfg = resolve_provider_config_with_effort(snapshot, selected, effort_override)?;
+    provider_from_resolved_config(cfg)
+}
+
+/// Builds the concrete client from an already-resolved
+/// config (split out of [`resolve_provider_with_effort`] so
+/// the supervisor's copilot loop-mint can re-resolve after a
+/// mint and rebuild without re-running resolution side
+/// effects — bedrock credentials resolved during config
+/// resolution ride the config verbatim).
+pub fn provider_from_resolved_config(
+    cfg: ResolvedProviderConfig,
+) -> Result<Arc<dyn Provider>, ProviderError> {
     if cfg.bedrock {
         // Credentials were resolved once during config
         // resolution (`bedrock_credentials`; re-resolving here
@@ -1719,12 +1780,19 @@ pub fn resolve_provider_with_effort(
             .with_effort(cfg.effort.clone()),
         ))
     } else if cfg.anthropic {
-        Ok(Arc::new(
+        // The copilot `messages`-wire route rides the stamped
+        // copilot headers (Go passes the provider's
+        // ExtraHeaders into its Anthropic builder too); no
+        // X-Initiator decoration on this path.
+        let mut provider =
             AnthropicProvider::new(cfg.base_url, cfg.api_key, cfg.model, cfg.max_tokens)
                 .with_auth_style(cfg.anthropic_auth)
                 .with_request_timeout(cfg.request_timeout)
-                .with_effort(cfg.effort.clone()),
-        ))
+                .with_effort(cfg.effort.clone());
+        if cfg.copilot {
+            provider = provider.with_extra_headers(cfg.extra_headers.clone());
+        }
+        Ok(Arc::new(provider))
     } else if cfg.google {
         Ok(Arc::new(
             GoogleProvider::new(cfg.base_url, cfg.api_key, cfg.model)
@@ -2781,6 +2849,35 @@ mod tests {
         assert_eq!(cfg.base_url, "https://api.githubcopilot.com");
         assert_eq!(cfg.api_key, "copilot-tok");
         assert!(cfg.copilot, "copilot id marks the copilot kind");
+        // Go stamps `copilot.Headers()` only when an OAuth token
+        // is present (`load.go` copilot case requires
+        // `OAuthToken != nil`; an api-key-only entry is never
+        // stamped), so this api-key-only entry carries NO
+        // default headers.
+        assert!(
+            cfg.extra_headers.is_empty(),
+            "api-key-only copilot entry gets no stamped defaults: {:?}",
+            cfg.extra_headers
+        );
+        assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_copilot_oauth_stamps_defaults_over_snapshot_headers() {
+        // With an oauth token present, Go `SetupGitHubCopilot`
+        // (`maps.Copy(c.ExtraHeaders, copilot.Headers())`,
+        // `config.go:212`) stamps the defaults OVER same-key
+        // snapshot values (exact-key in Go; case-insensitive
+        // here so no duplicate header rides). Snapshot-only
+        // keys still ride; non-string values are skipped.
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"id": "copilot", "type": "completions", "api_key": "k",
+                        "oauth": {"access_token": "minted", "refresh_token": "gh"},
+                        "extra_headers": {"user-agent": "crush-test/1.0",
+                                          "X-Custom": "yes", "X-Skip": 7}}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+            .expect("copilot resolves");
         assert_eq!(
             cfg.extra_headers,
             vec![
@@ -2797,18 +2894,17 @@ mod tests {
                     "Copilot-Integration-Id".to_string(),
                     "vscode-chat".to_string()
                 ),
+                ("X-Custom".to_string(), "yes".to_string()),
             ],
-            "Go copilot.Headers() exact values ride by default"
+            "defaults win same-key; snapshot-only keys ride; non-strings skipped"
         );
-        assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_ok());
     }
 
     #[test]
-    fn resolve_provider_copilot_snapshot_extra_headers_merge_under_defaults() {
-        // Snapshot extra_headers win per-key over the copilot
-        // defaults (case-insensitively, no duplicate header);
-        // untouched defaults and new snapshot keys ride along.
-        // Non-string snapshot values are skipped.
+    fn resolve_provider_copilot_api_key_only_keeps_snapshot_headers_unstamped() {
+        // No oauth token: no Go stamping — the snapshot
+        // extra_headers ride verbatim (string values only) with
+        // no copilot defaults merged in.
         let snap = snapshot(serde_json::json!({
             "copilot": {"id": "copilot", "type": "completions", "api_key": "k",
                         "extra_headers": {"user-agent": "crush-test/1.0",
@@ -2816,22 +2912,60 @@ mod tests {
         }));
         let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
             .expect("copilot resolves");
+        // (serde_json Map iteration order: sorted keys.)
         assert_eq!(
             cfg.extra_headers,
             vec![
-                ("user-agent".to_string(), "crush-test/1.0".to_string()),
-                ("Editor-Version".to_string(), "vscode/1.105.1".to_string()),
-                (
-                    "Editor-Plugin-Version".to_string(),
-                    "copilot-chat/0.32.4".to_string()
-                ),
-                (
-                    "Copilot-Integration-Id".to_string(),
-                    "vscode-chat".to_string()
-                ),
                 ("X-Custom".to_string(), "yes".to_string()),
+                ("user-agent".to_string(), "crush-test/1.0".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_provider_copilot_messages_wire_uses_anthropic_client() {
+        // Go `buildProvider` copilot case: a `messages` wire
+        // type serves via the Anthropic Messages API at the
+        // endpoint root (the copilot case trims `/v1` and
+        // builds Anthropic, `coordinator_build.go:253-256`).
+        // An explicit `provider_options.api` wins over the wire.
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"id": "copilot", "type": "completions", "api_key": "k",
+                        "models": [{"id": "claude-x", "type": "messages"}]}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "claude-x"))
+            .expect("messages model resolves");
+        assert!(cfg.anthropic, "messages wire selects the Anthropic client");
+        assert!(cfg.copilot, "still the copilot kind (headers ride)");
+        assert!(!cfg.responses);
+        assert_eq!(cfg.base_url, "https://api.githubcopilot.com");
+
+        let mut sel = selected("copilot", "claude-x");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("explicit chat resolves");
+        assert!(!cfg.anthropic, "explicit api=chat beats messages wire");
+        assert!(!cfg.responses);
+    }
+
+    #[test]
+    fn oauth_token_is_expired_matches_go_is_expired() {
+        // Go `oauth.Token.IsExpired`: buffer =
+        // max(expires_in/10, 30s); expired iff
+        // now >= expires_at - buffer. `expires_at` missing/0
+        // (Go `SetExpiresAt` marks unusable expiry as 0) reads
+        // expired.
+        let tok = |expires_at: i64, expires_in: i64| serde_json::json!({"expires_at": expires_at, "expires_in": expires_in});
+        let now = 1_000_000;
+        assert!(oauth_token_is_expired(&tok(0, 0), now));
+        assert!(oauth_token_is_expired(&tok(now - 1, 3600), now));
+        // Inside the proactive buffer (360s for expires_in=3600).
+        assert!(oauth_token_is_expired(&tok(now + 300, 3600), now));
+        assert!(!oauth_token_is_expired(&tok(now + 400, 3600), now));
+        // Short-lived tokens floor the buffer at 30s.
+        assert!(oauth_token_is_expired(&tok(now + 20, 60), now));
+        assert!(!oauth_token_is_expired(&tok(now + 40, 60), now));
+        // Missing fields read as 0/0: expired.
+        assert!(oauth_token_is_expired(&serde_json::json!({}), now));
     }
 
     #[test]

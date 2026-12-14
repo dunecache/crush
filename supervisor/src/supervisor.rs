@@ -42,8 +42,8 @@ use crate::gate::{
 use crate::proto;
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
-    ToolDef, ToolDispatcher, Usage, resolve_provider, resolve_provider_with_effort,
-    stub_enabled_from_env,
+    ToolDef, ToolDispatcher, Usage, oauth_token_is_expired, provider_from_resolved_config,
+    resolve_provider_config_with_effort, stub_enabled_from_env,
 };
 use crate::retry::{RetryPolicy, RetryStatus, is_context_overflow, retry_reason};
 use crate::workspace::{Registry, RegistryError, new_uuid};
@@ -1288,6 +1288,13 @@ pub struct RunOptions {
     /// Computed at override resolution in the subagent dispatch
     /// (stub/fixed resolution keeps `None`, as today).
     pub context_window: Option<i64>,
+    /// Snapshot provider id for copilot loop-minting on this run
+    /// (set at subagent dispatch resolution when the resolved
+    /// kind is copilot with a stored oauth refresh token; the
+    /// step loop force-mints once on a 401 for this id). `None`
+    /// for top-level runs (their minting derives from the
+    /// resolution itself) and non-copilot children.
+    pub copilot_mint_provider: Option<String>,
     /// True for a subagent child run: PreToolUse hooks are
     /// suppressed for the child's own tool calls (Go
     /// `wrapToolsWithHooks(..., isSubAgent=true)`).
@@ -4363,6 +4370,7 @@ impl Supervisor {
         session_id: &str,
         prompt: String,
         messages: Vec<proto::Message>,
+        is_subagent: bool,
     ) -> Result<(String, Usage, String), ProviderError> {
         let ctx = ProviderCtx {
             token: token.clone(),
@@ -4370,7 +4378,7 @@ impl Supervisor {
             workspace_id: workspace_id.to_string(),
             session_id: session_id.to_string(),
             run_id: String::new(),
-            is_subagent: false,
+            is_subagent,
         };
         let request = ProviderRequest {
             workspace_id: workspace_id.to_string(),
@@ -4611,6 +4619,7 @@ impl Supervisor {
         // retainable (#120).
         let provider = self
             .provider_for_model(&self.small_model_value())
+            .await
             .map_err(|err| SummarizeError::Message(err.to_string()))?;
         let (model_id, provider_id) = self.small_model();
         // System text demoted to leading prompt text (see
@@ -4626,6 +4635,7 @@ impl Supervisor {
             session_id,
             prompt,
             msgs,
+            false,
         )
         .await
         .map_err(|err| {
@@ -4759,11 +4769,16 @@ impl Supervisor {
             if token.is_cancelled() {
                 break;
             }
-            let Ok(provider) = self.provider_for_model(model_value) else {
+            let Ok(provider) = self.provider_for_model(model_value).await else {
                 continue;
             };
             // Race the whole attempt against the title timeout
             // (Go's `context.WithTimeout(ctx, titleTimeout)`).
+            // Titling rides the subagent-style initiator flag
+            // (M3): Go generates titles through a detached
+            // helper agent whose provider build carries
+            // isSubAgent=true, so copilot title calls stamp
+            // `X-Initiator: agent`.
             let collect = Self::collect_provider_text(
                 &provider,
                 &token,
@@ -4771,6 +4786,7 @@ impl Supervisor {
                 session_id,
                 prompt.clone(),
                 Vec::new(),
+                true,
             );
             let outcome = tokio::select! {
                 biased;
@@ -5628,6 +5644,7 @@ impl Supervisor {
             provider_override: None,
             effort_override: None,
             context_window: None,
+            copilot_mint_provider: None,
             is_subagent: false,
             // A wake turn (or a queued report successor) carries
             // its report part; ordinary turns carry none.
@@ -6008,11 +6025,11 @@ impl Supervisor {
         // error path persists its own assistant record so the
         // recorded shape matches the old single-step path.
         let step_provider = match &opts.provider_override {
-            Some(provider) => Ok(provider.clone()),
-            None => self.step_provider(opts.effort_override.as_deref()),
+            Some(provider) => Ok((provider.clone(), opts.copilot_mint_provider.clone())),
+            None => self.step_provider(opts.effort_override.as_deref()).await,
         };
-        let step_provider = match step_provider {
-            Ok(provider) => provider,
+        let (mut step_provider, copilot_mint_provider) = match step_provider {
+            Ok(pair) => pair,
             Err(err) => {
                 let (model_id, provider_id) = self.selected_model();
                 let assistant = match self.persist_message(
@@ -6219,6 +6236,10 @@ impl Supervisor {
             let mut provider_error: Option<ProviderError> = None;
             let mut cancelled = false;
             let mut attempt: u64 = 0;
+            // Copilot 401 remint budget: at most one forced
+            // mint + step retry per step (Go's fantasy
+            // OnAuthRefresh fires once per failed request).
+            let mut copilot_minted_this_step = false;
 
             'attempts: loop {
                 attempt += 1;
@@ -6310,6 +6331,36 @@ impl Supervisor {
                 let mut stream = match stream_result {
                     Ok(stream) => stream,
                     Err(err) => {
+                        // Copilot 401 remint (Go
+                        // `retryAfterUnauthorized`): force one
+                        // mint, rebuild, retry the step once.
+                        // Scoped to the copilot kind with a
+                        // stored oauth refresh token; every
+                        // other kind keeps the never-retry-401
+                        // policy below.
+                        if err.status == 401
+                            && !copilot_minted_this_step
+                            && let Some(mint_provider_id) = &copilot_mint_provider
+                        {
+                            match self
+                                .try_copilot_401_remint(
+                                    mint_provider_id,
+                                    opts.effort_override.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(Some(rebuilt)) => {
+                                    step_provider = rebuilt;
+                                    copilot_minted_this_step = true;
+                                    continue 'attempts;
+                                }
+                                Ok(None) => {}
+                                Err(mint_err) => {
+                                    provider_error = Some(mint_err);
+                                    break 'attempts;
+                                }
+                            }
+                        }
                         match self
                             .retry_decision(
                                 session_id,
@@ -6413,6 +6464,34 @@ impl Supervisor {
                 }
 
                 if let Some(err) = attempt_error {
+                    // Same copilot 401 remint as the setup
+                    // path, bounded to attempts that emitted
+                    // nothing yet (a retry after streamed
+                    // parts would duplicate them).
+                    if err.status == 401
+                        && !emitted_this_attempt
+                        && !copilot_minted_this_step
+                        && let Some(mint_provider_id) = &copilot_mint_provider
+                    {
+                        match self
+                            .try_copilot_401_remint(
+                                mint_provider_id,
+                                opts.effort_override.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(Some(rebuilt)) => {
+                                step_provider = rebuilt;
+                                copilot_minted_this_step = true;
+                                continue 'attempts;
+                            }
+                            Ok(None) => {}
+                            Err(mint_err) => {
+                                provider_error = Some(mint_err);
+                                break 'attempts;
+                            }
+                        }
+                    }
                     match self
                         .retry_decision(
                             session_id,
@@ -7401,7 +7480,7 @@ impl Supervisor {
 
     /// The workspace's synced config snapshot as a raw value
     /// (`Value::Null` when the registry has no config for it).
-    fn config_snapshot_value(&self) -> Value {
+    pub(crate) fn config_snapshot_value(&self) -> Value {
         self.inner
             .registry
             .get(&self.inner.workspace_id)
@@ -7415,29 +7494,207 @@ impl Supervisor {
     /// unchanged) or a fixed provider was supplied, otherwise a real
     /// provider resolved per run from the config snapshot. A
     /// resolution failure is the caller's not-configured error path.
-    fn step_provider(
+    ///
+    /// Copilot loop-mint (Go `refreshTokenIfExpired`,
+    /// `coordinator.go` pre-run): when the resolved kind is
+    /// copilot and its snapshot oauth token is expired (or a
+    /// forced re-mint is requested after a 401), the token is
+    /// re-minted through the item-1 store exchange BEFORE the
+    /// first request, written back (`oauth` + `api_key`
+    /// mirror, `config_changed` published), and the config is
+    /// re-resolved so the run serves the minted bearer. The
+    /// second return value names the snapshot provider id
+    /// when the step loop may force-mint on a 401 (copilot
+    /// kind with an oauth refresh token present); it is
+    /// `None` for every other path (fixed/stub providers and
+    /// `provider_override` runs never mint).
+    async fn step_provider(
         &self,
         effort_override: Option<&str>,
-    ) -> Result<Arc<dyn Provider>, ProviderError> {
+    ) -> Result<(Arc<dyn Provider>, Option<String>), ProviderError> {
         if self.provider_fixed.load(Ordering::SeqCst) || stub_enabled_from_env() {
-            return Ok(self.provider.clone());
+            return Ok((self.provider.clone(), None));
         }
-        resolve_provider_with_effort(
-            &self.config_snapshot_value(),
-            &self.selected_model_value(),
-            effort_override,
-        )
+        let model_value = self.selected_model_value();
+        self.resolve_provider_minting(&model_value, effort_override, true)
+            .await
     }
 
     /// The provider for a compaction/titling model value: the
     /// injected provider when it always wins (fixed flag or stub
     /// env, as in [`Supervisor::step_provider`]), otherwise a real
-    /// provider resolved from the snapshot for `model_value`.
-    fn provider_for_model(&self, model_value: &Value) -> Result<Arc<dyn Provider>, ProviderError> {
+    /// provider resolved from the snapshot for `model_value`,
+    /// with the same copilot expiry mint as the step path
+    /// (Go's pre-Summarize `refreshTokenIfExpired`). Mint
+    /// failure here is best-effort like Go's (log and proceed
+    /// with the existing credential) — summarize/titling are
+    /// helpers, not the turn itself.
+    async fn provider_for_model(
+        &self,
+        model_value: &Value,
+    ) -> Result<Arc<dyn Provider>, ProviderError> {
         if self.provider_fixed.load(Ordering::SeqCst) || stub_enabled_from_env() {
             return Ok(self.provider.clone());
         }
-        resolve_provider(&self.config_snapshot_value(), model_value)
+        let (provider, _) = self
+            .resolve_provider_minting(model_value, None, false)
+            .await?;
+        Ok(provider)
+    }
+
+    /// Resolves `model_value` from the snapshot, minting first
+    /// when the kind is copilot (see [`Supervisor::step_provider`]).
+    /// `step_loop` selects the error policy: the step loop
+    /// surfaces a mint failure as the run's clean provider
+    /// error; the summarize/titling helper path falls back to
+    /// the unminted resolution (handled by its caller via the
+    /// `Err` arm there — this fn itself always errors clean).
+    async fn resolve_provider_minting(
+        &self,
+        model_value: &Value,
+        effort_override: Option<&str>,
+        step_loop: bool,
+    ) -> Result<(Arc<dyn Provider>, Option<String>), ProviderError> {
+        let snapshot = self.config_snapshot_value();
+        let cfg = resolve_provider_config_with_effort(&snapshot, model_value, effort_override)?;
+        if !cfg.copilot {
+            return Ok((provider_from_resolved_config(cfg)?, None));
+        }
+        let provider_id = model_value
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // Mintable for the 401 path only with a stored oauth
+        // refresh (GitHub) token; api-key-only entries never
+        // mint (Go gates every refresh on `OAuthToken != nil`).
+        let mintable = snapshot
+            .get("providers")
+            .and_then(|providers| providers.get(&provider_id))
+            .and_then(|entry| entry.get("oauth"))
+            .and_then(|oauth| oauth.get("refresh_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty());
+        let mintable_id = mintable.then(|| provider_id.clone());
+        if !mintable {
+            return Ok((provider_from_resolved_config(cfg)?, None));
+        }
+        match self.mint_copilot_token(&provider_id, false).await {
+            Ok(true) => {
+                // Re-resolve so the minted api_key mirror (and
+                // any header restamping) rides this run.
+                let cfg = resolve_provider_config_with_effort(
+                    &self.config_snapshot_value(),
+                    model_value,
+                    effort_override,
+                )?;
+                Ok((provider_from_resolved_config(cfg)?, mintable_id))
+            }
+            Ok(false) => Ok((provider_from_resolved_config(cfg)?, mintable_id)),
+            Err(err) => {
+                if step_loop {
+                    Err(err)
+                } else {
+                    Ok((provider_from_resolved_config(cfg)?, mintable_id))
+                }
+            }
+        }
+    }
+
+    /// One copilot token mint under the shared per-provider
+    /// refresh lock (the item-1 `refresh_lock_for` mutex Go's
+    /// `withRefreshLock` flock mirrors): re-reads the snapshot
+    /// entry under the lock (a peer run may have just minted),
+    /// exchanges the stored GitHub token
+    /// (`oauth.refresh_token`) via the item-1 copilot exchange,
+    /// writes back `oauth` + `api_key` mirror, and publishes
+    /// `config_changed`. Returns whether a mint happened.
+    /// No-ops (`Ok(false)`) for api-key-only entries, missing
+    /// refresh tokens, and — unless `force` — unexpired
+    /// tokens (Go `oauth.Token.IsExpired` buffer semantics).
+    /// Exchange failures carry Go's clean texts (`github
+    /// copilot not available` on 403, the `copilot token
+    /// request failed: ...` wrap otherwise) inside the
+    /// `failed to refresh OAuth token for provider %s: %w`
+    /// wrap; nothing is written or published on failure.
+    pub(crate) async fn mint_copilot_token(
+        &self,
+        provider_id: &str,
+        force: bool,
+    ) -> Result<bool, ProviderError> {
+        let lock = self.inner.registry.refresh_lock_for(provider_id);
+        let _guard = lock.lock().await;
+        let snapshot = self.config_snapshot_value();
+        let Some(entry) = snapshot
+            .get("providers")
+            .and_then(|providers| providers.get(provider_id))
+        else {
+            return Ok(false);
+        };
+        let Some(oauth) = entry.get("oauth").filter(|oauth| !oauth.is_null()) else {
+            return Ok(false);
+        };
+        let refresh_token = oauth
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if refresh_token.is_empty() {
+            return Ok(false);
+        }
+        if !force {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if !oauth_token_is_expired(oauth, now) {
+                return Ok(false);
+            }
+        }
+        let token = crate::oauth_exchange::exchange_with_provider(provider_id, &refresh_token)
+            .await
+            .map_err(|inner| {
+                ProviderError::new(format!(
+                    "failed to refresh OAuth token for provider {provider_id}: {inner}"
+                ))
+            })?;
+        self.inner
+            .registry
+            .config_apply_refreshed_token(&self.inner.workspace_id, provider_id, &token)
+            .map_err(|e| ProviderError::new(format!("failed to persist refreshed token: {e}")))?;
+        self.inner.broker.publish(
+            &self.inner.workspace_id,
+            crate::events::payload_type::CONFIG_CHANGED,
+            crate::events::event_type::UPDATED,
+            crate::events::ConfigChanged {
+                workspace_id: self.inner.workspace_id.clone(),
+            }
+            .as_value(),
+        );
+        Ok(true)
+    }
+
+    /// The 401 force-remint for the step loop (Go
+    /// `retryAfterUnauthorized` → `refreshOAuth2Token` →
+    /// model rebuild): forces one mint and, on success,
+    /// rebuilds the step provider from a fresh resolution.
+    /// `Ok(None)` when no mint happened (no refresh token);
+    /// `Err` carries the clean mint failure. The caller
+    /// bounds this to once per step.
+    async fn try_copilot_401_remint(
+        &self,
+        provider_id: &str,
+        effort_override: Option<&str>,
+    ) -> Result<Option<Arc<dyn Provider>>, ProviderError> {
+        if !self.mint_copilot_token(provider_id, true).await? {
+            return Ok(None);
+        }
+        let cfg = resolve_provider_config_with_effort(
+            &self.config_snapshot_value(),
+            &self.selected_model_value(),
+            effort_override,
+        )?;
+        Ok(Some(provider_from_resolved_config(cfg)?))
     }
 
     fn selected_model(&self) -> (String, String) {
@@ -15621,10 +15878,12 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_provider_401_surfaces_once_with_provider_stamped() {
-        // A 401 from the resolved provider surfaces through the
-        // existing error path exactly once (never retried, never
-        // refreshed), with provider_id stamped on the assistant
-        // message from the selected model.
+        // A 401 from a NON-copilot resolved provider surfaces
+        // through the existing error path exactly once (never
+        // retried, never refreshed — the copilot kind's loop
+        // mint-retry is scoped to copilot with an oauth token),
+        // with provider_id stamped on the assistant message
+        // from the selected model.
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (base, captured) = spawn_mock_upstream(
             401,
@@ -15679,7 +15938,438 @@ mod tests {
         assert!(finish.details.contains("bad key"));
 
         let captured = captured.lock().expect("capture mutex");
-        assert_eq!(captured.len(), 1, "401 is never retried or refreshed");
+        assert_eq!(
+            captured.len(),
+            1,
+            "non-copilot 401 is never retried or refreshed"
+        );
+    }
+
+    /// Serializes the copilot loop-mint tests: they share the
+    /// process-wide `CRUSH_COPILOT_TOKEN_URL` exchange-endpoint
+    /// override seam (`oauth_exchange::copilot_token_url` reads
+    /// the env per call).
+    static COPILOT_MINT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn test_now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64
+    }
+
+    /// Sequential-response variant of [`spawn_mock_upstream`]:
+    /// pops one `(status, body)` per accepted request (the last
+    /// response repeats once the queue drains).
+    async fn spawn_mock_seq_upstream(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<Mutex<Vec<CapturedHttp>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let addr = listener.local_addr().expect("mock upstream addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break buf.len(),
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = find_header_end(&buf) {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+                let mut content_length = 0usize;
+                let mut headers = Vec::new();
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or_default().to_string();
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        let name = name.trim().to_ascii_lowercase();
+                        let value = value.trim().to_string();
+                        if name == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                while buf.len() < head_end.min(buf.len()) + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body_bytes = &buf[head_end.min(buf.len())..];
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                cap.lock().expect("capture mutex").push(CapturedHttp {
+                    request_line,
+                    headers,
+                    body: parsed,
+                });
+                let (status, body) = {
+                    let mut q = queue.lock().expect("queue mutex");
+                    if q.len() > 1 {
+                        q.pop_front().expect("queue head")
+                    } else {
+                        q.front().cloned().unwrap_or((200, String::new()))
+                    }
+                };
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    _ => "X",
+                };
+                let head_out = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head_out.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    fn copilot_mint_config(base: &str, api_key: &str, oauth: Option<Value>) -> Value {
+        let mut entry = serde_json::json!({
+            "id": "copilot",
+            "type": "completions",
+            "api_key": api_key,
+            "base_url": base,
+        });
+        if let Some(oauth) = oauth {
+            entry["oauth"] = oauth;
+        }
+        serde_json::json!({
+            "providers": {"copilot": entry},
+            "models": {"large": {"model": "gpt-x", "provider": "copilot"}}
+        })
+    }
+
+    const COPILOT_CHAT_OK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    async fn run_one_copilot_turn(h: &Harness) -> proto::RunComplete {
+        seed_session(h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello agent",
+                "run-copilot-mint",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("copilot run finishes within 10s")
+        .expect("active run returns its terminal payload")
+    }
+
+    fn copilot_snapshot_entry(h: &Harness) -> Value {
+        h.supervisor.config_snapshot_value()["providers"]["copilot"].clone()
+    }
+
+    #[tokio::test]
+    async fn copilot_expired_oauth_mints_before_first_chat_request() {
+        // Go `refreshTokenIfExpired` parity (`coordinator.go`
+        // pre-run): an expired oauth access token is re-minted
+        // via the store exchange BEFORE the first provider
+        // request; the minted token mirrors into
+        // `providers.copilot.api_key` + `oauth`, and the run
+        // serves with the minted bearer.
+        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let mint_expires_at = test_now_unix() + 1800;
+        let (exchange_base, exchange_cap) = spawn_mock_upstream(
+            200,
+            format!(r#"{{"token":"minted-tok","expires_at":{mint_expires_at}}}"#),
+        )
+        .await;
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("{exchange_base}/copilot_internal/v2/token"),
+            )
+        }
+        let (chat_base, chat_cap) = spawn_mock_upstream(200, COPILOT_CHAT_OK.to_string()).await;
+        let oauth = serde_json::json!({
+            "access_token": "stale-tok", "refresh_token": "gh-tok",
+            "expires_in": 1800, "expires_at": 1
+        });
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config(
+            "copilot-mint-expired",
+            injected,
+            Some(copilot_mint_config(&chat_base, "stale-tok", Some(oauth))),
+            false,
+        );
+        let rc = run_one_copilot_turn(&h).await;
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        assert!(
+            !rc.cancelled && rc.error.is_empty(),
+            "minted run ok: {rc:?}"
+        );
+
+        let hits = exchange_cap.lock().expect("capture mutex");
+        assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+        assert!(
+            hits[0]
+                .request_line
+                .contains("GET /copilot_internal/v2/token")
+        );
+        let gh_auth = hits[0]
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            gh_auth,
+            Some("Bearer gh-tok"),
+            "exchange uses the github token"
+        );
+
+        let chat = chat_cap.lock().expect("capture mutex");
+        assert_eq!(chat.len(), 1, "one chat request: {chat:?}");
+        let auth = chat[0]
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            auth,
+            Some("Bearer minted-tok"),
+            "serves with the minted token"
+        );
+
+        let entry = copilot_snapshot_entry(&h);
+        assert_eq!(entry["api_key"], "minted-tok", "api_key mirror: {entry}");
+        assert_eq!(entry["oauth"]["access_token"], "minted-tok", "{entry}");
+        assert_eq!(entry["oauth"]["refresh_token"], "gh-tok", "{entry}");
+    }
+
+    #[tokio::test]
+    async fn copilot_unexpired_oauth_skips_exchange() {
+        // Inside Go `IsExpired`'s validity (outside the
+        // proactive buffer): no mint, the snapshot credential
+        // serves directly.
+        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let (exchange_base, exchange_cap) = spawn_mock_upstream(
+            200,
+            r#"{"token":"minted-tok","expires_at":4102444800}"#.to_string(),
+        )
+        .await;
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("{exchange_base}/copilot_internal/v2/token"),
+            )
+        }
+        let (chat_base, chat_cap) = spawn_mock_upstream(200, COPILOT_CHAT_OK.to_string()).await;
+        let oauth = serde_json::json!({
+            "access_token": "fresh-tok", "refresh_token": "gh-tok",
+            "expires_in": 1800, "expires_at": test_now_unix() + 1800
+        });
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config(
+            "copilot-mint-unexpired",
+            injected,
+            Some(copilot_mint_config(&chat_base, "fresh-tok", Some(oauth))),
+            false,
+        );
+        let rc = run_one_copilot_turn(&h).await;
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        assert!(!rc.cancelled && rc.error.is_empty(), "run ok: {rc:?}");
+        assert_eq!(
+            exchange_cap.lock().expect("capture mutex").len(),
+            0,
+            "unexpired token never exchanges"
+        );
+        let chat = chat_cap.lock().expect("capture mutex");
+        assert_eq!(chat.len(), 1);
+        let auth = chat[0]
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auth, Some("Bearer fresh-tok"));
+    }
+
+    #[tokio::test]
+    async fn copilot_401_mints_and_retries_step_once() {
+        // Go `retryAfterUnauthorized` parity: a 401 with an
+        // oauth refresh token mints (forced), rebuilds the
+        // provider, and retries the step exactly once.
+        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let mint_expires_at = test_now_unix() + 1800;
+        let (exchange_base, exchange_cap) = spawn_mock_upstream(
+            200,
+            format!(r#"{{"token":"minted-tok","expires_at":{mint_expires_at}}}"#),
+        )
+        .await;
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("{exchange_base}/copilot_internal/v2/token"),
+            )
+        }
+        let (chat_base, chat_cap) = spawn_mock_seq_upstream(vec![
+            (
+                401,
+                r#"{"error":{"message":"bad key","type":"invalid_request_error"}}"#.to_string(),
+            ),
+            (200, COPILOT_CHAT_OK.to_string()),
+        ])
+        .await;
+        let oauth = serde_json::json!({
+            "access_token": "stale-tok", "refresh_token": "gh-tok",
+            "expires_in": 1800, "expires_at": test_now_unix() + 1800
+        });
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config(
+            "copilot-mint-401",
+            injected,
+            Some(copilot_mint_config(&chat_base, "stale-tok", Some(oauth))),
+            false,
+        );
+        let rc = run_one_copilot_turn(&h).await;
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        assert!(
+            !rc.cancelled && rc.error.is_empty(),
+            "401-retry run ok: {rc:?}"
+        );
+        assert_eq!(
+            exchange_cap.lock().expect("capture mutex").len(),
+            1,
+            "one forced exchange"
+        );
+        let chat = chat_cap.lock().expect("capture mutex");
+        assert_eq!(chat.len(), 2, "401 attempt + one retry: {chat:?}");
+        let second_auth = chat[1]
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            second_auth,
+            Some("Bearer minted-tok"),
+            "retry serves minted"
+        );
+        let entry = copilot_snapshot_entry(&h);
+        assert_eq!(entry["api_key"], "minted-tok", "{entry}");
+    }
+
+    #[tokio::test]
+    async fn copilot_exchange_403_is_clean_error_without_writes_or_chat() {
+        // Mint failure on 403: Go `ErrNotAvailable` text, clean
+        // non-retryable provider error, NO chat request, NO
+        // credential write-back.
+        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let (exchange_base, exchange_cap) = spawn_mock_upstream(403, "{}".to_string()).await;
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("{exchange_base}/copilot_internal/v2/token"),
+            )
+        }
+        let (chat_base, chat_cap) = spawn_mock_upstream(200, COPILOT_CHAT_OK.to_string()).await;
+        let oauth = serde_json::json!({
+            "access_token": "stale-tok", "refresh_token": "gh-tok",
+            "expires_in": 1800, "expires_at": 1
+        });
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config(
+            "copilot-mint-403",
+            injected,
+            Some(copilot_mint_config(&chat_base, "stale-tok", Some(oauth))),
+            false,
+        );
+        let rc = run_one_copilot_turn(&h).await;
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        assert!(
+            !rc.cancelled,
+            "mint failure is an error, not a cancel: {rc:?}"
+        );
+        assert!(
+            rc.error.contains("github copilot not available"),
+            "Go ErrNotAvailable text surfaces: {}",
+            rc.error
+        );
+        assert_eq!(exchange_cap.lock().expect("capture mutex").len(), 1);
+        assert_eq!(
+            chat_cap.lock().expect("capture mutex").len(),
+            0,
+            "no chat request after a failed mint"
+        );
+        let entry = copilot_snapshot_entry(&h);
+        assert_eq!(
+            entry["api_key"], "stale-tok",
+            "no write-back on failure: {entry}"
+        );
+        assert_eq!(entry["oauth"]["access_token"], "stale-tok", "{entry}");
+    }
+
+    #[tokio::test]
+    async fn copilot_api_key_only_401_never_exchanges_or_retries() {
+        // Api-key-only copilot entry (no oauth at all): the
+        // loop never attempts a mint (Go gates refresh on a
+        // present OAuthToken); the 401 surfaces once.
+        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
+        let (exchange_base, exchange_cap) = spawn_mock_upstream(
+            200,
+            r#"{"token":"minted-tok","expires_at":4102444800}"#.to_string(),
+        )
+        .await;
+        unsafe {
+            std::env::set_var(
+                "CRUSH_COPILOT_TOKEN_URL",
+                format!("{exchange_base}/copilot_internal/v2/token"),
+            )
+        }
+        let (chat_base, chat_cap) = spawn_mock_upstream(
+            401,
+            r#"{"error":{"message":"bad key","type":"invalid_request_error"}}"#.to_string(),
+        )
+        .await;
+        let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
+        let h = harness_with_config(
+            "copilot-apikey-401",
+            injected,
+            Some(copilot_mint_config(&chat_base, "direct-tok", None)),
+            false,
+        );
+        let rc = run_one_copilot_turn(&h).await;
+        unsafe { std::env::remove_var("CRUSH_COPILOT_TOKEN_URL") }
+        assert!(!rc.cancelled, "{rc:?}");
+        assert!(rc.error.contains("bad key"), "401 surfaces: {}", rc.error);
+        assert_eq!(
+            exchange_cap.lock().expect("capture mutex").len(),
+            0,
+            "api-key-only never exchanges"
+        );
+        assert_eq!(
+            chat_cap.lock().expect("capture mutex").len(),
+            1,
+            "no mint-retry without oauth"
+        );
     }
 
     #[tokio::test]

@@ -64,6 +64,10 @@ pub struct AnthropicProvider {
     /// `crate::provider`); drives `output_config.effort` plus the
     /// adaptive `thinking` param when set.
     pub effort: Option<String>,
+    /// Extra request headers appended after the auth headers
+    /// (the copilot `messages`-wire route carries the merged
+    /// copilot headers here; empty for the other kinds).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl AnthropicProvider {
@@ -78,6 +82,7 @@ impl AnthropicProvider {
             auth_style: AnthropicAuthStyle::XApiKey,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -99,6 +104,7 @@ impl AnthropicProvider {
             auth_style: AnthropicAuthStyle::XApiKey,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -113,6 +119,13 @@ impl AnthropicProvider {
     /// Overrides the auth header style (MiniMax: Bearer).
     pub fn with_auth_style(mut self, auth_style: AnthropicAuthStyle) -> Self {
         self.auth_style = auth_style;
+        self
+    }
+
+    /// Sets the extra request headers appended after the
+    /// version/auth headers (copilot `messages`-wire route).
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers = headers;
         self
     }
 
@@ -136,6 +149,7 @@ impl AnthropicProvider {
                 }
             }
         }
+        headers.extend(self.extra_headers.iter().cloned());
         headers
     }
 

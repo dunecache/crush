@@ -3207,10 +3207,15 @@ async fn collect_dyn_ctx(
 }
 
 fn copilot_chat_snapshot(base: &str, extra: serde_json::Value) -> serde_json::Value {
+    // The oauth object is present (far-future expiry): Go stamps
+    // the copilot default headers only for oauth-bearing
+    // entries, so the wire rows below carry them.
     let mut entry = serde_json::json!({
         "id": "copilot",
         "type": "completions",
         "api_key": "copilot-tok",
+        "oauth": {"access_token": "copilot-tok", "refresh_token": "gh-tok",
+                  "expires_in": 3600, "expires_at": 2000000000},
         "base_url": base,
     });
     if let serde_json::Value::Object(extra) = extra {
@@ -3405,9 +3410,11 @@ async fn copilot_responses_wire_posts_responses_with_headers_and_initiator() {
 }
 
 #[tokio::test]
-async fn copilot_snapshot_extra_headers_override_defaults_per_key_on_wire() {
-    // Snapshot `extra_headers` win per-key over the copilot
-    // defaults merged under them; the remaining defaults ride.
+async fn copilot_defaults_overwrite_snapshot_extra_headers_on_wire() {
+    // Go `SetupGitHubCopilot` stamps `copilot.Headers()` OVER
+    // same-key snapshot values (`maps.Copy` into ExtraHeaders,
+    // `config.go:212`; oauth present here): the default
+    // User-Agent wins on the wire; snapshot-only keys ride.
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
     let snap = copilot_chat_snapshot(
@@ -3429,8 +3436,8 @@ async fn copilot_snapshot_extra_headers_override_defaults_per_key_on_wire() {
     let cap = cap.lock().expect("capture mutex");
     assert_eq!(
         captured_header(&cap, "user-agent").as_deref(),
-        Some("crush-test/1.0"),
-        "snapshot extra header wins over the copilot default"
+        Some("GitHubCopilotChat/0.32.4"),
+        "stamped copilot default wins over the snapshot value"
     );
     assert_eq!(captured_header(&cap, "x-custom").as_deref(), Some("yes"));
     assert_eq!(
@@ -3445,6 +3452,137 @@ async fn copilot_snapshot_extra_headers_override_defaults_per_key_on_wire() {
             .count(),
         1,
         "exactly one User-Agent header: {:?}",
+        cap.headers
+    );
+}
+
+#[tokio::test]
+async fn copilot_empty_assistant_turn_keeps_user_initiator() {
+    // M2 parity: the initiator scan runs on the BUILT wire
+    // messages. An assistant turn with empty text and no tool
+    // calls is dropped by the wire builder, so — exactly like
+    // Go's serialized-body regex — it does not stamp `agent`.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(&base, serde_json::json!({}));
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot resolves");
+    let mut req = request("again");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "q".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![],
+            ..Default::default()
+        },
+    ];
+    let parts = collect_dyn_ctx(&provider, req, &ctx()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        captured_header(&cap, "x-initiator").as_deref(),
+        Some("user"),
+        "empty assistant turn dropped from the wire body: {:?}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn copilot_snapshot_authorization_suppresses_generated_bearer() {
+    // M6: an `Authorization` entry in the merged copilot
+    // extra_headers suppresses the generated Bearer header
+    // (Go auth-if-absent parity); exactly one Authorization
+    // rides — the snapshot's.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(
+        &base,
+        serde_json::json!({
+            "extra_headers": {"Authorization": "Bearer snapshot-tok"},
+        }),
+    );
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot resolves");
+    let parts = collect_dyn_ctx(&provider, request("hello"), &ctx()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    let auths: Vec<&str> = cap
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "authorization")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(auths, vec!["Bearer snapshot-tok"], "{:?}", cap.headers);
+}
+
+#[tokio::test]
+async fn copilot_messages_wire_posts_to_messages_endpoint_with_copilot_headers() {
+    // M1: Go routes copilot `messages`-wire models to the
+    // Anthropic Messages API (`coordinator_build.go` copilot
+    // case). The Anthropic path carries the stamped copilot
+    // headers and x-api-key auth, and NO X-Initiator (Go's
+    // initiator transport wraps only the compat client).
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(
+        &base,
+        serde_json::json!({
+            "type": "messages",
+            "models": [{"id": "gpt-x", "type": "messages"}],
+        }),
+    );
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot messages resolves");
+    let parts = collect_dyn_ctx(&provider, request("hello"), &ctx()).await;
+    assert_eq!(parts[0], ProviderPart::Text("hi".to_string()));
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /v1/messages HTTP/1.1");
+    assert_eq!(
+        captured_header(&cap, "x-api-key").as_deref(),
+        Some("copilot-tok")
+    );
+    assert_eq!(
+        captured_header(&cap, "user-agent").as_deref(),
+        Some("GitHubCopilotChat/0.32.4")
+    );
+    assert_eq!(
+        captured_header(&cap, "copilot-integration-id").as_deref(),
+        Some("vscode-chat")
+    );
+    assert!(
+        captured_header(&cap, "x-initiator").is_none(),
+        "no initiator decoration on the Anthropic path: {:?}",
+        cap.headers
+    );
+    assert!(
+        captured_header(&cap, "authorization").is_none(),
+        "x-api-key auth only: {:?}",
         cap.headers
     );
 }
