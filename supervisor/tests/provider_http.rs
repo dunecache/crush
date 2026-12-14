@@ -4184,3 +4184,132 @@ async fn vertex_token_exchange_oversize_body_is_clean_error() {
     assert_eq!(token_cap.lock().expect("token captures").len(), 1);
     assert!(gemini_cap.lock().expect("gemini captures").is_empty());
 }
+
+// ---------------------------------------------------------------------
+// Vertex Claude publisher (anthropic) tests (Task 2). The Anthropic
+// client in vertex mode reuses the T1 SA token source/cache: POSTs
+// the Messages body minus `model`, plus
+// `anthropic_version: vertex-2023-10-16` (stream:true retained, as
+// Go sets params.Stream before sendVertex), to
+// `v1/projects/{p}/locations/{l}/publishers/anthropic/models/{m}:streamRawPredict`
+// with Bearer auth and no `anthropic-version` HTTP header (Go
+// sendVertex sends callHeaders + Authorization only).
+// ---------------------------------------------------------------------
+
+fn vertex_anthropic_sse_body() -> Vec<u8> {
+    concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+#[tokio::test]
+async fn vertex_claude_streams_via_anthropic_publisher() {
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(3600)],
+        1,
+        None,
+    )
+    .await;
+    let (base, cap) = spawn_mock(200, vec![], vec![vertex_anthropic_sse_body()]).await;
+    let provider = AnthropicProvider::new(base, String::new(), "claude-x".to_string(), 8192)
+        .with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    let parts = collect_anthropic(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 7,
+                    output_tokens: 5,
+                    total_tokens: 12,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                },
+            },
+        ]
+    );
+    assert_eq!(token_cap.lock().expect("token captures").len(), 1);
+    let cap = cap.lock().expect("publisher capture");
+    assert_eq!(
+        cap.request_line,
+        "POST /v1/projects/proj/locations/us-central1/publishers/anthropic/models/claude-x:streamRawPredict HTTP/1.1"
+    );
+    assert_eq!(
+        captured_header(&cap, "authorization").as_deref(),
+        Some("Bearer minted-token")
+    );
+    assert!(
+        captured_header(&cap, "x-api-key").is_none(),
+        "no static api key header on the vertex route"
+    );
+    assert!(
+        captured_header(&cap, "anthropic-version").is_none(),
+        "Go sendVertex sends no anthropic-version HTTP header (version rides the body)"
+    );
+    assert_eq!(cap.body["anthropic_version"], "vertex-2023-10-16");
+    assert!(
+        cap.body.get("model").is_none(),
+        "model field is removed on the vertex route: {}",
+        cap.body
+    );
+    assert_eq!(
+        cap.body["stream"], true,
+        "stream flag retained (Go params.Stream)"
+    );
+    assert_eq!(cap.body["max_tokens"], 8192);
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([{"role": "user", "content": "hello"}])
+    );
+}
+
+#[tokio::test]
+async fn vertex_claude_token_failure_is_clean_error() {
+    let (token_base, token_cap) = spawn_mock_n(
+        500,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![b"{\"error\":\"boom\"}".to_vec()],
+        1,
+        None,
+    )
+    .await;
+    let (base, cap) = spawn_mock_n(200, vec![], vec![vertex_anthropic_sse_body()], 1, None).await;
+    let provider = AnthropicProvider::new(base, String::new(), "claude-x".to_string(), 8192)
+        .with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    let err = match provider.stream(&ctx(), request("hello")).await {
+        Ok(_) => panic!("token failure on the claude path must surface as an error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message.contains("token exchange"),
+        "clean exchange error (same texts as the gemini path): {}",
+        err.message
+    );
+    assert!(!err.transport_retryable);
+    assert_eq!(token_cap.lock().expect("token captures").len(), 1);
+    assert!(
+        cap.lock().expect("publisher captures").is_empty(),
+        "no publisher request is sent without a token"
+    );
+}

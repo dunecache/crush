@@ -713,7 +713,7 @@ pub(crate) fn sign_vertex_jwt(
 /// `ReuseTokenSource` parity, where a failed `Token()` likewise
 /// leaves the source empty for the next waiter. One stream
 /// attempt never storms: a waiter exchanges at most once.
-async fn vertex_access_token(
+pub(crate) async fn vertex_access_token(
     mode: &VertexMode,
     cancel: &crate::supervisor::CancellationToken,
 ) -> Result<String, ProviderError> {

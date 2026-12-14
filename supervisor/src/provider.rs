@@ -547,13 +547,23 @@ pub struct ResolvedProviderConfig {
     /// Bearer for the `minimax`/`minimax-china` ids.
     pub anthropic_auth: AnthropicAuthStyle,
     /// True for the Vertex AI client (`vertexai` id, or a google
-    /// entry with a `projects/`-shaped base): the Google client in
-    /// Vertex mode (service-account Bearer auth, Gemini publisher
-    /// path; the Anthropic publisher is deferred — claude/anthropic
-    /// models fail resolution naming the deferral). Credentials are
-    /// resolved here (source existence + parse only; the token
-    /// exchange stays lazy at the first request, mirroring Go).
+    /// entry with a `projects/`-shaped base): a Vertex client
+    /// (service-account Bearer auth) — the Google client for
+    /// Gemini models, the Anthropic client for claude/anthropic
+    /// models ([`vertex_anthropic`](Self::vertex_anthropic)).
+    /// Credentials are resolved here (source existence + parse
+    /// only; the token exchange stays lazy at the first request,
+    /// mirroring Go).
     pub vertex: bool,
+    /// True when the Vertex kind routes to the Anthropic
+    /// publisher client: Go's `LanguageModel` predicate is a pure
+    /// substring check — the model id contains `anthropic` or
+    /// `claude` (case-sensitive; wire type and
+    /// `provider_options.api` are not consulted on this route).
+    /// Only set together with [`vertex`](Self::vertex); the
+    /// stored `anthropic` flag is also set so the kind reads as
+    /// the Anthropic client downstream.
+    pub vertex_anthropic: bool,
     /// Vertex service-account credentials resolved during
     /// resolution; `Some` only for the vertex kind. Never printed:
     /// [`VertexCredentials`] `Debug` redacts the private key.
@@ -642,6 +652,7 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             .field("anthropic_auth", &self.anthropic_auth)
             .field("google", &self.google)
             .field("vertex", &self.vertex)
+            .field("vertex_anthropic", &self.vertex_anthropic)
             .field("vertex_credentials", &self.vertex_credentials)
             .field("vertex_project", &self.vertex_project)
             .field("vertex_location", &self.vertex_location)
@@ -1020,16 +1031,15 @@ fn vertex_credentials_error(provider_id: &str, gap: &str) -> ProviderError {
     }
 }
 
-/// The not-configured error for a Vertex claude/anthropic model:
-/// Go delegates those to the Anthropic publisher client
-/// (`publishers/anthropic`, `streamRawPredict`); that publisher
-/// lands in a follow-on (T2), so T1 fails fast naming the
-/// deferral (never a silent Gemini misroute).
-fn vertex_publisher_deferral_error(provider_id: &str) -> ProviderError {
-    vertex_credentials_error(
-        provider_id,
-        "anthropic publisher models are not supported yet (Vertex Claude lands in a follow-on)",
-    )
+/// Whether a model id routes to the Anthropic publisher on a
+/// Vertex provider: Go `google.LanguageModel`'s exact predicate
+/// (`strings.Contains(modelID, "anthropic") ||
+/// strings.Contains(modelID, "claude")`, case-sensitive). Wire
+/// type and `provider_options.api` play no part in Go's routing
+/// here (the explicit-api selection only exists for the
+/// openai/copilot kinds downstream).
+fn vertex_model_is_anthropic_publisher(model: &str) -> bool {
+    model.contains("anthropic") || model.contains("claude")
 }
 
 /// One snapshot entry's explicit Vertex field (`project`/
@@ -1132,9 +1142,9 @@ enum ProviderKind {
     /// Catwalk `completions` wire type under an unknown id (also
     /// `openai-compat`): OpenAI-compatible chat.
     WireCompletions,
-    /// Vertex AI (`vertexai` id): the Google client in Vertex
-    /// mode (service-account auth; Gemini publisher now, Anthropic
-    /// publisher deferred — see resolution).
+    /// Vertex AI (`vertexai` id): Vertex mode (service-account
+    /// auth; Gemini or Anthropic publisher by model — see
+    /// resolution).
     Vertex,
     /// Unrecognized wire type under an unknown id: resolves only
     /// with an explicit `base_url`, as compat chat.
@@ -1383,8 +1393,9 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// `api-version` above). A
 /// `vertexai` id resolves to Vertex mode (service-account
 /// credentials from env/files; project/location sourcing at the
-/// resolution site), with claude/anthropic models failing fast
-/// naming the Anthropic-publisher deferral. An `openrouter`/`vercel` entry (by provider id or
+/// resolution site), routing claude/anthropic models to the
+/// Anthropic publisher and the rest to the Gemini publisher (Go
+/// substring predicate). An `openrouter`/`vercel` entry (by provider id or
 /// legacy `type`) with no `base_url` resolves as
 /// OpenAI-compatible chat against its gateway default base
 /// ([`OPENROUTER_DEFAULT_BASE_URL`] / [`VERCEL_DEFAULT_BASE_URL`]);
@@ -1615,15 +1626,12 @@ pub fn resolve_provider_config_with_effort(
     // while the project still must come from an explicit source).
     let vertex_wanted =
         kind == ProviderKind::Vertex || (google && explicit_base.contains("projects/"));
-    let (vertex_credentials, vertex_project, vertex_location) = if vertex_wanted {
+    let (vertex_credentials, vertex_project, vertex_location, vertex_anthropic) = if vertex_wanted {
         // Go `LanguageModel` delegates claude/anthropic models on
-        // a Vertex provider to the Anthropic publisher client; in
-        // T1 that publisher is deferred, so those models fail fast
-        // naming the deferral (before any credential work, mirroring
-        // Go's construction-time delegation).
-        if model.contains("anthropic") || model.contains("claude") {
-            return Err(vertex_publisher_deferral_error(provider_id));
-        }
+        // a Vertex provider to the Anthropic publisher client
+        // (pure substring predicate; see
+        // `vertex_model_is_anthropic_publisher`).
+        let vertex_anthropic = vertex_model_is_anthropic_publisher(&model);
         let credentials = resolve_vertex_credentials()
             .map_err(|gap| vertex_credentials_error(provider_id, &gap))?;
         let (base_project, base_location) =
@@ -1654,9 +1662,9 @@ pub fn resolve_provider_config_with_effort(
         .flatten()
         .next()
         .unwrap_or_else(|| "us-central1".to_string());
-        (Some(credentials), project, location)
+        (Some(credentials), project, location, vertex_anthropic)
     } else {
-        (None, String::new(), String::new())
+        (None, String::new(), String::new(), false)
     };
     let vertex = vertex_credentials.is_some();
     // Bedrock region (see
@@ -1705,12 +1713,14 @@ pub fn resolve_provider_config_with_effort(
         // (Go serves the entry base through its Anthropic
         // builder, endpoint composition appends `/v1/messages`).
         COPILOT_DEFAULT_BASE_URL.to_string()
+    } else if vertex {
+        // Before the anthropic arm: anthropic-vertex sets the
+        // anthropic flag (below) yet still defaults to the Go
+        // `vertexBaseURL(location)` prefix (both publisher
+        // clients append their full publisher path).
+        vertex_base_url(&vertex_location)
     } else if anthropic {
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
-    } else if vertex {
-        // No explicit base: Go `vertexBaseURL(location)` prefix
-        // (the client appends the full publisher path).
-        vertex_base_url(&vertex_location)
     } else if google {
         GOOGLE_DEFAULT_BASE_URL.to_string()
     } else if kind == ProviderKind::OpenRouter {
@@ -1881,10 +1891,11 @@ pub fn resolve_provider_config_with_effort(
         },
     };
     Ok(ResolvedProviderConfig {
-        anthropic,
+        anthropic: anthropic || vertex_anthropic,
         anthropic_auth,
         google: google && !vertex,
         vertex,
+        vertex_anthropic,
         vertex_credentials,
         vertex_project,
         vertex_location,
@@ -1963,11 +1974,13 @@ pub fn provider_from_resolved_config(
             .with_request_timeout(cfg.request_timeout)
             .with_effort(cfg.effort.clone()),
         ))
-    } else if cfg.vertex {
-        // Credentials were resolved once during config resolution
-        // (source existence + parse; the token exchange stays lazy
-        // inside the client). The missing-credentials error is
-        // unreachable for configs this function resolved.
+    } else if cfg.vertex && !cfg.vertex_anthropic {
+        // Gemini publisher route. Credentials were resolved once
+        // during config resolution (source existence + parse; the
+        // token exchange stays lazy inside the client). The
+        // missing-credentials error is unreachable for configs
+        // this function resolved. (The anthropic-publisher route
+        // below shares the same credentials/project/location.)
         let credentials = cfg.vertex_credentials.clone().ok_or_else(|| {
             vertex_credentials_error("", "missing Vertex service-account credentials")
         })?;
@@ -1988,6 +2001,21 @@ pub fn provider_from_resolved_config(
                 .with_auth_style(cfg.anthropic_auth)
                 .with_request_timeout(cfg.request_timeout)
                 .with_effort(cfg.effort.clone());
+        if cfg.vertex {
+            // Anthropic publisher route: same resolved SA
+            // credentials/project/location as the Gemini route
+            // (one token-source construction per provider build,
+            // Go parity); the static api_key/auth_style are
+            // ignored inside the client's vertex mode.
+            let credentials = cfg.vertex_credentials.clone().ok_or_else(|| {
+                vertex_credentials_error("", "missing Vertex service-account credentials")
+            })?;
+            provider = provider.with_vertex(
+                credentials,
+                cfg.vertex_project.clone(),
+                cfg.vertex_location.clone(),
+            );
+        }
         if cfg.copilot {
             provider = provider.with_extra_headers(cfg.extra_headers.clone());
         }
@@ -2262,6 +2290,7 @@ mod tests {
             anthropic_auth: AnthropicAuthStyle::XApiKey,
             google: false,
             vertex: false,
+            vertex_anthropic: false,
             vertex_credentials: None,
             vertex_project: String::new(),
             vertex_location: String::new(),
@@ -3170,34 +3199,108 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provider_vertex_claude_model_is_not_configured_naming_deferral() {
-        // Go google.go delegates claude/anthropic models on a Vertex
-        // provider to the Anthropic publisher client; that publisher
-        // lands in T2, so in T1 such models fail fast naming the
-        // deferral (even with SA credentials present).
+    fn resolve_provider_vertex_claude_model_resolves_anthropic_vertex() {
+        // Go google.go `LanguageModel`: a model containing
+        // "claude"/"anthropic" on a Vertex provider delegates to
+        // the Anthropic publisher client (T2 route).
         let _vertex_env_guard = lock_vertex_env();
         let sa_path = write_vertex_sa_file(
-            "claude-deferral",
+            "claude-route",
             &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
         );
         set_vertex_sa_env(&sa_path);
         let snap = snapshot(serde_json::json!({
             "vertexai": {"id": "vertexai", "type": "completions"}
         }));
-        let err = resolve_provider_config(&snap, &selected("vertexai", "claude-sonnet-4-5"))
-            .expect_err("vertexai claude model must not resolve in T1");
-        assert_eq!(err.title, "Provider not configured");
-        assert!(
-            err.message.contains("anthropic"),
-            "names the deferred publisher: {}",
-            err.message
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "claude-sonnet-4-5"))
+            .expect("vertexai claude model resolves anthropic-vertex");
+        assert!(cfg.vertex && cfg.vertex_anthropic && cfg.anthropic && !cfg.google && !cfg.bedrock);
+        assert_eq!(cfg.vertex_project, "sa-proj");
+        assert_eq!(
+            cfg.base_url, "https://us-central1-aiplatform.googleapis.com/",
+            "no explicit base -> Go vertexBaseURL(location)"
         );
-        assert!(
-            err.message.contains("not supported"),
-            "names the deferral: {}",
-            err.message
+        assert!(resolve_provider(&snap, &selected("vertexai", "claude-sonnet-4-5")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_claude_and_gemini_models_route_by_publisher() {
+        // Same snapshot, two selected models: gemini stays
+        // google-vertex (T1), claude routes anthropic-vertex (T2).
+        // The Go predicate is a pure substring check on the model
+        // id (wire type and provider_options.api are ignored), so
+        // the claude row carries a `completions` wire type here and
+        // must still route anthropic.
+        let _vertex_env_guard = lock_vertex_env();
+        let sa_path = write_vertex_sa_file(
+            "publisher-split",
+            &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
         );
-        assert!(!err.transport_retryable);
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions",
+                "models": [
+                    {"id": "gemini-x", "type": "completions"},
+                    {"id": "claude-sonnet-4-5", "type": "completions"}
+                ]}
+        }));
+        let gemini_cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("gemini model resolves google-vertex");
+        assert!(gemini_cfg.vertex && !gemini_cfg.vertex_anthropic && !gemini_cfg.anthropic);
+        assert!(!gemini_cfg.google);
+        let claude_cfg = resolve_provider_config(&snap, &selected("vertexai", "claude-sonnet-4-5"))
+            .expect("claude model resolves anthropic-vertex");
+        assert!(claude_cfg.vertex && claude_cfg.vertex_anthropic && claude_cfg.anthropic);
+        // An explicit provider_options.api does not override the
+        // publisher predicate (Go has no api check on this route).
+        let mut sel = selected("vertexai", "claude-sonnet-4-5");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel)
+            .expect("claude model with api override still routes anthropic-vertex");
+        assert!(cfg.vertex_anthropic);
+    }
+
+    #[test]
+    fn resolve_provider_google_projects_base_claude_model_resolves_anthropic_vertex() {
+        // Google id + projects/ base + SA source: Go's google
+        // LanguageModel delegates claude models to the Anthropic
+        // publisher regardless of backend; with the projects/
+        // base the project/location are known, so the supervisor
+        // routes anthropic-vertex here too.
+        let _vertex_env_guard = lock_vertex_env();
+        let sa_path = write_vertex_sa_file(
+            "google-claude-route",
+            &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
+        );
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"id": "gemini", "type": "completions",
+                "base_url": "https://eu-aiplatform.googleapis.com/v1beta1/projects/base-proj/locations/eu-west-1/publishers/google/models/gemini-x"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "claude-sonnet-4-5"))
+            .expect("google projects/ claude model resolves anthropic-vertex");
+        assert!(cfg.vertex && cfg.vertex_anthropic && cfg.anthropic && !cfg.google);
+        assert_eq!(cfg.vertex_project, "base-proj");
+        assert_eq!(cfg.vertex_location, "eu-west-1");
+        assert!(resolve_provider(&snap, &selected("gemini", "claude-sonnet-4-5")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_gemini_claude_model_without_vertex_base_stays_ai_studio() {
+        // Divergent-to-Go pin: a gemini (AI Studio) entry with NO
+        // projects/ base keeps the T1 AI Studio client even for a
+        // claude-named model. Go's google provider would delegate
+        // it to an anthropic client with empty vertex
+        // project/location (a degenerate catalog shape the Go
+        // loader never produces); the supervisor does not port
+        // that path.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"id": "gemini", "type": "completions", "api_key": "g-key"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "claude-sonnet-4-5"))
+            .expect("AI Studio gemini entry still resolves");
+        assert!(cfg.google && !cfg.vertex && !cfg.vertex_anthropic && !cfg.anthropic);
+        assert_eq!(cfg.base_url, GOOGLE_DEFAULT_BASE_URL);
     }
 
     #[test]
@@ -4466,7 +4569,7 @@ mod tests {
             "gemini id beats anthropic type"
         );
 
-        // gemini oauth-only -> not-configured (Vertex auth deferred).
+        // gemini oauth-only (no projects/ base) -> not-configured.
         let snap = snapshot(serde_json::json!({
             "gemini": {"id": "gemini", "type": "completions", "oauth": {"access_token": "tok"}}
         }));

@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
+use crate::google_provider::{VertexCredentials, VertexMode, vertex_access_token};
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
@@ -68,7 +69,21 @@ pub struct AnthropicProvider {
     /// (the copilot `messages`-wire route carries the merged
     /// copilot headers here; empty for the other kinds).
     pub extra_headers: Vec<(String, String)>,
+    /// Vertex mode when set (service-account Bearer auth +
+    /// `publishers/anthropic` `streamRawPredict` path, body
+    /// `anthropic_version` instead of `model`); `None` is the
+    /// Messages API path. Shares the T1 token source/cache type
+    /// with the Google Vertex client (per-instance cache — see
+    /// [`crate::google_provider::VertexMode`]). Set via
+    /// [`AnthropicProvider::with_vertex`].
+    pub vertex: Option<Arc<VertexMode>>,
 }
+
+/// The `anthropic_version` body value Vertex AI expects (Go
+/// `vertexVersion`, `liteprovider/anthropic/vertex.go`): set on
+/// the vertex route when the caller did not already configure a
+/// version (the supervisor client never sets one itself).
+pub const VERTEX_ANTHROPIC_BODY_VERSION: &str = "vertex-2023-10-16";
 
 impl AnthropicProvider {
     /// Builds a provider on the shared process transport.
@@ -83,6 +98,7 @@ impl AnthropicProvider {
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
             extra_headers: Vec::new(),
+            vertex: None,
         }
     }
 
@@ -105,7 +121,44 @@ impl AnthropicProvider {
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
             extra_headers: Vec::new(),
+            vertex: None,
         }
+    }
+
+    /// Puts the provider in Vertex mode (Go `sendVertex`):
+    /// service-account Bearer auth (lazy JWT exchange through the
+    /// shared T1 cache; see [`crate::google_provider::VertexMode`])
+    /// against `v1/projects/{p}/locations/{l}/publishers/anthropic/models/{m}:streamRawPredict`
+    /// under `project`/`location`, with the body model removed and
+    /// `anthropic_version` set (see [`VERTEX_ANTHROPIC_BODY_VERSION`]).
+    /// The `base_url` stays the request prefix (resolution defaults
+    /// it to the Go `vertexBaseURL(location)`); an explicit
+    /// `projects/`-shaped base is rebuilt without duplication (see
+    /// [`anthropic_vertex_url`]). The static `api_key`/`auth_style`
+    /// are ignored in this mode.
+    ///
+    /// Token sharing pin: the cache is per provider instance. Go's
+    /// coordinator builds one provider per run, and its Google
+    /// vertex `LanguageModel` holds one token source for the
+    /// instance while the Anthropic vertex path re-derives
+    /// credentials per send; the supervisor instead shares the T1
+    /// `VertexMode` cache type across both publisher clients (one
+    /// client serves a given run, so per-instance is the parity
+    /// granularity) — strictly fewer exchanges than Go's Anthropic
+    /// path, same tokens.
+    pub fn with_vertex(
+        mut self,
+        credentials: VertexCredentials,
+        project: String,
+        location: String,
+    ) -> Self {
+        self.vertex = Some(Arc::new(VertexMode {
+            credentials,
+            project,
+            location,
+            cache: Arc::new(tokio::sync::Mutex::new(None)),
+        }));
+        self
     }
 
     /// Sets the validated reasoning effort driving
@@ -177,6 +230,38 @@ pub fn endpoint_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     let trimmed = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
     format!("{trimmed}/v1/messages")
+}
+
+/// Builds the Vertex Anthropic publisher streaming URL (Go
+/// `sendVertex`): `{base}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:streamRawPredict`.
+/// Go joins the path onto the configured base verbatim (defaulting
+/// the base to its `vertexBaseURL(location)`); the supervisor
+/// additionally tolerates an explicit `projects/`-shaped base —
+/// including a Google-shaped `v1beta1/.../publishers/google/...`
+/// tail from a snapshot `base_url` — by truncating at `/projects/`
+/// and never doubling a trailing `/v1` prefix segment (note the
+/// Anthropic publisher rides `v1`, not `v1beta1`).
+pub fn anthropic_vertex_url(base_url: &str, project: &str, location: &str, model: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let tail = format!(
+        "projects/{project}/locations/{location}/publishers/anthropic/models/{model}:streamRawPredict"
+    );
+    if let Some(idx) = trimmed.find("/projects/") {
+        let prefix = &trimmed[..idx];
+        // A Google-shaped `v1beta1` prefix (snapshot google entry
+        // re-routed to the Anthropic publisher) is replaced, not
+        // kept: the Anthropic publisher rides bare `v1`.
+        let prefix = prefix.strip_suffix("/v1beta1").unwrap_or(prefix);
+        if prefix.ends_with("/v1") {
+            format!("{prefix}/{tail}")
+        } else {
+            format!("{prefix}/v1/{tail}")
+        }
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/{tail}")
+    } else {
+        format!("{trimmed}/v1/{tail}")
+    }
 }
 
 /// Applies the effort fields to a Messages body when an effort is
@@ -256,7 +341,41 @@ impl Provider for AnthropicProvider {
         }
         apply_effort_fields(&mut body, &self.model, &self.effort);
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
+        // Vertex mode swaps only auth + URL + body model/version
+        // (Go `sendVertex`): the Bearer token mints lazily inside
+        // the async block through the shared T1 cache (exchange
+        // failures surface here, never at resolution); `stream`
+        // stays true (Go sets `params.Stream` before `sendVertex`);
+        // no `anthropic-version` HTTP header rides the route.
+        let vertex = self.vertex.clone();
+        if vertex.is_some() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("model");
+            }
+            body["anthropic_version"] = json!(VERTEX_ANTHROPIC_BODY_VERSION);
+        }
+        let vertex_base = self.base_url.clone();
+        let vertex_model = self.model.clone();
+        let vertex_extra = self.extra_headers.clone();
         Box::pin(async move {
+            let (url, headers) = match &vertex {
+                Some(mode) => {
+                    let access = vertex_access_token(mode, &token).await?;
+                    let mut headers =
+                        vec![("authorization".to_string(), format!("Bearer {access}"))];
+                    headers.extend(vertex_extra.iter().cloned());
+                    (
+                        anthropic_vertex_url(
+                            &vertex_base,
+                            &mode.project,
+                            &mode.location,
+                            &vertex_model,
+                        ),
+                        headers,
+                    )
+                }
+                None => (url, headers),
+            };
             let mut sse = transport
                 .post_sse(url, headers, body, &token, budgets)
                 .await?;
