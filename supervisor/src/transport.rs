@@ -598,7 +598,7 @@ fn percent_encode(value: &str) -> String {
 
 /// The cancellation failure. Never transport-retryable: the caller
 /// aborted on purpose (Task 1 review carry-forward).
-fn cancelled_error() -> ProviderError {
+pub(crate) fn cancelled_error() -> ProviderError {
     ProviderError::new("request canceled")
 }
 

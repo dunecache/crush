@@ -254,6 +254,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "ring",
  "rquickjs",
  "rusqlite",
  "serde",

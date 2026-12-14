@@ -33,6 +33,9 @@ struct Captured {
     request_line: String,
     headers: Vec<(String, String)>,
     body: serde_json::Value,
+    /// Raw request body text (the form-encoded token-exchange body
+    /// is not JSON, so `body` alone cannot carry it).
+    raw_body: String,
 }
 
 /// Serializes resolution in the tests that read/mutate the
@@ -152,6 +155,7 @@ async fn spawn_mock_impl(
             let mut cap = cap.lock().expect("capture mutex");
             cap.request_line = request_line;
             cap.headers = req_headers;
+            cap.raw_body = String::from_utf8_lossy(body_bytes).into_owned();
             cap.body = body;
         }
         let total: usize = body_writes.iter().map(Vec::len).sum();
@@ -176,6 +180,137 @@ async fn spawn_mock_impl(
             let _ = sock.flush().await;
         }
         let _ = sock.shutdown().await;
+    });
+    (format!("http://{addr}"), captured)
+}
+
+/// Release gate for multi-request mocks: each handler signals
+/// arrival, then spin-waits until the test releases it. Used to
+/// hold the token endpoint open while a second concurrent stream
+/// starts, proving the exchange is single-flight.
+struct MockGate {
+    arrived: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl MockGate {
+    fn new() -> Self {
+        MockGate {
+            arrived: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    async fn wait_arrived(&self) {
+        while !self.arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_released(&self) {
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Like [`spawn_mock`] but serves `requests` sequential connections
+/// on one listener, capturing each request in arrival order. When
+/// `gate` is set, each handler signals arrival and waits for release
+/// before writing its response.
+async fn spawn_mock_n(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_writes: Vec<Vec<u8>>,
+    requests: usize,
+    gate: Option<Arc<MockGate>>,
+) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    tokio::spawn(async move {
+        for _ in 0..requests {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                let n = match sock.read(&mut chunk).await {
+                    Ok(n) => n,
+                    Err(_) => break buf.len(),
+                };
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+            let request_line = head.lines().next().unwrap_or_default().to_string();
+            let mut content_length = 0usize;
+            let mut req_headers: Vec<(String, String)> = Vec::new();
+            for line in head.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    let name = name.trim().to_ascii_lowercase();
+                    let value = value.trim().to_string();
+                    if name == "content-length" {
+                        content_length = value.parse().unwrap_or(0);
+                    }
+                    req_headers.push((name, value));
+                }
+            }
+            while buf.len() < head_end + content_length {
+                let n = match sock.read(&mut chunk).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body_bytes = &buf[head_end.min(buf.len())..];
+            let body: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
+            {
+                let mut cap = cap.lock().expect("capture mutex");
+                cap.push(Captured {
+                    request_line,
+                    headers: req_headers,
+                    body,
+                    raw_body: String::from_utf8_lossy(body_bytes).into_owned(),
+                });
+            }
+            if let Some(gate) = &gate {
+                gate.arrived
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                gate.wait_released().await;
+            }
+            let total: usize = body_writes.iter().map(Vec::len).sum();
+            let mut resp =
+                format!("HTTP/1.1 {status} X\r\ncontent-length: {total}\r\nconnection: close\r\n");
+            for (name, value) in &headers {
+                resp.push_str(&format!("{name}: {value}\r\n"));
+            }
+            resp.push_str("\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+            for write in &body_writes {
+                let _ = sock.write_all(write).await;
+                let _ = sock.flush().await;
+            }
+            let _ = sock.shutdown().await;
+        }
     });
     (format!("http://{addr}"), captured)
 }
@@ -2961,6 +3096,7 @@ async fn read_one_captured_request(sock: &mut tokio::net::TcpStream) -> Captured
         request_line,
         headers: req_headers,
         body: serde_json::from_slice(body_bytes).unwrap_or_default(),
+        raw_body: String::from_utf8_lossy(body_bytes).into_owned(),
     }
 }
 
@@ -3584,5 +3720,317 @@ async fn copilot_messages_wire_posts_to_messages_endpoint_with_copilot_headers()
         captured_header(&cap, "authorization").is_none(),
         "x-api-key auth only: {:?}",
         cap.headers
+    );
+}
+
+// ---------------------------------------------------------------------
+// Vertex AI (service-account OAuth2 + Gemini publisher) tests.
+//
+// The RSA fixture is a test-only 2048-bit keypair generated once
+// with OpenSSL (`openssl genpkey -algorithm RSA -pkeyopt
+// rsa_keygen_bits:2048 -pkeyopt rsa_keygen_pubexp:65537`); ring
+// 0.17 has no key-generation API, so the pair is embedded as
+// fixtures and the mock token endpoint verifies the JWT signature
+// against the fixture public key. Never use these keys elsewhere.
+// ---------------------------------------------------------------------
+
+const VERTEX_TEST_PRIVATE_KEY_PEM: &str = include_str!("fixtures/vertex_test_private.pem");
+const VERTEX_TEST_RSA_PUBLIC_DER: &[u8] = include_bytes!("fixtures/vertex_test_rsa_pub.der");
+
+fn vertex_credentials(token_uri: String) -> crush_supervisor::google_provider::VertexCredentials {
+    crush_supervisor::google_provider::VertexCredentials {
+        client_email: "svc@proj.iam.gserviceaccount.com".to_string(),
+        private_key: VERTEX_TEST_PRIVATE_KEY_PEM.to_string(),
+        private_key_id: Some("test-key-id".to_string()),
+        token_uri,
+        project_id: "proj".to_string(),
+        quota_project_id: None,
+    }
+}
+
+fn vertex_sse_body() -> Vec<u8> {
+    concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n",
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+fn vertex_token_body(expires_in: i64) -> Vec<u8> {
+    format!(
+        "{{\"access_token\":\"minted-token\",\"token_type\":\"Bearer\",\"expires_in\":{expires_in}}}"
+    )
+    .into_bytes()
+}
+
+/// Verifies one captured JWT assertion the way Google's token
+/// endpoint would: decode header/claims, assert the RS256 claims
+/// (iss = client_email, scope, aud = token_uri, exp - iat = 3600),
+/// and verify the signature against the fixture public key.
+fn assert_vertex_jwt(assertion: &str, token_uri: &str) {
+    use base64::Engine;
+    let parts: Vec<&str> = assertion.split('.').collect();
+    assert_eq!(parts.len(), 3, "JWT must have three segments: {assertion}");
+    let decode = |segment: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segment)
+            .expect("base64url segment decodes")
+    };
+    let header: serde_json::Value = serde_json::from_slice(&decode(parts[0])).expect("header JSON");
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(header["typ"], "JWT");
+    let claims: serde_json::Value = serde_json::from_slice(&decode(parts[1])).expect("claims JSON");
+    assert_eq!(claims["iss"], "svc@proj.iam.gserviceaccount.com");
+    assert_eq!(
+        claims["scope"],
+        "https://www.googleapis.com/auth/cloud-platform"
+    );
+    assert_eq!(claims["aud"], token_uri);
+    let iat = claims["iat"].as_i64().expect("iat integer");
+    let exp = claims["exp"].as_i64().expect("exp integer");
+    assert_eq!(exp - iat, 3600, "JWT lifetime is one hour (Go jws pin)");
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let signature = decode(parts[2]);
+    ring::signature::UnparsedPublicKey::new(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        VERTEX_TEST_RSA_PUBLIC_DER,
+    )
+    .verify(signing_input.as_bytes(), &signature)
+    .expect("RS256 signature verifies against the test public key");
+}
+
+fn vertex_form_value(raw_body: &str, key: &str) -> Option<String> {
+    raw_body.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.to_string())
+    })
+}
+
+#[tokio::test]
+async fn vertex_gemini_streams_with_bearer_and_minted_token() {
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(3600)],
+        1,
+        None,
+    )
+    .await;
+    let token_uri = format!("{token_base}/token");
+    let (gemini_base, gemini_cap) = spawn_mock(200, vec![], vec![vertex_sse_body()]).await;
+    let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
+        .with_vertex(
+            vertex_credentials(token_uri.clone()),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    let parts = collect_google(&provider, request("hello")).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("Hel".to_string()),
+            ProviderPart::Text("lo".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                },
+            },
+        ]
+    );
+    // The token exchange carried a verifiable RS256 assertion.
+    let token_cap = token_cap.lock().expect("token captures");
+    assert_eq!(token_cap.len(), 1, "exactly one token exchange");
+    assert_eq!(
+        captured_header(&token_cap[0], "content-type").as_deref(),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(
+        vertex_form_value(&token_cap[0].raw_body, "grant_type").as_deref(),
+        Some("urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer")
+    );
+    let assertion = vertex_form_value(&token_cap[0].raw_body, "assertion")
+        .expect("assertion form field present");
+    assert_vertex_jwt(&assertion, &token_uri);
+    drop(token_cap);
+    // The Gemini call rode the Vertex publisher path with Bearer
+    // auth and no AI Studio API key header.
+    let gemini_cap = gemini_cap.lock().expect("gemini capture");
+    assert_eq!(
+        gemini_cap.request_line,
+        "POST /v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x:streamGenerateContent?alt=sse HTTP/1.1"
+    );
+    assert_eq!(
+        captured_header(&gemini_cap, "authorization").as_deref(),
+        Some("Bearer minted-token")
+    );
+    assert!(captured_header(&gemini_cap, "x-goog-api-key").is_none());
+    assert_eq!(
+        gemini_cap.body["contents"],
+        serde_json::json!([{"role": "user", "parts": [{"text": "hello"}]}])
+    );
+}
+
+#[tokio::test]
+async fn vertex_token_cached_across_sequential_streams() {
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(3600)],
+        1,
+        None,
+    )
+    .await;
+    let (gemini_base, gemini_cap) =
+        spawn_mock_n(200, vec![], vec![vertex_sse_body()], 2, None).await;
+    let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
+        .with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    for _ in 0..2 {
+        let parts = collect_google(&provider, request("hello")).await;
+        assert_eq!(parts[0], ProviderPart::Text("Hel".to_string()));
+    }
+    assert_eq!(
+        token_cap.lock().expect("token captures").len(),
+        1,
+        "second stream reuses the cached token (one exchange total)"
+    );
+    assert_eq!(
+        gemini_cap.lock().expect("gemini captures").len(),
+        2,
+        "both streams reached the Gemini endpoint"
+    );
+}
+
+#[tokio::test]
+async fn vertex_token_singleflight_under_concurrent_first_calls() {
+    let gate = Arc::new(MockGate::new());
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(3600)],
+        1,
+        Some(gate.clone()),
+    )
+    .await;
+    let (gemini_base, gemini_cap) =
+        spawn_mock_n(200, vec![], vec![vertex_sse_body()], 2, None).await;
+    let provider = Arc::new(
+        GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string()).with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        ),
+    );
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let provider = provider.clone();
+        handles.push(tokio::spawn(async move {
+            collect_google(&provider, request("hello")).await
+        }));
+    }
+    // Hold the token endpoint open long enough for a non-single-flight
+    // second exchange to arrive if one were going to.
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_arrived())
+        .await
+        .expect("first token exchange arrives");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        token_cap.lock().expect("token captures").len(),
+        1,
+        "concurrent first calls share one exchange while it is gated"
+    );
+    gate.release();
+    for handle in handles {
+        let parts = handle.await.expect("stream task joins");
+        assert_eq!(parts[0], ProviderPart::Text("Hel".to_string()));
+        assert!(
+            matches!(&parts[2], ProviderPart::Finish { reason, .. } if reason == "end_turn"),
+            "both concurrent streams finish: {parts:?}"
+        );
+    }
+    assert_eq!(token_cap.lock().expect("token captures").len(), 1);
+    assert_eq!(gemini_cap.lock().expect("gemini captures").len(), 2);
+}
+
+#[tokio::test]
+async fn vertex_token_refreshes_once_after_short_expiry() {
+    // expires_in (30s) is inside the 60s early-refresh buffer, so
+    // the very next stream must refresh exactly once.
+    let (token_base, token_cap) = spawn_mock_n(
+        200,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![vertex_token_body(30)],
+        2,
+        None,
+    )
+    .await;
+    let (gemini_base, _gemini_cap) =
+        spawn_mock_n(200, vec![], vec![vertex_sse_body()], 2, None).await;
+    let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
+        .with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    for _ in 0..2 {
+        let parts = collect_google(&provider, request("hello")).await;
+        assert_eq!(parts[0], ProviderPart::Text("Hel".to_string()));
+    }
+    assert_eq!(
+        token_cap.lock().expect("token captures").len(),
+        2,
+        "short-lived token refreshes exactly once on the next stream"
+    );
+}
+
+#[tokio::test]
+async fn vertex_token_exchange_500_is_clean_non_retryable_error() {
+    let (token_base, token_cap) = spawn_mock_n(
+        500,
+        vec![("content-type".to_string(), "application/json".to_string())],
+        vec![b"{\"error\":\"boom\"}".to_vec()],
+        1,
+        None,
+    )
+    .await;
+    let (gemini_base, gemini_cap) =
+        spawn_mock_n(200, vec![], vec![vertex_sse_body()], 1, None).await;
+    let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
+        .with_vertex(
+            vertex_credentials(format!("{token_base}/token")),
+            "proj".to_string(),
+            "us-central1".to_string(),
+        );
+    let err = match provider.stream(&ctx(), request("hello")).await {
+        Ok(_) => panic!("token exchange failure must surface at the first request"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message.contains("token exchange"),
+        "clean provider error naming the exchange: {}",
+        err.message
+    );
+    assert!(
+        !err.transport_retryable,
+        "exchange failure is non-retryable"
+    );
+    assert_eq!(
+        token_cap.lock().expect("token captures").len(),
+        1,
+        "exactly one exchange attempt (no retry storm)"
+    );
+    assert!(
+        gemini_cap.lock().expect("gemini captures").is_empty(),
+        "no Gemini request is sent without a token"
     );
 }

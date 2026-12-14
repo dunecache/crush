@@ -23,7 +23,10 @@ use crate::bedrock_provider::{
     BedrockCredentials, BedrockProvider, resolve_bedrock_region_with_option,
 };
 use crate::config_sync::ConfigSnapshot;
-use crate::google_provider::GoogleProvider;
+use crate::google_provider::{
+    GoogleProvider, VertexCredentials, parse_vertex_project_location, resolve_vertex_credentials,
+    vertex_base_url,
+};
 use crate::openai_provider::{
     AuthStyle, OpenAiProvider, azure_responses_base_url, parse_azure_url,
 };
@@ -543,6 +546,26 @@ pub struct ResolvedProviderConfig {
     /// Anthropic auth header style: `x-api-key` by default,
     /// Bearer for the `minimax`/`minimax-china` ids.
     pub anthropic_auth: AnthropicAuthStyle,
+    /// True for the Vertex AI client (`vertexai` id, or a google
+    /// entry with a `projects/`-shaped base): the Google client in
+    /// Vertex mode (service-account Bearer auth, Gemini publisher
+    /// path; the Anthropic publisher is deferred — claude/anthropic
+    /// models fail resolution naming the deferral). Credentials are
+    /// resolved here (source existence + parse only; the token
+    /// exchange stays lazy at the first request, mirroring Go).
+    pub vertex: bool,
+    /// Vertex service-account credentials resolved during
+    /// resolution; `Some` only for the vertex kind. Never printed:
+    /// [`VertexCredentials`] `Debug` redacts the private key.
+    pub vertex_credentials: Option<VertexCredentials>,
+    /// The resolved Vertex project (explicit base parse, entry
+    /// field, `VERTEXAI_PROJECT`, else the SA `project_id`); empty
+    /// for the other kinds.
+    pub vertex_project: String,
+    /// The resolved Vertex location (explicit base parse, entry
+    /// field, `VERTEXAI_LOCATION`/`GOOGLE_CLOUD_LOCATION`, else
+    /// `us-central1`); empty for the other kinds.
+    pub vertex_location: String,
     /// True for the AWS Bedrock InvokeModel client
     /// (`type: "bedrock"`): local-chain credentials (snapshot
     /// bearer, env, shared profile, `credential_process`;
@@ -618,6 +641,10 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             .field("anthropic", &self.anthropic)
             .field("anthropic_auth", &self.anthropic_auth)
             .field("google", &self.google)
+            .field("vertex", &self.vertex)
+            .field("vertex_credentials", &self.vertex_credentials)
+            .field("vertex_project", &self.vertex_project)
+            .field("vertex_location", &self.vertex_location)
             .field("azure", &self.azure)
             .field("bedrock", &self.bedrock)
             .field("bedrock_credentials", &self.bedrock_credentials)
@@ -974,6 +1001,63 @@ fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
     }
 }
 
+/// The not-configured error for a Vertex entry whose
+/// service-account source is missing or unparsable, naming the
+/// credential gap (field-level only — never file content, paths,
+/// or raw OS errors) and the provider when known.
+fn vertex_credentials_error(provider_id: &str, gap: &str) -> ProviderError {
+    let message = if provider_id.is_empty() {
+        format!("model provider not configured ({gap})")
+    } else {
+        format!("model provider not configured: {provider_id} ({gap})")
+    };
+    ProviderError {
+        title: "Provider not configured".to_string(),
+        message,
+        status: 0,
+        headers: Vec::new(),
+        transport_retryable: false,
+    }
+}
+
+/// The not-configured error for a Vertex claude/anthropic model:
+/// Go delegates those to the Anthropic publisher client
+/// (`publishers/anthropic`, `streamRawPredict`); that publisher
+/// lands in a follow-on (T2), so T1 fails fast naming the
+/// deferral (never a silent Gemini misroute).
+fn vertex_publisher_deferral_error(provider_id: &str) -> ProviderError {
+    vertex_credentials_error(
+        provider_id,
+        "anthropic publisher models are not supported yet (Vertex Claude lands in a follow-on)",
+    )
+}
+
+/// One snapshot entry's explicit Vertex field (`project`/
+/// `location` at entry top level, or under `extra_params` for
+/// hand-written snapshots; Go's `ExtraParams` is `json:"-"` so
+/// real snapshots carry neither — env/SA/base sourcing applies).
+fn entry_vertex_field(entry: &serde_json::Map<String, Value>, field: &str) -> Option<String> {
+    entry
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            entry
+                .get("extra_params")
+                .and_then(|params| params.get(field))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .map(str::to_string)
+}
+
+/// A non-empty process environment value by name (Vertex
+/// project/location sourcing at resolution, like the azure
+/// `api-version` env read).
+fn vertex_env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// The not-configured error for a documented unsupported
 /// provider id (`hyper`), naming the provider and the
 /// unsupported reason so the failure is never a silent
@@ -1048,9 +1132,10 @@ enum ProviderKind {
     /// Catwalk `completions` wire type under an unknown id (also
     /// `openai-compat`): OpenAI-compatible chat.
     WireCompletions,
-    /// Vertex AI (`vertexai` id): deferred, always
-    /// not-configured.
-    VertexDeferred,
+    /// Vertex AI (`vertexai` id): the Google client in Vertex
+    /// mode (service-account auth; Gemini publisher now, Anthropic
+    /// publisher deferred — see resolution).
+    Vertex,
     /// Unrecognized wire type under an unknown id: resolves only
     /// with an explicit `base_url`, as compat chat.
     UnknownWire,
@@ -1078,7 +1163,7 @@ fn provider_kind(provider_id: &str, entry_id: &str, wire_type: &str) -> Provider
             "vercel" => ProviderKind::Vercel,
             "openai" => ProviderKind::OpenAi,
             "copilot" => ProviderKind::Copilot,
-            "vertexai" => ProviderKind::VertexDeferred,
+            "vertexai" => ProviderKind::Vertex,
             _ => return None,
         })
     }
@@ -1228,10 +1313,14 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
         };
     }
     let nested = match kind {
-        ProviderKind::Google => Some(("thinking_config", "thinking_level", true)),
+        // Vertex Gemini reads the google layer too (Go
+        // `servingProvider` maps both gemini and vertexai ids to
+        // the google provider options).
+        ProviderKind::Google | ProviderKind::Vertex => {
+            Some(("thinking_config", "thinking_level", true))
+        }
         ProviderKind::OpenRouter | ProviderKind::Vercel => Some(("reasoning", "effort", false)),
-        // VertexDeferred returns before the effort block; any
-        // other kind reaches here only via the flat-key miss.
+        // Any other kind reaches here only via the flat-key miss.
         _ => None,
     };
     let Some((container, subkey, google)) = nested else {
@@ -1266,10 +1355,13 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// (pinned choice: the server's 401 surfaces through the normal
 /// provider error path; resolution never refreshes tokens). The
 /// snapshot's `options.request_timeout` resolves onto the config
-/// (120s default, zero disables). A `google` entry additionally
-/// fails closed as not-configured on a Vertex-shaped base
-/// (contains `projects/`): Vertex OAuth2 is deferred, only the
-/// AI Studio API-key path resolves. An `azure` entry resolves
+/// (120s default, zero disables). A `google` entry with a
+/// Vertex-shaped base (contains `projects/`) routes to Vertex
+/// mode: it needs a parsable service-account source (see
+/// `crate::google_provider::resolve_vertex_credentials`) and
+/// fails closed as not-configured naming the credential gap
+/// without one — never an AI Studio fallback; other google
+/// entries keep the AI Studio API-key path. An `azure` entry resolves
 /// through the Go `parseAzureURL` canonicalization
 /// (`https://{resource}.openai.azure.com/openai/v1`, `api-key`
 /// auth downstream, deployment-as-model in the body only; an
@@ -1289,9 +1381,10 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// the canonical `/openai/v1` base with no `api-version` query;
 /// Azure chat uses that same canonical base (with the env-only
 /// `api-version` above). A
-/// `vertexai` id is always not-configured (Vertex deferral),
-/// and the `projects/` guard applies to the google kind by id
-/// too. An `openrouter`/`vercel` entry (by provider id or
+/// `vertexai` id resolves to Vertex mode (service-account
+/// credentials from env/files; project/location sourcing at the
+/// resolution site), with claude/anthropic models failing fast
+/// naming the Anthropic-publisher deferral. An `openrouter`/`vercel` entry (by provider id or
 /// legacy `type`) with no `base_url` resolves as
 /// OpenAI-compatible chat against its gateway default base
 /// ([`OPENROUTER_DEFAULT_BASE_URL`] / [`VERCEL_DEFAULT_BASE_URL`]);
@@ -1409,22 +1502,17 @@ pub fn resolve_provider_config_with_effort(
     } else {
         String::new()
     };
-    if oauth_present && raw_api_key.is_empty() && copilot_oauth_bearer.is_empty() {
-        // OAuth-only entries are deferred: no token refresh exists
-        // in the supervisor yet, so fail fast as not-configured.
-        // (Copilot entries carrying an oauth access token are
-        // exempt: the token is the serving credential itself.)
-        return Err(ProviderError::provider_not_configured_for(provider_id));
-    }
     // ID-first dispatch (see [`provider_kind`]): the provider
     // id selects the client (anthropic -> Messages, gemini ->
     // AI Studio, azure -> Azure variant, bedrock/
     // bedrock-europe -> Bedrock InvokeModel with local-chain
     // credentials, openrouter/vercel -> compat
     // gateways with id default bases and never Responses,
-    // openai -> Chat/Responses selection, vertexai ->
-    // not-configured below); unknown ids fall back to legacy
-    // `type` aliases then catwalk wire types.
+    // openai -> Chat/Responses selection, vertexai -> Vertex
+    // mode below); unknown ids fall back to legacy
+    // `type` aliases then catwalk wire types. Computed before
+    // the oauth-only guard below (pure selection, no errors) so
+    // the guard can exempt the vertex probe exactly.
     let model = selected
         .get("model")
         .and_then(Value::as_str)
@@ -1442,9 +1530,26 @@ pub fn resolve_provider_config_with_effort(
         .unwrap_or_default();
     let wire_type = effective_wire_type(entry, &model, entry_type);
     let kind = provider_kind(provider_id, entry_id, &wire_type);
-    if kind == ProviderKind::VertexDeferred {
-        // Vertex OAuth2/service-account auth is deferred: the
-        // vertexai id never resolves a client here.
+    // Vertex probe: the vertexai id, or a google-kind entry whose
+    // explicit base is Vertex-shaped (`projects/`). Vertex
+    // entries carry service-account credentials from the
+    // environment/files rather than a snapshot `api_key`, so the
+    // oauth-only guard below must not fire for them (their
+    // credential gap is named by the Vertex block instead).
+    let explicit_base_probe = entry
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let vertex_probe = kind == ProviderKind::Vertex
+        || (kind == ProviderKind::Google && explicit_base_probe.contains("projects/"));
+    if oauth_present && raw_api_key.is_empty() && copilot_oauth_bearer.is_empty() && !vertex_probe {
+        // OAuth-only entries are deferred: no token refresh exists
+        // in the supervisor yet, so fail fast as not-configured.
+        // (Copilot entries carrying an oauth access token are
+        // exempt: the token is the serving credential itself.
+        // Vertex entries are exempt: their credential is the
+        // service-account source resolved below.)
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     let copilot_kind = kind == ProviderKind::Copilot;
@@ -1486,6 +1591,74 @@ pub fn resolve_provider_config_with_effort(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
+    // Vertex resolution (kind `Vertex`, or a google entry with a
+    // `projects/`-shaped explicit base — the same probe as the
+    // oauth guard above, recomputed on the trimmed base): proves
+    // the service-account source exists and parses (Go
+    // `FindDefaultCredentials` at provider-construction time);
+    // the token exchange itself stays lazy at the first request
+    // (Go `tokenSource.Token()`), so exchange failures surface
+    // there, never here. Project sourcing, in order: the explicit
+    // base's parsed `projects/{p}` (supervisor snapshot shape;
+    // Go never parses its base), the entry `project` field, the
+    // `VERTEXAI_PROJECT` env (Go `load.go`'s canonical name — its
+    // `ExtraParams` are `json:"-"` and never reach the snapshot,
+    // so the supervisor reads the same env directly), then the
+    // SA `project_id`/`quota_project_id`. Location likewise:
+    // base parse, entry field, `VERTEXAI_LOCATION` (Go canonical;
+    // `GOOGLE_CLOUD_*` names are NOT read by Go's vertex loader —
+    // its tests pin provider-skipped without `VERTEXAI_*` — so
+    // `GOOGLE_CLOUD_LOCATION` is only a later supervisor fallback
+    // here), then the documented `us-central1` default (Go skips
+    // the provider without a location; the snapshot cannot carry
+    // `ExtraParams`, so defaulting keeps SA-only setups usable
+    // while the project still must come from an explicit source).
+    let vertex_wanted =
+        kind == ProviderKind::Vertex || (google && explicit_base.contains("projects/"));
+    let (vertex_credentials, vertex_project, vertex_location) = if vertex_wanted {
+        // Go `LanguageModel` delegates claude/anthropic models on
+        // a Vertex provider to the Anthropic publisher client; in
+        // T1 that publisher is deferred, so those models fail fast
+        // naming the deferral (before any credential work, mirroring
+        // Go's construction-time delegation).
+        if model.contains("anthropic") || model.contains("claude") {
+            return Err(vertex_publisher_deferral_error(provider_id));
+        }
+        let credentials = resolve_vertex_credentials()
+            .map_err(|gap| vertex_credentials_error(provider_id, &gap))?;
+        let (base_project, base_location) =
+            parse_vertex_project_location(explicit_base).unwrap_or_default();
+        let project = [
+            Some(base_project).filter(|value| !value.is_empty()),
+            entry_vertex_field(entry, "project"),
+            vertex_env_value("VERTEXAI_PROJECT"),
+            Some(credentials.sa_project().to_string()).filter(|value| !value.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .next();
+        let Some(project) = project else {
+            return Err(vertex_credentials_error(
+                provider_id,
+                "missing Vertex project: set VERTEXAI_PROJECT or use \
+                 service-account credentials with a project_id",
+            ));
+        };
+        let location = [
+            Some(base_location).filter(|value| !value.is_empty()),
+            entry_vertex_field(entry, "location"),
+            vertex_env_value("VERTEXAI_LOCATION"),
+            vertex_env_value("GOOGLE_CLOUD_LOCATION"),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_else(|| "us-central1".to_string());
+        (Some(credentials), project, location)
+    } else {
+        (None, String::new(), String::new())
+    };
+    let vertex = vertex_credentials.is_some();
     // Bedrock region (see
     // `resolve_bedrock_region_with_option` for the pinned
     // order): base-URL host, else the bedrock-europe option
@@ -1534,6 +1707,10 @@ pub fn resolve_provider_config_with_effort(
         COPILOT_DEFAULT_BASE_URL.to_string()
     } else if anthropic {
         ANTHROPIC_DEFAULT_BASE_URL.to_string()
+    } else if vertex {
+        // No explicit base: Go `vertexBaseURL(location)` prefix
+        // (the client appends the full publisher path).
+        vertex_base_url(&vertex_location)
     } else if google {
         GOOGLE_DEFAULT_BASE_URL.to_string()
     } else if kind == ProviderKind::OpenRouter {
@@ -1553,10 +1730,13 @@ pub fn resolve_provider_config_with_effort(
         // not-configured naming the provider.
         return Err(ProviderError::provider_not_configured_for(provider_id));
     };
-    if google && base_url.contains("projects/") {
-        // Vertex-shaped base (`.../projects/{project}/locations/...`):
-        // the AI Studio client cannot serve it and Vertex OAuth2
-        // auth is deferred, so fail fast as not-configured.
+    if google && base_url.contains("projects/") && !vertex {
+        // Vertex-shaped base (`.../projects/{project}/locations/...`)
+        // without resolved Vertex credentials: the AI Studio
+        // client cannot serve it, so fail fast as not-configured.
+        // (Unreachable while the probe above routes every
+        // `projects/` google base through Vertex resolution —
+        // kept as the fail-closed guard for that routing.)
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     // The resolved base URL must be a plain http(s) URL with no
@@ -1703,7 +1883,11 @@ pub fn resolve_provider_config_with_effort(
     Ok(ResolvedProviderConfig {
         anthropic,
         anthropic_auth,
-        google,
+        google: google && !vertex,
+        vertex,
+        vertex_credentials,
+        vertex_project,
+        vertex_location,
         azure,
         bedrock,
         bedrock_credentials,
@@ -1778,6 +1962,21 @@ pub fn provider_from_resolved_config(
             .with_max_tokens(cfg.max_tokens)
             .with_request_timeout(cfg.request_timeout)
             .with_effort(cfg.effort.clone()),
+        ))
+    } else if cfg.vertex {
+        // Credentials were resolved once during config resolution
+        // (source existence + parse; the token exchange stays lazy
+        // inside the client). The missing-credentials error is
+        // unreachable for configs this function resolved.
+        let credentials = cfg.vertex_credentials.clone().ok_or_else(|| {
+            vertex_credentials_error("", "missing Vertex service-account credentials")
+        })?;
+        Ok(Arc::new(
+            GoogleProvider::new(cfg.base_url, cfg.api_key, cfg.model)
+                .with_vertex(credentials, cfg.vertex_project, cfg.vertex_location)
+                .with_max_tokens(cfg.selected_max_tokens.unwrap_or(0))
+                .with_request_timeout(cfg.request_timeout)
+                .with_effort(cfg.effort.clone()),
         ))
     } else if cfg.anthropic {
         // The copilot `messages`-wire route rides the stamped
@@ -2062,6 +2261,10 @@ mod tests {
             anthropic: false,
             anthropic_auth: AnthropicAuthStyle::XApiKey,
             google: false,
+            vertex: false,
+            vertex_credentials: None,
+            vertex_project: String::new(),
+            vertex_location: String::new(),
             azure: false,
             bedrock: false,
             bedrock_credentials: None,
@@ -2684,16 +2887,263 @@ mod tests {
 
     #[test]
     fn resolve_provider_google_vertex_shaped_base_is_not_configured() {
-        // Vertex is deferred: a projects/-shaped base can never be
-        // served by the AI Studio client.
+        // A projects/-shaped google base routes to Vertex mode, which
+        // needs service-account credentials: with the env-isolated
+        // missing SA source (lock_vertex_env points
+        // GOOGLE_APPLICATION_CREDENTIALS at a nonexistent file) it
+        // fails fast as not-configured naming the credential gap —
+        // never a silent AI Studio fallback. (The SA-present
+        // positive case is pinned by
+        // `resolve_provider_google_projects_base_with_sa_resolves_vertex`.)
+        let _vertex_env_guard = lock_vertex_env();
         let snap = snapshot(serde_json::json!({
             "gemini": {"type": "google", "api_key": "g-key",
                 "base_url": "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x"}
         }));
         let err = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
-            .expect_err("vertex-shaped google base must not resolve");
-        assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
+            .expect_err("vertex-shaped google base without SA credentials must not resolve");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("gemini"),
+            "names the provider: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("GOOGLE_APPLICATION_CREDENTIALS"),
+            "names the credential gap: {}",
+            err.message
+        );
+        assert!(!err.transport_retryable);
         assert!(resolve_provider(&snap, &selected("gemini", "gemini-x")).is_err());
+    }
+
+    const VERTEX_TEST_PRIVATE_KEY_PEM_HOLDER: &str =
+        include_str!("../tests/fixtures/vertex_test_private.pem");
+
+    fn vertex_sa_fixture(token_uri: &str) -> String {
+        serde_json::json!({
+            "type": "service_account",
+            "project_id": "sa-proj",
+            "private_key_id": "test-key-id",
+            "private_key": VERTEX_TEST_PRIVATE_KEY_PEM_HOLDER,
+            "client_email": "svc@sa-proj.iam.gserviceaccount.com",
+            "token_uri": token_uri,
+        })
+        .to_string()
+    }
+
+    fn write_vertex_sa_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("crush-sup-vertex-sa-{name}-{}", std::process::id()));
+        std::fs::write(&path, contents).expect("write SA fixture file");
+        path
+    }
+
+    fn set_vertex_sa_env(path: &std::path::Path) {
+        unsafe { std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", path) }
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_resolves_with_sa_env_file() {
+        let _vertex_env_guard = lock_vertex_env();
+        let sa_path = write_vertex_sa_file(
+            "resolves",
+            &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
+        );
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("vertexai with SA env file resolves");
+        assert!(cfg.vertex && !cfg.google && !cfg.anthropic && !cfg.azure && !cfg.bedrock);
+        assert_eq!(cfg.vertex_project, "sa-proj", "project from the SA JSON");
+        assert_eq!(
+            cfg.vertex_location, "us-central1",
+            "location falls back to the documented default (env cleared)"
+        );
+        assert_eq!(
+            cfg.base_url, "https://us-central1-aiplatform.googleapis.com/",
+            "no explicit base -> Go vertexBaseURL(location)"
+        );
+        assert!(resolve_provider(&snap, &selected("vertexai", "gemini-x")).is_ok());
+        // The resolved credentials ride the config without ever printing.
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("BEGIN PRIVATE KEY"),
+            "SA key material must never print: {rendered}"
+        );
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_env_project_location_beat_sa_project() {
+        // Go load.go sources project/location from VERTEXAI_PROJECT /
+        // VERTEXAI_LOCATION (ExtraParams, not serialized into the
+        // snapshot); the supervisor reads the same env names and they
+        // win over the SA JSON project_id.
+        let _vertex_env_guard = lock_vertex_env();
+        let sa_path = write_vertex_sa_file(
+            "env-precedence",
+            &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
+        );
+        set_vertex_sa_env(&sa_path);
+        unsafe {
+            std::env::set_var("VERTEXAI_PROJECT", "env-proj");
+            std::env::set_var("VERTEXAI_LOCATION", "europe-west1");
+        }
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("vertexai resolves");
+        assert_eq!(cfg.vertex_project, "env-proj");
+        assert_eq!(cfg.vertex_location, "europe-west1");
+        assert_eq!(
+            cfg.base_url,
+            "https://europe-west1-aiplatform.googleapis.com/"
+        );
+        unsafe {
+            std::env::remove_var("VERTEXAI_PROJECT");
+            std::env::remove_var("VERTEXAI_LOCATION");
+        }
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_missing_sa_file_names_gap_without_leaking_path() {
+        let _vertex_env_guard = lock_vertex_env();
+        // lock_vertex_env points GOOGLE_APPLICATION_CREDENTIALS at a
+        // nonexistent file; resolution must fail naming the gap
+        // without leaking that path (or any raw OS error).
+        let missing = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+            .expect("lock sets the env pointing at a missing file");
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect_err("missing SA file must not resolve");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("GOOGLE_APPLICATION_CREDENTIALS"),
+            "names the gap: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(&missing),
+            "the env path itself must never leak: {}",
+            err.message
+        );
+        assert!(!err.transport_retryable);
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_malformed_sa_is_not_configured_without_secret_echo() {
+        let _vertex_env_guard = lock_vertex_env();
+        // A JSON object missing private_key, carrying a sentinel
+        // standing in for key material: the error names the field
+        // and must never echo the sentinel.
+        let sentinel = "SENTINEL-SECRET-MARKER";
+        let raw = format!(
+            "{{\"type\":\"service_account\",\"project_id\":\"proj\",\
+             \"client_email\":\"svc@example.com\",\"token_uri\":\"https://oauth2.googleapis.com/token\",\
+             \"note\":\"{sentinel}\"}}"
+        );
+        let sa_path = write_vertex_sa_file("malformed", &raw);
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect_err("SA JSON missing private_key must not resolve");
+        assert!(
+            err.message.contains("private_key"),
+            "names the field: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(sentinel),
+            "secret material must never echo: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn resolve_provider_vertexai_unsupported_credential_type_is_not_configured() {
+        let _vertex_env_guard = lock_vertex_env();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&vertex_sa_fixture("https://oauth2.googleapis.com/token"))
+                .expect("fixture parses");
+        value["type"] = serde_json::json!("authorized_user");
+        let sa_path = write_vertex_sa_file("authorized-user", &value.to_string());
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect_err("authorized_user must not resolve in the SA-only subset");
+        assert!(
+            err.message.contains("authorized_user"),
+            "names the unsupported type: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("service_account"),
+            "names the supported type: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn resolve_provider_google_projects_base_with_sa_resolves_vertex() {
+        let _vertex_env_guard = lock_vertex_env();
+        let sa_path = write_vertex_sa_file(
+            "google-projects",
+            &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
+        );
+        set_vertex_sa_env(&sa_path);
+        // google id + projects/-shaped base + SA source -> Vertex
+        // mode; project/location parse from the explicit base and
+        // win over the SA project_id.
+        let snap = snapshot(serde_json::json!({
+            "gemini": {"id": "gemini", "type": "completions",
+                "base_url": "https://eu-aiplatform.googleapis.com/v1beta1/projects/base-proj/locations/eu-west-1/publishers/google/models/gemini-x"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("gemini", "gemini-x"))
+            .expect("google projects/ base with SA resolves to Vertex");
+        assert!(cfg.vertex && !cfg.google && !cfg.anthropic);
+        assert_eq!(cfg.vertex_project, "base-proj", "base-URL project wins");
+        assert_eq!(cfg.vertex_location, "eu-west-1", "base-URL location wins");
+        assert!(resolve_provider(&snap, &selected("gemini", "gemini-x")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_vertex_claude_model_is_not_configured_naming_deferral() {
+        // Go google.go delegates claude/anthropic models on a Vertex
+        // provider to the Anthropic publisher client; that publisher
+        // lands in T2, so in T1 such models fail fast naming the
+        // deferral (even with SA credentials present).
+        let _vertex_env_guard = lock_vertex_env();
+        let sa_path = write_vertex_sa_file(
+            "claude-deferral",
+            &vertex_sa_fixture("https://oauth2.googleapis.com/token"),
+        );
+        set_vertex_sa_env(&sa_path);
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+        let err = resolve_provider_config(&snap, &selected("vertexai", "claude-sonnet-4-5"))
+            .expect_err("vertexai claude model must not resolve in T1");
+        assert_eq!(err.title, "Provider not configured");
+        assert!(
+            err.message.contains("anthropic"),
+            "names the deferred publisher: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("not supported"),
+            "names the deferral: {}",
+            err.message
+        );
+        assert!(!err.transport_retryable);
     }
 
     #[test]
@@ -3619,6 +4069,36 @@ mod tests {
         guard
     }
 
+    /// Serializes the tests that read/mutate the Vertex credential
+    /// environment (`GOOGLE_APPLICATION_CREDENTIALS`,
+    /// `VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`,
+    /// `GOOGLE_CLOUD_LOCATION`) so their env windows cannot
+    /// interleave. The isolated starting point points
+    /// `GOOGLE_APPLICATION_CREDENTIALS` at a nonexistent temp file:
+    /// Go's `FindDefaultCredentials` errors on an unreadable env
+    /// file without falling through to the well-known file, so no
+    /// developer ADC file can leak into these tests (and `HOME` is
+    /// never mutated). Tests needing credentials overwrite the var
+    /// with a fixture path while holding the guard.
+    static VERTEX_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_vertex_env() -> std::sync::MutexGuard<'static, ()> {
+        let guard = VERTEX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let missing = std::env::temp_dir().join(format!(
+            "crush-sup-vertex-missing-sa-{}",
+            std::process::id()
+        ));
+        unsafe {
+            std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &missing);
+            std::env::remove_var("VERTEXAI_PROJECT");
+            std::env::remove_var("VERTEXAI_LOCATION");
+            std::env::remove_var("GOOGLE_CLOUD_LOCATION");
+        }
+        guard
+    }
+
     #[test]
     fn resolve_provider_bedrock_region_precedence_and_default_base() {
         let _bedrock_env_guard = lock_bedrock_env();
@@ -3894,6 +4374,7 @@ mod tests {
     #[test]
     fn resolve_provider_kind_matrix_covers_every_kind() {
         let _azure_env_guard = lock_azure_env();
+        let _vertex_env_guard = lock_vertex_env();
         unsafe { std::env::remove_var("AZURE_OPENAI_API_VERSION") }
         // Real snapshot fixtures: the provider ID selects the client
         // first (Go `buildProvider` dispatch order); `type` carries
@@ -3939,8 +4420,12 @@ mod tests {
             .expect_err("gemini oauth-only row must not resolve");
         assert_eq!(err, ProviderError::provider_not_configured_for("gemini"));
 
-        // vertexai -> not-configured with or without a Vertex-shaped
-        // base (Vertex OAuth2 deferred, by-id guard).
+        // vertexai -> Vertex mode: without service-account
+        // credentials (env-isolated by lock_vertex_env above) it
+        // fails fast as not-configured naming the credential gap,
+        // with or without a Vertex-shaped base. The SA-present
+        // positive resolution is pinned by
+        // `resolve_provider_vertexai_resolves_with_sa_env_file`.
         for entry in [
             serde_json::json!({"id": "vertexai", "type": "completions", "api_key": "k"}),
             serde_json::json!({
@@ -3950,8 +4435,18 @@ mod tests {
         ] {
             let snap = snapshot(serde_json::json!({"vertexai": entry}));
             let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
-                .expect_err("vertexai id must not resolve");
-            assert_eq!(err, ProviderError::provider_not_configured_for("vertexai"));
+                .expect_err("vertexai without SA credentials must not resolve");
+            assert_eq!(err.title, "Provider not configured");
+            assert!(
+                err.message.contains("vertexai"),
+                "names the provider: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("GOOGLE_APPLICATION_CREDENTIALS"),
+                "names the credential gap: {}",
+                err.message
+            );
         }
 
         // azure + completions -> Azure OpenAI chat variant for a chat

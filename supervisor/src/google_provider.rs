@@ -11,11 +11,14 @@
 //!
 //! A port of Go's `internal/agent/liteprovider/google` request
 //! build (`request.go`) and stream parse (`stream.go`/`response.go`),
-//! narrowed to the AI Studio API-key path and the supervisor
-//! contract: Vertex (OAuth2) is deferred at resolution, and a
-//! stream that ends without a `finishReason` simply ends — the
-//! supervisor's EOF rule turns that into the run error, never a
-//! synthesized finish.
+//! covering both backends: the AI Studio API-key path and the
+//! Vertex AI service-account path (RS256 JWT assertion exchanged
+//! for a Bearer token, `publishers/google` endpoint; the SSE
+//! parser is shared unchanged — only auth and URL differ). The
+//! GCE metadata-server credential source is deferred (see
+//! [`resolve_vertex_credentials`]). A stream that ends without a
+//! `finishReason` simply ends — the supervisor's EOF rule turns
+//! that into the run error, never a synthesized finish.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,6 +28,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
+
+use base64::Engine;
 
 use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
 use crate::proto::{ContentPart, Message};
@@ -52,6 +57,10 @@ pub struct GoogleProvider {
     /// `crate::provider`); drives `generationConfig.thinkingConfig`
     /// when set.
     pub effort: Option<String>,
+    /// Vertex mode when set (service-account Bearer auth +
+    /// `publishers/google` path); `None` is the AI Studio
+    /// `x-goog-api-key` path. Set via [`GoogleProvider::with_vertex`].
+    pub vertex: Option<Arc<VertexMode>>,
 }
 
 impl GoogleProvider {
@@ -65,6 +74,7 @@ impl GoogleProvider {
             max_tokens: 0,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            vertex: None,
         }
     }
 
@@ -84,7 +94,32 @@ impl GoogleProvider {
             max_tokens: 0,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            vertex: None,
         }
+    }
+
+    /// Puts the provider in Vertex mode: service-account Bearer
+    /// auth (lazy JWT exchange, cached with single-flight refresh;
+    /// see [`VertexMode`]) against the `publishers/google` Gemini
+    /// path under `project`/`location`. The `base_url` stays the
+    /// request prefix (resolution defaults it to
+    /// [`vertex_base_url`]`(location)`); an explicit
+    /// `projects/`-shaped base is rebuilt without duplication (see
+    /// [`vertex_gemini_url`]). The AI Studio `api_key` is ignored
+    /// in this mode.
+    pub fn with_vertex(
+        mut self,
+        credentials: VertexCredentials,
+        project: String,
+        location: String,
+    ) -> Self {
+        self.vertex = Some(Arc::new(VertexMode {
+            credentials,
+            project,
+            location,
+            cache: Arc::new(tokio::sync::Mutex::new(None)),
+        }));
+        self
     }
 
     /// Sets the validated reasoning effort driving
@@ -159,7 +194,30 @@ impl Provider for GoogleProvider {
             body["tools"] = build_tools(&req.tools);
         }
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
+        // Vertex mode swaps only auth + URL (Go `send`): the Bearer
+        // token mints lazily inside the async block (single-flight
+        // cache; exchange failures surface here, never at
+        // resolution) and the path gains the
+        // projects/locations/publishers prefix.
+        let vertex = self.vertex.clone();
+        let vertex_base = self.base_url.clone();
+        let vertex_model = self.model.clone();
         Box::pin(async move {
+            let (url, headers) = match &vertex {
+                Some(mode) => {
+                    let access = vertex_access_token(mode, &transport, &token).await?;
+                    (
+                        vertex_gemini_url(
+                            &vertex_base,
+                            &mode.project,
+                            &mode.location,
+                            &vertex_model,
+                        ),
+                        vec![("authorization".to_string(), format!("Bearer {access}"))],
+                    )
+                }
+                None => (url, headers),
+            };
             let mut sse = transport
                 .post_sse(url, headers, body, &token, budgets)
                 .await?;
@@ -195,6 +253,495 @@ impl Provider for GoogleProvider {
             Ok(stream)
         })
     }
+}
+
+/// The OAuth2 scope Vertex AI requires (Go `vertexScope` in
+/// `liteprovider/google/auth.go`, also `liteprovider/anthropic/
+/// vertex.go`).
+pub const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+/// Grant type of the self-signed JWT bearer exchange (Go
+/// `oauth2/jwt`: `urn:ietf:params:oauth:grant-type:jwt-bearer`).
+const VERTEX_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// Google's default OAuth2 token URL (`google.JWTTokenURL`); only
+/// used as documentation here — SA files must carry `token_uri`
+/// (resolution requires it, stricter than Go's defaulting).
+pub const VERTEX_DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Refresh the cached access token this many seconds before its
+/// expiry (controller pin; Go's `ReuseTokenSource` refreshes at
+/// expiry, the supervisor refreshes early so a token cannot die
+/// mid-request).
+const VERTEX_TOKEN_REFRESH_BUFFER_SECS: i64 = 60;
+
+/// Parsed Vertex service-account credentials (the SA JSON fields
+/// Go's `credentialsFile` reads for the JWT flow: `client_email`,
+/// `private_key`, `private_key_id`, `token_uri`, `project_id`,
+/// `quota_project_id`). The private key is a secret: `Debug`
+/// redacts it and parse errors name fields only, never content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VertexCredentials {
+    pub client_email: String,
+    /// PEM-encoded RSA private key (PKCS#8 `BEGIN PRIVATE KEY`
+    /// from Google, PKCS#1 also accepted at signing time).
+    pub private_key: String,
+    pub private_key_id: Option<String>,
+    pub token_uri: String,
+    pub project_id: String,
+    pub quota_project_id: Option<String>,
+}
+
+impl VertexCredentials {
+    /// Parses service-account JSON into credentials, proving the
+    /// source exists and parses (resolution-grade check): `type`
+    /// must be `service_account` and `client_email`, `private_key`,
+    /// `token_uri`, and a project (`project_id`, else
+    /// `quota_project_id`) must be present non-empty strings. The
+    /// RSA key itself is parsed lazily at signing time (Go parses
+    /// it inside `jwtSource.Token()`, never at
+    /// `FindDefaultCredentials` time), so a malformed key surfaces
+    /// as a clean signing error at the first request, not here.
+    ///
+    /// Only `service_account` is supported in this subset: Go's
+    /// `FindDefaultCredentials` also accepts `authorized_user`
+    /// (refresh-token flow) and external-account types, which are
+    /// a documented divergence here — they fail as an
+    /// unsupported-type gap naming the type. The GCE metadata
+    /// server source is likewise deferred (see
+    /// [`resolve_vertex_credentials`]). Errors are field-level
+    /// gap strings only; file content (and any secret in it) is
+    /// never echoed.
+    pub fn parse_json(raw: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|_| "Vertex service-account credentials are not valid JSON".to_string())?;
+        let Some(obj) = value.as_object() else {
+            return Err("Vertex service-account credentials are not valid JSON".to_string());
+        };
+        let cred_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        match cred_type {
+            "service_account" => {}
+            "" => {
+                return Err(
+                    "Vertex service-account credentials are missing required field \"type\""
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "unsupported Vertex credential type {other:?}: \
+                     only \"service_account\" credentials are supported"
+                ));
+            }
+        }
+        fn required(obj: &Map<String, Value>, field: &str) -> Result<String, String> {
+            obj.get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    format!(
+                        "Vertex service-account credentials are missing required field {field:?}"
+                    )
+                })
+        }
+        fn optional(obj: &Map<String, Value>, field: &str) -> Option<String> {
+            obj.get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        }
+        let project_id = optional(obj, "project_id");
+        let quota_project_id = optional(obj, "quota_project_id");
+        if project_id.is_none() && quota_project_id.is_none() {
+            return Err(
+                "Vertex service-account credentials are missing required field \"project_id\""
+                    .to_string(),
+            );
+        }
+        Ok(VertexCredentials {
+            client_email: required(obj, "client_email")?,
+            private_key: required(obj, "private_key")?,
+            private_key_id: optional(obj, "private_key_id"),
+            token_uri: required(obj, "token_uri")?,
+            project_id: project_id.unwrap_or_default(),
+            quota_project_id,
+        })
+    }
+
+    /// The SA-file project: `project_id` when present, else the
+    /// `quota_project_id` fallback (Go's SA `credentialsFile`
+    /// carries both fields; `quota_project_id` is authoritative
+    /// only for external-account credentials in Go, so preferring
+    /// `project_id` mirrors its SA reading).
+    pub fn sa_project(&self) -> &str {
+        if !self.project_id.is_empty() {
+            &self.project_id
+        } else {
+            self.quota_project_id.as_deref().unwrap_or_default()
+        }
+    }
+}
+
+impl std::fmt::Debug for VertexCredentials {
+    /// Manual Debug: the private key never prints (settled empty
+    /// stays visibly empty, a set key redacts without leaking its
+    /// length — the `ResolvedProviderConfig` precedent).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VertexCredentials")
+            .field("client_email", &self.client_email)
+            .field(
+                "private_key",
+                &if self.private_key.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("private_key_id", &self.private_key_id)
+            .field("token_uri", &self.token_uri)
+            .field("project_id", &self.project_id)
+            .field("quota_project_id", &self.quota_project_id)
+            .finish()
+    }
+}
+
+/// Resolves Vertex credentials from the process environment,
+/// mirroring Go `FindDefaultCredentials` order
+/// (`golang.org/x/oauth2/google` `default.go`):
+///
+/// 1. the `GOOGLE_APPLICATION_CREDENTIALS` file, when the variable
+///    is set (an unreadable or unparsable file is an error naming
+///    the variable — Go does not fall through to the well-known
+///    file, and neither do we; the path itself is never echoed);
+/// 2. the well-known ADC file ([`well_known_adc_path`]: unix
+///    `$HOME/.config/gcloud/application_default_credentials.json`,
+///    Windows `%APPDATA%/gcloud/application_default_credentials.json`),
+///    when it exists.
+///
+/// The GCE metadata-server source (Go's third step) is deferred:
+/// it stays a documented gap until a follow-on lands it. Errors
+/// are field-level gap strings for the not-configured error,
+/// never raw OS errors or paths.
+pub fn resolve_vertex_credentials() -> Result<VertexCredentials, String> {
+    let env_file = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+        .ok()
+        .filter(|value| !value.is_empty());
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("APPDATA")
+        .ok()
+        .filter(|value| !value.is_empty());
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").ok().filter(|value| !value.is_empty());
+    vertex_credentials_from_source(env_file.as_deref(), home.as_deref())
+}
+
+/// The source-order core of [`resolve_vertex_credentials`] over
+/// explicit inputs (process-free, for tests): env file first, then
+/// the well-known file under `home`, else the no-source gap.
+pub(crate) fn vertex_credentials_from_source(
+    env_file: Option<&str>,
+    home: Option<&str>,
+) -> Result<VertexCredentials, String> {
+    if let Some(path) = env_file {
+        let raw = std::fs::read(path).map_err(|_| {
+            "Vertex service-account credentials file named by \
+             GOOGLE_APPLICATION_CREDENTIALS could not be read"
+                .to_string()
+        })?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| "Vertex service-account credentials are not valid JSON".to_string())?;
+        return VertexCredentials::parse_json(&text);
+    }
+    if let Some(home) = home
+        && let Ok(raw) = std::fs::read(well_known_adc_path(home))
+    {
+        let text = String::from_utf8(raw)
+            .map_err(|_| "Vertex service-account credentials are not valid JSON".to_string())?;
+        return VertexCredentials::parse_json(&text);
+    }
+    Err("no Vertex service-account credentials found: set \
+         GOOGLE_APPLICATION_CREDENTIALS to a service-account JSON file \
+         or place application_default_credentials.json in the gcloud \
+         config directory ($HOME/.config/gcloud on unix)"
+        .to_string())
+}
+
+/// The well-known ADC path under a home directory, mirroring Go
+/// `wellKnownFile` (oauth2/google): unix
+/// `$HOME/.config/gcloud/application_default_credentials.json`
+/// (Go takes `$HOME` from `guessUnixHomeDir`: the `HOME` env var
+/// first, then the OS user record — the supervisor reads the env
+/// var only, a documented narrowing); Windows
+/// `%APPDATA%/gcloud/application_default_credentials.json`.
+#[cfg(not(target_os = "windows"))]
+pub fn well_known_adc_path(home: &str) -> String {
+    format!("{home}/.config/gcloud/application_default_credentials.json")
+}
+
+/// Windows form of [`well_known_adc_path`] (`%APPDATA%`).
+#[cfg(target_os = "windows")]
+pub fn well_known_adc_path(appdata: &str) -> String {
+    format!("{appdata}\\gcloud\\application_default_credentials.json")
+}
+
+/// Vertex mode state shared by every stream of one provider:
+/// credentials, the resolved project/location, and the
+/// single-flight token cache. The cache lock is held across the
+/// token exchange (tokio `Mutex`), so concurrent first calls
+/// share exactly one exchange; a failed exchange caches nothing.
+pub struct VertexMode {
+    pub credentials: VertexCredentials,
+    pub project: String,
+    pub location: String,
+    pub cache: Arc<tokio::sync::Mutex<Option<(String, i64)>>>,
+}
+
+/// Go `vertexBaseURL(location)` (liteprovider/google/google.go):
+/// the AI Platform host prefix for a location, with the `global`/
+/// `us`/`eu` representative hosts special-cased.
+pub fn vertex_base_url(location: &str) -> String {
+    match location {
+        "global" => "https://aiplatform.googleapis.com/".to_string(),
+        "us" => "https://aiplatform.us.rep.googleapis.com/".to_string(),
+        "eu" => "https://aiplatform.eu.rep.googleapis.com/".to_string(),
+        _ => format!("https://{location}-aiplatform.googleapis.com/"),
+    }
+}
+
+/// Builds the Vertex Gemini streaming URL (Go `endpoint()`):
+/// `{base}/v1beta1/projects/{project}/locations/{location}/
+/// publishers/google/models/{model}:streamGenerateContent?alt=sse`.
+/// Go joins the path onto the configured base verbatim; the
+/// supervisor additionally tolerates an explicit
+/// `projects/`-shaped base by truncating its tail (the snapshot
+/// shape that routes google entries into Vertex mode) and never
+/// doubles a trailing `/v1beta1` prefix segment.
+pub fn vertex_gemini_url(base_url: &str, project: &str, location: &str, model: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let tail = format!(
+        "projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
+    );
+    if let Some(idx) = trimmed.find("/projects/") {
+        let prefix = &trimmed[..idx];
+        if prefix.ends_with("/v1beta1") {
+            format!("{prefix}/{tail}")
+        } else {
+            format!("{prefix}/v1beta1/{tail}")
+        }
+    } else if trimmed.ends_with("/v1beta1") {
+        format!("{trimmed}/{tail}")
+    } else {
+        format!("{trimmed}/v1beta1/{tail}")
+    }
+}
+
+/// Parses `(project, location)` out of a `projects/`-shaped base
+/// URL (`.../projects/{p}/locations/{l}/...`), or `None` when the
+/// shape is absent or truncated. Go never parses its base URL
+/// (project/location arrive as constructor options); the
+/// supervisor parses only as a sourcing fallback for snapshot
+/// entries that carry the full Vertex URL in `base_url`.
+pub fn parse_vertex_project_location(base_url: &str) -> Option<(String, String)> {
+    let rest = base_url.split("/projects/").nth(1)?;
+    let mut segments = rest.split('/');
+    let project = segments.next()?;
+    if project.is_empty() || segments.next()? != "locations" {
+        return None;
+    }
+    let location = segments.next()?;
+    if location.is_empty() {
+        return None;
+    }
+    Some((project.to_string(), location.to_string()))
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn base64_url_no_pad(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Percent-encodes one form value (`application/x-www-form-urlencoded`):
+/// unreserved bytes pass through, everything else becomes `%XX`.
+fn form_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Parses the SA PEM private key into a ring key pair: PKCS#8
+/// (`BEGIN PRIVATE KEY`, what Google issues) via
+/// `RsaKeyPair::from_pkcs8`, PKCS#1 (`BEGIN RSA PRIVATE KEY`) via
+/// `from_der` (Go `internal.ParseKey` accepts both). Error text is
+/// field-level only — key material never echoes.
+fn vertex_rsa_key_pair(
+    credentials: &VertexCredentials,
+) -> Result<ring::signature::RsaKeyPair, ProviderError> {
+    let invalid =
+        || ProviderError::new("Vertex service-account private_key is not a valid RSA private key");
+    let mut label_is_pkcs1 = false;
+    let mut b64 = String::new();
+    for line in credentials.private_key.lines() {
+        let line = line.trim();
+        if line.starts_with("-----BEGIN ") {
+            label_is_pkcs1 = line.contains("RSA PRIVATE KEY");
+            continue;
+        }
+        if line.starts_with("-----END ") {
+            break;
+        }
+        b64.push_str(line);
+    }
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|_| invalid())?;
+    let parsed = if label_is_pkcs1 {
+        ring::signature::RsaKeyPair::from_der(&der)
+    } else {
+        ring::signature::RsaKeyPair::from_pkcs8(&der)
+    };
+    parsed.map_err(|_| invalid())
+}
+
+/// Signs the self-signed JWT assertion for the token exchange
+/// (Go `oauth2/jwt` + `jws`): header `{alg: RS256, typ: JWT}` plus
+/// the SA `kid` when present; claims `iss` = client_email,
+/// `scope` = [`VERTEX_SCOPE`], `aud` = token_uri (the SA file's
+/// `audience` stays empty in practice, so Go's aud = TokenURL
+/// stands), `iat` = now − 10s and `exp` = iat + 3600s (the Go
+/// `ClaimSet.encode` defaults). Signature: RSASSA-PKCS1-v1_5 with
+/// SHA-256 over `header.claims`, base64url segments.
+pub(crate) fn sign_vertex_jwt(
+    credentials: &VertexCredentials,
+    now_unix: i64,
+) -> Result<String, ProviderError> {
+    let iat = now_unix - 10;
+    let exp = iat + 3600;
+    let mut header = json!({"alg": "RS256", "typ": "JWT"});
+    if let Some(kid) = credentials
+        .private_key_id
+        .as_deref()
+        .filter(|kid| !kid.is_empty())
+    {
+        header["kid"] = json!(kid);
+    }
+    let claims = json!({
+        "iss": credentials.client_email,
+        "scope": VERTEX_SCOPE,
+        "aud": credentials.token_uri,
+        "iat": iat,
+        "exp": exp,
+    });
+    let signing_input = format!(
+        "{}.{}",
+        base64_url_no_pad(header.to_string().as_bytes()),
+        base64_url_no_pad(claims.to_string().as_bytes())
+    );
+    let key_pair = vertex_rsa_key_pair(credentials)?;
+    let mut signature = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| ProviderError::new("Vertex AI service-account JWT signing failed"))?;
+    Ok(format!("{signing_input}.{}", base64_url_no_pad(&signature)))
+}
+
+/// Returns a usable access token for `mode`, fetching only when
+/// the cache is empty or within [`VERTEX_TOKEN_REFRESH_BUFFER_SECS`]
+/// of expiry. The tokio mutex is held across the exchange
+/// (single-flight): concurrent first calls share one exchange,
+/// and a failed exchange caches nothing so the next call retries
+/// exactly once more (no storm inside one stream attempt).
+async fn vertex_access_token(
+    mode: &VertexMode,
+    transport: &Transport,
+    cancel: &crate::supervisor::CancellationToken,
+) -> Result<String, ProviderError> {
+    let mut guard = mode.cache.lock().await;
+    let now = unix_now_secs();
+    if let Some((token, expires_at)) = guard.as_ref()
+        && now < *expires_at - VERTEX_TOKEN_REFRESH_BUFFER_SECS
+    {
+        return Ok(token.clone());
+    }
+    let (token, expires_at) = exchange_vertex_token(&mode.credentials, transport, cancel).await?;
+    *guard = Some((token.clone(), expires_at));
+    Ok(token)
+}
+
+/// One self-signed-JWT exchange (Go `jwtSource.Token`): POST
+/// `grant_type` + `assertion` as form data to `token_uri`, accept
+/// `{access_token, expires_in}`. Failures are clean non-retryable
+/// provider errors naming only the exchange (status when the
+/// endpoint answered); response bodies and OS errors never leak.
+async fn exchange_vertex_token(
+    credentials: &VertexCredentials,
+    transport: &Transport,
+    cancel: &crate::supervisor::CancellationToken,
+) -> Result<(String, i64), ProviderError> {
+    let now = unix_now_secs();
+    let assertion = sign_vertex_jwt(credentials, now)?;
+    let body = format!(
+        "grant_type={}&assertion={}",
+        form_encode(VERTEX_GRANT_TYPE),
+        form_encode(&assertion)
+    );
+    let send = transport
+        .client
+        .post(&credentials.token_uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send();
+    tokio::pin!(send);
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(crate::transport::cancelled_error());
+        }
+        result = &mut send => {
+            result.map_err(|_| {
+                ProviderError::new("Vertex AI token exchange request failed")
+            })?
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ProviderError::new(format!(
+            "Vertex AI token exchange failed with status {}",
+            status.as_u16()
+        )));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|_| ProviderError::new("Vertex AI token exchange request failed"))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| ProviderError::new("Vertex AI token exchange returned an invalid response"))?;
+    let access_token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ProviderError::new("Vertex AI token exchange returned an invalid response"))?
+        .to_string();
+    let expires_in = value.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+    Ok((access_token, now + expires_in))
 }
 
 /// Builds the wire `contents`: transcript turns as user/model
@@ -1018,6 +1565,254 @@ mod tests {
                 }}]}),
                 json!({"role": "user", "parts": [{"text": "next"}]}),
             ]
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Vertex service-account credentials: parse, JWT sign, URL build.
+    // The RSA fixture is a test-only 2048-bit keypair generated once
+    // with OpenSSL (ring 0.17 has no key-generation API); the same
+    // fixtures back the provider_http mock-endpoint tests. Never
+    // use these keys elsewhere.
+    // -----------------------------------------------------------------
+
+    const VERTEX_TEST_PRIVATE_KEY_PEM: &str =
+        include_str!("../tests/fixtures/vertex_test_private.pem");
+    const VERTEX_TEST_RSA_PUBLIC_DER: &[u8] =
+        include_bytes!("../tests/fixtures/vertex_test_rsa_pub.der");
+
+    fn vertex_sa_json(extra: serde_json::Value) -> String {
+        let mut value = json!({
+            "type": "service_account",
+            "project_id": "proj",
+            "private_key_id": "test-key-id",
+            "private_key": VERTEX_TEST_PRIVATE_KEY_PEM,
+            "client_email": "svc@proj.iam.gserviceaccount.com",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        });
+        value
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("extra object").clone());
+        value.to_string()
+    }
+
+    #[test]
+    fn vertex_sa_parse_accepts_service_account_fields() {
+        let creds = VertexCredentials::parse_json(&vertex_sa_json(json!({})))
+            .expect("service-account JSON parses");
+        assert_eq!(creds.client_email, "svc@proj.iam.gserviceaccount.com");
+        assert_eq!(creds.token_uri, "https://oauth2.googleapis.com/token");
+        assert_eq!(creds.project_id, "proj");
+        assert_eq!(creds.private_key_id.as_deref(), Some("test-key-id"));
+        assert_eq!(creds.quota_project_id, None);
+    }
+
+    #[test]
+    fn vertex_sa_parse_rejects_missing_private_key_without_echoing_secret() {
+        // A sentinel stands in for key material: the error names the
+        // missing field only and must never echo file content.
+        let sentinel = "SENTINEL-SECRET-MARKER";
+        let raw = format!(
+            "{{\"type\":\"service_account\",\"project_id\":\"proj\",\
+             \"client_email\":\"svc@example.com\",\"token_uri\":\"https://oauth2.googleapis.com/token\",\
+             \"note\":\"{sentinel}\"}}"
+        );
+        let err =
+            VertexCredentials::parse_json(&raw).expect_err("missing private_key must not resolve");
+        assert!(err.contains("private_key"), "names the gap: {err}");
+        assert!(
+            !err.contains(sentinel),
+            "secret material never echoes: {err}"
+        );
+    }
+
+    #[test]
+    fn vertex_sa_parse_rejects_missing_fields_by_name() {
+        for (field, drop_key) in [
+            ("client_email", "client_email"),
+            ("token_uri", "token_uri"),
+            ("project_id", "project_id"),
+        ] {
+            let mut value: Value =
+                serde_json::from_str(&vertex_sa_json(json!({}))).expect("fixture parses");
+            value.as_object_mut().expect("object").remove(drop_key);
+            let err = VertexCredentials::parse_json(&value.to_string())
+                .expect_err("missing required field must not resolve");
+            assert!(
+                err.contains(field),
+                "missing {field} error names the field: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertex_sa_parse_rejects_authorized_user_type() {
+        // Go `FindDefaultCredentials` supports authorized_user (refresh
+        // token flow); the supervisor T1 subset supports only
+        // service_account, so this is a documented divergence surfaced
+        // as an unsupported-type gap (never a silent fallback).
+        let raw = vertex_sa_json(json!({"type": "authorized_user"}));
+        let err = VertexCredentials::parse_json(&raw)
+            .expect_err("authorized_user must not resolve in the SA subset");
+        assert!(err.contains("authorized_user"), "names the type: {err}");
+        assert!(
+            err.contains("service_account"),
+            "names the supported type: {err}"
+        );
+    }
+
+    #[test]
+    fn vertex_sa_parse_malformed_json_error_names_no_content() {
+        let sentinel = "SENTINEL-SECRET-MARKER";
+        let raw = format!("{{\"type\":\"service_account\",\"private_key\":\"{sentinel}\"");
+        let err = VertexCredentials::parse_json(&raw).expect_err("malformed JSON must not resolve");
+        assert!(
+            !err.contains(sentinel),
+            "parse errors never echo content: {err}"
+        );
+        assert!(err.contains("not valid JSON"), "clean gap wording: {err}");
+    }
+
+    #[test]
+    fn vertex_sa_debug_redacts_private_key() {
+        let creds = VertexCredentials::parse_json(&vertex_sa_json(json!({})))
+            .expect("service-account JSON parses");
+        let rendered = format!("{creds:?}");
+        assert!(
+            !rendered.contains("BEGIN PRIVATE KEY"),
+            "PEM header must never print: {rendered}"
+        );
+        assert!(
+            !rendered.contains("MIIEvQIBADANBgkq"),
+            "key body must never print: {rendered}"
+        );
+        assert!(
+            rendered.contains("[redacted]"),
+            "redaction marker: {rendered}"
+        );
+        assert!(
+            rendered.contains("svc@proj.iam.gserviceaccount.com"),
+            "client email stays visible: {rendered}"
+        );
+    }
+
+    #[test]
+    fn vertex_sa_jwt_signs_and_verifies_with_test_public_key() {
+        use base64::Engine;
+        let creds = VertexCredentials::parse_json(&vertex_sa_json(json!({})))
+            .expect("service-account JSON parses");
+        let now = 1_700_000_000_i64;
+        let assertion = sign_vertex_jwt(&creds, now).expect("JWT signs");
+        let parts: Vec<&str> = assertion.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let decode = |segment: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .expect("base64url segment decodes")
+        };
+        let header: Value = serde_json::from_slice(&decode(parts[0])).expect("header JSON");
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["typ"], "JWT");
+        let claims: Value = serde_json::from_slice(&decode(parts[1])).expect("claims JSON");
+        assert_eq!(claims["iss"], "svc@proj.iam.gserviceaccount.com");
+        assert_eq!(
+            claims["scope"],
+            "https://www.googleapis.com/auth/cloud-platform"
+        );
+        assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
+        // Go jws encodes iat = now - 10s and exp = iat + 1h.
+        assert_eq!(claims["iat"], now - 10);
+        assert_eq!(claims["exp"].as_i64().expect("exp") - now + 10, 3600);
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let signature = decode(parts[2]);
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            VERTEX_TEST_RSA_PUBLIC_DER,
+        )
+        .verify(signing_input.as_bytes(), &signature)
+        .expect("signature verifies against the test public key");
+    }
+
+    #[test]
+    fn vertex_base_url_matches_go_hosts() {
+        // Go `vertexBaseURL` (liteprovider/google/google.go).
+        assert_eq!(
+            vertex_base_url("global"),
+            "https://aiplatform.googleapis.com/"
+        );
+        assert_eq!(
+            vertex_base_url("us"),
+            "https://aiplatform.us.rep.googleapis.com/"
+        );
+        assert_eq!(
+            vertex_base_url("eu"),
+            "https://aiplatform.eu.rep.googleapis.com/"
+        );
+        assert_eq!(
+            vertex_base_url("us-central1"),
+            "https://us-central1-aiplatform.googleapis.com/"
+        );
+    }
+
+    #[test]
+    fn vertex_gemini_url_builds_aiplatform_path() {
+        // Default host: Go endpoint() joins
+        // v1beta1/projects/{p}/locations/{l}/publishers/google/models/{m}.
+        assert_eq!(
+            vertex_gemini_url(
+                &vertex_base_url("us-central1"),
+                "proj",
+                "us-central1",
+                "gemini-x",
+            ),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x:streamGenerateContent?alt=sse"
+        );
+        // Bare custom base (mock servers): the full path appends once.
+        assert_eq!(
+            vertex_gemini_url("http://127.0.0.1:9", "proj", "us-central1", "gemini-x"),
+            "http://127.0.0.1:9/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x:streamGenerateContent?alt=sse"
+        );
+        // Explicit projects/-shaped base: rebuilt from the passed
+        // project/location without duplicating the projects/ tail.
+        assert_eq!(
+            vertex_gemini_url(
+                "https://eu-aiplatform.googleapis.com/v1beta1/projects/base-proj/locations/eu-west-1/publishers/google/models/gemini-x",
+                "base-proj",
+                "eu-west-1",
+                "gemini-x",
+            ),
+            "https://eu-aiplatform.googleapis.com/v1beta1/projects/base-proj/locations/eu-west-1/publishers/google/models/gemini-x:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn vertex_parse_project_location_from_base() {
+        assert_eq!(
+            parse_vertex_project_location(
+                "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-x"
+            ),
+            Some(("proj".to_string(), "us-central1".to_string()))
+        );
+        assert_eq!(
+            parse_vertex_project_location("https://example.com/v1"),
+            None
+        );
+        assert_eq!(
+            parse_vertex_project_location("https://example.com/projects/only"),
+            None
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn vertex_well_known_adc_path_is_home_config_gcloud() {
+        // Go `wellKnownFile` (oauth2/google/default.go): on unix the
+        // path is $HOME/.config/gcloud/application_default_credentials.json
+        // with $HOME from guessUnixHomeDir (env HOME first).
+        assert_eq!(
+            well_known_adc_path("/home/user"),
+            "/home/user/.config/gcloud/application_default_credentials.json"
         );
     }
 }
