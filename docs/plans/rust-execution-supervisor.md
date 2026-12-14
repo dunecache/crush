@@ -8,8 +8,8 @@ turtle remains an explicit non-port); the first-party `search`
 tool landed (#114, DuckDuckGo Lite over the shared transport
 client; provider-defined `web_search` forwarding remains a
 follow-on); providers landed except
-Vertex auth, Copilot token-exchange, and Hyper (the
-`copilot`/`hyper` ids fail fast as unsupported) —
+Vertex auth and Hyper (the `hyper` id fails fast as
+unsupported) —
 Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
 OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
 landed (OpenRouter/Vercel serve through the OpenAI-compatible client
@@ -94,10 +94,28 @@ Known limitations / follow-ons (honest status):
   `thoughtSignature` values ride the persisted reasoning part and
   are emitted verbatim on the next text/functionCall part;
   Anthropic thinking blocks replay with their signature (raw
-  string round-trip, no decode/re-encode). **Copilot/Hyper
-  are unsupported** — the `copilot` id fails fast naming GitHub
-  token-exchange unsupported and the `hyper` id fails fast as
-  unsupported (never a silent misroute). **Azure API version is
+  string round-trip, no decode/re-encode). **Copilot serving and
+  import landed** — the `copilot` id resolves through the
+  OpenAI-compatible client at `https://api.githubcopilot.com`
+  (snapshot `api_key` bearer / oauth `access_token` mirror; the
+  stamped VS Code headers merge at resolution when an oauth token
+  is present and `X-Initiator` is user/agent per built wire;
+  minted Copilot tokens expire in ~30 min and are re-minted
+  serve-time on expiry/401 from the stored GitHub refresh token
+  under the shared refresh lock, mirroring Go's coordinator).
+  `POST …/config/import-copilot` mirrors Go: it reads the single
+  plaintext disk source `$HOME/.config/github-copilot/apps.json`
+  (key `github.com:Iv1.b507a08c87ecfe98` → `oauth_token`),
+  exchanges it for a minted token, and stores oauth + `api_key`
+  mirror under the refresh lock, publishing `config_changed` only
+  on success. Residuals: the Windows `%LOCALAPPDATA%` disk path
+  is not read (the supervisor is unix-serving; Windows uses the
+  Go server) → `success:false` there; any disk read/parse error,
+  the already-configured guard, or an exchange failure answers
+  200 `{token:null, success:false}` with no write and no publish,
+  as in Go (Go has no gh-hosts or VS Code secret-storage disk
+  sources). **The `hyper` id fails fast as unsupported** (never
+  a silent misroute). **Azure API version is
   env-only** — Azure chat uses Go's canonical `/openai/v1` base
   with the deployment as the body's `model`; an `api-version`
   query is sent only when `AZURE_OPENAI_API_VERSION` is set at
