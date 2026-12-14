@@ -27,7 +27,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
 use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
-use crate::openai_provider::AuthStyle;
+use crate::openai_provider::{AuthStyle, copilot_initiator};
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
@@ -53,6 +53,15 @@ pub struct ResponsesProvider {
     /// Validated reasoning effort for this run (resolution in
     /// `crate::provider`); sent as `reasoning.effort` when set.
     pub effort: Option<String>,
+    /// Extra request headers appended after the auth header
+    /// (the copilot kind carries the merged copilot defaults +
+    /// snapshot `extra_headers`; empty for the other kinds).
+    pub extra_headers: Vec<(String, String)>,
+    /// Copilot transport decoration (Go `copilot.NewClient`):
+    /// when true, every request carries `X-Initiator` computed
+    /// per request by [`copilot_initiator`], overriding any
+    /// snapshot-supplied value.
+    pub copilot: bool,
 }
 
 impl ResponsesProvider {
@@ -72,6 +81,8 @@ impl ResponsesProvider {
             query: Vec::new(),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            extra_headers: Vec::new(),
+            copilot: false,
         }
     }
 
@@ -105,6 +116,19 @@ impl ResponsesProvider {
         self.request_timeout = timeout;
         self
     }
+
+    /// Sets the extra request headers appended after auth.
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// Enables or disables the copilot `X-Initiator` transport
+    /// decoration (see [`copilot_initiator`]).
+    pub fn with_copilot(mut self, copilot: bool) -> Self {
+        self.copilot = copilot;
+        self
+    }
 }
 
 impl Provider for ResponsesProvider {
@@ -128,6 +152,17 @@ impl Provider for ResponsesProvider {
                     headers.push(("api-key".to_string(), self.api_key.clone()));
                 }
             }
+        }
+        headers.extend(self.extra_headers.iter().cloned());
+        if self.copilot {
+            // Go's transport `Header.Set` overwrites any
+            // snapshot-supplied `X-Initiator`; mirror that by
+            // dropping snapshot values before stamping ours.
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-initiator"));
+            headers.push((
+                "x-initiator".to_string(),
+                copilot_initiator(&req.messages, ctx.is_subagent).to_string(),
+            ));
         }
         let mut body = json!({
             "model": self.model,

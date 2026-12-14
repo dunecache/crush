@@ -52,6 +52,35 @@ pub struct OpenAiProvider {
     /// Validated reasoning effort for this run (resolution in
     /// `crate::provider`); sent as `reasoning_effort` when set.
     pub effort: Option<String>,
+    /// Extra request headers appended after the auth header
+    /// (the copilot kind carries the merged copilot defaults +
+    /// snapshot `extra_headers`; empty for the other kinds).
+    pub extra_headers: Vec<(String, String)>,
+    /// Copilot transport decoration (Go `copilot.NewClient`):
+    /// when true, every request carries `X-Initiator` computed
+    /// per request by [`copilot_initiator`], overriding any
+    /// snapshot-supplied value.
+    pub copilot: bool,
+}
+
+/// The `X-Initiator` value for one request (Go
+/// `copilot.initiatorTransport`, `internal/oauth/copilot/
+/// client.go`): `agent` when the run is a subagent run or the
+/// outgoing request carries any assistant-role message, else
+/// `user`. Go scans the SERIALIZED body with the regex
+/// `"role"\s*:\s*"assistant"`; this message-scan is the
+/// provider-layer equivalent for normally-shaped histories
+/// (see the task report for the two known divergences:
+/// assistant-role text inside tool-result content is a Go
+/// false positive this scan avoids, while a Responses-wire
+/// assistant tool-call-only history has no `role` field for
+/// Go's regex to match but still scans `agent` here).
+pub fn copilot_initiator(messages: &[Message], is_subagent: bool) -> &'static str {
+    if is_subagent || messages.iter().any(|message| message.role == "assistant") {
+        "agent"
+    } else {
+        "user"
+    }
 }
 
 impl OpenAiProvider {
@@ -66,6 +95,8 @@ impl OpenAiProvider {
             query: Vec::new(),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            extra_headers: Vec::new(),
+            copilot: false,
         }
     }
 
@@ -86,6 +117,8 @@ impl OpenAiProvider {
             query: Vec::new(),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             effort: None,
+            extra_headers: Vec::new(),
+            copilot: false,
         }
     }
 
@@ -112,6 +145,19 @@ impl OpenAiProvider {
     /// transport watchdog; see [`TimeoutBudgets::from_timeout`]).
     pub fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Sets the extra request headers appended after auth.
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// Enables or disables the copilot `X-Initiator` transport
+    /// decoration (see [`copilot_initiator`]).
+    pub fn with_copilot(mut self, copilot: bool) -> Self {
+        self.copilot = copilot;
         self
     }
 }
@@ -225,6 +271,17 @@ impl Provider for OpenAiProvider {
                     headers.push(("api-key".to_string(), self.api_key.clone()));
                 }
             }
+        }
+        headers.extend(self.extra_headers.iter().cloned());
+        if self.copilot {
+            // Go's transport `Header.Set` overwrites any
+            // snapshot-supplied `X-Initiator`; mirror that by
+            // dropping snapshot values before stamping ours.
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-initiator"));
+            headers.push((
+                "x-initiator".to_string(),
+                copilot_initiator(&req.messages, ctx.is_subagent).to_string(),
+            ));
         }
         let mut body = json!({
             "model": self.model,
@@ -585,6 +642,43 @@ fn delta_text(content: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::proto::TextContent;
+
+    #[test]
+    fn copilot_initiator_scans_assistant_role_and_subagent_flag() {
+        let user_only = vec![Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "q".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        }];
+        assert_eq!(copilot_initiator(&user_only, false), "user");
+        assert_eq!(copilot_initiator(&user_only, true), "agent");
+        assert_eq!(copilot_initiator(&[], false), "user");
+        assert_eq!(copilot_initiator(&[], true), "agent");
+
+        // Assistant-role TEXT inside a tool-result/user message
+        // does not flip the scan (Go's serialized-body regex
+        // false-positives on exactly this shape; accepted,
+        // documented divergence).
+        let mut tricky = user_only.clone();
+        tricky[0].parts = vec![ContentPart::Text(TextContent {
+            text: r#"{"role": "assistant"}"#.to_string(),
+            hidden: false,
+        })];
+        assert_eq!(copilot_initiator(&tricky, false), "user");
+
+        let with_assistant = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "a".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        }];
+        assert_eq!(copilot_initiator(&with_assistant, false), "agent");
+    }
 
     #[test]
     fn build_messages_keeps_text_turns_and_appends_prompt() {

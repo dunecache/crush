@@ -210,6 +210,13 @@ pub struct ProviderCtx {
     pub workspace_id: String,
     pub session_id: String,
     pub run_id: String,
+    /// True for a subagent child run's provider steps (Go
+    /// `isSubAgent` captured by `buildOpenaiCompatProvider` for
+    /// the copilot `X-Initiator` transport). Threaded per request
+    /// from the run's `RunOptions` so a reused provider override
+    /// still decorates correctly; false for main runs and the
+    /// summarize/titling helper path.
+    pub is_subagent: bool,
 }
 
 /// One provider step request. `prompt` is the effective model prompt
@@ -585,6 +592,20 @@ pub struct ResolvedProviderConfig {
     /// `None` disables the watchdog (configured zero). Unset in
     /// the snapshot resolves to the 120s Go default, never `None`.
     pub request_timeout: Option<Duration>,
+    /// True for the GitHub Copilot kind (`copilot` id): the
+    /// OpenAI-compatible chat/Responses client carries the
+    /// `X-Initiator` decoration (Go `copilot.NewClient`
+    /// transport) plus the merged `extra_headers` below.
+    pub copilot: bool,
+    /// Extra request headers for the copilot kind only: Go
+    /// `copilot.Headers()` merged UNDER the snapshot entry's
+    /// `extra_headers` (snapshot wins per-key, mirroring Go's
+    /// `SetupGitHubCopilot` stamping at token-set/load time —
+    /// merging under snapshot headers is idempotent when the
+    /// snapshot already carries the stamped defaults). Empty
+    /// for the other kinds (their snapshot `extra_headers`
+    /// stay unread, as before this kind landed).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for ResolvedProviderConfig {
@@ -618,6 +639,8 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             .field("selected_max_tokens", &self.selected_max_tokens)
             .field("effort", &self.effort)
             .field("request_timeout", &self.request_timeout)
+            .field("copilot", &self.copilot)
+            .field("extra_headers", &self.extra_headers)
             .finish()
     }
 }
@@ -663,6 +686,54 @@ pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// (the OpenAI-compatible client appends `/chat/completions`).
 /// Matches Go `liteprovider/vercel.DefaultURL`.
 pub const VERCEL_DEFAULT_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
+/// Default GitHub Copilot API base for the `copilot` provider id
+/// (the clients append `/chat/completions` or `/responses`).
+/// Matches the catwalk copilot provider `api_endpoint`
+/// (`api.githubcopilot.com`, no `/v1` prefix: Go serves the
+/// entry base verbatim through the compat client).
+pub const COPILOT_DEFAULT_BASE_URL: &str = "https://api.githubcopilot.com";
+/// Go `copilot.Headers()` (`internal/oauth/copilot/http.go`):
+/// the editor-impersonation headers stamped into the provider's
+/// `ExtraHeaders` by `SetupGitHubCopilot` at token-set/load
+/// time. Resolution merges these UNDER the snapshot entry's
+/// `extra_headers` (snapshot wins per-key).
+pub const COPILOT_DEFAULT_HEADERS: [(&str, &str); 4] = [
+    ("User-Agent", "GitHubCopilotChat/0.32.4"),
+    ("Editor-Version", "vscode/1.105.1"),
+    ("Editor-Plugin-Version", "copilot-chat/0.32.4"),
+    ("Copilot-Integration-Id", "vscode-chat"),
+];
+
+/// The copilot kind's merged request headers: the Go
+/// `copilot.Headers()` defaults UNDER the snapshot entry's
+/// `extra_headers` object (string values only). A snapshot key
+/// replaces a default case-insensitively (header names are
+/// case-insensitive on the wire; Go's `maps.Copy` into the
+/// `ExtraHeaders` map is exact-key, but a case-variant snapshot
+/// key would otherwise ride as a second, duplicate header).
+fn copilot_merged_headers(entry: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = COPILOT_DEFAULT_HEADERS
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    if let Some(extra) = entry.get("extra_headers").and_then(Value::as_object) {
+        for (name, value) in extra {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            match headers
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                Some(slot) => {
+                    *slot = (name.clone(), value.to_string());
+                }
+                None => headers.push((name.clone(), value.to_string())),
+            }
+        }
+    }
+    headers
+}
 /// Anthropic `max_tokens` when the selected model carries none (or a
 /// non-positive one).
 pub const DEFAULT_ANTHROPIC_MAX_TOKENS: i64 = 8192;
@@ -871,9 +942,9 @@ fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
 }
 
 /// The not-configured error for a documented unsupported
-/// provider id (`copilot` token exchange, `hyper`), naming
-/// the provider and the unsupported reason so the failure is
-/// never a silent misroute.
+/// provider id (`hyper`), naming the provider and the
+/// unsupported reason so the failure is never a silent
+/// misroute.
 fn unsupported_provider_error(provider_id: &str, reason: &str) -> ProviderError {
     ProviderError {
         title: "Provider not configured".to_string(),
@@ -931,6 +1002,13 @@ enum ProviderKind {
     OpenRouter,
     Vercel,
     OpenAi,
+    /// GitHub Copilot (`copilot` id): the OpenAI-compatible
+    /// chat/Responses clients at the copilot base with Bearer
+    /// auth (the snapshot `api_key` — or the oauth mirror's
+    /// access token — is already the minted Copilot token; Go
+    /// exchanges at store/refresh time, never at serve time),
+    /// copilot default headers, and `X-Initiator` decoration.
+    Copilot,
     /// Catwalk `responses` wire type under an unknown id: the
     /// Responses client over the compat base with Bearer auth.
     WireResponses,
@@ -966,6 +1044,7 @@ fn provider_kind(provider_id: &str, entry_id: &str, wire_type: &str) -> Provider
             "openrouter" => ProviderKind::OpenRouter,
             "vercel" => ProviderKind::Vercel,
             "openai" => ProviderKind::OpenAi,
+            "copilot" => ProviderKind::Copilot,
             "vertexai" => ProviderKind::VertexDeferred,
             _ => return None,
         })
@@ -1003,14 +1082,14 @@ fn explicit_api_choice(selected: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Responses selection for the openai kind: the explicit
+/// Responses selection for the openai kind (shared with the
+/// copilot kind, whose Go wiring installs the same
+/// `WithResponsesAPIFunc(wireType == TypeResponses)` predicate,
+/// `internal/agent/coordinator_build.go`): the explicit
 /// `provider_options.api` wins; a present (non-empty) effective
 /// wire type then decides alone (`responses` → Responses, any
-/// other value → Chat), mirroring Go's `WithResponsesAPIFunc`
-/// wiring (`wireType == TypeResponses`,
-/// `internal/agent/coordinator_build.go`); the
-/// [`is_responses_model`] port decides only when the wire
-/// type is empty/absent.
+/// other value → Chat); the [`is_responses_model`] port decides
+/// only when the wire type is empty/absent.
 fn openai_kind_uses_responses(selected: &Value, model: &str, wire_type: &str) -> bool {
     match explicit_api_choice(selected) {
         Some("responses") => true,
@@ -1102,6 +1181,7 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
     let flat_key = match kind {
         ProviderKind::Anthropic | ProviderKind::Bedrock => Some("effort"),
         ProviderKind::OpenAi
+        | ProviderKind::Copilot
         | ProviderKind::Azure
         | ProviderKind::WireResponses
         | ProviderKind::WireCompletions
@@ -1190,9 +1270,17 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// `models[].type` row wins over the entry `type`, consulted
 /// for the opencode gateways and custom ids (and the openai
 /// kind's Responses pin); the `minimax`/`minimax-china` ids
-/// resolve as Anthropic with Bearer auth; the `copilot` and
-/// `hyper` ids always fail fast as not-configured naming the
-/// unsupported reason (token exchange / unsupported). A
+/// resolve as Anthropic with Bearer auth; the `copilot` id
+/// resolves as the openai-kind chat/Responses selection at
+/// the copilot base with Bearer auth (snapshot `api_key`, or
+/// the oauth mirror's access token — Go mints the Copilot
+/// token into `api_key` at store/refresh time and never
+/// exchanges at serve time), copilot default headers merged
+/// under snapshot `extra_headers`, and `X-Initiator`
+/// decoration; with no usable credential it fails fast as
+/// not-configured naming the provider. The `hyper` id always
+/// fails fast as not-configured naming the unsupported
+/// reason. A
 /// `bedrock-europe` entry's option region is `eu-west-1`
 /// (a base-host region still wins; see
 /// `resolve_bedrock_region_with_option`).
@@ -1234,20 +1322,14 @@ pub fn resolve_provider_config_with_effort(
     if provider_id.is_empty() {
         return Err(ProviderError::provider_not_configured());
     }
-    // Documented unsupported ids fail fast by name, never a
-    // silent misroute: Copilot needs GitHub token exchange
-    // (no Rust client) and Hyper has no Rust client.
-    match provider_id {
-        "copilot" => {
-            return Err(unsupported_provider_error(
-                provider_id,
-                "GitHub Copilot token-exchange unsupported",
-            ));
-        }
-        "hyper" => {
-            return Err(unsupported_provider_error(provider_id, "unsupported"));
-        }
-        _ => {}
+    // The documented unsupported id fails fast by name, never a
+    // silent misroute: Hyper has no Rust client. (Copilot
+    // resolves below: Go serves the snapshot `api_key` — the
+    // already-minted Copilot token — directly as the Bearer
+    // credential; the GitHub→Copilot exchange happens at
+    // store/refresh time, never in the serving transport.)
+    if provider_id == "hyper" {
+        return Err(unsupported_provider_error(provider_id, "unsupported"));
     }
     let Some(entry) = snapshot
         .get("providers")
@@ -1260,17 +1342,8 @@ pub fn resolve_provider_config_with_effort(
     // The entry's own id carries the same fail-fast rule for
     // entries reached under a custom map key.
     let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
-    match entry_id {
-        "copilot" => {
-            return Err(unsupported_provider_error(
-                provider_id,
-                "GitHub Copilot token-exchange unsupported",
-            ));
-        }
-        "hyper" => {
-            return Err(unsupported_provider_error(provider_id, "unsupported"));
-        }
-        _ => {}
+    if entry_id == "hyper" {
+        return Err(unsupported_provider_error(provider_id, "unsupported"));
     }
     if entry.get("disable").and_then(Value::as_bool) == Some(true) {
         return Err(ProviderError::provider_not_configured_for(provider_id));
@@ -1280,9 +1353,31 @@ pub fn resolve_provider_config_with_effort(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let oauth_present = entry.get("oauth").is_some_and(|value| !value.is_null());
-    if oauth_present && raw_api_key.is_empty() {
+    // The copilot kind additionally matches by entry id (a
+    // custom map key carrying `id: "copilot"`), mirroring the
+    // ID-first dispatch in [`provider_kind`].
+    let copilot_entry = provider_id == "copilot" || entry_id == "copilot";
+    // Go store semantics for copilot: `oauth.access_token` is
+    // the minted Copilot token (the GitHub token rides
+    // `oauth.refresh_token` and is exchanged only by the
+    // store refresh path, never at serve time), so an
+    // access-token-bearing oauth entry serves directly. A
+    // refresh-only entry has no usable serving bearer.
+    let copilot_oauth_bearer = if copilot_entry {
+        entry
+            .get("oauth")
+            .and_then(|oauth| oauth.get("access_token"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        String::new()
+    };
+    if oauth_present && raw_api_key.is_empty() && copilot_oauth_bearer.is_empty() {
         // OAuth-only entries are deferred: no token refresh exists
         // in the supervisor yet, so fail fast as not-configured.
+        // (Copilot entries carrying an oauth access token are
+        // exempt: the token is the serving credential itself.)
         return Err(ProviderError::provider_not_configured_for(provider_id));
     }
     // ID-first dispatch (see [`provider_kind`]): the provider
@@ -1329,9 +1424,15 @@ pub fn resolve_provider_config_with_effort(
     let google = kind == ProviderKind::Google;
     let azure = kind == ProviderKind::Azure;
     let bedrock = kind == ProviderKind::Bedrock;
+    let copilot = kind == ProviderKind::Copilot;
     let responses = match kind {
         ProviderKind::Azure => use_responses_api(selected, &model),
-        ProviderKind::OpenAi => openai_kind_uses_responses(selected, &model, &wire_type),
+        // Copilot reuses the openai-kind selection (explicit
+        // api > present wire decides > port), mirroring Go's
+        // shared `WithResponsesAPIFunc` wiring.
+        ProviderKind::OpenAi | ProviderKind::Copilot => {
+            openai_kind_uses_responses(selected, &model, &wire_type)
+        }
         ProviderKind::WireResponses => explicit_api_choice(selected) != Some("chat"),
         _ => false,
     };
@@ -1388,6 +1489,8 @@ pub fn resolve_provider_config_with_effort(
         OPENROUTER_DEFAULT_BASE_URL.to_string()
     } else if kind == ProviderKind::Vercel {
         VERCEL_DEFAULT_BASE_URL.to_string()
+    } else if kind == ProviderKind::Copilot {
+        COPILOT_DEFAULT_BASE_URL.to_string()
     } else if matches!(kind, ProviderKind::OpenAi | ProviderKind::WireResponses) {
         // The OpenAI default base serves only the openai kind
         // and responses-wire cases: an unknown-id completions
@@ -1420,6 +1523,24 @@ pub fn resolve_provider_config_with_effort(
     // passes the resolved apiKey as the bearer); for the other
     // kinds it rides `api_key` below as before.
     let expanded_api_key = expand_env(raw_api_key);
+    // The serving credential. For copilot: the expanded
+    // snapshot `api_key` (Go mints the Copilot token into
+    // `api_key` at store/refresh time and serves it directly),
+    // falling back to the oauth mirror's access token (the
+    // same minted token). No usable credential at all is the
+    // existing not-configured shape naming the provider —
+    // note this deliberately overrides the generic
+    // unresolved-`$VAR` resolves-empty choice for this kind:
+    // a copilot entry with no credential cannot serve, and
+    // Go's store never produces that shape.
+    let api_key = if copilot && expanded_api_key.is_empty() {
+        if copilot_oauth_bearer.is_empty() {
+            return Err(ProviderError::provider_not_configured_for(provider_id));
+        }
+        copilot_oauth_bearer.clone()
+    } else {
+        expanded_api_key.clone()
+    };
     let bedrock_credentials = if bedrock {
         let snapshot_bearer = if expanded_api_key.is_empty() {
             None
@@ -1541,12 +1662,18 @@ pub fn resolve_provider_config_with_effort(
         responses,
         query,
         base_url,
-        api_key: expanded_api_key,
+        api_key,
         model,
         max_tokens,
         selected_max_tokens,
         effort,
         request_timeout,
+        copilot,
+        extra_headers: if copilot {
+            copilot_merged_headers(entry)
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -1616,6 +1743,11 @@ pub fn resolve_provider_with_effort(
         if cfg.azure {
             provider = provider.with_auth(AuthStyle::ApiKey);
         }
+        if cfg.copilot {
+            provider = provider
+                .with_copilot(true)
+                .with_extra_headers(cfg.extra_headers.clone());
+        }
         Ok(Arc::new(provider))
     } else {
         let mut provider = OpenAiProvider::new(cfg.base_url, cfg.api_key, cfg.model)
@@ -1624,6 +1756,11 @@ pub fn resolve_provider_with_effort(
             .with_effort(cfg.effort.clone());
         if cfg.azure {
             provider = provider.with_auth(AuthStyle::ApiKey);
+        }
+        if cfg.copilot {
+            provider = provider
+                .with_copilot(true)
+                .with_extra_headers(cfg.extra_headers.clone());
         }
         Ok(Arc::new(provider))
     }
@@ -1870,6 +2007,8 @@ mod tests {
             selected_max_tokens: None,
             effort: None,
             request_timeout: Some(Duration::from_secs(120)),
+            copilot: false,
+            extra_headers: Vec::new(),
         };
         let rendered = format!("{cfg:?}");
         assert!(
@@ -2581,9 +2720,9 @@ mod tests {
     #[test]
     fn resolve_provider_oauth_only_entry_is_not_configured() {
         // Generic oauth-only entries defer (no token refresh in
-        // the supervisor). The copilot id is covered separately:
-        // it always fails fast as token-exchange unsupported,
-        // even with an api_key (see the fail-fast test below).
+        // the supervisor). The copilot id is covered separately
+        // (its oauth access token IS the serving bearer; see
+        // the copilot resolution tests below).
         let snap = snapshot(serde_json::json!({
             "my-oauth": {"type": "openai", "oauth": {"access_token": "tok"}}
         }));
@@ -2605,31 +2744,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provider_copilot_and_hyper_fail_fast_unsupported() {
-        // Copilot: GitHub token exchange has no Rust client, so
-        // resolution fails fast naming it — with or without a
-        // key, never a silent misroute to a compat client.
-        for entry in [
-            serde_json::json!({"id": "copilot", "type": "completions", "api_key": "k"}),
-            serde_json::json!({"id": "copilot", "type": "completions", "oauth": {"access_token": "tok"}}),
-        ] {
-            let snap = snapshot(serde_json::json!({"copilot": entry}));
-            let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
-                .expect_err("copilot id must not resolve");
-            assert_eq!(err.title, "Provider not configured");
-            assert!(
-                err.message.contains("copilot"),
-                "error names the provider: {}",
-                err.message
-            );
-            assert!(
-                err.message.contains("token-exchange"),
-                "error names token-exchange unsupported: {}",
-                err.message
-            );
-            assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_err());
-        }
-
+    fn resolve_provider_hyper_fail_fast_unsupported() {
         // Hyper: unsupported, fails fast by name.
         let snap = snapshot(serde_json::json!({
             "hyper": {"id": "hyper", "type": "completions", "api_key": "k"}
@@ -2648,6 +2763,151 @@ mod tests {
             err.message
         );
         assert!(resolve_provider(&snap, &selected("hyper", "m")).is_err());
+    }
+
+    #[test]
+    fn resolve_provider_copilot_api_key_resolves_chat_at_default_base() {
+        // Go serving uses the snapshot api_key directly as the
+        // Bearer token (the GitHub→Copilot exchange happens at
+        // store/refresh time, minting into api_key); with no
+        // snapshot base_url the catwalk copilot endpoint applies.
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"id": "copilot", "type": "completions", "api_key": "copilot-tok"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+            .expect("copilot + api_key resolves");
+        assert!(!cfg.anthropic && !cfg.google && !cfg.azure && !cfg.bedrock);
+        assert!(!cfg.responses, "completions wire pins chat");
+        assert_eq!(cfg.base_url, "https://api.githubcopilot.com");
+        assert_eq!(cfg.api_key, "copilot-tok");
+        assert!(cfg.copilot, "copilot id marks the copilot kind");
+        assert_eq!(
+            cfg.extra_headers,
+            vec![
+                (
+                    "User-Agent".to_string(),
+                    "GitHubCopilotChat/0.32.4".to_string()
+                ),
+                ("Editor-Version".to_string(), "vscode/1.105.1".to_string()),
+                (
+                    "Editor-Plugin-Version".to_string(),
+                    "copilot-chat/0.32.4".to_string()
+                ),
+                (
+                    "Copilot-Integration-Id".to_string(),
+                    "vscode-chat".to_string()
+                ),
+            ],
+            "Go copilot.Headers() exact values ride by default"
+        );
+        assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_copilot_snapshot_extra_headers_merge_under_defaults() {
+        // Snapshot extra_headers win per-key over the copilot
+        // defaults (case-insensitively, no duplicate header);
+        // untouched defaults and new snapshot keys ride along.
+        // Non-string snapshot values are skipped.
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"id": "copilot", "type": "completions", "api_key": "k",
+                        "extra_headers": {"user-agent": "crush-test/1.0",
+                                          "X-Custom": "yes", "X-Skip": 7}}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+            .expect("copilot resolves");
+        assert_eq!(
+            cfg.extra_headers,
+            vec![
+                ("user-agent".to_string(), "crush-test/1.0".to_string()),
+                ("Editor-Version".to_string(), "vscode/1.105.1".to_string()),
+                (
+                    "Editor-Plugin-Version".to_string(),
+                    "copilot-chat/0.32.4".to_string()
+                ),
+                (
+                    "Copilot-Integration-Id".to_string(),
+                    "vscode-chat".to_string()
+                ),
+                ("X-Custom".to_string(), "yes".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_provider_copilot_entry_id_under_custom_key_resolves() {
+        let snap = snapshot(serde_json::json!({
+            "my-copilot": {"id": "copilot", "type": "completions", "api_key": "k",
+                          "base_url": "https://example.invalid/v1"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("my-copilot", "gpt-x"))
+            .expect("entry id copilot resolves under a custom key");
+        assert_eq!(cfg.base_url, "https://example.invalid/v1");
+        assert_eq!(cfg.api_key, "k");
+    }
+
+    #[test]
+    fn resolve_provider_copilot_wire_and_explicit_api_choose_responses() {
+        // Per-model wire (models[].type) rows win over the entry
+        // type; an explicit provider_options.api wins over the
+        // wire (the openai-kind selection copilot reuses).
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"id": "copilot", "type": "completions", "api_key": "k",
+                        "models": [{"id": "resp-model", "type": "responses"},
+                                   {"id": "chat-model", "type": "completions"}]}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "resp-model"))
+            .expect("responses model row resolves");
+        assert!(cfg.responses, "models[].type=responses selects Responses");
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "chat-model"))
+            .expect("completions model row resolves");
+        assert!(!cfg.responses, "models[].type=completions pins chat");
+
+        let mut sel = selected("copilot", "resp-model");
+        sel["provider_options"] = serde_json::json!({"api": "chat"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("explicit chat resolves");
+        assert!(!cfg.responses, "explicit api=chat beats responses wire");
+
+        let mut sel = selected("copilot", "chat-model");
+        sel["provider_options"] = serde_json::json!({"api": "responses"});
+        let cfg = resolve_provider_config(&snap, &sel).expect("explicit responses resolves");
+        assert!(
+            cfg.responses,
+            "explicit api=responses beats completions wire"
+        );
+    }
+
+    #[test]
+    fn resolve_provider_copilot_missing_creds_is_not_configured_naming_copilot() {
+        for entry in [
+            serde_json::json!({"id": "copilot", "type": "completions"}),
+            serde_json::json!({"id": "copilot", "type": "completions", "api_key": ""}),
+            // A refresh-only oauth entry carries the GitHub token,
+            // never a usable serving bearer (Go mints it into
+            // api_key at store/refresh time via item 1).
+            serde_json::json!({"id": "copilot", "type": "completions",
+                              "oauth": {"refresh_token": "gh-tok"}}),
+        ] {
+            let snap = snapshot(serde_json::json!({"copilot": entry}));
+            let err = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+                .expect_err("copilot without a usable credential must not resolve");
+            assert_eq!(err, ProviderError::provider_not_configured_for("copilot"));
+            assert!(resolve_provider(&snap, &selected("copilot", "gpt-x")).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_provider_copilot_oauth_access_token_is_the_serving_bearer() {
+        // Go store semantics: oauth.access_token is the minted
+        // Copilot token (mirrored into api_key by applyToken);
+        // an oauth-only snapshot still serves with it.
+        let snap = snapshot(serde_json::json!({
+            "copilot": {"id": "copilot", "type": "completions",
+                        "oauth": {"access_token": "minted-tok", "refresh_token": "gh-tok"}}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("copilot", "gpt-x"))
+            .expect("oauth access token resolves as the bearer");
+        assert_eq!(cfg.api_key, "minted-tok");
     }
 
     #[test]

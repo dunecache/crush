@@ -4370,6 +4370,7 @@ impl Supervisor {
             workspace_id: workspace_id.to_string(),
             session_id: session_id.to_string(),
             run_id: String::new(),
+            is_subagent: false,
         };
         let request = ProviderRequest {
             workspace_id: workspace_id.to_string(),
@@ -6267,6 +6268,7 @@ impl Supervisor {
                     workspace_id: self.inner.workspace_id.clone(),
                     session_id: session_id.to_string(),
                     run_id: run_id.to_string(),
+                    is_subagent: opts.is_subagent,
                 };
                 // Step 1 sends the pre-turn transcript plus the
                 // prompt (the clients append it as the final user

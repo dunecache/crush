@@ -193,6 +193,14 @@ fn ctx() -> ProviderCtx {
         workspace_id: "ws1".to_string(),
         session_id: "s1".to_string(),
         run_id: "r1".to_string(),
+        is_subagent: false,
+    }
+}
+
+fn ctx_subagent() -> ProviderCtx {
+    ProviderCtx {
+        is_subagent: true,
+        ..ctx()
     }
 }
 
@@ -3179,5 +3187,264 @@ async fn subagent_invalid_effort_override_errors_without_child_request() {
             && resumed.contains("ultra")
             && resumed.contains("accepted values: none, minimal, low, medium, high, xhigh, max"),
         "tool error names the invalid effort: {resumed}"
+    );
+}
+
+/// Collects a resolved provider's parts under an explicit context
+/// (the copilot initiator rows vary `is_subagent`).
+async fn collect_dyn_ctx(
+    provider: &Arc<dyn Provider>,
+    req: ProviderRequest,
+    ctx: &ProviderCtx,
+) -> Vec<ProviderPart> {
+    let stream = provider.stream(ctx, req).await.expect("stream opens");
+    let mut stream = Box::pin(stream);
+    let mut parts = Vec::new();
+    while let Some(part) = stream.next().await {
+        parts.push(part);
+    }
+    parts
+}
+
+fn copilot_chat_snapshot(base: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "id": "copilot",
+        "type": "completions",
+        "api_key": "copilot-tok",
+        "base_url": base,
+    });
+    if let serde_json::Value::Object(extra) = extra {
+        entry.as_object_mut().expect("entry object").extend(extra);
+    }
+    serde_json::json!({"providers": {"copilot": entry}})
+}
+
+fn assert_copilot_default_headers(cap: &Captured) {
+    assert_eq!(
+        captured_header(cap, "authorization").as_deref(),
+        Some("Bearer copilot-tok")
+    );
+    assert_eq!(
+        captured_header(cap, "user-agent").as_deref(),
+        Some("GitHubCopilotChat/0.32.4")
+    );
+    assert_eq!(
+        captured_header(cap, "editor-version").as_deref(),
+        Some("vscode/1.105.1")
+    );
+    assert_eq!(
+        captured_header(cap, "editor-plugin-version").as_deref(),
+        Some("copilot-chat/0.32.4")
+    );
+    assert_eq!(
+        captured_header(cap, "copilot-integration-id").as_deref(),
+        Some("vscode-chat")
+    );
+}
+
+#[tokio::test]
+async fn copilot_chat_first_request_carries_headers_and_user_initiator() {
+    // Go `copilot.NewClient` transport: no assistant-role message
+    // in the outgoing request and not a subagent run -> the
+    // `X-Initiator: user` decoration plus `copilot.Headers()`.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(&base, serde_json::json!({}));
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot resolves");
+    let mut req = request("hello");
+    req.messages = vec![Message {
+        role: "user".to_string(),
+        parts: vec![ContentPart::Text(TextContent {
+            text: "earlier question".to_string(),
+            hidden: false,
+        })],
+        ..Default::default()
+    }];
+    let parts = collect_dyn_ctx(&provider, req, &ctx()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /chat/completions HTTP/1.1");
+    assert_copilot_default_headers(&cap);
+    assert_eq!(
+        captured_header(&cap, "x-initiator").as_deref(),
+        Some("user")
+    );
+}
+
+#[tokio::test]
+async fn copilot_chat_assistant_history_sets_agent_initiator() {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(&base, serde_json::json!({}));
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot resolves");
+    let mut req = request("again");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "q".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "earlier answer".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+    ];
+    let parts = collect_dyn_ctx(&provider, req, &ctx()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /chat/completions HTTP/1.1");
+    assert_copilot_default_headers(&cap);
+    assert_eq!(
+        captured_header(&cap, "x-initiator").as_deref(),
+        Some("agent"),
+        "assistant-role history -> agent initiator"
+    );
+}
+
+#[tokio::test]
+async fn copilot_chat_subagent_run_sets_agent_initiator() {
+    // A subagent child's first request carries no assistant-role
+    // history, but Go's transport still stamps `agent` from the
+    // build-time `isSubAgent` flag.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(&base, serde_json::json!({}));
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot resolves");
+    let parts = collect_dyn_ctx(&provider, request("child task"), &ctx_subagent()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /chat/completions HTTP/1.1");
+    assert_copilot_default_headers(&cap);
+    assert_eq!(
+        captured_header(&cap, "x-initiator").as_deref(),
+        Some("agent"),
+        "subagent run -> agent initiator"
+    );
+}
+
+#[tokio::test]
+async fn copilot_responses_wire_posts_responses_with_headers_and_initiator() {
+    // A responses-typed model row routes to the Responses client
+    // at the copilot base with the same header/initiator set.
+    let body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(
+        &base,
+        serde_json::json!({
+            "type": "responses",
+            "models": [{"id": "gpt-x", "type": "responses"}],
+        }),
+    );
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot responses resolves");
+    let mut req = request("again");
+    req.messages = vec![Message {
+        role: "assistant".to_string(),
+        parts: vec![ContentPart::Text(TextContent {
+            text: "earlier answer".to_string(),
+            hidden: false,
+        })],
+        ..Default::default()
+    }];
+    let parts = collect_dyn_ctx(&provider, req, &ctx()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("hi".to_string()),
+            ProviderPart::Finish {
+                reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 1,
+                    total_tokens: 4,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0
+                },
+            },
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(cap.request_line, "POST /responses HTTP/1.1");
+    assert_copilot_default_headers(&cap);
+    assert_eq!(
+        captured_header(&cap, "x-initiator").as_deref(),
+        Some("agent")
+    );
+}
+
+#[tokio::test]
+async fn copilot_snapshot_extra_headers_override_defaults_per_key_on_wire() {
+    // Snapshot `extra_headers` win per-key over the copilot
+    // defaults merged under them; the remaining defaults ride.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let snap = copilot_chat_snapshot(
+        &base,
+        serde_json::json!({
+            "extra_headers": {"User-Agent": "crush-test/1.0", "X-Custom": "yes"},
+        }),
+    );
+    let sel = serde_json::json!({"model": "gpt-x", "provider": "copilot"});
+    let provider = resolve_provider(&snap, &sel).expect("copilot resolves");
+    let parts = collect_dyn_ctx(&provider, request("hello"), &ctx()).await;
+    assert_eq!(
+        parts,
+        vec![
+            ProviderPart::Text("ok".to_string()),
+            ProviderPart::finish("end_turn"),
+        ]
+    );
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        captured_header(&cap, "user-agent").as_deref(),
+        Some("crush-test/1.0"),
+        "snapshot extra header wins over the copilot default"
+    );
+    assert_eq!(captured_header(&cap, "x-custom").as_deref(), Some("yes"));
+    assert_eq!(
+        captured_header(&cap, "copilot-integration-id").as_deref(),
+        Some("vscode-chat"),
+        "remaining copilot defaults still ride"
+    );
+    assert_eq!(
+        cap.headers
+            .iter()
+            .filter(|(name, _)| name == "user-agent")
+            .count(),
+        1,
+        "exactly one User-Agent header: {:?}",
+        cap.headers
     );
 }
