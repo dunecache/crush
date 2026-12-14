@@ -71,7 +71,10 @@ Known limitations / follow-ons (honest status):
   `publishers/google` (`streamGenerateContent`); models whose id
   contains `claude`/`anthropic` route to `publishers/anthropic`
   (`streamRawPredict`, body `anthropic_version:
-  vertex-2023-10-16`) by Go's substring predicate. Project/location
+  vertex-2023-10-16`) by Go's substring predicate; reasoning
+  effort is not applied on that route (Go keys vertexai options
+  as `google`, so the delegated Anthropic client never sees it).
+  Project/location
   sourcing is an accepted divergence from Go's loader (Go
   requires both `VERTEXAI_PROJECT` and `VERTEXAI_LOCATION` env
   and skips the provider otherwise): explicit `projects/` base
