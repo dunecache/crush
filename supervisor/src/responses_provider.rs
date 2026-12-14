@@ -321,17 +321,25 @@ fn build_input(transcript: &[Message], prompt: &str) -> Vec<Value> {
                         // so reconstruct the full `web_search_call`
                         // item from the call id plus the action stored
                         // in its paired result's metadata.
-                        let mut item = json!({
+                        let action = results
+                            .iter()
+                            .find(|r| r.tool_call_id == call.id)
+                            .and_then(|result| serde_json::from_str::<Value>(&result.metadata).ok())
+                            .and_then(|meta| meta.get("action").cloned());
+                        // No paired result (cancel between the
+                        // call and result parts): Go's store-off
+                        // replay emits nothing for provider calls
+                        // (responses_prompt.go:165-172) — skip the
+                        // item rather than emit an action-less
+                        // web_search_call.
+                        let Some(action) = action else {
+                            continue;
+                        };
+                        input.push(json!({
                             "type": "web_search_call",
                             "id": call.id,
-                        });
-                        if let Some(result) = results.iter().find(|r| r.tool_call_id == call.id)
-                            && let Ok(meta) = serde_json::from_str::<Value>(&result.metadata)
-                            && let Some(action) = meta.get("action")
-                        {
-                            item["action"] = action.clone();
-                        }
-                        input.push(item);
+                            "action": action,
+                        }));
                         continue;
                     }
                     input.push(json!({

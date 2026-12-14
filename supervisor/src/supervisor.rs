@@ -4207,6 +4207,14 @@ impl Supervisor {
                 if !seen.insert(tc.id.clone()) || answered.contains(tc.id.as_str()) {
                     continue;
                 }
+                // Provider-executed calls are never repair-settled
+                // into a local tool message: their unpaired state
+                // (cancel between the call and result parts)
+                // replays as a lone web_search_call item or
+                // nothing, never a function_call_output.
+                if tc.provider_executed {
+                    continue;
+                }
                 if let Some(created) = self.persist_interrupted_tool_result(session_id, tc) {
                     settled.push((idx, created));
                 }
@@ -13455,6 +13463,83 @@ mod tests {
             call_pos.is_some()
                 && result_pos.is_some_and(|pos| pos > call_pos.expect("call pos checked")),
             "settled result spliced after its call: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_repair_skips_provider_executed_calls() {
+        // Repair-on-load must NOT settle a provider-executed
+        // web_search call (cancelled between its call and result
+        // parts) into a local interrupted tool message: replay
+        // would then emit a function_call_output for a
+        // web_search id. A genuinely orphaned local call in the
+        // same message still settles as before.
+        let provider = StepProvider::new(
+            vec![vec![text("recovered"), ProviderPart::finish("end_turn")]],
+            false,
+        );
+        let h = harness("repairload-ws", provider.clone() as Arc<dyn Provider>);
+        seed_session(&h, "s1");
+        h.supervisor
+            .persist_message(
+                "s1",
+                "assistant",
+                vec![
+                    proto::ContentPart::ToolCall(proto::ToolCall {
+                        id: "ws_orphan".to_string(),
+                        name: "web_search".to_string(),
+                        input: String::new(),
+                        provider_executed: true,
+                        call_type: String::new(),
+                        finished: true,
+                        started_at_ms: 0,
+                    }),
+                    proto::ContentPart::ToolCall(proto::ToolCall {
+                        id: "c-orphan".to_string(),
+                        name: "shell".to_string(),
+                        input: r#"{"description":"say hi","command":"echo hi"}"#.to_string(),
+                        provider_executed: false,
+                        call_type: String::new(),
+                        finished: true,
+                        started_at_ms: 0,
+                    }),
+                ],
+                "",
+                "",
+            )
+            .expect("seed orphaned assistant");
+
+        let supervisor = h.supervisor.clone();
+        let rc = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_run(supervisor, "s1", "run-repairload-ws"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert_eq!(rc.text, "recovered", "{rc:?}");
+
+        let results = tool_results(&h, "s1");
+        assert_eq!(
+            results.len(),
+            1,
+            "only the local orphan settles: {results:?}"
+        );
+        assert_eq!(results[0].tool_call_id, "c-orphan");
+        assert!(
+            !results.iter().any(|r| r.tool_call_id == "ws_orphan"),
+            "no interrupted result for the provider-executed call: {results:?}"
+        );
+        let requests = provider.requests();
+        let messages = &requests[0].messages;
+        assert!(
+            !messages.iter().any(|m| {
+                m.parts.iter().any(|p| {
+                    matches!(p, proto::ContentPart::ToolResult(r) if r.tool_call_id == "ws_orphan")
+                })
+            }),
+            "replay carries no result for the unpaired web_search call: {messages:?}"
         );
     }
 
