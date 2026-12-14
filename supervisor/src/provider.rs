@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::anthropic_provider::{AnthropicAuthStyle, AnthropicProvider};
 use crate::bedrock_provider::{
-    BedrockCredentials, BedrockProvider, resolve_bedrock_region_with_default,
+    BedrockCredentials, BedrockProvider, resolve_bedrock_region_with_option,
 };
 use crate::config_sync::ConfigSnapshot;
 use crate::google_provider::GoogleProvider;
@@ -537,12 +537,24 @@ pub struct ResolvedProviderConfig {
     /// Bearer for the `minimax`/`minimax-china` ids.
     pub anthropic_auth: AnthropicAuthStyle,
     /// True for the AWS Bedrock InvokeModel client
-    /// (`type: "bedrock"`): env-only credentials (bearer or
-    /// SigV4), eventstream response (see `bedrock_region`).
+    /// (`type: "bedrock"`): local-chain credentials (snapshot
+    /// bearer, env, shared profile, `credential_process`;
+    /// see `bedrock_credentials`), eventstream response (see
+    /// `bedrock_region`).
     pub bedrock: bool,
-    /// The resolved Bedrock region (from the base-URL host,
-    /// else `AWS_REGION`/`AWS_DEFAULT_REGION`, else
-    /// `us-east-1`); empty for the other kinds.
+    /// Bedrock credentials resolved once during resolution
+    /// (see [`BedrockCredentials::resolve_chain`]); `Some`
+    /// only for the bedrock kind. Resolved here rather than
+    /// at client construction so a profile
+    /// `credential_process` executes exactly once per run
+    /// (Go caches its provider likewise). Never printed:
+    /// [`BedrockCredentials`] `Debug` redacts the secrets.
+    pub bedrock_credentials: Option<BedrockCredentials>,
+    /// The resolved Bedrock region (base-URL host, else the
+    /// bedrock-europe option region, else
+    /// `AWS_REGION`/`AWS_DEFAULT_REGION`, else the shared
+    /// profile's region, else `us-east-1`); empty for the
+    /// other kinds.
     pub bedrock_region: String,
     /// True when the OpenAI/Azure kind selects the Responses
     /// API client instead of chat completions (see
@@ -586,6 +598,7 @@ impl std::fmt::Debug for ResolvedProviderConfig {
             .field("google", &self.google)
             .field("azure", &self.azure)
             .field("bedrock", &self.bedrock)
+            .field("bedrock_credentials", &self.bedrock_credentials)
             .field("bedrock_region", &self.bedrock_region)
             .field("responses", &self.responses)
             .field("query", &self.query)
@@ -838,11 +851,11 @@ pub fn use_responses_api(selected: &Value, model: &str) -> bool {
 }
 
 /// The not-configured error for a Bedrock entry with no
-/// credentials in the environment, naming the missing AWS
-/// credentials (and the provider when known).
+/// credentials anywhere in the local chain, naming the
+/// missing AWS credentials (and the provider when known).
 fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
-    let missing = "missing AWS credentials: set AWS_BEARER_TOKEN_BEDROCK \
-                   or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY";
+    let missing = "missing AWS credentials: set AWS_BEARER_TOKEN_BEDROCK, \
+                   AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or a shared AWS profile";
     let message = if provider_id.is_empty() {
         format!("model provider not configured ({missing})")
     } else {
@@ -1180,8 +1193,9 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// resolve as Anthropic with Bearer auth; the `copilot` and
 /// `hyper` ids always fail fast as not-configured naming the
 /// unsupported reason (token exchange / unsupported). A
-/// `bedrock-europe` entry's default region is `eu-west-1`
-/// (a base-host region still wins).
+/// `bedrock-europe` entry's option region is `eu-west-1`
+/// (a base-host region still wins; see
+/// `resolve_bedrock_region_with_option`).
 pub fn resolve_provider_config(
     snapshot: &Value,
     selected: &Value,
@@ -1274,8 +1288,8 @@ pub fn resolve_provider_config_with_effort(
     // ID-first dispatch (see [`provider_kind`]): the provider
     // id selects the client (anthropic -> Messages, gemini ->
     // AI Studio, azure -> Azure variant, bedrock/
-    // bedrock-europe -> Bedrock InvokeModel with env-only
-    // bearer/SigV4 credentials, openrouter/vercel -> compat
+    // bedrock-europe -> Bedrock InvokeModel with local-chain
+    // credentials, openrouter/vercel -> compat
     // gateways with id default bases and never Responses,
     // openai -> Chat/Responses selection, vertexai ->
     // not-configured below); unknown ids fall back to legacy
@@ -1326,18 +1340,22 @@ pub fn resolve_provider_config_with_effort(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    // Bedrock region: the base-URL host's region when present
-    // (it still wins for bedrock-europe), else
-    // AWS_REGION/AWS_DEFAULT_REGION, else the id default
-    // (eu-west-1 for bedrock-europe, else us-east-1).
+    // Bedrock region (see
+    // `resolve_bedrock_region_with_option` for the pinned
+    // order): base-URL host, else the bedrock-europe option
+    // region (Go `WithBedrock("eu-west-1")`,
+    // `provider_bedrock.go:42-43` — an option, checked before
+    // the env vars in Go, not a fallback default), else
+    // AWS_REGION/AWS_DEFAULT_REGION, else the shared
+    // profile's region, else us-east-1.
     let bedrock_region = if bedrock {
-        let default_region =
+        let option_region =
             if matches!(provider_id, "bedrock-europe") || matches!(entry_id, "bedrock-europe") {
-                "eu-west-1"
+                Some("eu-west-1")
             } else {
-                "us-east-1"
+                None
             };
-        resolve_bedrock_region_with_default(explicit_base, default_region)
+        resolve_bedrock_region_with_option(explicit_base, option_region, "us-east-1")
     } else {
         String::new()
     };
@@ -1397,13 +1415,29 @@ pub fn resolve_provider_config_with_effort(
     // a userinfo-bearing azure base still fails here because
     // normalization preserves the authority verbatim.
     validate_provider_url(&base_url)?;
-    if bedrock && BedrockCredentials::from_env().is_none() {
-        // Bedrock credentials come only from the environment
-        // (bearer token or SigV4 keys); without them the kind
-        // cannot be served at all, so fail fast as
-        // not-configured naming the missing credentials.
-        return Err(bedrock_credentials_error(provider_id));
-    }
+    // The expanded snapshot key: for Bedrock it is the chain's
+    // snapshot-bearer leg (Go `provider_bedrock.go:33-34`
+    // passes the resolved apiKey as the bearer); for the other
+    // kinds it rides `api_key` below as before.
+    let expanded_api_key = expand_env(raw_api_key);
+    let bedrock_credentials = if bedrock {
+        let snapshot_bearer = if expanded_api_key.is_empty() {
+            None
+        } else {
+            Some(expanded_api_key.as_str())
+        };
+        let resolved = BedrockCredentials::resolve_chain(snapshot_bearer);
+        if resolved.is_none() {
+            // No local chain leg yielded credentials (the
+            // remote legs are #112 T2); the kind cannot be
+            // served at all, so fail fast as not-configured
+            // naming the missing credentials.
+            return Err(bedrock_credentials_error(provider_id));
+        }
+        resolved
+    } else {
+        None
+    };
     let selected_max_tokens = selected
         .get("max_tokens")
         .and_then(Value::as_i64)
@@ -1502,11 +1536,12 @@ pub fn resolve_provider_config_with_effort(
         google,
         azure,
         bedrock,
+        bedrock_credentials,
         bedrock_region,
         responses,
         query,
         base_url,
-        api_key: expand_env(raw_api_key),
+        api_key: expanded_api_key,
         model,
         max_tokens,
         selected_max_tokens,
@@ -1535,12 +1570,15 @@ pub fn resolve_provider_with_effort(
 ) -> Result<Arc<dyn Provider>, ProviderError> {
     let cfg = resolve_provider_config_with_effort(snapshot, selected, effort_override)?;
     if cfg.bedrock {
-        // Credentials were verified present during resolution;
-        // they are re-read from the environment here so the
-        // secret material itself never rides the resolved
-        // config (or its Debug output).
-        let credentials =
-            BedrockCredentials::from_env().ok_or_else(|| bedrock_credentials_error(""))?;
+        // Credentials were resolved once during config
+        // resolution (`bedrock_credentials`; re-resolving here
+        // would execute a profile `credential_process` a
+        // second time). The empty-id error is unreachable for
+        // configs this function resolved.
+        let credentials = cfg
+            .bedrock_credentials
+            .clone()
+            .ok_or_else(|| bedrock_credentials_error(""))?;
         Ok(Arc::new(
             BedrockProvider::new(
                 Transport::shared(),
@@ -1821,6 +1859,7 @@ mod tests {
             google: false,
             azure: false,
             bedrock: false,
+            bedrock_credentials: None,
             bedrock_region: String::new(),
             responses: false,
             query: Vec::new(),
@@ -3151,14 +3190,30 @@ mod tests {
     }
 
     /// Serializes the tests that mutate the shared AWS_* process
-    /// environment (the kind-matrix bedrock row and the region
-    /// precedence test) so their env windows cannot interleave.
-    static BEDROCK_ENV_LOCK: Mutex<()> = Mutex::new(());
-
+    /// environment (the kind-matrix bedrock row, the region
+    /// precedence test, and the credential-chain tests) so
+    /// their env windows cannot interleave. The lock itself
+    /// lives in `bedrock_provider` so that module's chain
+    /// tests serialize on the same mutex.
+    ///
+    /// Also points the shared-file env vars at nonexistent
+    /// temp paths and clears the profile-selection envs:
+    /// region/credential resolution reads the shared files
+    /// now, so a developer `~/.aws` must never leak into
+    /// these tests (HOME itself is left alone here; the
+    /// chain tests additionally point it at a temp dir via
+    /// `aws_isolated_home`).
     fn lock_bedrock_env() -> std::sync::MutexGuard<'static, ()> {
-        BEDROCK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let guard = crate::bedrock_provider::lock_aws_env_for_tests();
+        let dir =
+            std::env::temp_dir().join(format!("crush-sup-bedrock-none-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("AWS_CONFIG_FILE", dir.join("config"));
+            std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", dir.join("credentials"));
+            std::env::remove_var("AWS_PROFILE");
+            std::env::remove_var("AWS_DEFAULT_PROFILE");
+        }
+        guard
     }
 
     #[test]
@@ -3268,6 +3323,129 @@ mod tests {
             "https://bedrock-runtime.us-west-2.amazonaws.com"
         );
         unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
+    }
+
+    /// Points `HOME` and the AWS shared-file env vars at a fresh
+    /// temp dir (and clears every AWS credential/region/profile
+    /// env var) so resolution can never read a developer
+    /// `~/.aws`. Returns the dir; callers write `config` /
+    /// `credentials` fixtures into it. Callers hold
+    /// [`lock_bedrock_env`].
+    fn aws_isolated_home(tag: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-bedrock-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp aws home");
+        let config = dir.join("config");
+        let credentials = dir.join("credentials");
+        unsafe {
+            std::env::set_var("HOME", &dir);
+            std::env::set_var("AWS_CONFIG_FILE", &config);
+            std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", &credentials);
+            for name in [
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_ACCESS_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SECRET_KEY",
+                "AWS_SESSION_TOKEN",
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
+            ] {
+                std::env::remove_var(name);
+            }
+        }
+        dir
+    }
+
+    #[test]
+    fn resolve_provider_bedrock_snapshot_api_key_satisfies_credentials() {
+        let _bedrock_env_guard = lock_bedrock_env();
+        // A snapshot `api_key` is the bearer (Go
+        // `buildBedrockProvider` passes the resolved apiKey to
+        // `WithAPIKey`, `provider_bedrock.go:33-34`, and
+        // `resolveBedrockAuth` bearer-wins it, `bedrock.go:63`),
+        // even with no AWS environment credentials at all.
+        let _home = aws_isolated_home("snapshot-bearer");
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock", "api_key": "snap-token"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("snapshot bearer resolves bedrock");
+        assert!(cfg.bedrock);
+        assert_eq!(
+            cfg.bedrock_credentials,
+            Some(BedrockCredentials::Bearer("snap-token".to_string()))
+        );
+        assert!(resolve_provider(&snap, &selected("bd", "claude-x")).is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_bedrock_profile_credentials_and_region() {
+        let _bedrock_env_guard = lock_bedrock_env();
+        // Shared-file profile (Go `awsconfig.LoadDefaultConfig`
+        // chain): credentials from the credentials file, region
+        // from the config file's profile section.
+        let dir = aws_isolated_home("profile");
+        std::fs::write(dir.join("config"), "[profile dev]\nregion = eu-central-1\n")
+            .expect("write config fixture");
+        std::fs::write(
+            dir.join("credentials"),
+            "[dev]\naws_access_key_id = AKIDPROFILE\naws_secret_access_key = profile-secret\n",
+        )
+        .expect("write credentials fixture");
+        unsafe { std::env::set_var("AWS_PROFILE", "dev") }
+        let snap = snapshot(serde_json::json!({
+            "bd": {"type": "bedrock"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bd", "claude-x"))
+            .expect("profile credentials resolve bedrock");
+        assert_eq!(cfg.bedrock_region, "eu-central-1");
+        assert_eq!(
+            cfg.bedrock_credentials,
+            Some(BedrockCredentials::SigV4(
+                crate::bedrock_provider::SigV4Credentials {
+                    access_key_id: "AKIDPROFILE".to_string(),
+                    secret_access_key: "profile-secret".to_string(),
+                    session_token: None,
+                }
+            ))
+        );
+        assert_eq!(
+            cfg.base_url,
+            "https://bedrock-runtime.eu-central-1.amazonaws.com"
+        );
+        assert!(resolve_provider(&snap, &selected("bd", "claude-x")).is_ok());
+        unsafe { std::env::remove_var("AWS_PROFILE") }
+    }
+
+    #[test]
+    fn resolve_provider_bedrock_europe_option_beats_region_env() {
+        let _bedrock_env_guard = lock_bedrock_env();
+        // Go passes `WithBedrock("eu-west-1")` as the option
+        // region for bedrock-europe (`provider_bedrock.go:42-43`)
+        // and `resolveBedrockRegion` checks the option before
+        // `AWS_REGION` (`bedrock.go:97`): eu-west-1 wins.
+        let _home = aws_isolated_home("europe-option");
+        unsafe {
+            std::env::set_var("AWS_REGION", "ap-ne-1");
+            std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-1");
+        }
+        let snap = snapshot(serde_json::json!({
+            "bedrock-europe": {"id": "bedrock-europe", "type": "completions"}
+        }));
+        let cfg = resolve_provider_config(&snap, &selected("bedrock-europe", "claude-x"))
+            .expect("bedrock-europe resolves");
+        assert_eq!(cfg.bedrock_region, "eu-west-1");
+        unsafe {
+            std::env::remove_var("AWS_REGION");
+            std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
+        }
     }
 
     #[test]

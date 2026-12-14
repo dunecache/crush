@@ -2025,18 +2025,32 @@ async fn responses_stream_without_terminal_event_ends_with_error() {
 /// tests must not interleave.
 static BEDROCK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const AWS_ENV_VARS: [&str; 6] = [
+const AWS_ENV_VARS: [&str; 10] = [
     "AWS_BEARER_TOKEN_BEDROCK",
     "AWS_ACCESS_KEY_ID",
+    "AWS_ACCESS_KEY",
     "AWS_SECRET_ACCESS_KEY",
+    "AWS_SECRET_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_REGION",
     "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
 ];
 
 fn clear_aws_env() {
     for name in AWS_ENV_VARS {
         unsafe { std::env::remove_var(name) }
+    }
+    // The local chain also reads the shared config/credentials
+    // files: point them at nonexistent temp paths so a
+    // developer `~/.aws` can never satisfy (or region-shift)
+    // these tests.
+    let none_dir =
+        std::env::temp_dir().join(format!("crush-sup-bedrock-none-{}", std::process::id()));
+    unsafe {
+        std::env::set_var("AWS_CONFIG_FILE", none_dir.join("config"));
+        std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", none_dir.join("credentials"));
     }
 }
 
