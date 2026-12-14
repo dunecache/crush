@@ -2296,6 +2296,359 @@ async fn responses_web_search_replay_reconstructs_call_item() {
 }
 
 #[tokio::test]
+async fn anthropic_web_search_provider_defined_tool_advertised_with_args() {
+    // Mirrors Go `webSearchTool` (liteprovider/anthropic/request.go:
+    // 727): a supplied `web_search` provider-defined def rides
+    // `tools[]` as `{type:"web_search_20250305", name:"web_search", …}`
+    // after the function tools, with allowed/blocked domains,
+    // max_uses, and user_location pins passed through when set.
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let mut req = request("search the web");
+    req.tools = vec![shell_tool_def()];
+    req.provider_defined_tools = vec![ProviderDefinedToolDef {
+        id: "web_search".to_string(),
+        name: "web_search".to_string(),
+        args: serde_json::json!({
+            "allowed_domains": ["example.com"],
+            "blocked_domains": ["spam.example"],
+            "max_uses": 5,
+            "user_location": {"city": "Paris", "country": "FR"},
+        }),
+    }];
+    let parts = collect_anthropic(&provider, req).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["tools"],
+        serde_json::json!([
+            {
+                "name": "shell",
+                "description": "Run a shell command",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+            {
+                "type": "web_search_20250305",
+                "name": "web_search",
+                "allowed_domains": ["example.com"],
+                "blocked_domains": ["spam.example"],
+                "max_uses": 5,
+                "user_location": {"city": "Paris", "country": "FR"},
+            },
+        ]),
+        "Anthropic tools incl web_search server tool wire shape (Go webSearchTool): {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_web_search_absent_without_provider_defined_tool() {
+    // No provider-defined def supplied (the only production state:
+    // Go Crush registers none) -> no server tool is advertised.
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let mut req = request("hi");
+    req.tools = vec![shell_tool_def()];
+    let _parts = collect_anthropic(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    let tools = cap.body["tools"].as_array().expect("tools array");
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.get("type").and_then(serde_json::Value::as_str)
+                != Some("web_search_20250305")),
+        "web_search must not be advertised unprompted: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_web_search_blocks_become_provider_executed_parts() {
+    // Go fantasy anthropic stream: a `server_tool_use` block yields a
+    // provider-executed ToolCall (id from the block, name web_search,
+    // input accumulated from deltas) and the following
+    // `web_search_tool_result` block yields a provider-executed
+    // ToolResult linked by tool_use_id whose metadata carries the
+    // WebSearchResultMetadata{results} round-trip shape.
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_w1\",\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"rust 1.90\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://example.com/a\",\"title\":\"Rust A\",\"encrypted_content\":\"enc-a\",\"page_age\":\"3 days ago\"},{\"type\":\"web_search_result\",\"url\":\"https://example.com/b\",\"title\":\"Rust B\",\"encrypted_content\":\"enc-b\"}]}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"found it\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("news?")).await;
+    assert_eq!(
+        parts.len(),
+        4,
+        "provider call, provider result, text, finish: {parts:?}"
+    );
+    assert_eq!(
+        parts[0],
+        ProviderPart::ToolCall {
+            id: "srvtoolu_1".to_string(),
+            name: "web_search".to_string(),
+            input: "{\"query\": \"rust 1.90\"}".to_string(),
+            provider_executed: true,
+        }
+    );
+    let ProviderPart::ToolResult {
+        id,
+        name,
+        output,
+        provider_executed,
+        metadata,
+    } = &parts[1]
+    else {
+        panic!("second part must be the provider ToolResult: {parts:?}");
+    };
+    assert_eq!(id, "srvtoolu_1");
+    assert_eq!(name, "web_search");
+    assert_eq!(output, "");
+    assert!(*provider_executed);
+    let meta: serde_json::Value = serde_json::from_str(metadata).expect("metadata is JSON");
+    assert_eq!(
+        meta,
+        serde_json::json!({
+            "results": [
+                {
+                    "url": "https://example.com/a",
+                    "title": "Rust A",
+                    "encrypted_content": "enc-a",
+                    "page_age": "3 days ago",
+                },
+                {
+                    "url": "https://example.com/b",
+                    "title": "Rust B",
+                    "encrypted_content": "enc-b",
+                },
+            ],
+        }),
+        "WebSearchResultMetadata round-trip shape: {meta}"
+    );
+    assert_eq!(parts[2], ProviderPart::Text("found it".to_string()));
+    let ProviderPart::Finish { reason, usage } = &parts[3] else {
+        panic!("fourth part must be Finish: {parts:?}");
+    };
+    assert_eq!(reason, "end_turn");
+    assert_eq!(usage.total_tokens, 29);
+}
+
+#[tokio::test]
+async fn anthropic_web_search_error_block_preserves_error_code() {
+    // A `web_search_tool_result_error` content object yields a
+    // provider-executed ToolResult with empty output and the
+    // error_code preserved in metadata (Go WebSearchResultMetadata).
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_w2\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_2\",\"name\":\"web_search\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"x\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_2\",\"content\":{\"type\":\"web_search_tool_result_error\",\"error_code\":\"max_uses_exceeded\"}}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let parts = collect_anthropic(&provider, request("news?")).await;
+    assert_eq!(parts.len(), 3, "provider call, result, finish: {parts:?}");
+    let ProviderPart::ToolResult {
+        id,
+        name,
+        output,
+        provider_executed,
+        metadata,
+    } = &parts[1]
+    else {
+        panic!("second part must be the provider ToolResult: {parts:?}");
+    };
+    assert_eq!(id, "srvtoolu_2");
+    assert_eq!(name, "web_search");
+    assert_eq!(output, "");
+    assert!(*provider_executed);
+    let meta: serde_json::Value = serde_json::from_str(metadata).expect("metadata is JSON");
+    assert_eq!(
+        meta,
+        serde_json::json!({"error_code": "max_uses_exceeded"}),
+        "error_code round-trip shape: {meta}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_web_search_replay_reconstructs_server_pair() {
+    // Stored provider-executed parts replay inside the assistant
+    // message as a `server_tool_use` block plus a reconstructed
+    // `web_search_tool_result` block (content rebuilt from the
+    // result metadata); never as a user-turn tool_result.
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "news?".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::ToolCall(proto::ToolCall {
+                    id: "srvtoolu_1".to_string(),
+                    name: "web_search".to_string(),
+                    input: "{\"query\": \"rust 1.90\"}".to_string(),
+                    provider_executed: true,
+                    ..Default::default()
+                }),
+                ContentPart::ToolResult(proto::ToolResult {
+                    tool_call_id: "srvtoolu_1".to_string(),
+                    name: "web_search".to_string(),
+                    content: String::new(),
+                    metadata: serde_json::json!({
+                        "results": [
+                            {
+                                "url": "https://example.com/a",
+                                "title": "Rust A",
+                                "encrypted_content": "enc-a",
+                                "page_age": "3 days ago",
+                            },
+                        ],
+                    })
+                    .to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "found it".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        },
+    ];
+    let _parts = collect_anthropic(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": "news?"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "found it"},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": {"query": "rust 1.90"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "url": "https://example.com/a",
+                            "title": "Rust A",
+                            "encrypted_content": "enc-a",
+                            "page_age": "3 days ago",
+                        },
+                    ],
+                },
+            ]},
+        ]),
+        "reconstructed server-tool pair replay: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_web_search_unpaired_provider_call_skipped_in_replay() {
+    // A provider-executed call with no paired result part (cancel
+    // between the call and result blocks) reconstructs nothing:
+    // no dangling server_tool_use and no orphan tool_result.
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider =
+        AnthropicProvider::new(base, "test-key".to_string(), "claude-x".to_string(), 8192);
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "news?".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::ToolCall(proto::ToolCall {
+                    id: "srvtoolu_9".to_string(),
+                    name: "web_search".to_string(),
+                    input: "{\"query\": \"rust\"}".to_string(),
+                    provider_executed: true,
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "partial".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        },
+    ];
+    let _parts = collect_anthropic(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": "news?"},
+            {"role": "assistant", "content": "partial"},
+        ]),
+        "unpaired provider call must reconstruct nothing: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
 async fn responses_failed_event_is_error_part() {
     let body = concat!(
         "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n\n",

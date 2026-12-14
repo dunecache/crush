@@ -8,13 +8,20 @@
 //!
 //! A port of the event handling in Go's
 //! `internal/agent/liteprovider/anthropic/stream.go`, narrowed to
-//! the P2 contract: thinking/server-tool blocks are ignored,
-//! unknown events and delta types are skipped silently, and a
-//! stream that ends without `message_stop` simply ends (the
-//! supervisor's EOF rule turns that into a failure). The finish
-//! part is emitted on `message_stop` — `message_delta` only
-//! records the stop reason and usage — and tool blocks still open
-//! at that point are flushed first, as in Go.
+//! the P2 contract: thinking blocks carry deltas only, unknown
+//! events and delta types are skipped silently, and a stream that
+//! ends without `message_stop` simply ends (the supervisor's EOF
+//! rule turns that into a failure). The finish part is emitted on
+//! `message_stop` — `message_delta` only records the stop reason
+//! and usage — and tool blocks still open at that point are
+//! flushed first, as in Go. Provider-defined `web_search` server
+//! tools follow Go fantasy's Anthropic mapping (the liteprovider
+//! `stream.go` port handles `server_tool_use` and drops the
+//! result block; fantasy decodes both): a supplied def advertises
+//! the `web_search_20250305` server tool, `server_tool_use` blocks
+//! decode to provider-executed tool calls, and
+//! `web_search_tool_result` blocks decode to provider-executed
+//! tool results carrying `WebSearchResultMetadata` JSON.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,7 +36,8 @@ use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
 use crate::google_provider::{VertexCredentials, VertexMode, vertex_access_token};
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
-    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
+    Provider, ProviderCtx, ProviderDefinedToolDef, ProviderError, ProviderPart, ProviderRequest,
+    ProviderStream, Usage,
 };
 use crate::transport::{TimeoutBudgets, Transport};
 
@@ -332,17 +340,29 @@ impl Provider for AnthropicProvider {
             "stream": true,
             "messages": build_messages(&req.messages, &req.prompt),
         });
-        if !req.tools.is_empty() {
-            body["tools"] = json!(
-                req.tools
-                    .iter()
-                    .map(|tool| json!({
+        if !req.tools.is_empty() || !req.provider_defined_tools.is_empty() {
+            let mut tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
                         "name": tool.name,
                         "description": tool.description,
                         "input_schema": tool.input_schema,
-                    }))
-                    .collect::<Vec<_>>()
-            );
+                    })
+                })
+                .collect();
+            // Go `toTools` (request.go:663): provider-defined tools
+            // ride after the function tools; only `web_search` is
+            // mapped to its server-tool shape, others are dropped.
+            for def in &req.provider_defined_tools {
+                if let Some(tool) = anthropic_web_search_tool_param(def) {
+                    tools.push(tool);
+                }
+            }
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+            }
         }
         apply_effort_fields(&mut body, &self.model, &self.effort);
         let budgets = TimeoutBudgets::from_timeout(self.request_timeout);
@@ -429,6 +449,116 @@ impl Provider for AnthropicProvider {
     }
 }
 
+/// Maps one provider-defined tool def to its Anthropic server-tool
+/// wire shape (Go `webSearchTool`, request.go:727-748): only
+/// `web_search` is supported, rendered as
+/// `{type: "web_search_20250305", name: "web_search"}` plus the
+/// non-empty pins from `args` — `allowed_domains`/`blocked_domains`
+/// string lists (non-string and empty entries filtered, per Go's
+/// `anyToStringSlice`), a positive integral `max_uses`, and a
+/// `user_location` keeping its non-empty
+/// city/region/country/timezone fields (omitted when all are
+/// empty). Other ids map to `None` (Go warns unsupported and
+/// drops them).
+fn anthropic_web_search_tool_param(def: &ProviderDefinedToolDef) -> Option<Value> {
+    if def.id != "web_search" {
+        return None;
+    }
+    let mut tool = json!({"type": "web_search_20250305", "name": "web_search"});
+    let Some(args) = def.args.as_object() else {
+        return Some(tool);
+    };
+    for field in ["allowed_domains", "blocked_domains"] {
+        if let Some(domains) = args.get(field).and_then(Value::as_array) {
+            let domains: Vec<Value> = domains
+                .iter()
+                .filter_map(|domain| domain.as_str())
+                .filter(|domain| !domain.is_empty())
+                .map(|domain| json!(domain))
+                .collect();
+            if !domains.is_empty() {
+                tool[field] = json!(domains);
+            }
+        }
+    }
+    if let Some(max_uses) = args.get("max_uses").and_then(json_integral_i64)
+        && max_uses > 0
+    {
+        tool["max_uses"] = json!(max_uses);
+    }
+    if let Some(location) = args.get("user_location").and_then(Value::as_object) {
+        let mut user_location = json!({});
+        for field in ["city", "region", "country", "timezone"] {
+            if let Some(value) = location.get(field).and_then(Value::as_str)
+                && !value.is_empty()
+            {
+                user_location[field] = json!(value);
+            }
+        }
+        if !user_location
+            .as_object()
+            .is_some_and(|object| object.is_empty())
+        {
+            tool["user_location"] = user_location;
+        }
+    }
+    Some(tool)
+}
+
+/// Reads an integral JSON number as `i64` (Go `anyToInt64`: integer
+/// kinds plus float64 values that are exactly integral).
+fn json_integral_i64(value: &Value) -> Option<i64> {
+    if let Some(int) = value.as_i64() {
+        return Some(int);
+    }
+    let float = value.as_f64()?;
+    if float.fract() == 0.0 && float.abs() <= i64::MAX as f64 {
+        Some(float as i64)
+    } else {
+        None
+    }
+}
+
+/// Builds the round-trip metadata JSON stored on a provider
+/// web_search result (Go `WebSearchResultMetadata`,
+/// types_native.go:164-179): `{results: [{url, title,
+/// encrypted_content, page_age?}]}` for a result content array
+/// (`page_age` omitted when empty), or `{error_code}` for a
+/// `web_search_tool_result_error` content object; `{}` when the
+/// content carries neither.
+fn web_search_result_metadata(content: &Value) -> String {
+    if let Some(items) = content.as_array() {
+        let results: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let mut result = json!({
+                    "url": item.get("url").and_then(Value::as_str).unwrap_or_default(),
+                    "title": item.get("title").and_then(Value::as_str).unwrap_or_default(),
+                    "encrypted_content": item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                });
+                if let Some(page_age) = item.get("page_age").and_then(Value::as_str)
+                    && !page_age.is_empty()
+                {
+                    result["page_age"] = json!(page_age);
+                }
+                result
+            })
+            .collect();
+        if !results.is_empty() {
+            return json!({"results": results}).to_string();
+        }
+    }
+    if let Some(error_code) = content.get("error_code").and_then(Value::as_str)
+        && !error_code.is_empty()
+    {
+        return json!({"error_code": error_code}).to_string();
+    }
+    "{}".to_string()
+}
+
 /// Builds the wire `messages`: transcript text turns (plain
 /// string content), assistant `tool_use` blocks (the call input
 /// parsed from its JSON string, `{}` when unparsable), and tool
@@ -437,13 +567,18 @@ impl Provider for AnthropicProvider {
 /// assistant turn; consecutive results group into one user
 /// turn), followed by the current prompt as a final user turn
 /// when non-empty (see the OpenAI builder for the step shape).
+/// Provider-executed pairs (web_search) instead reconstruct
+/// inside the assistant turn as a `server_tool_use` block plus a
+/// `web_search_tool_result` block rebuilt from the result
+/// metadata (Go fantasy `buildWebSearchToolResultBlock`); an
+/// unpaired provider-executed call reconstructs nothing.
 pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_results: Vec<Value> = Vec::new();
     for message in transcript {
         let mut text = String::new();
         let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
-        let mut results: Vec<Value> = Vec::new();
+        let mut result_parts: Vec<&crate::proto::ToolResult> = Vec::new();
         let mut reports: Vec<String> = Vec::new();
         let mut reasoning_blocks: Vec<Value> = Vec::new();
         for part in &message.parts {
@@ -463,12 +598,7 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
                     }
                     reasoning_blocks.push(block);
                 }
-                ContentPart::ToolResult(result) => results.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": result.tool_call_id,
-                    "content": result.content,
-                    "is_error": result.is_error,
-                })),
+                ContentPart::ToolResult(result) => result_parts.push(result),
                 // Go `ToAIMessage` (User): reports render into the
                 // text as tagged blocks after the message text.
                 ContentPart::SubAgentReport(report) => reports.push(report.prompt_text()),
@@ -486,35 +616,69 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
             }
         }
         match message.role.as_str() {
-            "tool" => pending_results.extend(results),
+            "tool" => {
+                pending_results.extend(result_parts.iter().map(|r| generic_tool_result_block(r)));
+            }
             "user" => {
                 flush_tool_results(&mut messages, &mut pending_results);
-                if !results.is_empty() {
-                    pending_results.extend(results);
+                if !result_parts.is_empty() {
+                    pending_results
+                        .extend(result_parts.iter().map(|r| generic_tool_result_block(r)));
                 } else if !text.is_empty() {
                     messages.push(json!({"role": "user", "content": text}));
                 }
             }
             "assistant" => {
                 flush_tool_results(&mut messages, &mut pending_results);
-                if !calls.is_empty() || !reasoning_blocks.is_empty() {
+                // Provider-executed (web_search) replay: the call
+                // reconstructs as a `server_tool_use` block and its
+                // paired result (same message, matched tool_call_id)
+                // as a `web_search_tool_result` block right after it
+                // (Go fantasy assistant conversion). An unpaired
+                // provider call (cancel between the call and result
+                // parts) reconstructs nothing — never a dangling
+                // server block or an orphan tool_result.
+                let mut call_blocks: Vec<Value> = Vec::new();
+                let mut consumed: Vec<&str> = Vec::new();
+                for call in &calls {
+                    if call.provider_executed {
+                        let Some(result) = result_parts.iter().find(|r| r.tool_call_id == call.id)
+                        else {
+                            continue;
+                        };
+                        consumed.push(call.id.as_str());
+                        call_blocks.push(json!({
+                            "type": "server_tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": server_tool_use_input(&call.input),
+                        }));
+                        call_blocks.push(web_search_tool_result_block(&call.id, &result.metadata));
+                        continue;
+                    }
+                    call_blocks.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": tool_use_input(&call.input),
+                    }));
+                }
+                if !call_blocks.is_empty() || !reasoning_blocks.is_empty() {
                     let mut blocks: Vec<Value> = reasoning_blocks;
                     if !text.is_empty() {
                         blocks.push(json!({"type": "text", "text": text}));
                     }
-                    for call in calls {
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": call.id,
-                            "name": call.name,
-                            "input": tool_use_input(&call.input),
-                        }));
-                    }
+                    blocks.extend(call_blocks);
                     messages.push(json!({"role": "assistant", "content": blocks}));
                 } else if !text.is_empty() {
                     messages.push(json!({"role": "assistant", "content": text}));
                 }
-                pending_results.extend(results);
+                pending_results.extend(
+                    result_parts
+                        .iter()
+                        .filter(|r| !consumed.contains(&r.tool_call_id.as_str()))
+                        .map(|r| generic_tool_result_block(r)),
+                );
             }
             _ => {}
         }
@@ -544,11 +708,104 @@ fn tool_use_input(input: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// One in-flight `tool_use` content block.
+/// One generic `tool_result` user-turn block (local tool results).
+fn generic_tool_result_block(result: &crate::proto::ToolResult) -> Value {
+    json!({
+        "type": "tool_result",
+        "tool_use_id": result.tool_call_id,
+        "content": result.content,
+        "is_error": result.is_error,
+    })
+}
+
+/// Parses a persisted server-tool input string into the value the
+/// `server_tool_use` block carries (Go `decodeToolCallInputAny`:
+/// any JSON value; empty or malformed input becomes `null` so the
+/// block — and its pairing — is never dropped).
+fn server_tool_use_input(input: &str) -> Value {
+    if input.trim().is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_str::<Value>(input).unwrap_or(Value::Null)
+}
+
+/// Rebuilds one `web_search_tool_result` block from the stored
+/// result metadata (Go fantasy `buildWebSearchToolResultBlock`):
+/// non-empty `results` become `web_search_result` items
+/// (`page_age` omitted when empty); otherwise a non-empty
+/// `error_code` becomes the error content object; otherwise the
+/// content is an empty array.
+fn web_search_tool_result_block(tool_call_id: &str, metadata: &str) -> Value {
+    let meta: Value = serde_json::from_str(metadata).unwrap_or(Value::Null);
+    let content = if let Some(items) = meta.get("results").and_then(Value::as_array)
+        && !items.is_empty()
+    {
+        let blocks: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let mut block = json!({
+                    "type": "web_search_result",
+                    "url": item.get("url").and_then(Value::as_str).unwrap_or_default(),
+                    "title": item.get("title").and_then(Value::as_str).unwrap_or_default(),
+                    "encrypted_content": item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                });
+                if let Some(page_age) = item.get("page_age").and_then(Value::as_str)
+                    && !page_age.is_empty()
+                {
+                    block["page_age"] = json!(page_age);
+                }
+                block
+            })
+            .collect();
+        json!(blocks)
+    } else if let Some(error_code) = meta.get("error_code").and_then(Value::as_str)
+        && !error_code.is_empty()
+    {
+        json!({"type": "web_search_tool_result_error", "error_code": error_code})
+    } else {
+        json!([])
+    };
+    json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": tool_call_id,
+        "content": content,
+    })
+}
+
+/// One in-flight `tool_use`/`server_tool_use` content block.
 struct AccumulatingBlock {
     id: String,
     name: String,
     input: String,
+    /// Provider-executed (`server_tool_use`) blocks decode to
+    /// provider-executed tool calls, never dispatched locally.
+    provider_executed: bool,
+    /// The block-start `input` JSON (Go `streamBlock.startInput`),
+    /// used when no input deltas ever arrived.
+    start_input: String,
+}
+
+impl AccumulatingBlock {
+    /// The joined input: accumulated deltas, else the block-start
+    /// input (Go `streamBlock.arguments`).
+    fn arguments(&self) -> String {
+        if !self.input.is_empty() {
+            self.input.clone()
+        } else {
+            self.start_input.clone()
+        }
+    }
+}
+
+/// One complete `web_search_tool_result` block, held from its
+/// `content_block_start` until `content_block_stop` (the unit
+/// arrives whole; there are no deltas for it).
+struct PendingWebSearchResult {
+    tool_use_id: String,
+    content: Value,
 }
 
 /// Accumulates one streaming step's usage, tool blocks, and
@@ -560,6 +817,9 @@ pub(crate) struct EventState {
     cache_read_tokens: i64,
     cache_creation_tokens: i64,
     blocks: HashMap<i64, AccumulatingBlock>,
+    /// Complete `web_search_tool_result` blocks awaiting their
+    /// `content_block_stop`, by content-block index.
+    web_search_results: HashMap<i64, PendingWebSearchResult>,
     /// Latest non-empty `stop_reason` from `message_delta`,
     /// retained until `message_stop` emits the finish.
     stop_reason: Option<String>,
@@ -616,25 +876,49 @@ impl EventState {
             }
             "content_block_start" => {
                 let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
-                if let Some(block) = event.get("content_block")
-                    && block.get("type").and_then(Value::as_str) == Some("tool_use")
-                {
-                    self.blocks.insert(
-                        index,
-                        AccumulatingBlock {
-                            id: block
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            name: block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            input: String::new(),
-                        },
-                    );
+                if let Some(block) = event.get("content_block") {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") | Some("server_tool_use") => {
+                            let provider_executed = block.get("type").and_then(Value::as_str)
+                                == Some("server_tool_use");
+                            self.blocks.insert(
+                                index,
+                                AccumulatingBlock {
+                                    id: block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    name: block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    input: String::new(),
+                                    provider_executed,
+                                    start_input: block
+                                        .get("input")
+                                        .filter(|input| !input.is_null())
+                                        .map(|input| input.to_string())
+                                        .unwrap_or_default(),
+                                },
+                            );
+                        }
+                        Some("web_search_tool_result") => {
+                            self.web_search_results.insert(
+                                index,
+                                PendingWebSearchResult {
+                                    tool_use_id: block
+                                        .get("tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    content: block.get("content").cloned().unwrap_or(Value::Null),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             "content_block_delta" => {
@@ -683,12 +967,15 @@ impl EventState {
             "content_block_stop" => {
                 let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
                 if let Some(block) = self.blocks.remove(&index) {
+                    let input = block.arguments();
                     parts.push(ProviderPart::ToolCall {
                         id: block.id,
                         name: block.name,
-                        input: block.input,
-                        provider_executed: false,
+                        input,
+                        provider_executed: block.provider_executed,
                     });
+                } else if let Some(result) = self.web_search_results.remove(&index) {
+                    parts.push(web_search_result_part(result));
                 }
             }
             "message_delta" => {
@@ -739,17 +1026,26 @@ impl EventState {
             return Vec::new();
         };
         self.finish_emitted = true;
-        let mut indices: Vec<i64> = self.blocks.keys().copied().collect();
+        let mut indices: Vec<i64> = self
+            .blocks
+            .keys()
+            .chain(self.web_search_results.keys())
+            .copied()
+            .collect();
         indices.sort_unstable();
+        indices.dedup();
         let mut parts = Vec::new();
         for index in indices {
             if let Some(block) = self.blocks.remove(&index) {
+                let input = block.arguments();
                 parts.push(ProviderPart::ToolCall {
                     id: block.id,
                     name: block.name,
-                    input: block.input,
-                    provider_executed: false,
+                    input,
+                    provider_executed: block.provider_executed,
                 });
+            } else if let Some(result) = self.web_search_results.remove(&index) {
+                parts.push(web_search_result_part(result));
             }
         }
         parts.push(ProviderPart::Finish {
@@ -788,6 +1084,21 @@ impl EventState {
         vec![ProviderPart::Error(ProviderError::new(
             "provider stream ended without finish",
         ))]
+    }
+}
+
+/// The provider-executed tool-result part for one decoded
+/// `web_search_tool_result` block: linked to its `server_tool_use`
+/// call by `tool_use_id`, empty output, with the
+/// `WebSearchResultMetadata` JSON in `metadata` (Go fantasy stream
+/// `StreamPartTypeToolResult{ProviderExecuted: true}`).
+fn web_search_result_part(result: PendingWebSearchResult) -> ProviderPart {
+    ProviderPart::ToolResult {
+        id: result.tool_use_id,
+        name: "web_search".to_string(),
+        output: String::new(),
+        provider_executed: true,
+        metadata: web_search_result_metadata(&result.content),
     }
 }
 
