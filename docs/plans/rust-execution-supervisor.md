@@ -63,8 +63,11 @@ Known limitations / follow-ons (honest status):
   an RS256 JWT assertion (iss = client_email, cloud-platform
   scope, aud = token endpoint, 1h exp) exchanges for a Bearer
   token cached per provider instance (60s early refresh;
-  success-path single-flight, per-waiter re-exchange on failure,
-  Go `ReuseTokenSource` parity). Gemini models stream via
+  success-path single-flight, per-waiter re-exchange on failure
+  — Go `ReuseTokenSource` parity on the Gemini path; the
+  Anthropic publisher path re-derives credentials per send in
+  Go, so the supervisor's cached exchange there means strictly
+  fewer exchanges, same tokens). Gemini models stream via
   `publishers/google` (`streamGenerateContent`); models whose id
   contains `claude`/`anthropic` route to `publishers/anthropic`
   (`streamRawPredict`, body `anthropic_version:

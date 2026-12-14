@@ -4192,8 +4192,10 @@ async fn vertex_token_exchange_oversize_body_is_clean_error() {
 // `anthropic_version: vertex-2023-10-16` (stream:true retained, as
 // Go sets params.Stream before sendVertex), to
 // `v1/projects/{p}/locations/{l}/publishers/anthropic/models/{m}:streamRawPredict`
-// with Bearer auth and no `anthropic-version` HTTP header (Go
-// sendVertex sends callHeaders + Authorization only).
+// with Bearer auth — plus the `anthropic-version: 2023-06-01`
+// header Go's LanguageModel stamps on every non-Bedrock client
+// (client.go:169-170, no vertex exemption; merged into
+// sendVertex requests by the transport).
 // ---------------------------------------------------------------------
 
 fn vertex_anthropic_sse_body() -> Vec<u8> {
@@ -4259,9 +4261,10 @@ async fn vertex_claude_streams_via_anthropic_publisher() {
         captured_header(&cap, "x-api-key").is_none(),
         "no static api key header on the vertex route"
     );
-    assert!(
-        captured_header(&cap, "anthropic-version").is_none(),
-        "Go sendVertex sends no anthropic-version HTTP header (version rides the body)"
+    assert_eq!(
+        captured_header(&cap, "anthropic-version").as_deref(),
+        Some("2023-06-01"),
+        "Go stamps anthropic-version: 2023-06-01 on every non-Bedrock anthropic client, vertex included (client.go:19,169-170)"
     );
     assert_eq!(cap.body["anthropic_version"], "vertex-2023-10-16");
     assert!(

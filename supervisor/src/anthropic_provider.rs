@@ -80,9 +80,14 @@ pub struct AnthropicProvider {
 }
 
 /// The `anthropic_version` body value Vertex AI expects (Go
-/// `vertexVersion`, `liteprovider/anthropic/vertex.go`): set on
-/// the vertex route when the caller did not already configure a
-/// version (the supervisor client never sets one itself).
+/// `vertexVersion`, `liteprovider/anthropic/vertex.go`). It is
+/// **forced unconditionally** on the vertex route (the body
+/// `model` is removed and this value stamped in `stream()`): the
+/// supervisor client has no caller-configured version channel,
+/// so Go's absent-only semantics ("set `vertex-2023-10-16` when
+/// `anthropic_version` is absent") are equivalent today — noted
+/// as an intentional divergence should a configured-version
+/// channel ever appear.
 pub const VERTEX_ANTHROPIC_BODY_VERSION: &str = "vertex-2023-10-16";
 
 impl AnthropicProvider {
@@ -361,8 +366,17 @@ impl Provider for AnthropicProvider {
             let (url, headers) = match &vertex {
                 Some(mode) => {
                     let access = vertex_access_token(mode, &token).await?;
-                    let mut headers =
-                        vec![("authorization".to_string(), format!("Bearer {access}"))];
+                    // Go `LanguageModel` stamps
+                    // `anthropic-version: 2023-06-01` on every
+                    // non-Bedrock anthropic client (client.go:19,
+                    // :169-170 — no vertex exemption) and the
+                    // transport merges those client-default headers
+                    // into sendVertex requests too; mirror it here
+                    // (Vertex ignores the header, parity is free).
+                    let mut headers = vec![
+                        ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                        ("authorization".to_string(), format!("Bearer {access}")),
+                    ];
                     headers.extend(vertex_extra.iter().cloned());
                     (
                         anthropic_vertex_url(
@@ -1130,6 +1144,42 @@ mod tests {
         assert_eq!(
             endpoint_url("https://example.com/v1/v1"),
             "https://example.com/v1/v1/messages"
+        );
+    }
+
+    #[test]
+    fn anthropic_vertex_url_builds_publisher_path() {
+        // Bare mock base: the full v1 publisher path appends once.
+        assert_eq!(
+            anthropic_vertex_url("http://127.0.0.1:9", "proj", "us-central1", "claude-x"),
+            "http://127.0.0.1:9/v1/projects/proj/locations/us-central1/publishers/anthropic/models/claude-x:streamRawPredict"
+        );
+        // Google-shaped snapshot base (v1beta1 + google publisher):
+        // truncated at /projects/, v1beta1 replaced by v1, publisher
+        // swapped to anthropic.
+        assert_eq!(
+            anthropic_vertex_url(
+                "https://eu-aiplatform.googleapis.com/v1beta1/projects/base-proj/locations/eu-west-1/publishers/google/models/gemini-x",
+                "base-proj",
+                "eu-west-1",
+                "claude-x",
+            ),
+            "https://eu-aiplatform.googleapis.com/v1/projects/base-proj/locations/eu-west-1/publishers/anthropic/models/claude-x:streamRawPredict"
+        );
+        // Anthropic-shaped base already carrying /v1: no double /v1.
+        assert_eq!(
+            anthropic_vertex_url(
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/proj/locations/us-central1/publishers/anthropic/models/claude-x:streamRawPredict",
+                "proj",
+                "us-central1",
+                "claude-x",
+            ),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/proj/locations/us-central1/publishers/anthropic/models/claude-x:streamRawPredict"
+        );
+        // Bare /v1 base without a projects/ tail: tail appended once.
+        assert_eq!(
+            anthropic_vertex_url("https://example.com/v1", "proj", "us-central1", "claude-x",),
+            "https://example.com/v1/projects/proj/locations/us-central1/publishers/anthropic/models/claude-x:streamRawPredict"
         );
     }
 
