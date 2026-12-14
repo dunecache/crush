@@ -6,8 +6,10 @@ landed; the `execute` Code Mode tool landed (#113, rquickjs sandbox
 with gated catalog calls and decision-B uncatchable gate stops;
 turtle remains an explicit non-port); the first-party `search`
 tool landed (#114, DuckDuckGo Lite over the shared transport
-client; provider-defined `web_search` forwarding remains a
-follow-on); providers landed except
+client; provider-defined `web_search` forwarding landed for the
+Responses + Anthropic clients per the programmatic
+provider-defined surface — no production enablement registers
+one today, mirroring Go); providers landed except
 Hyper (the `hyper` id fails fast as
 unsupported) —
 Anthropic, OpenAI-compatible, Google AI Studio (API-key), Vertex
@@ -228,7 +230,11 @@ Known limitations / follow-ons (honest status):
   prompts in normal mode). Queries go to DuckDuckGo by default;
   disable the tool by adding `search` to `disabled_tools`.
   Provider-defined `web_search`
-  forwarding (Anthropic/OpenAI server tools) remains a follow-on.
+  forwarding has landed for the OpenAI Responses and Anthropic
+  clients (server-tool advertise/decode/replay, provider-executed
+  parts never dispatched locally); no production wiring registers
+  a provider-defined tool today, so nothing advertises it
+  unprompted — parity with Go.
   Limitations: the MCP host (#115) has landed (stdio lifecycle,
   gated tools/resources/prompts, management endpoints, and
   server-side channels — see the Channels gate below); its OAuth
@@ -719,7 +725,8 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   stops; turtle/jq not ported — real OS shell via the shell tool
   covers that need). `search` landed after this matrix was drawn
   (first-party DuckDuckGo Lite tool; provider-defined `web_search`
-  forwarding remains a follow-on). Deferred with a clear tool
+  forwarding landed for Responses + Anthropic, unregistered in
+  production as in Go). Deferred with a clear tool
   error (never silent stub): LSP helpers (need live LSP
   manager). MCP tools/resources/prompts landed with #115. Hooks run
   in Rust before permission checks using synced hook config; hook
