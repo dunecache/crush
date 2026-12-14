@@ -73,6 +73,23 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
+/// One provider-defined (provider-executed) tool offered on a
+/// step: Go fantasy `ProviderDefinedTool{ID, Name, Args}` registered
+/// programmatically via `WithProviderDefinedTools`. Crush itself
+/// registers none today (no `WithProviderDefinedTools` caller in
+/// `internal/`; see the web_search forwarding report), so
+/// production requests carry none — this is the reachable
+/// programmatic surface the clients serialize when a def is
+/// supplied. `args` rides in Go `ProviderDefinedTool.Args` shape
+/// (`search_context_size`, `allowed_domains`, `user_location` for
+/// `web_search`); each client maps it to its wire form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderDefinedToolDef {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
 /// One streamed piece of a provider step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderPart {
@@ -89,6 +106,29 @@ pub enum ProviderPart {
         id: String,
         name: String,
         input: String,
+        /// True for provider-executed calls (Go fantasy
+        /// `ToolCallContent.ProviderExecuted`, e.g. a Responses
+        /// `web_search_call`): already run by the provider, so the
+        /// supervisor records the call (and its paired
+        /// [`ProviderPart::ToolResult`]) without dispatching it
+        /// locally — no gate, hooks, or permissions.
+        provider_executed: bool,
+    },
+    /// A provider-executed tool result streamed by the provider
+    /// itself (Go fantasy `ToolResultContent.ProviderExecuted`),
+    /// emitted immediately after its provider-executed
+    /// [`ProviderPart::ToolCall`]. `metadata` carries the round-trip
+    /// payload as a JSON string (for `web_search`, the
+    /// `WebSearchCallMetadata` `{item_id, action}` shape); replay
+    /// rebuilds the provider-native item from it. Local tool
+    /// results never ride this variant — they are dispatched by
+    /// the supervisor and persisted as transcript tool messages.
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        provider_executed: bool,
+        metadata: String,
     },
     Finish {
         reason: String,
@@ -236,6 +276,10 @@ pub struct ProviderRequest {
     pub attachments: Vec<proto::Attachment>,
     /// Tool definitions offered on this step (empty: no tools).
     pub tools: Vec<ToolDef>,
+    /// Provider-defined tools offered on this step (empty in
+    /// production today: Go registers none; see
+    /// [`ProviderDefinedToolDef`]).
+    pub provider_defined_tools: Vec<ProviderDefinedToolDef>,
 }
 
 /// A provider step's part stream.
@@ -2145,6 +2189,7 @@ fn parse_script_part(item: &Value) -> Option<ProviderPart> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            provider_executed: false,
         });
     }
     let reason = obj
@@ -2244,6 +2289,7 @@ mod tests {
                 id: "c1".to_string(),
                 name: "shell".to_string(),
                 input: "{}".to_string(),
+                provider_executed: false,
             }
         );
         assert_eq!(parts[4], ProviderPart::Error(ProviderError::new("boom")));

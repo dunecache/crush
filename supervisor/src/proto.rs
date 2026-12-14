@@ -688,6 +688,14 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub input: String,
+    /// Provider-executed (server-side) call, mirroring Go
+    /// `message.ToolCall.ProviderExecuted`
+    /// (`internal/message/content.go` `json:"provider_executed"`):
+    /// replayed as the provider-native item, never dispatched
+    /// locally. Omitted from the wire when false, so local calls
+    /// serialize exactly as before.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub provider_executed: bool,
     #[serde(default, rename = "type", skip_serializing_if = "str_is_empty")]
     pub call_type: String,
     #[serde(default, skip_serializing_if = "bool_is_false")]

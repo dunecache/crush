@@ -2933,6 +2933,7 @@ mod tests {
                 id: id.to_string(),
                 name: "subagent".to_string(),
                 input: input.to_string(),
+                provider_executed: false,
             },
             ProviderPart::finish("tool_use"),
         ]
@@ -3579,12 +3580,14 @@ mod tests {
                 name: "subagent".to_string(),
                 input: serde_json::json!({"description": "alpha task", "prompt": "task-alpha"})
                     .to_string(),
+                provider_executed: false,
             },
             ProviderPart::ToolCall {
                 id: "c2".to_string(),
                 name: "subagent".to_string(),
                 input: serde_json::json!({"description": "beta task", "prompt": "task-beta"})
                     .to_string(),
+                provider_executed: false,
             },
             ProviderPart::finish("tool_use"),
         ];
@@ -5067,6 +5070,7 @@ mod tests {
                         id: "c1".to_string(),
                         name: "read".to_string(),
                         input: serde_json::json!({"path": "marker.txt"}).to_string(),
+                        provider_executed: false,
                     },
                     ProviderPart::finish("tool_use"),
                 ],
@@ -5087,6 +5091,7 @@ mod tests {
                         id: "cc1".to_string(),
                         name: "read".to_string(),
                         input: serde_json::json!({"path": "marker.txt"}).to_string(),
+                        provider_executed: false,
                     },
                     ProviderPart::finish("tool_use"),
                 ],
@@ -5174,6 +5179,7 @@ mod tests {
                     input:
                         serde_json::json!({"path": "child-out.txt", "content": "written by child"})
                             .to_string(),
+                    provider_executed: false,
                 },
                 ProviderPart::finish("tool_use"),
             ],
@@ -6595,6 +6601,7 @@ mod tests {
                         id: "cc1".to_string(),
                         name: "mcp_mock_echo".to_string(),
                         input: serde_json::json!({"text": "hello"}).to_string(),
+                        provider_executed: false,
                     },
                     ProviderPart::finish("tool_use"),
                 ],
@@ -6607,6 +6614,7 @@ mod tests {
                         id: "cc2".to_string(),
                         name: "mcp_mock_echo".to_string(),
                         input: serde_json::json!({"text": "hello"}).to_string(),
+                        provider_executed: false,
                     },
                     ProviderPart::finish("tool_use"),
                 ],
@@ -7323,6 +7331,7 @@ mod tests {
                         id: "cc1".to_string(),
                         name: "read".to_string(),
                         input: serde_json::json!({"path": "marker.txt"}).to_string(),
+                        provider_executed: false,
                     },
                     ProviderPart::finish("tool_use"),
                 ],

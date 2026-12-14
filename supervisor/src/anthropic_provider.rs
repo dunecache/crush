@@ -687,6 +687,7 @@ impl EventState {
                         id: block.id,
                         name: block.name,
                         input: block.input,
+                        provider_executed: false,
                     });
                 }
             }
@@ -747,6 +748,7 @@ impl EventState {
                     id: block.id,
                     name: block.name,
                     input: block.input,
+                    provider_executed: false,
                 });
             }
         }
@@ -1089,6 +1091,7 @@ mod tests {
                     id: "t1".to_string(),
                     name: "shell".to_string(),
                     input: "{}".to_string(),
+                    provider_executed: false,
                 },
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),

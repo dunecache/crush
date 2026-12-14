@@ -30,7 +30,8 @@ use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
 use crate::openai_provider::{AuthStyle, copilot_initiator};
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
-    Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ProviderStream, Usage,
+    Provider, ProviderCtx, ProviderDefinedToolDef, ProviderError, ProviderPart, ProviderRequest,
+    ProviderStream, Usage,
 };
 use crate::transport::{TimeoutBudgets, Transport, parse_error_body};
 
@@ -179,18 +180,30 @@ impl Provider for ResponsesProvider {
             "input": wire_input,
             "stream": true,
         });
-        if !req.tools.is_empty() {
-            body["tools"] = json!(
-                req.tools
-                    .iter()
-                    .map(|tool| json!({
+        if !req.tools.is_empty() || !req.provider_defined_tools.is_empty() {
+            let mut tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
                         "type": "function",
                         "name": tool.name,
                         "description": tool.description,
                         "parameters": tool.input_schema,
-                    }))
-                    .collect::<Vec<_>>()
-            );
+                    })
+                })
+                .collect();
+            // Go `toResponsesTools` (responses_prompt.go:333-341):
+            // provider-defined tools ride after the function tools;
+            // only `web_search` is mapped, others are unsupported.
+            for def in &req.provider_defined_tools {
+                if let Some(tool) = web_search_tool_param(def) {
+                    tools.push(tool);
+                }
+            }
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+            }
         }
         // Go `liteprovider/openai/responses.go`: a set
         // `ReasoningEffort` rides as `reasoning.effort`, passed
@@ -293,7 +306,34 @@ fn build_input(transcript: &[Message], prompt: &str) -> Vec<Value> {
                         "content": text,
                     }));
                 }
+                let executed_ids: std::collections::HashSet<&str> = calls
+                    .iter()
+                    .filter(|call| call.provider_executed)
+                    .map(|call| call.id.as_str())
+                    .collect();
                 for call in calls {
+                    if call.provider_executed {
+                        // Provider-executed (web_search) replay: the
+                        // Rust transcript carries no server-side store
+                        // (Go round-trips these via `item_reference`
+                        // only when `store` is on — responses_prompt.go:
+                        // 165-172 — which the supervisor never sends),
+                        // so reconstruct the full `web_search_call`
+                        // item from the call id plus the action stored
+                        // in its paired result's metadata.
+                        let mut item = json!({
+                            "type": "web_search_call",
+                            "id": call.id,
+                        });
+                        if let Some(result) = results.iter().find(|r| r.tool_call_id == call.id)
+                            && let Ok(meta) = serde_json::from_str::<Value>(&result.metadata)
+                            && let Some(action) = meta.get("action")
+                        {
+                            item["action"] = action.clone();
+                        }
+                        input.push(item);
+                        continue;
+                    }
                     input.push(json!({
                         "type": "function_call",
                         "call_id": call.id,
@@ -302,6 +342,12 @@ fn build_input(transcript: &[Message], prompt: &str) -> Vec<Value> {
                     }));
                 }
                 for result in results {
+                    // The provider-executed result round-trips via
+                    // its reconstructed `web_search_call` item above;
+                    // it is never a `function_call_output`.
+                    if executed_ids.contains(result.tool_call_id.as_str()) {
+                        continue;
+                    }
                     input.push(function_call_output(result));
                 }
             }
@@ -324,6 +370,76 @@ fn user_message(text: &str) -> Value {
     })
 }
 
+/// Maps one provider-defined tool def to its Responses wire shape
+/// (Go `toWebSearchToolParam`, responses_prompt.go:369-407): only
+/// `web_search` is supported; `search_context_size` passes through,
+/// `allowed_domains` nests under `filters`, and `user_location`
+/// keeps its non-empty city/region/country/timezone fields. Other
+/// ids map to `None` (Go warns unsupported and drops them).
+fn web_search_tool_param(def: &ProviderDefinedToolDef) -> Option<Value> {
+    if def.id != "web_search" {
+        return None;
+    }
+    let mut tool = json!({"type": "web_search"});
+    let Some(args) = def.args.as_object() else {
+        return Some(tool);
+    };
+    if let Some(size) = args.get("search_context_size").and_then(Value::as_str)
+        && !size.is_empty()
+    {
+        tool["search_context_size"] = json!(size);
+    }
+    if let Some(domains) = args.get("allowed_domains").and_then(Value::as_array)
+        && !domains.is_empty()
+    {
+        tool["filters"] = json!({"allowed_domains": domains});
+    }
+    if let Some(location) = args.get("user_location").and_then(Value::as_object) {
+        let mut user_location = json!({});
+        for field in ["city", "region", "country", "timezone"] {
+            if let Some(value) = location.get(field).and_then(Value::as_str)
+                && !value.is_empty()
+            {
+                user_location[field] = json!(value);
+            }
+        }
+        if !user_location
+            .as_object()
+            .is_some_and(|object| object.is_empty())
+        {
+            tool["user_location"] = user_location;
+        }
+    }
+    Some(tool)
+}
+
+/// Builds the round-trip metadata JSON stored on a provider
+/// web_search result (Go `webSearchCallToMetadata`,
+/// responses_prompt.go:447-460): `{item_id}` plus the action
+/// (`type` required; non-empty `query` and non-empty `sources`
+/// preserved verbatim) when the completed item carried one.
+fn web_search_metadata(item_id: &str, action: &Value) -> String {
+    let mut meta = json!({"item_id": item_id});
+    if let Some(action_obj) = action.as_object()
+        && let Some(action_type) = action_obj.get("type").and_then(Value::as_str)
+        && !action_type.is_empty()
+    {
+        let mut stored = json!({"type": action_type});
+        if let Some(query) = action_obj.get("query").and_then(Value::as_str)
+            && !query.is_empty()
+        {
+            stored["query"] = json!(query);
+        }
+        if let Some(sources) = action_obj.get("sources").and_then(Value::as_array)
+            && !sources.is_empty()
+        {
+            stored["sources"] = json!(sources);
+        }
+        meta["action"] = stored;
+    }
+    meta.to_string()
+}
+
 /// One tool-result input item (Go `function_call_output` shape).
 fn function_call_output(result: &crate::proto::ToolResult) -> Value {
     json!({
@@ -343,6 +459,10 @@ struct ChunkState {
     /// Calls completed by `response.output_item.done`, in
     /// completion order.
     completed: Vec<CompletedCall>,
+    /// Provider-executed `web_search_call` items completed by
+    /// `response.output_item.done`, in completion order:
+    /// `(item id, action value)`.
+    web_search: Vec<(String, Value)>,
     /// The terminal event's mapped finish inputs, once a
     /// `response.completed`/`response.incomplete` arrived.
     terminal: Option<Terminal>,
@@ -530,6 +650,22 @@ impl ChunkState {
         let Some(item) = chunk.get("item").and_then(Value::as_object) else {
             return;
         };
+        // Provider-executed `web_search_call` items (Go
+        // responses.go:594): record id+action for finish-time
+        // emission as a call+result pair; they never register
+        // as ongoing function calls.
+        if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .or_else(|| chunk.get("item_id").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            let action = item.get("action").cloned().unwrap_or(Value::Null);
+            self.web_search.push((id, action));
+            return;
+        }
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return;
         }
@@ -614,11 +750,30 @@ impl ChunkState {
             ))];
         };
         let mut parts = Vec::new();
+        // Provider-executed web_search pairs ride before the
+        // local function calls (Go emits content in item order;
+        // text already streamed immediate, calls land here).
+        for (id, action) in &self.web_search {
+            parts.push(ProviderPart::ToolCall {
+                id: id.clone(),
+                name: "web_search".to_string(),
+                input: String::new(),
+                provider_executed: true,
+            });
+            parts.push(ProviderPart::ToolResult {
+                id: id.clone(),
+                name: "web_search".to_string(),
+                output: String::new(),
+                provider_executed: true,
+                metadata: web_search_metadata(id, action),
+            });
+        }
         for call in &self.completed {
             parts.push(ProviderPart::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
+                provider_executed: false,
             });
         }
         parts.push(ProviderPart::Finish {
@@ -847,6 +1002,7 @@ mod tests {
                     id: "call_9".to_string(),
                     name: "get_weather".to_string(),
                     input: "{\"city\":\"Paris\"}".to_string(),
+                    provider_executed: false,
                 },
                 ProviderPart::Finish {
                     reason: "tool_use".to_string(),
@@ -890,6 +1046,7 @@ mod tests {
                 id: "call_2".to_string(),
                 name: "do".to_string(),
                 input: "{\"x\":1}".to_string(),
+                provider_executed: false,
             }
         );
         assert_eq!(parts[1], ProviderPart::finish("tool_use"));

@@ -611,6 +611,7 @@ impl ChunkState {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     input: call.input.clone(),
+                    provider_executed: false,
                 });
             }
         }
@@ -792,6 +793,7 @@ mod tests {
                     id: "c1".to_string(),
                     name: "shell".to_string(),
                     input: "{\"command\":\"ls\"}".to_string(),
+                    provider_executed: false,
                 },
                 ProviderPart::finish("tool_use"),
             ]

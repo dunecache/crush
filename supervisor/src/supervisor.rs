@@ -4125,6 +4125,11 @@ impl Supervisor {
             if !seen.insert(tc.id.clone()) {
                 continue;
             }
+            // Provider-executed calls carry their result part in
+            // this same message; never settle them interrupted.
+            if tc.provider_executed {
+                continue;
+            }
             self.persist_interrupted_tool_result(session_id, tc);
         }
     }
@@ -4393,6 +4398,7 @@ impl Supervisor {
             messages,
             attachments: Vec::new(),
             tools: Vec::new(),
+            provider_defined_tools: Vec::new(),
         };
         let setup = tokio::select! {
             biased;
@@ -4421,7 +4427,9 @@ impl Supervisor {
                 ProviderPart::Text(chunk) => text.push_str(&chunk),
                 // Summarization collects answer text only; reasoning
                 // deltas do not enter the summary input text.
-                ProviderPart::Reasoning { .. } | ProviderPart::ToolCall { .. } => {}
+                ProviderPart::Reasoning { .. }
+                | ProviderPart::ToolCall { .. }
+                | ProviderPart::ToolResult { .. } => {}
                 ProviderPart::Finish { reason, usage } => {
                     finish = Some((reason, usage));
                     break;
@@ -6320,6 +6328,7 @@ impl Supervisor {
                     messages: request_messages,
                     attachments: attachments.to_vec(),
                     tools: tool_defs.clone(),
+                    provider_defined_tools: Vec::new(),
                 };
 
                 // Race provider setup against the run token so a cancel
@@ -6426,23 +6435,62 @@ impl Supervisor {
                             );
                             self.update_and_publish(&assistant_msg);
                         }
-                        ProviderPart::ToolCall { id, name, input } => {
+                        ProviderPart::ToolCall {
+                            id,
+                            name,
+                            input,
+                            provider_executed,
+                        } => {
                             emitted_this_attempt = true;
-                            pending_tool_calls.push(ToolCall {
-                                id: id.clone(),
-                                name: name.clone(),
-                                input: input.clone(),
-                            });
+                            // Provider-executed calls (Responses
+                            // `web_search_call`) already ran
+                            // server-side: record the call part
+                            // (flagged) and never dispatch it.
+                            if !provider_executed {
+                                pending_tool_calls.push(ToolCall {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    input: input.clone(),
+                                });
+                            }
                             assistant_msg.parts.push(proto::ContentPart::ToolCall(
                                 proto::ToolCall {
                                     id,
                                     name,
                                     input,
+                                    provider_executed,
                                     call_type: String::new(),
                                     finished: true,
                                     started_at_ms: 0,
                                 },
                             ));
+                            self.update_and_publish(&assistant_msg);
+                        }
+                        ProviderPart::ToolResult {
+                            id,
+                            name,
+                            output,
+                            provider_executed,
+                            metadata,
+                        } => {
+                            emitted_this_attempt = true;
+                            // Provider-executed result rides the
+                            // assistant message (Go shape); local
+                            // results persist as separate tool
+                            // messages via dispatch below.
+                            assistant_msg.parts.push(proto::ContentPart::ToolResult(
+                                proto::ToolResult {
+                                    tool_call_id: id,
+                                    name,
+                                    content: output,
+                                    data: String::new(),
+                                    mime_type: String::new(),
+                                    metadata,
+                                    is_error: false,
+                                    finished_at_ms: now_millis(),
+                                },
+                            ));
+                            let _ = provider_executed;
                             self.update_and_publish(&assistant_msg);
                         }
                         ProviderPart::Finish { reason, usage } => {
@@ -10708,6 +10756,7 @@ mod tests {
             id: id.to_string(),
             name: "shell".to_string(),
             input: "{\"command\":\"ls\"}".to_string(),
+            provider_executed: false,
         }
     }
 
@@ -11584,6 +11633,7 @@ mod tests {
             id: id.to_string(),
             name: "execute".to_string(),
             input: serde_json::json!({"code": code}).to_string(),
+            provider_executed: false,
         }
     }
 
@@ -12603,6 +12653,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
+            provider_executed: false,
         }
     }
 
@@ -13013,6 +13064,7 @@ mod tests {
             id: id.to_string(),
             name: "shell".to_string(),
             input: input.to_string(),
+            provider_executed: false,
         }
     }
 
@@ -13358,6 +13410,7 @@ mod tests {
                     id: "c-orphan".to_string(),
                     name: "shell".to_string(),
                     input: r#"{"description":"say hi","command":"echo hi"}"#.to_string(),
+                    provider_executed: false,
                     call_type: String::new(),
                     finished: true,
                     started_at_ms: 0,
@@ -14746,6 +14799,114 @@ mod tests {
             })
             .expect("calling assistant recorded");
         assert_eq!(finish_reason(calling).as_deref(), Some("tool_use"));
+    }
+
+    #[tokio::test]
+    async fn web_search_provider_executed_never_dispatched() {
+        // A provider-executed web_search call+result rides the
+        // assistant message (Go fantasy assistantParts) WITHOUT
+        // entering local dispatch: the mixed step dispatches only
+        // the shell call, and no tool message is persisted for the
+        // provider result (no gate, no hooks, no permissions).
+        let ws_call = ProviderPart::ToolCall {
+            id: "ws_1".to_string(),
+            name: "web_search".to_string(),
+            input: String::new(),
+            provider_executed: true,
+        };
+        let ws_result = ProviderPart::ToolResult {
+            id: "ws_1".to_string(),
+            name: "web_search".to_string(),
+            output: String::new(),
+            provider_executed: true,
+            metadata:
+                "{\"item_id\":\"ws_1\",\"action\":{\"type\":\"search\",\"query\":\"rust 1.90\"}}"
+                    .to_string(),
+        };
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    ws_call,
+                    ws_result,
+                    shell_tool_call("c1"),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let dispatcher = Arc::new(CountingDispatcher {
+            count: std::sync::Mutex::new(0),
+        });
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("websearch", provider_dyn);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        seed_session(&h, "s-ws");
+
+        let accepted = supervisor.begin_accepted("s-ws");
+        let rc = supervisor
+            .run_accepted(
+                &supervisor.workspace_token(),
+                accepted,
+                "s-ws",
+                "p",
+                "run-ws",
+                false,
+                Vec::new(),
+            )
+            .await
+            .expect("terminal");
+        assert!(!rc.cancelled && rc.error.is_empty(), "{rc:?}");
+        assert_eq!(rc.text, "done", "turn completes past dispatch: {rc:?}");
+        assert_eq!(
+            *dispatcher.count.lock().expect("count mutex"),
+            1,
+            "only the local shell call dispatches; web_search never does"
+        );
+
+        let msgs = messages(&h, "s-ws");
+        let calling = msgs
+            .iter()
+            .find(|m| {
+                m.role == "assistant"
+                    && m.parts.iter().any(
+                        |part| matches!(part, proto::ContentPart::ToolCall(c) if c.id == "ws_1"),
+                    )
+            })
+            .expect("assistant carries the provider web_search call");
+        assert!(
+            calling.parts.iter().any(|part| matches!(
+                part,
+                proto::ContentPart::ToolCall(c)
+                    if c.id == "ws_1" && c.name == "web_search" && c.provider_executed
+            )),
+            "provider_executed flag persisted on the call part: {calling:?}"
+        );
+        assert!(
+            calling.parts.iter().any(|part| matches!(
+                part,
+                proto::ContentPart::ToolResult(r)
+                    if r.tool_call_id == "ws_1"
+                        && r.name == "web_search"
+                        && r.metadata.contains("rust 1.90")
+            )),
+            "provider result (with sources/action metadata) persisted in the assistant message: {calling:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| {
+                m.role == "tool"
+                    && m.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            proto::ContentPart::ToolResult(r) if r.tool_call_id == "ws_1"
+                        )
+                    })
+            }),
+            "no local tool message for the provider-executed result: {msgs:?}"
+        );
     }
 
     #[tokio::test]

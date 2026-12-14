@@ -19,8 +19,8 @@ use crush_supervisor::google_provider::GoogleProvider;
 use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
 use crush_supervisor::provider::{
-    NotConfiguredProvider, Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest,
-    ToolDef, Usage, resolve_provider, resolve_provider_config,
+    NotConfiguredProvider, Provider, ProviderCtx, ProviderDefinedToolDef, ProviderError,
+    ProviderPart, ProviderRequest, ToolDef, Usage, resolve_provider, resolve_provider_config,
 };
 use crush_supervisor::responses_provider::ResponsesProvider;
 use crush_supervisor::retry::retry_reason;
@@ -461,6 +461,7 @@ async fn openai_tool_calls_accumulate_across_chunks_before_finish() {
                 id: "call_1".to_string(),
                 name: "shell".to_string(),
                 input: "{\"command\": \"ls\"}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::finish("tool_use"),
         ]
@@ -660,6 +661,7 @@ async fn anthropic_tool_use_block_flushes_joined_input_before_finish() {
                 id: "toolu_1".to_string(),
                 name: "shell".to_string(),
                 input: "{\"command\": \"ls\"}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::Finish {
                 reason: "tool_use".to_string(),
@@ -838,6 +840,7 @@ async fn openai_missing_finish_with_valid_tool_calls_synthesizes_tool_use() {
                 id: "call_1".to_string(),
                 name: "shell".to_string(),
                 input: "{\"command\": \"ls\"}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::finish("tool_use"),
         ]
@@ -946,6 +949,7 @@ async fn anthropic_open_tool_block_flushes_on_message_stop() {
                 id: "toolu_9".to_string(),
                 name: "shell".to_string(),
                 input: "{\"command\": \"ls\"}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::Finish {
                 reason: "tool_use".to_string(),
@@ -1153,6 +1157,7 @@ fn tool_call_part(id: &str) -> ContentPart {
         id: id.to_string(),
         name: "shell".to_string(),
         input: "{\"command\":\"ls\"}".to_string(),
+        provider_executed: false,
         call_type: "function".to_string(),
         finished: true,
         started_at_ms: 0,
@@ -1396,11 +1401,13 @@ async fn google_function_calls_accumulate_before_tool_use_finish() {
                 id: "call-1".to_string(),
                 name: "do".to_string(),
                 input: "{\"x\":1}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::ToolCall {
                 id: "call-2".to_string(),
                 name: "shell".to_string(),
                 input: "{\"command\":\"ls\"}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::finish("tool_use"),
         ]
@@ -1512,6 +1519,7 @@ async fn google_function_call_overrides_safety_finish_to_tool_use() {
                 id: "call-1".to_string(),
                 name: "do".to_string(),
                 input: "{\"x\":1}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::finish("tool_use"),
         ]
@@ -1972,6 +1980,7 @@ async fn responses_function_call_deltas_join_before_tool_use_finish() {
                 id: "call_9".to_string(),
                 name: "get_weather".to_string(),
                 input: "{\"city\":\"Paris\"}".to_string(),
+                provider_executed: false,
             },
             ProviderPart::Finish {
                 reason: "tool_use".to_string(),
@@ -2049,6 +2058,239 @@ async fn responses_request_carries_transcript_tools_and_function_call_output() {
             },
         }]),
         "Responses tools wire shape: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_web_search_provider_defined_tool_advertised_with_args() {
+    // Mirrors Go fantasy `WithProviderDefinedTools(openai.WebSearchTool(...))`
+    // reaching `toWebSearchToolParam` (responses_prompt.go:369): the
+    // provider-defined def rides `tools[]` as `{type:"web_search", ...}`
+    // after the function tools, with `allowed_domains` nested under
+    // `filters` and `user_location` fields passed through when set.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let mut req = request("search the web");
+    req.tools = vec![shell_tool_def()];
+    req.provider_defined_tools = vec![ProviderDefinedToolDef {
+        id: "web_search".to_string(),
+        name: "web_search".to_string(),
+        args: serde_json::json!({
+            "search_context_size": "high",
+            "allowed_domains": ["example.com"],
+            "user_location": {"city": "Paris", "country": "FR"},
+        }),
+    }];
+    let parts = collect_responses(&provider, req).await;
+    assert_eq!(parts.len(), 2, "parts were: {parts:?}");
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["tools"],
+        serde_json::json!([
+            {
+                "type": "function",
+                "name": "shell",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+            {
+                "type": "web_search",
+                "search_context_size": "high",
+                "filters": {"allowed_domains": ["example.com"]},
+                "user_location": {"city": "Paris", "country": "FR"},
+            },
+        ]),
+        "Responses tools incl web_search wire shape (Go toWebSearchToolParam): {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_web_search_absent_without_provider_defined_tool() {
+    // No provider-defined def supplied (the only production state:
+    // Go Crush registers none) -> no web_search def is advertised.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let mut req = request("hi");
+    req.tools = vec![shell_tool_def()];
+    let _parts = collect_responses(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    let tools = cap.body["tools"].as_array().expect("tools array");
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.get("type").and_then(serde_json::Value::as_str) != Some("web_search")),
+        "web_search must not be advertised unprompted: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_web_search_call_becomes_provider_executed_parts() {
+    // Go responses.go:594-617: a done `web_search_call` yields a
+    // provider-executed ToolCall followed by a provider-executed
+    // ToolResult carrying WebSearchCallMetadata{item_id, action};
+    // it does not count as a function call for the finish reason.
+    let body = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"rust 1.90\",\"sources\":[{\"type\":\"url\",\"url\":\"https://example.com/a\"},{\"type\":\"url\",\"url\":\"https://example.com/b\"}]}}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"found it\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w3\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":6}}}\n\n",
+    );
+    let (base, _cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let parts = collect_responses(&provider, request("news?")).await;
+    assert_eq!(
+        parts.len(),
+        4,
+        "text, provider call, provider result, finish: {parts:?}"
+    );
+    assert_eq!(parts[0], ProviderPart::Text("found it".to_string()));
+    assert_eq!(
+        parts[1],
+        ProviderPart::ToolCall {
+            id: "ws_1".to_string(),
+            name: "web_search".to_string(),
+            input: String::new(),
+            provider_executed: true,
+        }
+    );
+    let ProviderPart::ToolResult {
+        id,
+        name,
+        output,
+        provider_executed,
+        metadata,
+    } = &parts[2]
+    else {
+        panic!("third part must be the provider ToolResult: {parts:?}");
+    };
+    assert_eq!(id, "ws_1");
+    assert_eq!(name, "web_search");
+    assert_eq!(output, "");
+    assert!(*provider_executed);
+    let meta: serde_json::Value = serde_json::from_str(metadata).expect("metadata is JSON");
+    assert_eq!(
+        meta,
+        serde_json::json!({
+            "item_id": "ws_1",
+            "action": {
+                "type": "search",
+                "query": "rust 1.90",
+                "sources": [
+                    {"type": "url", "url": "https://example.com/a"},
+                    {"type": "url", "url": "https://example.com/b"},
+                ],
+            },
+        }),
+        "WebSearchCallMetadata round-trip shape: {meta}"
+    );
+    let ProviderPart::Finish { reason, .. } = &parts[3] else {
+        panic!("fourth part must be Finish: {parts:?}");
+    };
+    assert_eq!(
+        reason, "end_turn",
+        "web_search alone does not make a tool_use finish (Go hasFunctionCall)"
+    );
+}
+
+#[tokio::test]
+async fn responses_web_search_replay_reconstructs_call_item() {
+    // Stored provider-executed parts replay as a reconstructed
+    // `web_search_call` input item (id + action from the result
+    // metadata); never as function_call/function_call_output.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w4\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "test-key".to_string(),
+        "gpt-5".to_string(),
+    );
+    let mut req = request("");
+    req.messages = vec![
+        Message {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text(TextContent {
+                text: "news?".to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        },
+        Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::ToolCall(proto::ToolCall {
+                    id: "ws_1".to_string(),
+                    name: "web_search".to_string(),
+                    input: String::new(),
+                    provider_executed: true,
+                    ..Default::default()
+                }),
+                ContentPart::ToolResult(proto::ToolResult {
+                    tool_call_id: "ws_1".to_string(),
+                    name: "web_search".to_string(),
+                    content: String::new(),
+                    metadata: serde_json::json!({
+                        "item_id": "ws_1",
+                        "action": {
+                            "type": "search",
+                            "query": "rust 1.90",
+                            "sources": [{"type": "url", "url": "https://example.com/a"}],
+                        },
+                    })
+                    .to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "found it".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        },
+    ];
+    let _parts = collect_responses(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["input"],
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "news?"}]},
+            {"type": "message", "role": "assistant", "content": "found it"},
+            {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "rust 1.90", "sources": [{"type": "url", "url": "https://example.com/a"}]}},
+        ]),
+        "reconstructed web_search_call replay: {}",
         cap.body
     );
 }

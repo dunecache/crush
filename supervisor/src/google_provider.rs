@@ -1269,6 +1269,7 @@ impl ChunkState {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
+                provider_executed: false,
             });
         }
         let reason = if self.tool_calls.is_empty() {
@@ -1490,7 +1491,13 @@ mod tests {
         );
         let parts = state.finish_parts();
         assert_eq!(parts.len(), 2);
-        let ProviderPart::ToolCall { id, name, input } = &parts[0] else {
+        let ProviderPart::ToolCall {
+            id,
+            name,
+            input,
+            provider_executed: false,
+        } = &parts[0]
+        else {
             panic!("expected tool call, got: {:?}", parts[0]);
         };
         assert!(!id.is_empty(), "missing id must be generated");
