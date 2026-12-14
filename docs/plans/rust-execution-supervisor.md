@@ -57,14 +57,33 @@ Known limitations / follow-ons (honest status):
   the `vertexai` provider id always fails fast as not-configured,
   as do gemini/google entries with oauth-only credentials or a
   Vertex-shaped (`projects/`) base; only the AI Studio API-key
-  path resolves. **Bedrock is env-creds only** —
-  bearer (`AWS_BEARER_TOKEN_BEDROCK`) or SigV4 keys come from the
-  process environment, never from snapshot fields (a snapshot
-  `api_key`, bearer-shaped or not, is ignored); the shared-config
-  profile/SSO/IMDS credential chain is likewise ignored. With
-  none set, resolution fails not-configured naming the missing
-  AWS credentials. The `bedrock-europe` id defaults to region
-  `eu-west-1` (a base-host region still wins). **Thought
+  path resolves. **Bedrock credentials resolve through the
+  full local + remote AWS chain** (Go parity): snapshot
+  `api_key` bearer (any non-empty string) >
+  `AWS_BEARER_TOKEN_BEDROCK` > env static keys > shared-profile
+  static keys (credentials file wins credential fields; region
+  from the config profile) > SSO portal exchange >
+  `credential_process` > container endpoint
+  (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`/`FULL_URI`, auth
+  token from env or `_FILE`) > IMDS (token PUT with IMDSv1
+  fallback). Remote legs run on a spawned thread under one
+  shared 5s deadline; errors/timeouts fall through silently,
+  and with no leg yielding credentials resolution fails
+  not-configured naming the missing AWS credentials. The
+  `bedrock-europe` id's option region is `eu-west-1` (Go
+  `WithBedrock` option: beats region env/profile; a base-host
+  region still wins). Residuals: `aws login` sessions stay
+  unimplemented (distinct DPoP/cache shape); SSO tokens
+  refresh only when the cache file carries a client
+  registration (`clientId`/`clientSecret`/`refreshToken`),
+  else clean fallthrough (no stale token presented);
+  cross-process refresh flock/disk adoption is not ported —
+  resolution is in-process per run (refreshed SSO tokens are
+  written back to the cache file); FULL_URI http hosts are
+  restricted to loopback/ECS/EKS link-local addresses
+  (https unchecked), mirroring the SDK; expired endpoint
+  credentials fall through instead of entering a refresh
+  cache. **Thought
   signatures are carried and replayed** — Google
   `thoughtSignature` values ride the persisted reasoning part and
   are emitted verbatim on the next text/functionCall part;
@@ -214,8 +233,8 @@ Known limitations / follow-ons (honest status):
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
   OpenRouter/Vercel defaults) have since landed — see the P2 bullet
   for the remaining provider limitations (Responses heuristic,
-  Vertex/Copilot/Hyper unsupported, Bedrock env-creds only,
-  thought signatures carried/replayed).
+  Vertex/Copilot/Hyper unsupported, Bedrock credential-chain
+  residuals, thought signatures carried/replayed).
   Fan-out: consecutive `subagent` calls in one step are gated
   serially (hooks/permissions per call), then executed
   concurrently with results in call order; non-subagent tools
