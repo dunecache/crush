@@ -58,12 +58,12 @@ Known limitations / follow-ons (honest status):
   as do gemini/google entries with oauth-only credentials or a
   Vertex-shaped (`projects/`) base; only the AI Studio API-key
   path resolves. **Bedrock credentials resolve through the
-  full local + remote AWS chain** (Go parity): snapshot
-  `api_key` bearer (any non-empty string) >
+  local + remote AWS chain** (implemented legs in Go order):
+  snapshot `api_key` bearer (any non-empty string) >
   `AWS_BEARER_TOKEN_BEDROCK` > env static keys > shared-profile
   static keys (credentials file wins credential fields; region
-  from the config profile) > SSO portal exchange >
-  `credential_process` > container endpoint
+  from the merged profile, credentials side overriding) > SSO
+  portal exchange > `credential_process` > container endpoint
   (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`/`FULL_URI`, auth
   token from env or `_FILE`) > IMDS (token PUT with IMDSv1
   fallback). Remote legs run on a spawned thread under one
@@ -72,18 +72,24 @@ Known limitations / follow-ons (honest status):
   not-configured naming the missing AWS credentials. The
   `bedrock-europe` id's option region is `eu-west-1` (Go
   `WithBedrock` option: beats region env/profile; a base-host
-  region still wins). Residuals: `aws login` sessions stay
-  unimplemented (distinct DPoP/cache shape); SSO tokens
-  refresh only when the cache file carries a client
-  registration (`clientId`/`clientSecret`/`refreshToken`),
-  else clean fallthrough (no stale token presented);
-  cross-process refresh flock/disk adoption is not ported —
-  resolution is in-process per run (refreshed SSO tokens are
-  written back to the cache file); FULL_URI http hosts are
-  restricted to loopback/ECS/EKS link-local addresses
-  (https unchecked), mirroring the SDK; expired endpoint
-  credentials fall through instead of entering a refresh
-  cache. **Thought
+  region still wins). Residuals: web-identity tokens (env and
+  profile), `credential_source`, and `source_profile`/
+  assume-role chaining are not implemented (clean fallthrough;
+  an assume-role profile with static keys yields the raw base
+  keys, and a role-only profile may fall through to IMDS);
+  `aws login` sessions stay unimplemented (distinct DPoP/cache
+  shape); SSO tokens refresh only when the cache file carries
+  a client registration (`clientId`/`clientSecret`/
+  `refreshToken`), else clean fallthrough (no stale token
+  presented), and SSO endpoints assume the aws partition
+  (aws-cn misroutes to fallthrough); cross-process refresh
+  flock/disk adoption is not ported — resolution is in-process
+  per run (refreshed SSO tokens are written back to the cache
+  file); IMDS IPv6 endpoint-mode env/profile is ignored;
+  FULL_URI http hosts are restricted to loopback/ECS/EKS
+  link-local addresses (https unchecked), mirroring the SDK;
+  expired endpoint credentials fall through instead of entering
+  a refresh cache. **Thought
   signatures are carried and replayed** — Google
   `thoughtSignature` values ride the persisted reasoning part and
   are emitted verbatim on the next text/functionCall part;

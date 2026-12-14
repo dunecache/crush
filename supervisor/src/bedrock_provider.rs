@@ -11,14 +11,17 @@
 //!
 //! A port of Go's `internal/agent/liteprovider/anthropic`
 //! `sendBedrock` + `sseTranslatingBody`, narrowed to the
-//! supervisor contract: credentials resolve through the full
-//! AWS credential chain Go uses
+//! supervisor contract: credentials resolve through the
+//! implemented AWS chain legs in Go order
 //! ([`BedrockCredentials::resolve_chain`]: snapshot bearer,
 //! env bearer, env static keys, shared-profile static keys,
 //! SSO portal exchange, profile `credential_process`,
 //! container credentials endpoint, IMDS role credentials —
 //! remote legs bounded by one shared deadline, leg order
-//! documented on [`CredentialLeg`]).
+//! documented on [`CredentialLeg`]). Not ported: web-identity
+//! tokens, `credential_source`, `source_profile`/assume-role
+//! chaining, `aws login` sessions, and cross-process refresh
+//! flock/disk adoption (see the spec limitations bullet).
 
 use std::future::Future;
 use std::pin::Pin;
