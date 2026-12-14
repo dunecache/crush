@@ -1999,6 +1999,388 @@ fn workspace_config_refresh_oauth_copilot_success() {
     server.shutdown_and_wait();
 }
 
+// ---- import-copilot endpoint ----
+//
+// Go oracle: handler `handlePostWorkspaceConfigImportCopilot`
+// (internal/server/config.go:108, route
+// internal/server/endpoints.go:552), backend `ImportCopilot`
+// (internal/backend/config.go:211: publish only when ok), store
+// `ImportCopilot` (internal/config/store.go:1292: global-config
+// api_key/oauth guard, disk read, mint exchange, SetProviderAPIKey
+// write) over copilot `RefreshTokenFromDisk`
+// (internal/oauth/copilot/disk.go: the single plaintext source
+// `$HOME/.config/github-copilot/apps.json`, key
+// `github.com:Iv1.b507a08c87ecfe98` -> `oauth_token`; any read or
+// parse error is not-found). Response is always 200
+// `{token, success}` (token null iff none) except unknown workspace
+// (404). Tests seed a temp HOME for the supervisor subprocess, so
+// the developer's real copilot dirs are never read.
+
+fn post_import_copilot(server: &Server, ws_id: &str) -> (u16, String) {
+    http(
+        server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/import-copilot"),
+        None,
+    )
+    .expect("post import-copilot")
+}
+
+const IMPORT_APPS_JSON: &str = r#"{"github.com:Iv1.b507a08c87ecfe98":{"user":"octo","oauth_token":"gh-disk-token","githubAppId":"Iv1.b507a08c87ecfe98"}}"#;
+
+fn seed_import_home(apps_json: Option<&str>) -> std::path::PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let home = std::env::temp_dir().join(format!(
+        "crush-sup-import-home-{}-{}",
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    if let Some(content) = apps_json {
+        let dir = home.join(".config/github-copilot");
+        std::fs::create_dir_all(&dir).expect("create import home");
+        std::fs::write(dir.join("apps.json"), content).expect("write apps.json");
+    }
+    home
+}
+
+fn spawn_import_server(home: &std::path::Path, mock: &TokenMock) -> Server {
+    let url = format!("{}/copilot_internal/v2/token", mock.base_url);
+    Server::spawn_with_envs(&[
+        ("HOME", home.to_str().expect("home is utf8")),
+        ("CRUSH_COPILOT_TOKEN_URL", url.as_str()),
+    ])
+}
+
+fn assert_import_not_found(server: &Server, ws_id: &str, body: &str, mock: &TokenMock) {
+    let v = json(body);
+    assert_eq!(v["success"], false, "not-found success flag: {body}");
+    assert!(v["token"].is_null(), "not-found token is null: {body}");
+    let cfg = get_workspace_config(server, ws_id);
+    assert!(
+        cfg["providers"]["copilot"].is_null(),
+        "not-found writes no copilot entry: {cfg}"
+    );
+    assert_eq!(mock.hit_count(), 0, "not-found runs no exchange");
+}
+
+#[test]
+fn workspace_config_import_copilot_success_writes_token_and_publishes() {
+    // Go: disk GitHub token exchanges at the copilot token endpoint;
+    // the minted oauth.Token{access_token, refresh_token: <github
+    // token>, expires_in via SetExpiresIn, expires_at} is written via
+    // SetProviderAPIKey (oauth + api_key mirror) and returned as
+    // {token, success:true} with a config_changed publish.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"token":"copilot-minted","expires_at":1893456000}"#,
+        false,
+    );
+    let home = seed_import_home(Some(IMPORT_APPS_JSON));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "import-copilot: {status} {body}");
+    let v = json(&body);
+    assert_eq!(v["success"], true, "import success: {body}");
+    assert_eq!(v["token"]["access_token"], "copilot-minted", "{body}");
+    assert_eq!(
+        v["token"]["refresh_token"], "gh-disk-token",
+        "github token rides as refresh_token: {body}"
+    );
+    assert_eq!(v["token"]["expires_at"], 1893456000, "{body}");
+    let expires_in = v["token"]["expires_in"]
+        .as_i64()
+        .expect("expires_in derived by SetExpiresIn");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    assert!(
+        (1893456000 - now - 120..=1893456000 - now).contains(&expires_in),
+        "expires_in ≈ expires_at-now: got {expires_in}"
+    );
+
+    let cfg = get_workspace_config(&server, &ws_id);
+    let entry = &cfg["providers"]["copilot"];
+    assert_eq!(entry["oauth"]["access_token"], "copilot-minted", "{cfg}");
+    assert_eq!(entry["oauth"]["refresh_token"], "gh-disk-token", "{cfg}");
+    assert_eq!(entry["api_key"], "copilot-minted", "api_key mirror: {cfg}");
+
+    let frame = read_until(&mut sse, "config_changed", Duration::from_secs(5));
+    assert!(
+        frame.contains(&format!("\"workspace_id\":\"{ws_id}\"")),
+        "config_changed published on found: {frame:?}"
+    );
+
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 1, "exactly one exchange: {hits:?}");
+    assert!(
+        hits[0].contains("Bearer gh-disk-token"),
+        "exchange bearer is the disk github token: {}",
+        hits[0]
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_no_disk_file_is_not_found() {
+    let mock = TokenMock::spawn(200, r#"{"token":"x","expires_at":1}"#, false);
+    let home = seed_import_home(None);
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "not-found still answers 200: {status} {body}");
+    assert_import_not_found(&server, &ws_id, &body, &mock);
+
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("config_changed"),
+        "not-found publishes nothing: {drained:?}"
+    );
+    drop(sse);
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_corrupt_disk_file_is_not_found() {
+    // Go RefreshTokenFromDisk: json.Unmarshal error -> ("", false).
+    let mock = TokenMock::spawn(200, r#"{"token":"x","expires_at":1}"#, false);
+    let home = seed_import_home(Some("{not json"));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    assert_import_not_found(&server, &ws_id, &body, &mock);
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_wrong_key_is_not_found() {
+    // Go looks up exactly `github.com:Iv1.b507a08c87ecfe98`.
+    let mock = TokenMock::spawn(200, r#"{"token":"x","expires_at":1}"#, false);
+    let home = seed_import_home(Some(
+        r#"{"github.com:otherapp":{"user":"octo","oauth_token":"gh-disk-token"}}"#,
+    ));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    assert_import_not_found(&server, &ws_id, &body, &mock);
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_mistyped_oauth_token_is_not_found() {
+    // Go: a non-string oauth_token fails the whole unmarshal -> false.
+    let mock = TokenMock::spawn(200, r#"{"token":"x","expires_at":1}"#, false);
+    let home = seed_import_home(Some(
+        r#"{"github.com:Iv1.b507a08c87ecfe98":{"user":"octo","oauth_token":123}}"#,
+    ));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    assert_import_not_found(&server, &ws_id, &body, &mock);
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_disk_read_error_is_not_found() {
+    // Go: os.ReadFile error (here apps.json is a directory) -> false,
+    // same branch as a permission error. Never an error response.
+    let mock = TokenMock::spawn(200, r#"{"token":"x","expires_at":1}"#, false);
+    let home = seed_import_home(None);
+    std::fs::create_dir_all(home.join(".config/github-copilot/apps.json"))
+        .expect("apps.json as directory");
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    assert_import_not_found(&server, &ws_id, &body, &mock);
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_guard_existing_api_key_skips_import() {
+    // Go store guard: providers.copilot.api_key already configured
+    // (global scope) -> (nil, false) before any disk read/exchange.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"token":"copilot-minted","expires_at":1893456000}"#,
+        false,
+    );
+    let home = seed_import_home(Some(IMPORT_APPS_JSON));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+    seed_config_set(
+        &server,
+        &ws_id,
+        "providers.copilot.api_key",
+        "\"existing-key\"",
+    );
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    let v = json(&body);
+    assert_eq!(v["success"], false, "{body}");
+    assert!(v["token"].is_null(), "{body}");
+    assert_eq!(mock.hit_count(), 0, "guard runs no exchange");
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["copilot"]["api_key"], "existing-key",
+        "{cfg}"
+    );
+    assert!(
+        cfg["providers"]["copilot"]["oauth"].is_null(),
+        "guard writes nothing: {cfg}"
+    );
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("config_changed"),
+        "guard publishes nothing: {drained:?}"
+    );
+    drop(sse);
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_guard_existing_oauth_skips_import() {
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"token":"copilot-minted","expires_at":1893456000}"#,
+        false,
+    );
+    let home = seed_import_home(Some(IMPORT_APPS_JSON));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+    seed_oauth_token(
+        &server,
+        &ws_id,
+        "copilot",
+        r#"{"access_token":"old-at","refresh_token":"old-rt","expires_in":3600,"expires_at":1893456000}"#,
+    );
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    let v = json(&body);
+    assert_eq!(v["success"], false, "{body}");
+    assert!(v["token"].is_null(), "{body}");
+    assert_eq!(mock.hit_count(), 0, "guard runs no exchange");
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["providers"]["copilot"]["oauth"]["access_token"], "old-at",
+        "existing oauth untouched: {cfg}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_exchange_failure_no_write_no_publish() {
+    // Go: RefreshToken error (403 -> ErrNotAvailable) is logged and
+    // answered (nil, false): 200 {token:null, success:false}.
+    let mock = TokenMock::spawn(403, "{}", false);
+    let home = seed_import_home(Some(IMPORT_APPS_JSON));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "exchange failure still 200: {status} {body}");
+    let v = json(&body);
+    assert_eq!(v["success"], false, "{body}");
+    assert!(v["token"].is_null(), "{body}");
+    assert_eq!(mock.hit_count(), 1, "exchange attempted once");
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert!(
+        cfg["providers"]["copilot"].is_null(),
+        "exchange failure writes nothing: {cfg}"
+    );
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("config_changed"),
+        "exchange failure publishes nothing: {drained:?}"
+    );
+    drop(sse);
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_empty_disk_token_still_exchanges() {
+    // Go: the apps.json key present with an empty oauth_token still
+    // reports found ("", true) and attempts the exchange; the minted
+    // token's empty github refresh_token is omitempty-dropped from
+    // the response token JSON.
+    let mock = TokenMock::spawn(
+        200,
+        r#"{"token":"copilot-minted","expires_at":1893456000}"#,
+        false,
+    );
+    let home = seed_import_home(Some(
+        r#"{"github.com:Iv1.b507a08c87ecfe98":{"user":"octo","oauth_token":""}}"#,
+    ));
+    let mut server = spawn_import_server(&home, &mock);
+    let ws_id = create_ws(&server);
+
+    let (status, body) = post_import_copilot(&server, &ws_id);
+    assert_eq!(status, 200, "{status} {body}");
+    let v = json(&body);
+    assert_eq!(v["success"], true, "key-present exchanges: {body}");
+    assert_eq!(v["token"]["access_token"], "copilot-minted", "{body}");
+    assert!(
+        v["token"].get("refresh_token").is_none(),
+        "empty refresh_token omitempty-dropped: {body}"
+    );
+    assert_eq!(mock.hit_count(), 1, "exchange attempted");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn workspace_config_import_copilot_unknown_workspace_is_404() {
+    // Go backend GetWorkspace errors before the store runs: 404, and
+    // no exchange happens even with a valid disk token seeded.
+    let mock = TokenMock::spawn(200, r#"{"token":"x","expires_at":1}"#, false);
+    let home = seed_import_home(Some(IMPORT_APPS_JSON));
+    let mut server = spawn_import_server(&home, &mock);
+
+    let (status, body) = post_import_copilot(&server, "no-such-workspace");
+    assert_eq!(status, 404, "unknown workspace: {status} {body}");
+    assert_eq!(json(&body)["message"], "workspace not found");
+    assert_eq!(mock.hit_count(), 0, "no exchange for unknown workspace");
+
+    server.shutdown_and_wait();
+}
+
 #[test]
 fn workspace_config_refresh_oauth_exchange_failure_no_write_no_publish() {
     // Go: exchange HTTP error wraps as

@@ -1568,6 +1568,32 @@ impl Registry {
             .to_string())
     }
 
+    /// Reports whether the snapshot already carries a Copilot
+    /// credential — `providers.copilot.api_key` or
+    /// `providers.copilot.oauth` present as a key (a null value
+    /// counts, as Go's `gjson … .Exists()` counts an explicit
+    /// null). This is the `ConfigStore.ImportCopilot` guard
+    /// (`internal/config/store.go:1293`): with either field set,
+    /// import short-circuits to not-found before any disk read or
+    /// exchange. Unknown workspace errors [`RegistryError::NotFound`]
+    /// (Go's backend `GetWorkspace` 404 precedes the store guard).
+    ///
+    /// Divergence (same snapshot-only note as
+    /// [`Registry::config_apply_provider_key`]): Go's
+    /// `HasConfigField` reads the global config *file*, while
+    /// here both scopes land in the one workspace snapshot — a
+    /// credential present only in a global file the supervisor
+    /// never loaded does not trip this guard.
+    pub fn config_has_copilot_credential(&self, workspace_id: &str) -> Result<bool, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.config.get_path("providers.copilot.api_key").is_some()
+            || ws.config.get_path("providers.copilot.oauth").is_some())
+    }
+
     /// Writes a refreshed token back to the snapshot, mirroring
     /// Go's `applyToken` + `tokenFields` write-back
     /// (`store.go:968`, `store.go:978`): `providers.<id>.oauth` is

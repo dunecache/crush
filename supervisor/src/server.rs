@@ -486,6 +486,10 @@ pub fn router(state: AppState) -> Router {
             post(post_config_refresh_oauth),
         )
         .route(
+            "/v1/workspaces/{id}/config/import-copilot",
+            post(post_config_import_copilot),
+        )
+        .route(
             "/v1/workspaces/{id}/sessions",
             get(list_sessions).post(create_session_handler),
         )
@@ -1576,6 +1580,99 @@ async fn post_config_refresh_oauth(
             Response::new(Body::empty())
         }
         other => refresh_outcome_response(other),
+    }
+}
+
+/// `POST …/config/import-copilot` (Go
+/// `handlePostWorkspaceConfigImportCopilot`,
+/// `internal/server/config.go:108`; route
+/// `internal/server/endpoints.go:552`). The handler takes no body
+/// (Go decodes none; the client posts empty).
+///
+/// Go flow (`ConfigStore.ImportCopilot`, `internal/config/store.go:1292`,
+/// behind backend `ImportCopilot`, `internal/backend/config.go:211`):
+/// unknown workspace 404s first (`handleError` on
+/// `ErrWorkspaceNotFound`); an already-configured copilot credential
+/// (`providers.copilot.api_key`/`oauth` in scope) short-circuits to
+/// not-found; the disk GitHub token
+/// (`oauth_exchange::copilot_refresh_token_from_disk`) is minted through the
+/// copilot exchange — any failure is logged there and answered
+/// not-found; on success the token is stored through the
+/// `SetProviderAPIKey` oauth branch (oauth write + `api_key`
+/// mirror for copilot; Go writes both fields again afterwards and
+/// merely logs a failure there, so the one atomic snapshot write
+/// here carries the same net effect) under the shared per-provider
+/// refresh lock, exactly as the item-1 provider-key oauth write.
+/// `SetupGitHubCopilot` header stamping needs no snapshot write:
+/// resolution merges the copilot headers from oauth presence.
+///
+/// Response is always 200 `{token, success}` (Go
+/// `proto.ImportCopilotResponse`, no omitempty: `token:null` when
+/// none) except the workspace 404. `config_changed` publishes only
+/// when the import landed (`ok`), Go backend parity — including
+/// Go's odd arm where the exchange succeeded but the store write
+/// failed: that answers `{token: <minted token>, success: false}`
+/// with no publish (`store.go:1310`).
+async fn post_config_import_copilot(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let not_found = || {
+        json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "token": null, "success": false }),
+        )
+    };
+    let already_configured = match state.registry.config_has_copilot_credential(&id) {
+        Ok(v) => v,
+        Err(e) => return registry_err_response(e),
+    };
+    if already_configured {
+        return not_found();
+    }
+    let Some(disk_token) = crush_supervisor::oauth_exchange::copilot_refresh_token_from_disk()
+    else {
+        return not_found();
+    };
+    let token = match crush_supervisor::oauth_exchange::exchange_with_provider(
+        "copilot",
+        &disk_token,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(_) => return not_found(),
+    };
+    let access_token = token
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // The oauth-branch store write takes the ONE shared per-provider
+    // refresh lock (Go `withRefreshLock` inside the token branch of
+    // `SetProviderAPIKey`), held across the write only — Go runs the
+    // guard, disk read, and exchange outside the lock.
+    let lock = state.registry.refresh_lock_for("copilot");
+    let _guard = lock.lock().await;
+    match state.registry.config_apply_provider_key(
+        &id,
+        "copilot",
+        ProviderCredential::OAuth {
+            token: token.clone(),
+            access_token,
+        },
+    ) {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "token": token, "success": true }),
+            )
+        }
+        Err(_) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "token": token, "success": false }),
+        ),
     }
 }
 

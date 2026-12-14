@@ -462,6 +462,69 @@ async fn copilot_exchange(github_token: &str) -> Result<Value, String> {
     ))
 }
 
+/// GitHub Copilot desktop-app key in the on-disk apps file (Go
+/// `copilot.RefreshTokenFromDisk`, `internal/oauth/copilot/disk.go:23`):
+/// `"github.com:" + clientID` with the `Iv1.…` client id from
+/// `internal/oauth/copilot/oauth.go:18`.
+const COPILOT_DISK_KEY: &str = "github.com:Iv1.b507a08c87ecfe98";
+
+/// Reads the GitHub token the Copilot desktop app persisted on disk
+/// (Go `copilot.RefreshTokenFromDisk`,
+/// `internal/oauth/copilot/disk.go:10`), returning `Some(token)` iff
+/// the file parses and its key is present — including an empty token
+/// string, which Go reports as found `("", true)`.
+///
+/// Source inventory (Go has exactly ONE disk source — no `gh`
+/// hosts.json, no VS Code secret storage, no env override beyond
+/// the home var):
+///
+/// - unix: `$HOME/.config/github-copilot/apps.json` (`disk.go:34`;
+///   literally `HOME`, not `XDG_CONFIG_HOME`/`UserConfigDir`, so an
+///   unset/empty `HOME` joins to the relative `.config/...` path,
+///   mirroring Go's `filepath.Join(os.Getenv("HOME"), …)`);
+/// - windows: `%LOCALAPPDATA%\github-copilot\apps.json`
+///   (`disk.go:32`) — out of scope here: the supervisor is
+///   unix-serving (Windows keeps the Go server by design), so the
+///   windows build reports not-found rather than reading a path Go
+///   would resolve differently.
+///
+/// File format: a JSON object keyed by [`COPILOT_DISK_KEY`], each
+/// value `{user, oauth_token, githubAppId}`; the returned string is
+/// the `oauth_token` (the GitHub token, exchanged by the caller —
+/// not a Copilot token). Any read error (missing, permission,
+/// is-a-directory) and any parse error (corrupt JSON, non-object
+/// top level, non-object entry, non-string `oauth_token`) is
+/// not-found, exactly Go's `("", false)` arms; a missing/null
+/// `oauth_token` or a null entry yields the empty string found.
+pub fn copilot_refresh_token_from_disk() -> Option<String> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        copilot_refresh_token_from_home(std::path::Path::new(&home))
+    }
+}
+
+#[cfg(not(windows))]
+fn copilot_refresh_token_from_home(home: &std::path::Path) -> Option<String> {
+    let path = home.join(".config/github-copilot/apps.json");
+    let data = std::fs::read_to_string(&path).ok()?;
+    let value: Value = serde_json::from_str(&data).ok()?;
+    let entry = value.as_object()?.get(COPILOT_DISK_KEY)?;
+    match entry {
+        Value::Null => Some(String::new()),
+        Value::Object(fields) => match fields.get("oauth_token") {
+            None | Some(Value::Null) => Some(String::new()),
+            Some(Value::String(token)) => Some(token.clone()),
+            Some(_) => None,
+        },
+        _ => None,
+    }
+}
+
 /// Provider-specific refresh exchange (Go `exchangeWithProvider`,
 /// `store.go:1141`). Returns the new stored-token JSON value, or the
 /// Go-shaped inner error text; the caller wraps it as `failed to
