@@ -8,9 +8,10 @@ turtle remains an explicit non-port); the first-party `search`
 tool landed (#114, DuckDuckGo Lite over the shared transport
 client; provider-defined `web_search` forwarding remains a
 follow-on); providers landed except
-Vertex auth and Hyper (the `hyper` id fails fast as
+Hyper (the `hyper` id fails fast as
 unsupported) —
-Anthropic, OpenAI-compatible, Google AI Studio (API-key), Azure
+Anthropic, OpenAI-compatible, Google AI Studio (API-key), Vertex
+AI (service-account auth, Gemini + Claude publishers), Azure
 OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
 landed (OpenRouter/Vercel serve through the OpenAI-compatible client
 with gateway default bases). Thought signatures are carried and
@@ -53,11 +54,36 @@ Known limitations / follow-ons (honest status):
   `IsResponsesModel` (69-id list + `gpt-(?:[4-9]|[1-9]\d)`
   pattern) only when no wire type is present. Azure never
   consults wire type (Go azure design: explicit api, else the
-  same `IsResponsesModel` port). **Vertex AI auth is deferred** —
-  the `vertexai` provider id always fails fast as not-configured,
-  as do gemini/google entries with oauth-only credentials or a
-  Vertex-shaped (`projects/`) base; only the AI Studio API-key
-  path resolves. **Bedrock credentials resolve through the
+  same `IsResponsesModel` port). **Vertex AI auth has landed**
+  (#109) — the `vertexai` id and google entries with a
+  Vertex-shaped (`projects/`) base resolve to Vertex clients
+  backed by service-account credentials
+  (`GOOGLE_APPLICATION_CREDENTIALS`, else the well-known ADC file
+  `$HOME/.config/gcloud/application_default_credentials.json`):
+  an RS256 JWT assertion (iss = client_email, cloud-platform
+  scope, aud = token endpoint, 1h exp) exchanges for a Bearer
+  token cached per provider instance (60s early refresh;
+  success-path single-flight, per-waiter re-exchange on failure,
+  Go `ReuseTokenSource` parity). Gemini models stream via
+  `publishers/google` (`streamGenerateContent`); models whose id
+  contains `claude`/`anthropic` route to `publishers/anthropic`
+  (`streamRawPredict`, body `anthropic_version:
+  vertex-2023-10-16`) by Go's substring predicate. Project/location
+  sourcing is an accepted divergence from Go's loader (Go
+  requires both `VERTEXAI_PROJECT` and `VERTEXAI_LOCATION` env
+  and skips the provider otherwise): explicit `projects/` base
+  parse > entry field > `VERTEXAI_PROJECT`/`VERTEXAI_LOCATION`
+  env > `GOOGLE_CLOUD_LOCATION` (location only) > SA
+  `project_id` (project only) > `us-central1` (location only);
+  no project anywhere fails not-configured naming the gap, and
+  a missing/unparsable SA source fails the same way (never an
+  AI Studio fallback). Residuals: GCE metadata-server ADC,
+  `authorized_user` (refresh-token) and external-account /
+  web-identity credential JSON types (clean not-configured naming
+  the unsupported type), and gemini-id AI Studio entries keep
+  the API-key client even for claude-named models (Go's
+  degenerate empty-project delegation is not ported).
+  **Bedrock credentials resolve through the
   local + remote AWS chain** (implemented legs in Go order):
   snapshot `api_key` bearer (any non-empty string) >
   `AWS_BEARER_TOKEN_BEDROCK` > env static keys > shared-profile
@@ -259,7 +285,7 @@ Known limitations / follow-ons (honest status):
   configured via env/file is required on TCP, loopback included);
   the provider follow-ons (Google-family/Azure/Responses/Bedrock +
   OpenRouter/Vercel defaults) have since landed — see the P2 bullet
-  for the remaining provider limitations (Vertex/Hyper
+  for the remaining provider limitations (Hyper
   unsupported, Bedrock credential-chain residuals, thought
   signatures carried/replayed; Responses selection and Copilot
   since landed — see their bullets).
