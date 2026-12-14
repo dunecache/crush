@@ -177,6 +177,10 @@ impl BedrockCredentials {
 ///   note Crush clears the SDK bearer-token provider, so an
 ///   SSO *bearer* is never sent to Bedrock (`bedrock.go:82`) —
 ///   T2 resolves SSO to SigV4 credentials.
+/// - `Login`: remote, not implemented yet (#112 T2 stub). In
+///   the SDK order this sits between SSO and
+///   `credential_process` (`resolve_credentials.go:176-179`,
+///   the `login_session` profile key).
 /// - `CredentialProcess`: the selected profile's
 ///   `credential_process` command (`resolve_credentials.go:
 ///   180-184`), executed per the process-credentials
@@ -193,6 +197,7 @@ enum CredentialLeg {
     EnvStatic,
     ProfileStatic,
     Sso,
+    Login,
     CredentialProcess,
     ContainerCredentials,
     Imds,
@@ -200,12 +205,13 @@ enum CredentialLeg {
 
 impl CredentialLeg {
     /// Legs in resolution order (see the enum docs).
-    const ORDER: [Self; 8] = [
+    const ORDER: [Self; 9] = [
         Self::SnapshotBearer,
         Self::EnvBearer,
         Self::EnvStatic,
         Self::ProfileStatic,
         Self::Sso,
+        Self::Login,
         Self::CredentialProcess,
         Self::ContainerCredentials,
         Self::Imds,
@@ -225,9 +231,12 @@ impl CredentialLeg {
             }
             Self::EnvStatic => env_static_credentials(),
             Self::ProfileStatic => ctx.profile().and_then(|profile| {
-                if profile.partial_credentials {
-                    return None;
-                }
+                // Both keys non-empty (`HasKeys`): a merged
+                // one-sided profile without a partial error
+                // (config one-sided, credentials file present
+                // but key-less) still yields no static creds.
+                // A partial-error profile never reaches here:
+                // `load_shared_profile` returns `None` for it.
                 let access_key_id = profile.access_key_id.as_ref()?;
                 let secret_access_key = profile.secret_access_key.as_ref()?;
                 Some(BedrockCredentials::SigV4(SigV4Credentials {
@@ -239,6 +248,8 @@ impl CredentialLeg {
             // #112 T2: SSO SigV4 credentials (never the SSO
             // bearer; `bedrock.go:82` clears that provider).
             Self::Sso => None,
+            // #112 T2: `login_session` profile credentials.
+            Self::Login => None,
             Self::CredentialProcess => ctx
                 .profile()
                 .and_then(|profile| profile.credential_process.as_deref())
@@ -298,25 +309,44 @@ fn env_static_credentials() -> Option<BedrockCredentials> {
 
 /// The selected shared profile's merged view (config file
 /// under credentials file; see [`load_shared_profile`]).
-/// Secret fields never print (`Debug` is derived only for
-/// this internal test-facing struct shape — it is never
-/// logged).
-#[derive(Clone, Debug)]
+/// A profile carrying the SDK partial-credentials error
+/// never materializes as a `SharedProfile` at all (the load
+/// returns `None`), so every leg that reads one — static,
+/// process, region — falls through together.
+#[derive(Clone)]
 struct SharedProfile {
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
     session_token: Option<String>,
     credential_process: Option<String>,
     region: Option<String>,
-    /// Exactly one credential key present (in the merged
-    /// profile, or as a partial credentials-file override of
-    /// a config-file pair): the SDK records a "partial
-    /// credentials found for profile" error for this shape
-    /// (`shared_config.go:828-834`) and refuses the profile.
-    /// The chain resolver cannot error, so it skips the
-    /// profile static leg instead (documented deviation:
-    /// Go fails the whole `LoadDefaultConfig`).
-    partial_credentials: bool,
+}
+
+impl std::fmt::Debug for SharedProfile {
+    /// Manual Debug: key material, the session token, and
+    /// the credential-process command (which may embed
+    /// secrets in its arguments) must never print.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedProfile")
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "credential_process",
+                &self.credential_process.as_ref().map(|_| "[redacted]"),
+            )
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 /// Loads the selected shared profile from the AWS shared
@@ -338,15 +368,34 @@ struct SharedProfile {
 /// - Config-file sections: `[default]` and `[profile X]`
 ///   name profiles; a bare `[X]` (X not `default`) section is
 ///   dropped (`processConfigSections`, `shared_config.go:
-///   713-750`). Credentials-file sections are named bare.
+///   713-750`). Credentials-file sections are named bare,
+///   and a `[profile X]` section there is dropped
+///   (`processCredentialsSections`, `:780-798`).
 /// - Merge (credentials file over config file,
-///   `mergeSections`, `shared_config.go:824-925`): the
-///   access/secret pair overrides only when the credentials
-///   file carries *both* keys (with `aws_session_token`
-///   following the pair); a one-sided credentials-file key
-///   marks the profile partial. Other keys (`region`,
-///   `credential_process`) override per key when present in
-///   the credentials file.
+///   `mergeSections`, `shared_config.go:824-925`): presence-
+///   based overrides — the access/secret pair overrides only
+///   when the credentials file *has both keys* (even empty
+///   values override, clearing config values), with
+///   `aws_session_token` following the pair the same way;
+///   other keys (`region`, `credential_process`) override per
+///   key when present in the credentials file, empty values
+///   included (`mergeStringKey`, `:926-943`). Completeness
+///   for credential use still requires a non-empty pair
+///   (`HasKeys`).
+/// - Partial-credentials error: a one-sided credential key
+///   (access XOR secret, presence-based) records an error on
+///   its section (`:828-834`); the credentials section's
+///   errors replace the config section's (`:843`), and a
+///   profile carrying errors is refused wholesale
+///   (`setFromIniSection`, `:1077-1083`). So: credentials
+///   section present → error iff its side is one-sided
+///   (a complete credentials pair therefore clears a
+///   one-sided config side); credentials section absent →
+///   error iff the config side is one-sided. On error this
+///   load returns `None`: no static creds, no
+///   `credential_process`, no region (Go fails the whole
+///   `LoadDefaultConfig`; the `Option` chain falls through
+///   instead — documented deviation).
 fn load_shared_profile() -> Option<SharedProfile> {
     let profile_name = non_empty_env("AWS_PROFILE")
         .or_else(|| non_empty_env("AWS_DEFAULT_PROFILE"))
@@ -356,53 +405,62 @@ fn load_shared_profile() -> Option<SharedProfile> {
     let config_path = shared_file_path("AWS_CONFIG_FILE", &home, "config");
 
     let mut values: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut config_section_present = false;
     if let Some(path) = &config_path
         && let Some(sections) = read_ini_sections(path, config_section_profile)
         && let Some(section) = section_profile(&sections, &profile_name)
     {
+        config_section_present = true;
         values.extend(section.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    let mut partial_credentials = false;
     let mut credentials_values: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut credentials_section_present = false;
     if let Some(path) = &credentials_path
-        && let Some(sections) = read_ini_sections(path, |name| Some(name.to_string()))
+        && let Some(sections) = read_ini_sections(path, credentials_section_profile)
         && let Some(section) = section_profile(&sections, &profile_name)
     {
         credentials_section_present = true;
         credentials_values.extend(section.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+
+    // Partial-credentials error state (see the fn docs):
+    // presence-based, credentials side wins when present.
+    let has =
+        |values: &std::collections::HashMap<String, String>, key: &str| values.contains_key(key);
+    let partial_error = if credentials_section_present {
+        has(&credentials_values, "aws_access_key_id")
+            != has(&credentials_values, "aws_secret_access_key")
+    } else {
+        config_section_present
+            && (has(&values, "aws_access_key_id") != has(&values, "aws_secret_access_key"))
+    };
+    if partial_error {
+        return None;
+    }
+
     if credentials_section_present {
-        let creds_access = non_empty_value(credentials_values.get("aws_access_key_id"));
-        let creds_secret = non_empty_value(credentials_values.get("aws_secret_access_key"));
-        match (creds_access.is_some(), creds_secret.is_some()) {
-            (true, true) => {
-                values.insert(
-                    "aws_access_key_id".to_string(),
-                    creds_access.expect("checked some").to_string(),
-                );
-                values.insert(
-                    "aws_secret_access_key".to_string(),
-                    creds_secret.expect("checked some").to_string(),
-                );
-                if let Some(token) = non_empty_value(credentials_values.get("aws_session_token")) {
-                    values.insert("aws_session_token".to_string(), token.to_string());
+        // Presence-based pair override (`mergeSections`
+        // `:848-877`): both keys present — even empty — replace
+        // the config pair; the session token follows the pair
+        // the same way (`mergeStringKey`, `:926-943`).
+        if has(&credentials_values, "aws_access_key_id")
+            && has(&credentials_values, "aws_secret_access_key")
+        {
+            for key in [
+                "aws_access_key_id",
+                "aws_secret_access_key",
+                "aws_session_token",
+            ] {
+                if let Some(value) = credentials_values.get(key) {
+                    values.insert(key.to_string(), value.clone());
                 }
             }
-            (true, false) | (false, true) => {
-                // One-sided credentials-file key: the SDK
-                // records a partial-credentials error and
-                // keeps the config pair unmerged
-                // (`shared_config.go:828-852`); the profile
-                // static leg is skipped here.
-                partial_credentials = true;
-            }
-            (false, false) => {}
         }
+        // Per-key overrides, empty values included.
         for key in ["region", "credential_process"] {
-            if let Some(value) = non_empty_value(credentials_values.get(key)) {
-                values.insert(key.to_string(), value.to_string());
+            if let Some(value) = credentials_values.get(key) {
+                values.insert(key.to_string(), value.clone());
             }
         }
     }
@@ -410,11 +468,7 @@ fn load_shared_profile() -> Option<SharedProfile> {
     let access_key_id = non_empty_value(values.get("aws_access_key_id")).map(str::to_string);
     let secret_access_key =
         non_empty_value(values.get("aws_secret_access_key")).map(str::to_string);
-    if access_key_id.is_some() != secret_access_key.is_some() {
-        partial_credentials = true;
-    }
-    if !partial_credentials
-        && access_key_id.is_none()
+    if access_key_id.is_none()
         && secret_access_key.is_none()
         && non_empty_value(values.get("credential_process")).is_none()
         && non_empty_value(values.get("region")).is_none()
@@ -431,7 +485,6 @@ fn load_shared_profile() -> Option<SharedProfile> {
         session_token: non_empty_value(values.get("aws_session_token")).map(str::to_string),
         credential_process: non_empty_value(values.get("credential_process")).map(str::to_string),
         region: non_empty_value(values.get("region")).map(str::to_string),
-        partial_credentials,
     })
 }
 
@@ -459,12 +512,25 @@ fn config_section_profile(name: &str) -> Option<String> {
         return Some("default".to_string());
     }
     if let Some(profile) = name.strip_prefix("profile ") {
-        let profile = profile.trim();
+        // Full remainder is the profile name (`[profile a b
+        // c]` is profile `a b c`); the parser already joined
+        // type and remainder with one space.
         if !profile.is_empty() {
             return Some(profile.to_string());
         }
     }
     None
+}
+
+/// Credentials-file section name to profile name: bare
+/// names pass through (full remainder), but a `[profile X]`
+/// section is dropped explicitly (`processCredentialsSections`,
+/// `shared_config.go:780-798`).
+fn credentials_section_profile(name: &str) -> Option<String> {
+    if name.starts_with("profile ") {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Reads and parses an INI file, returning sections keyed by
@@ -523,19 +589,25 @@ fn section_profile<'a>(
 ///   (`strings.go: splitProperty`, `legacyStrconv`).
 /// - Unrecognized lines are ignored, never an error
 ///   (`tokenize.go:23`); properties before any section are
-///   dropped. Indented lines are treated as properties when
-///   they carry a separator (the SDK's orphan-subproperty
-///   promotion) and as continuations of the previous value
-///   otherwise — the flat keys this resolver reads never
-///   nest in practice.
+///   dropped. A separator-less line continues the previous
+///   property's value only when it begins with a space or
+///   tab (`asContinuation`, `tokenize.go:82-92`); a
+///   column-0 separator-less line is ignored entirely and
+///   the previous value stays intact. Indented lines with a
+///   separator are promoted to properties (the SDK's
+///   orphan-subproperty promotion) — the flat keys this
+///   resolver reads never nest in practice. CRLF endings are
+///   tolerated (the trailing `\r` is dropped per line).
 fn parse_ini(content: &str) -> Vec<(String, std::collections::HashMap<String, String>)> {
     let mut sections: Vec<(String, std::collections::HashMap<String, String>)> = Vec::new();
     let mut current_key: Option<String> = None;
-    for line in content.split('\n') {
+    for raw_line in content.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let indented = line.starts_with([' ', '\t']);
         let left = line.trim_start_matches([' ', '\t']);
         if left.starts_with('#') || left.starts_with(';') {
             continue;
@@ -546,8 +618,11 @@ fn parse_ini(content: &str) -> Vec<(String, std::collections::HashMap<String, St
             continue;
         }
         let Some((key, value)) = split_ini_property(line) else {
-            // Continuation of the previous property value.
-            if let (Some(section), Some(key)) = (sections.last_mut(), current_key.as_ref())
+            // Continuation of the previous property value —
+            // indented lines only; a column-0 garbage line
+            // is ignored (SDK `asContinuation`).
+            if indented
+                && let (Some(section), Some(key)) = (sections.last_mut(), current_key.as_ref())
                 && let Some(previous) = section.1.get_mut(key)
                 && !previous.is_empty()
             {
@@ -581,13 +656,23 @@ fn parse_ini_profile_line(line: &str) -> Option<String> {
     if inner.is_empty() {
         return None;
     }
-    // Join type+name with a single space, collapsing any
-    // whitespace run (SDK `splitProfile`).
-    let mut words = inner.split_whitespace();
-    let first = words.next()?;
-    match words.next() {
-        Some(second) => Some(format!("{first} {second}")),
-        None => Some(first.to_string()),
+    // SDK `splitProfile`: the type runs to the first
+    // whitespace run and the name is the full remainder
+    // after it (`[profile a b c]` → type `profile`, name
+    // `a b c`), rejoined here with one space.
+    let split = inner
+        .char_indices()
+        .find(|(_, ch)| *ch == ' ' || *ch == '\t')
+        .map(|(index, _)| index);
+    match split {
+        Some(index) => {
+            let name = inner[index..].trim_start_matches([' ', '\t']);
+            if name.is_empty() {
+                return None;
+            }
+            Some(format!("{} {name}", &inner[..index]))
+        }
+        None => Some(inner.to_string()),
     }
 }
 
@@ -633,6 +718,16 @@ fn split_ini_property(line: &str) -> Option<(String, String)> {
 /// rather than an invented shorter one.
 pub const CREDENTIAL_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Upper bound on captured `credential_process` stdout. The
+/// SDK buffers stdout unbounded (`executeCredentialProcess`
+/// grows a `bytes.Buffer` without limit,
+/// `provider.go:244-248`); the supervisor caps capture at
+/// 64 KiB (a real credentials payload is a few hundred
+/// bytes) and fails the leg past the cap rather than
+/// buffering arbitrarily. Output past the cap is drained
+/// and discarded so the child never blocks on a full pipe.
+pub const CREDENTIAL_PROCESS_MAX_OUTPUT: usize = 64 * 1024;
+
 /// Runs a profile `credential_process` command and parses
 /// its stdout credentials. Mirrors the SDK `processcreds`
 /// provider (`credentials/processcreds/provider.go`):
@@ -645,6 +740,14 @@ pub const CREDENTIAL_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// present `Expiration` (RFC 3339) is honored (`Retrieve`,
 /// `:186-231`).
 ///
+/// The whole execution — child exit *and* stdout EOF — is
+/// bounded by one deadline: the reader thread reports over
+/// a channel and the caller waits on it with
+/// `recv_timeout` for the remaining budget, never joining
+/// the reader. A grandchild that inherits the stdout pipe
+/// and outlives the shell therefore cannot hang resolution
+/// past the bound (the reader is detached on timeout).
+///
 /// Deviations forced by the `Option` chain shape (the SDK
 /// returns a provider error instead): a failed/timed-out
 /// process, unparseable or wrong-version output, missing
@@ -656,6 +759,16 @@ pub const CREDENTIAL_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// here matches the net effect for a fresh per-run
 /// resolution.
 fn run_credential_process(command: &str) -> Option<SigV4Credentials> {
+    run_credential_process_with_timeout(command, CREDENTIAL_PROCESS_TIMEOUT)
+}
+
+/// [`run_credential_process`] with an explicit execution
+/// bound (the test seam for the grandchild-holds-stdout and
+/// output-cap cases).
+fn run_credential_process_with_timeout(
+    command: &str,
+    timeout: Duration,
+) -> Option<SigV4Credentials> {
     use std::io::Read;
     use std::process::Stdio;
 
@@ -679,12 +792,36 @@ fn run_credential_process(command: &str) -> Option<SigV4Credentials> {
         .stdout(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+    // Reader thread: drain stdout to EOF, keeping at most
+    // the cap and flagging overflow; report over the channel
+    // so the caller waits with the shared deadline instead
+    // of joining (a grandchild holding the pipe open must
+    // not block past it).
+    let (sender, receiver) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+    std::thread::spawn(move || {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut overflow = false;
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let piece = &chunk[..read];
+                    if buf.len() < CREDENTIAL_PROCESS_MAX_OUTPUT {
+                        let room = CREDENTIAL_PROCESS_MAX_OUTPUT - buf.len();
+                        buf.extend_from_slice(&piece[..piece.len().min(room)]);
+                        if piece.len() > room {
+                            overflow = true;
+                        }
+                    } else {
+                        overflow = true;
+                    }
+                }
+            }
+        }
+        let _ = sender.send((buf, overflow));
     });
-    let deadline = std::time::Instant::now() + CREDENTIAL_PROCESS_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -692,9 +829,8 @@ fn run_credential_process(command: &str) -> Option<SigV4Credentials> {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    // The reader thread is detached, not
-                    // joined: a grandchild holding the stdout
-                    // pipe open must not block past the bound.
+                    // Receiver drops here; the reader thread
+                    // is detached and its send will fail.
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -706,8 +842,12 @@ fn run_credential_process(command: &str) -> Option<SigV4Credentials> {
             }
         }
     };
-    let output = reader.join().ok()?;
     if !status.success() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let (output, overflow) = receiver.recv_timeout(remaining).ok()?;
+    if overflow {
         return None;
     }
     parse_credential_process_output(&output)
@@ -728,7 +868,9 @@ fn parse_credential_process_output(output: &[u8]) -> Option<SigV4Credentials> {
         .get("SecretAccessKey")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())?;
-    if let Some(expiration) = value.get("Expiration") {
+    // A JSON null `Expiration` counts as absent (no expiry);
+    // any other non-string shape is malformed output.
+    if let Some(expiration) = value.get("Expiration").filter(|v| !v.is_null()) {
         let expiration = expiration.as_str()?;
         let expires_at = parse_rfc3339_unix_secs(expiration)?;
         let now = std::time::SystemTime::now()
@@ -775,7 +917,7 @@ fn parse_rfc3339_unix_secs(text: &str) -> Option<i64> {
     };
     if bytes[4] != b'-'
         || bytes[7] != b'-'
-        || bytes[10] != b'T'
+        || !(bytes[10] == b'T' || bytes[10] == b't')
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
@@ -807,7 +949,7 @@ fn parse_rfc3339_unix_secs(text: &str) -> Option<i64> {
         }
     }
     let offset_secs: i64 = match bytes.get(index) {
-        Some(b'Z') => {
+        Some(b'Z' | b'z') => {
             index += 1;
             0
         }
@@ -1972,6 +2114,268 @@ mod tests {
         let failing = env.write_executable("failing.sh", "#!/bin/sh\nexit 3\n");
         point_at(&env, &failing);
         assert_eq!(BedrockCredentials::resolve_chain(None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chain_partial_credentials_file_blocks_process_and_region() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("partial-blocks-all");
+        // The process would emit valid credentials if it ran;
+        // the partial-credentials error must stop it (and the
+        // region) before any leg consults the profile.
+        let script = env.write_executable(
+            "creds.sh",
+            "#!/bin/sh\necho '{\"Version\":1,\"AccessKeyId\":\"AKIDPROC\",\"SecretAccessKey\":\"proc-secret\"}'\n",
+        );
+        env.write("config", "[default]\nregion = eu-central-1\n");
+        env.write(
+            "credentials",
+            &format!(
+                "[default]\naws_access_key_id = AKIDONLY\ncredential_process = {}\n",
+                script.display()
+            ),
+        );
+        assert_eq!(BedrockCredentials::resolve_chain(None), None);
+        assert_eq!(
+            resolve_bedrock_region_with_option("", None, "us-east-1"),
+            "us-east-1"
+        );
+    }
+
+    #[test]
+    fn chain_config_one_sided_completed_by_credentials_pair() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("config-one-sided");
+        // Config side one-sided, credentials pair complete:
+        // the credentials section's (empty) error state
+        // replaces the config side's (`shared_config.go:843`)
+        // and the pair override supplies complete keys.
+        env.write(
+            "config",
+            "[default]\naws_access_key_id = AKIDCONFIGONLY\nregion = eu-west-1\n",
+        );
+        env.write(
+            "credentials",
+            "[default]\naws_access_key_id = AKIDCRED\naws_secret_access_key = cred-secret\n",
+        );
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDCRED", "cred-secret", None))
+        );
+        assert_eq!(
+            resolve_bedrock_region_with_option("", None, "us-east-1"),
+            "eu-west-1"
+        );
+    }
+
+    #[test]
+    fn chain_presence_merge_empty_credentials_values_clear_config() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("presence-merge");
+        env.write(
+            "config",
+            "[default]\naws_access_key_id = AKIDCONFIG\naws_secret_access_key = config-secret\naws_session_token = config-token\nregion = eu-west-1\n",
+        );
+        // Present-but-empty credentials values override
+        // (presence-based `mergeStringKey`): the empty token
+        // clears the config token, the empty region clears
+        // the config region.
+        env.write(
+            "credentials",
+            "[default]\naws_access_key_id = AKIDCRED\naws_secret_access_key = cred-secret\naws_session_token =\nregion =\n",
+        );
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDCRED", "cred-secret", None))
+        );
+        assert_eq!(
+            resolve_bedrock_region_with_option("", None, "us-east-1"),
+            "us-east-1"
+        );
+        // An empty access key in a present pair overrides to
+        // empty: completeness (`HasKeys`) then fails, so no
+        // static credentials — and no partial error either
+        // (both keys present), proven by the region still
+        // resolving from the config file.
+        env.write(
+            "credentials",
+            "[default]\naws_access_key_id =\naws_secret_access_key = cred-secret\n",
+        );
+        assert_eq!(BedrockCredentials::resolve_chain(None), None);
+        assert_eq!(
+            resolve_bedrock_region_with_option("", None, "us-east-1"),
+            "eu-west-1"
+        );
+    }
+
+    #[test]
+    fn chain_profile_name_is_full_remainder() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("profile-remainder");
+        env.write("config", "[profile a b c]\nregion = eu-central-1\n");
+        env.write(
+            "credentials",
+            "[a b c]\naws_access_key_id = AKIDABC\naws_secret_access_key = abc-secret\n",
+        );
+        env.set("AWS_PROFILE", "a b c");
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDABC", "abc-secret", None))
+        );
+        assert_eq!(
+            resolve_bedrock_region_with_option("", None, "us-east-1"),
+            "eu-central-1"
+        );
+    }
+
+    #[test]
+    fn chain_credentials_profile_prefixed_section_is_dropped() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("creds-profile-prefix");
+        // `[profile dev]` in the credentials file is dropped
+        // (`processCredentialsSections`), never a profile.
+        env.write(
+            "credentials",
+            "[profile dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = dev-secret\n",
+        );
+        env.set("AWS_PROFILE", "dev");
+        assert_eq!(BedrockCredentials::resolve_chain(None), None);
+    }
+
+    #[test]
+    fn chain_ini_column0_garbage_ignored_indented_continuation_appends() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("ini-garbage");
+        // `stray-garbage` at column 0 carries no separator:
+        // ignored entirely (SDK `asContinuation` requires
+        // leading whitespace). The indented line before it
+        // does continue the secret value.
+        env.write(
+            "credentials",
+            "[default]\naws_access_key_id = AKIDINI\naws_secret_access_key = part1\n indented-tail\nstray-garbage\naws_session_token = tok\n",
+        );
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDINI", "part1\nindented-tail", Some("tok")))
+        );
+    }
+
+    #[test]
+    fn chain_ini_crlf_and_duplicate_keys_last_wins() {
+        let _lock = lock_aws_env_for_tests();
+        let env = AwsChainEnv::isolated("ini-crlf");
+        env.write(
+            "credentials",
+            "[default]\r\naws_access_key_id = AKIDOLD\r\naws_access_key_id = AKIDNEW\r\naws_secret_access_key = crlf-secret\r\n",
+        );
+        assert_eq!(
+            BedrockCredentials::resolve_chain(None),
+            Some(sigv4("AKIDNEW", "crlf-secret", None))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_process_grandchild_holding_stdout_times_out_bounded() {
+        // The shell exits 0 at once, but a backgrounded
+        // grandchild inherits stdout and holds the pipe
+        // open past the bound: resolution must return at
+        // the deadline (reader detached), not hang on EOF.
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-bedrock-grandchild-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("creds.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n(sleep 5; echo late) &\necho '{\"Version\":1,\"AccessKeyId\":\"AKID\",\"SecretAccessKey\":\"s\"}'\n",
+        )
+        .expect("write script");
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&script)
+            .expect("stat script")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod script");
+        let started = std::time::Instant::now();
+        let result = run_credential_process_with_timeout(
+            &script.display().to_string(),
+            Duration::from_millis(300),
+        );
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result, None);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "grandchild stdout must not block past the bound: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_process_output_past_cap_fails_leg() {
+        // Valid JSON followed by >64KiB of trailing spaces
+        // (legal JSON whitespace): without the cap this
+        // would parse; the cap fails the leg instead.
+        let dir =
+            std::env::temp_dir().join(format!("crush-sup-bedrock-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("creds.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"Version\":1,\"AccessKeyId\":\"AKID\",\"SecretAccessKey\":\"s\"}'\nhead -c 70000 /dev/zero | tr '\\0' ' '\n",
+        )
+        .expect("write script");
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&script)
+            .expect("stat script")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod script");
+        let result = run_credential_process_with_timeout(
+            &script.display().to_string(),
+            Duration::from_secs(5),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn credential_process_null_expiration_and_lowercase_rfc3339() {
+        // JSON null Expiration counts as absent.
+        assert_eq!(
+            parse_credential_process_output(
+                b"{\"Version\":1,\"AccessKeyId\":\"AKID\",\"SecretAccessKey\":\"s\",\"Expiration\":null}"
+            ),
+            Some(SigV4Credentials {
+                access_key_id: "AKID".to_string(),
+                secret_access_key: "s".to_string(),
+                session_token: None,
+            })
+        );
+        // Lowercase `t` separator and `z` suffix parse.
+        assert_eq!(
+            parse_rfc3339_unix_secs("2023-11-14t22:13:20z"),
+            Some(1_700_000_000)
+        );
+    }
+
+    #[test]
+    fn shared_profile_debug_never_prints_secrets() {
+        let profile = SharedProfile {
+            access_key_id: Some("AKIDEXAMPLE".to_string()),
+            secret_access_key: Some("secret-value".to_string()),
+            session_token: Some("token-value".to_string()),
+            credential_process: Some("run --password hunter2".to_string()),
+            region: Some("eu-west-1".to_string()),
+        };
+        let rendered = format!("{profile:?}");
+        for secret in ["AKIDEXAMPLE", "secret-value", "token-value", "hunter2"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(rendered.contains("eu-west-1"), "{rendered}");
     }
 
     #[test]

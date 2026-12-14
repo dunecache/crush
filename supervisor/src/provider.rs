@@ -3212,6 +3212,9 @@ mod tests {
             std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", dir.join("credentials"));
             std::env::remove_var("AWS_PROFILE");
             std::env::remove_var("AWS_DEFAULT_PROFILE");
+            std::env::remove_var("AWS_ACCESS_KEY");
+            std::env::remove_var("AWS_SECRET_KEY");
+            std::env::remove_var("AWS_SESSION_TOKEN");
         }
         guard
     }
@@ -3325,13 +3328,52 @@ mod tests {
         unsafe { std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK") }
     }
 
+    /// RAII isolation for `aws_isolated_home`: restores every
+    /// saved env var and removes the temp dir on drop.
+    struct AwsIsolatedHome {
+        dir: std::path::PathBuf,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    /// Every env var `aws_isolated_home` saves and clears.
+    const AWS_ISOLATED_VARS: [&str; 13] = [
+        "HOME",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_ACCESS_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SECRET_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+    ];
+
+    impl Drop for AwsIsolatedHome {
+        fn drop(&mut self) {
+            unsafe {
+                for (name, value) in &self.saved {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     /// Points `HOME` and the AWS shared-file env vars at a fresh
     /// temp dir (and clears every AWS credential/region/profile
     /// env var) so resolution can never read a developer
-    /// `~/.aws`. Returns the dir; callers write `config` /
-    /// `credentials` fixtures into it. Callers hold
-    /// [`lock_bedrock_env`].
-    fn aws_isolated_home(tag: &str) -> std::path::PathBuf {
+    /// `~/.aws`. The returned guard restores the environment
+    /// and removes the temp dir on drop; callers write
+    /// `config` / `credentials` fixtures into `guard.dir`.
+    /// Callers hold [`lock_bedrock_env`].
+    fn aws_isolated_home(tag: &str) -> AwsIsolatedHome {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
@@ -3339,28 +3381,26 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp aws home");
+        let saved = AWS_ISOLATED_VARS
+            .iter()
+            .map(|name| (*name, std::env::var(name).ok()))
+            .collect::<Vec<_>>();
         let config = dir.join("config");
         let credentials = dir.join("credentials");
         unsafe {
             std::env::set_var("HOME", &dir);
             std::env::set_var("AWS_CONFIG_FILE", &config);
             std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", &credentials);
-            for name in [
-                "AWS_BEARER_TOKEN_BEDROCK",
-                "AWS_ACCESS_KEY_ID",
-                "AWS_ACCESS_KEY",
-                "AWS_SECRET_ACCESS_KEY",
-                "AWS_SECRET_KEY",
-                "AWS_SESSION_TOKEN",
-                "AWS_REGION",
-                "AWS_DEFAULT_REGION",
-                "AWS_PROFILE",
-                "AWS_DEFAULT_PROFILE",
-            ] {
-                std::env::remove_var(name);
+            for name in AWS_ISOLATED_VARS {
+                if !matches!(
+                    name,
+                    "HOME" | "AWS_CONFIG_FILE" | "AWS_SHARED_CREDENTIALS_FILE"
+                ) {
+                    std::env::remove_var(name);
+                }
             }
         }
-        dir
+        AwsIsolatedHome { dir, saved }
     }
 
     #[test]
@@ -3391,11 +3431,14 @@ mod tests {
         // Shared-file profile (Go `awsconfig.LoadDefaultConfig`
         // chain): credentials from the credentials file, region
         // from the config file's profile section.
-        let dir = aws_isolated_home("profile");
-        std::fs::write(dir.join("config"), "[profile dev]\nregion = eu-central-1\n")
-            .expect("write config fixture");
+        let home = aws_isolated_home("profile");
         std::fs::write(
-            dir.join("credentials"),
+            home.dir.join("config"),
+            "[profile dev]\nregion = eu-central-1\n",
+        )
+        .expect("write config fixture");
+        std::fs::write(
+            home.dir.join("credentials"),
             "[dev]\naws_access_key_id = AKIDPROFILE\naws_secret_access_key = profile-secret\n",
         )
         .expect("write credentials fixture");
