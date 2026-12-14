@@ -351,7 +351,8 @@ impl Provider for AnthropicProvider {
         // the async block through the shared T1 cache (exchange
         // failures surface here, never at resolution); `stream`
         // stays true (Go sets `params.Stream` before `sendVertex`);
-        // no `anthropic-version` HTTP header rides the route.
+        // the `anthropic-version` HTTP header rides the route
+        // (Go client-default stamp, added below).
         let vertex = self.vertex.clone();
         if vertex.is_some() {
             if let Some(obj) = body.as_object_mut() {
