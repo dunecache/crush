@@ -180,20 +180,33 @@ Known limitations / follow-ons (honest status):
   explicit non-port; the dangerous-command **blocklist** applies
   at the shell-*tool* layer (P4), not in this core (`execute`
   has since landed as its own tool — see the P4 bullet);
-  **pinentry/askpass env stripped, wrapper wiring deferred** —
-  Go's `withNonInteractiveEnv` replaces the integrated pinentry
-  (`GitWrapperEnv`) and ssh askpass (`AskpassEnv`) variables on
-  every shell execution when its integrations are enabled (in the
-  Go app/TUI process, whose dialogs serve the prompts over Go's
-  own wire); the Rust core strips exactly those seven redirect
-  keys from inherited and caller env (deletion, not blanking;
-  indexed `GIT_CONFIG_*_1+` survive inert without
-  `GIT_CONFIG_COUNT`, Go parity), so stale redirects from a
-  parent Go process never leak into Rust-spawned shells (hooks
-  included, via the same shell core). The wrapper/dialog wiring
-  itself (pinentry/askpass servers + hidden subcommands) is not
-  ported — the supervisor receives no integration state; prompts
-  in Rust-served shells use the system gpg/ssh defaults. The
+  **pinentry/askpass wiring landed** — integrated pinentry (JSON
+  prompt socket server, `__pinentry-gpg` loopback wrapper, env
+  injection; no Assuan server, mirroring Go) and integrated ssh
+  askpass (JSON prompt socket server, `__ssh-askpass` wrapper
+  program, prompt classification for password/passphrase/PIN/
+  confirm/touch, touch notices held until the helper disconnects)
+  are wired: both servers start once per server process (pinentry
+  gated by `pinentry_integrated`, default true; ssh askpass
+  unconditional, mirroring Go `app.go`), route prompts over the
+  live workspace prompt services with the zero-subscriber
+  `ErrNoPrompter` gate sampled before registering, and shell
+  children get the wrapper env (`GitWrapperEnv`/`AskpassEnv`)
+  replacing stale inherited values — the seven redirect keys are
+  stripped outright first (deletion, not blanking; indexed
+  `GIT_CONFIG_*_1+` survive inert without `GIT_CONFIG_COUNT`, Go
+  parity), then re-set from the live integrations when enabled
+  (hooks included, via the same shell core); when disabled or a
+  start fails, shells stay strip-only (warn and continue, as in
+  Go). Residuals: the `pinentry_cache_timeout` consumer is not
+  yet wired in production (cache semantics are ported and the
+  timeout is plumbed into the integration; #126); the
+  terminal-handover watcher and direct shell `gpg` interception
+  are not ported (only the git `gpg.program` wrapper route works;
+  plain fallback uses the agent's external pinentry); the
+  askpass driver-terminal (`/dev/tty`, sshpass) path is ported;
+  Windows n/a (unix-serving supervisor; Go disables both
+  integrations there). The
   shell ***tool* dispatch** over
   this runner landed in P4; first-message titling on the
   shell path falls back to **title-only** (`"$ <command>"` on an
