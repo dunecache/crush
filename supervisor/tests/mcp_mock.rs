@@ -1684,6 +1684,14 @@ struct HttpMock {
     requests: Arc<Mutex<Vec<HttpCaptured>>>,
     init_status: u16,
     sse_echo: bool,
+    /// Fix-round delays (ms) before answering initialize /
+    /// tools/call / DELETE (headers delayed while the request is
+    /// already recorded).
+    init_delay_ms: std::sync::atomic::AtomicU64,
+    echo_delay_ms: std::sync::atomic::AtomicU64,
+    delete_delay_ms: std::sync::atomic::AtomicU64,
+    /// Insert an empty-data SSE frame before the echo response.
+    sse_empty_frame: AtomicBool,
     extra_tool: Arc<AtomicBool>,
     get_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
     get_eof: Arc<AtomicBool>,
@@ -1758,6 +1766,10 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
         requests: Arc::new(Mutex::new(Vec::new())),
         init_status,
         sse_echo,
+        init_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        echo_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        delete_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        sse_empty_frame: AtomicBool::new(false),
         extra_tool: Arc::new(AtomicBool::new(false)),
         get_writer: Arc::new(tokio::sync::Mutex::new(None)),
         get_eof: Arc::new(AtomicBool::new(false)),
@@ -1835,6 +1847,10 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                 };
 
                 if method == "DELETE" {
+                    let delay = conn.delete_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
                     let _ = sock.write_all(&respond(204, "text/plain", &[], b"")).await;
                     return;
                 }
@@ -1867,6 +1883,18 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                     let payload = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
                     respond(200, "application/json", &session_hdr, payload.as_bytes())
                 };
+                if m == "initialize" {
+                    let delay = conn.init_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                }
+                if m == "tools/call" {
+                    let delay = conn.echo_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                }
                 let out: Vec<u8> = if m == "initialize" {
                     if conn.init_status != 200 {
                         respond(
@@ -1913,8 +1941,13 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                             "params": {"level": "info", "data": "working"},
                         });
                         let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        let empty = if conn.sse_empty_frame.load(Ordering::SeqCst) {
+                            "event: message\ndata:\n\n"
+                        } else {
+                            ""
+                        };
                         let payload = format!(
-                            "event: message\ndata: {note}\n\nevent: message\ndata: {resp}\n\n"
+                            "event: message\ndata: {note}\n\n{empty}event: message\ndata: {resp}\n\n"
                         );
                         respond(200, "text/event-stream", &session_hdr, payload.as_bytes())
                     } else {
@@ -2303,5 +2336,245 @@ async fn mcp_http_initialize_401_fails_cleanly() {
         inits <= 2,
         "no retry storm on 401 initialize: {inits} attempts"
     );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+// --- Fix round 1 (sync DELETE, POST timeout scoping, URL expansion) ---
+
+#[tokio::test]
+async fn mcp_http_sync_teardown_sends_delete() {
+    let mock = spawn_http_mock(200, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let token = CancellationToken::new();
+    let result = manager
+        .call_tool("remote", "echo", &json!({"text": "sync"}), &token)
+        .await
+        .expect("echo");
+    assert_eq!(result.content, "sync");
+
+    // Plain-thread teardown path (workspace delete / process exit):
+    // DELETE must still be sent with the session id.
+    manager.terminate_all_sync(Duration::from_secs(3));
+    let delete = wait_requests(&mock, |c| c.method == "DELETE", "sync DELETE teardown").await;
+    assert_eq!(
+        delete.header("mcp-session-id"),
+        Some("test-session-1"),
+        "DELETE headers: {:?}",
+        delete.headers
+    );
+    assert_eq!(delete.header("mcp-protocol-version"), Some("2025-11-25"));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_sync_teardown_delete_bounded_by_caller_budget() {
+    let mock = spawn_http_mock(200, false).await;
+    mock.delete_delay_ms.store(3000, Ordering::SeqCst);
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    // Caller budget (300ms) wins over the DELETE const and over the
+    // async path's 500ms floor: teardown returns within the bound
+    // even though the mock delays its DELETE response by 3s.
+    let started = Instant::now();
+    manager.terminate_all_sync(Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "sync teardown exceeded caller budget: {elapsed:?}"
+    );
+    let delete = wait_requests(&mock, |c| c.method == "DELETE", "delayed DELETE recorded").await;
+    assert_eq!(delete.header("mcp-session-id"), Some("test-session-1"));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_slow_echo_completes_beyond_handshake_bound() {
+    let mock = spawn_http_mock(200, false).await;
+    mock.echo_delay_ms.store(1200, Ordering::SeqCst);
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    // Handshake-class bound 300ms: initialize/ping are instant on
+    // the mock, but the 1.2s-delayed JSON echo must NOT be cut.
+    manager.set_http_handshake_timeout(Duration::from_millis(300));
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    let token = CancellationToken::new();
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(6),
+        manager.call_tool("remote", "echo", &json!({"text": "slow echo"}), &token),
+    )
+    .await
+    .expect("slow echo must not hang")
+    .expect("slow echo completes past handshake bound");
+    assert_eq!(result.content, "slow echo");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1000),
+        "echo really was delayed: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "session survives slow echo"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_slow_initialize_fails_within_handshake_bound() {
+    let mock = spawn_http_mock(200, false).await;
+    mock.init_delay_ms.store(3000, Ordering::SeqCst);
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_http_handshake_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    manager.start_all(&snap).await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "slow initialize bounded by handshake timeout: {elapsed:?}"
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("http post timed out"),
+        "handshake bound named: {err_text}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_url_env_expansion_connects() {
+    let mock = spawn_http_mock(200, false).await;
+    let addr = mock
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/mcp")
+        .to_string();
+    // SAFETY: unique var name for this test.
+    unsafe { std::env::set_var("CRUSH_MCP_HTTP_MOCK_ADDR", &addr) };
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "http",
+                "url": "http://${CRUSH_MCP_HTTP_MOCK_ADDR}/mcp",
+                "timeout": 5,
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let token = CancellationToken::new();
+    let result = manager
+        .call_tool("remote", "echo", &json!({"text": "expanded"}), &token)
+        .await
+        .expect("echo via expanded url");
+    assert_eq!(result.content, "expanded");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_url_expansion_error_fails_cleanly() {
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "http",
+                "url": "http://${CRUSH_MCP_HTTP_MISSING_URL_XYZ:?need the url set}/mcp",
+                "timeout": 5,
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("need the url set"),
+        "strict expansion error named: {err_text}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_sse_empty_data_frame_skipped() {
+    let mock = spawn_http_mock(200, true).await;
+    mock.sse_empty_frame.store(true, Ordering::SeqCst);
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let mut rx = manager
+        .subscribe_notifications("remote")
+        .expect("subscription");
+
+    let token = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.call_tool("remote", "echo", &json!({"text": "empty frame"}), &token),
+    )
+    .await
+    .expect("call with empty SSE frame must not hang")
+    .expect("call completes past empty frame");
+    assert_eq!(result.content, "empty frame");
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "empty frame did not fail the session"
+    );
+    let note = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("notification arrives")
+        .expect("open");
+    assert_eq!(note["method"], "notifications/logging/message");
     manager.shutdown_all(Duration::from_secs(2)).await;
 }

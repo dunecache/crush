@@ -96,13 +96,26 @@ pub const WRITER_QUEUE_CAPACITY: usize = 64;
 /// reply).
 pub const INCOMING_QUEUE_CAPACITY: usize = 64;
 
-/// Bounds one HTTP POST's wait for response headers (Go's default
-/// HTTP client has no total timeout; the session layer's own
-/// per-request timeouts bound handshake/ping traffic, and tool
-/// calls are bounded by the caller token). A slow tool whose
-/// server delays response headers beyond this fails the call —
-/// tune here if that bites in practice.
+/// Bounds the wait for response headers on handshake-class HTTP
+/// POSTs only (`initialize` and `ping` — the methods the session
+/// layer already bounds with `mcpTimeout`). All other methods are
+/// token-bound only, like stdio calls: a slow JSON tool call whose
+/// server delays response headers must not be cut here, and Go's
+/// default HTTP client has no such bound either. Overridable per
+/// manager via [`McpManager::set_http_handshake_timeout`] (test
+/// seam, mirroring `set_init_budget`).
 pub const HTTP_POST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// First protocol version without a standalone GET SSE stream
+/// (Go SDK `sessionUpdated` skip, `streamable.go:2143-2148`):
+/// date-based version strings compare lexicographically.
+pub const STANDALONE_SSE_REMOVED_VERSION: &str = "2026-07-28";
+
+/// True when the standalone GET SSE stream exists for a negotiated
+/// protocol version (removed at [`STANDALONE_SSE_REMOVED_VERSION`]).
+fn standalone_sse_supported(negotiated_version: &str) -> bool {
+    negotiated_version < STANDALONE_SSE_REMOVED_VERSION
+}
 
 /// TCP connect timeout for HTTP transports (`oauth_exchange`
 /// builder pattern: explicit client timeouts).
@@ -989,8 +1002,9 @@ trait McpTransport: Send + Sync {
     ) -> TransportFuture<'a, ()>;
     /// Synchronous twin of [`McpTransport::teardown`] for
     /// plain-thread teardown (no runtime): stdio signals the
-    /// process group with waitpid polling; HTTP cancels its
-    /// streams (the async DELETE is skipped — logged divergence).
+    /// process group with waitpid polling; HTTP sends the bounded
+    /// DELETE on a spawned blocking-client thread, then cancels
+    /// its streams.
     fn teardown_sync(&self, session: &ServerSession, timeout: Duration);
     /// Records the negotiated protocol version (HTTP sends it as
     /// `Mcp-Protocol-Version` on subsequent requests).
@@ -1085,6 +1099,9 @@ struct ServerSession {
     /// notifications), ping/renew, watcher subscriptions — is
     /// transport-independent; see [`McpTransport`].
     transport: AsyncMutex<Option<Arc<dyn McpTransport>>>,
+    /// Shared HTTP handshake/ping POST bound (manager seam,
+    /// [`McpManager::set_http_handshake_timeout`]).
+    http_handshake_timeout_ms: Arc<AtomicU64>,
     /// Set only by `fail_session_after_refresh`: this session was
     /// closed out by a failed refresh and must not lazily renew
     /// (Go removes it from the sessions registry). Distinct from
@@ -1118,12 +1135,14 @@ impl ServerSession {
         channel_tx: mpsc::Sender<ChannelPush>,
         channel_overrides: Arc<Mutex<Vec<String>>>,
         channel_dropped: Arc<AtomicU64>,
+        http_handshake_timeout_ms: Arc<AtomicU64>,
     ) -> Self {
         ServerSession {
             name,
             config,
             inner: Mutex::new(SessionInner::new()),
             transport: AsyncMutex::new(None),
+            http_handshake_timeout_ms,
             refresh_killed: AtomicBool::new(false),
             renew_lock: AsyncMutex::new(()),
             exit_notify: Notify::new(),
@@ -1882,6 +1901,10 @@ struct ManagerInner {
     /// Init-wait budget in milliseconds (seam for tests; default
     /// [`INIT_WAIT_BUDGET`]). One budget anchors every waiter.
     init_budget_ms: AtomicU64,
+    /// HTTP handshake/ping POST header bound in milliseconds
+    /// (seam for tests; default [`HTTP_POST_TIMEOUT`]). Shared
+    /// Arc with every session this manager creates.
+    http_handshake_timeout_ms: Arc<AtomicU64>,
     /// Serializes every mutating lifecycle op (start passes,
     /// `start_single_forced`, `disable_single`, `shutdown_all`):
     /// concurrent callers wait, then re-run only if their configs
@@ -1949,6 +1972,9 @@ impl McpManager {
                     _done_template: done_template,
                 }),
                 init_budget_ms: AtomicU64::new(INIT_WAIT_BUDGET.as_millis() as u64),
+                http_handshake_timeout_ms: Arc::new(AtomicU64::new(
+                    HTTP_POST_TIMEOUT.as_millis() as u64
+                )),
                 start_lock: AsyncMutex::new(()),
                 channel_tx,
                 channel_rx: Mutex::new(Some(channel_rx)),
@@ -2130,6 +2156,21 @@ impl McpManager {
         Duration::from_millis(self.inner.init_budget_ms.load(Ordering::SeqCst))
     }
 
+    /// Overrides the HTTP handshake/ping POST header bound for
+    /// sessions created from now on (seam for tests; production
+    /// default is [`HTTP_POST_TIMEOUT`]).
+    pub fn set_http_handshake_timeout(&self, bound: Duration) {
+        self.inner.http_handshake_timeout_ms.store(
+            bound.as_millis().min(u128::from(u64::MAX)) as u64,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Current HTTP handshake/ping POST header bound.
+    pub fn http_handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.inner.http_handshake_timeout_ms.load(Ordering::SeqCst))
+    }
+
     /// Waits for in-flight initialization, bounded by `budget`
     /// measured from arming (Go `WaitForInitBudget`): returns Ok
     /// when init completes, when it was never armed, or when the
@@ -2298,6 +2339,7 @@ impl McpManager {
                 manager.inner.channel_tx.clone(),
                 manager.inner.channel_overrides.clone(),
                 manager.inner.channel_dropped.clone(),
+                manager.inner.http_handshake_timeout_ms.clone(),
             ));
             lock(&manager.inner.sessions).insert(name.clone(), Arc::clone(&session));
 
@@ -2878,6 +2920,7 @@ impl McpManager {
             self.inner.channel_tx.clone(),
             self.inner.channel_overrides.clone(),
             self.inner.channel_dropped.clone(),
+            self.inner.http_handshake_timeout_ms.clone(),
         ));
         lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
         if !forced.is_stdio() && !forced.is_http() {
@@ -2939,6 +2982,7 @@ impl McpManager {
                 self.inner.channel_tx.clone(),
                 self.inner.channel_overrides.clone(),
                 self.inner.channel_dropped.clone(),
+                self.inner.http_handshake_timeout_ms.clone(),
             ));
             lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
             session
@@ -3472,6 +3516,9 @@ struct HttpTransport {
     cancel: CancellationToken,
     session: std::sync::Weak<ServerSession>,
     generation: u64,
+    /// Header-response bound applied ONLY to `initialize`/`ping`
+    /// POSTs (see [`HTTP_POST_TIMEOUT`]); other methods unbounded.
+    handshake_timeout: Duration,
     get_started: AtomicBool,
     /// Weak self-reference set at spawn (the installed
     /// `Arc<dyn McpTransport>` is the strong owner) so
@@ -3507,6 +3554,29 @@ impl HttpTransport {
         }
     }
 
+    /// Final header pairs for one request: non-reserved config
+    /// headers, then Accept (when given), session id, and
+    /// protocol version. Shared by the async builder path and the
+    /// blocking sync-teardown DELETE.
+    fn resolved_headers(&self, accept: Option<&str>) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| !is_reserved_http_header(name))
+            .cloned()
+            .collect();
+        if let Some(accept) = accept {
+            pairs.push(("accept".to_string(), accept.to_string()));
+        }
+        if let Some(sid) = self.session_id() {
+            pairs.push((HTTP_SESSION_ID_HEADER.to_string(), sid));
+        }
+        if let Some(pv) = lock(&self.protocol_version).clone() {
+            pairs.push((HTTP_PROTOCOL_VERSION_HEADER.to_string(), pv));
+        }
+        pairs
+    }
+
     /// Applies config + MCP headers to a request builder. Invalid
     /// header names/values (from expansion) are skipped with a log.
     fn apply_headers(
@@ -3515,32 +3585,14 @@ impl HttpTransport {
         accept: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let mut req = req;
-        for (name, value) in &self.headers {
-            if is_reserved_http_header(name) {
-                continue;
-            }
+        for (name, value) in self.resolved_headers(accept) {
             match (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_str(value),
+                reqwest::header::HeaderValue::from_str(&value),
             ) {
                 (Ok(n), Ok(v)) => req = req.header(n, v),
                 _ => eprintln!("MCP http: skipping invalid config header {name:?}"),
             }
-        }
-        if let Some(accept) = accept
-            && let Ok(v) = reqwest::header::HeaderValue::from_str(accept)
-        {
-            req = req.header(reqwest::header::ACCEPT, v);
-        }
-        if let Some(sid) = self.session_id()
-            && let Ok(v) = reqwest::header::HeaderValue::from_str(&sid)
-        {
-            req = req.header(HTTP_SESSION_ID_HEADER, v);
-        }
-        if let Some(pv) = lock(&self.protocol_version).clone()
-            && let Ok(v) = reqwest::header::HeaderValue::from_str(&pv)
-        {
-            req = req.header(HTTP_PROTOCOL_VERSION_HEADER, v);
         }
         req
     }
@@ -3790,9 +3842,14 @@ impl SseParser {
             }
             let line = String::from_utf8_lossy(&line).into_owned();
             if line.is_empty() {
-                if !self.data_lines.is_empty() && (self.event.is_empty() || self.event == "message")
-                {
-                    out.push(self.data_lines.join("\n"));
+                if self.event.is_empty() || self.event == "message" {
+                    let joined = self.data_lines.join("\n");
+                    // Empty-data events (priming frames) dispatch
+                    // nothing — Go skips them (`streamable.go`
+                    // processStream); feeding "" would fail decode.
+                    if !joined.is_empty() {
+                        out.push(joined);
+                    }
                 }
                 self.data_lines.clear();
                 self.event.clear();
@@ -3814,13 +3871,19 @@ impl SseParser {
 }
 
 /// Creates the streamable HTTP transport for a session and starts
-/// its dispatcher. Config headers are env-expanded here (the
-/// existing `expand_value` subset; `$(...)` stays literal — the
-/// pinned divergence documented on `expand_value`); headers whose
-/// expansion is empty are omitted (Go `config.MCPConfig` parity).
+/// its dispatcher. The URL and config headers are env-expanded
+/// here (the existing `expand_value` subset — same semantics as
+/// stdio command expansion, `$(...)` stays literal per the pinned
+/// divergence documented on `expand_value`; Go `ResolvedURL`/
+/// `ReresolvedHeaders` parity); headers whose expansion is empty
+/// are omitted (Go `config.MCPConfig` parity). Expansion or parse
+/// failure fails the connect cleanly with no transport installed.
 async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
     let config = &session.config;
-    let url = config.url.trim().to_string();
+    let url = expand_value(&config.url)
+        .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url: {e}")))?
+        .trim()
+        .to_string();
     if url.is_empty() {
         return Err(McpError::InvalidConfig(
             "mcp http config requires a non-empty 'url' field".to_string(),
@@ -3860,6 +3923,9 @@ async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpErr
         cancel: CancellationToken::new(),
         session: Arc::downgrade(session),
         generation,
+        handshake_timeout: Duration::from_millis(
+            session.http_handshake_timeout_ms.load(Ordering::SeqCst),
+        ),
         get_started: AtomicBool::new(false),
         self_weak: Mutex::new(None),
     });
@@ -3894,17 +3960,34 @@ impl McpTransport for HttpTransport {
             let mut req = self.client.post(&self.url).body(bytes);
             req = self.apply_headers(req, Some("application/json, text/event-stream"));
             req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
-            let resp = match tokio::time::timeout(HTTP_POST_TIMEOUT, req.send()).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
+            // Header bound applies ONLY to handshake-class methods
+            // (initialize/ping — the session layer bounds those
+            // with mcpTimeout too). Tool calls and everything else
+            // are token-bound only, like stdio: a slow JSON-mode
+            // server that delays response headers past the bound
+            // must not fail the call or the session.
+            let handshake_bounded = matches!(
+                parsed.get("method").and_then(Value::as_str),
+                Some("initialize" | "ping")
+            );
+            let sent = if handshake_bounded {
+                match tokio::time::timeout(self.handshake_timeout, req.send()).await {
+                    Ok(sent) => sent,
+                    Err(_) => {
+                        return Err(McpError::Transport(format!(
+                            "http post timed out after {}",
+                            format_go_duration(self.handshake_timeout)
+                        )));
+                    }
+                }
+            } else {
+                req.send().await
+            };
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
                     return Err(McpError::Transport(format!(
                         "failed to send mcp request: {e}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(McpError::Transport(format!(
-                        "http post timed out after {}",
-                        format_go_duration(HTTP_POST_TIMEOUT)
                     )));
                 }
             };
@@ -4040,11 +4123,60 @@ impl McpTransport for HttpTransport {
         })
     }
 
-    fn teardown_sync(&self, _session: &ServerSession, _timeout: Duration) {
-        // Plain-thread teardown has no runtime to drive the
-        // bounded async DELETE: cancel streams only (documented
-        // divergence; the server-side session expires on its own
-        // timeout). Async teardown paths send the DELETE.
+    fn teardown_sync(&self, _session: &ServerSession, timeout: Duration) {
+        // Bounded best-effort DELETE before cancel (same order as
+        // the async path), driven on a spawned std thread with a
+        // reqwest blocking client (bedrock `remote_client`
+        // pattern: blocking reqwest never runs on an async runtime
+        // thread — this thread only recv_timeouts). The bound is
+        // min(caller budget, HTTP_DELETE_TIMEOUT) with NO floor:
+        // the sync caller's budget always wins. Errors ignored.
+        if !self.session_missing.load(Ordering::SeqCst) && self.session_id().is_some() {
+            let bound = timeout.min(HTTP_DELETE_TIMEOUT);
+            if bound.is_zero() {
+                eprintln!("MCP http: session DELETE skipped (zero teardown budget)");
+            } else {
+                let url = self.url.clone();
+                let headers = self.resolved_headers(None);
+                let (tx, rx) = std::sync::mpsc::channel::<Result<u16, String>>();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<u16, String> {
+                        let client = reqwest::blocking::Client::builder()
+                            .timeout(bound)
+                            .build()
+                            .map_err(|e| e.to_string())?;
+                        let mut req = client.delete(&url);
+                        for (name, value) in &headers {
+                            if let (Ok(n), Ok(v)) = (
+                                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                                reqwest::header::HeaderValue::from_str(value),
+                            ) {
+                                req = req.header(n, v);
+                            }
+                        }
+                        let resp = req.send().map_err(|e| e.to_string())?;
+                        Ok(resp.status().as_u16())
+                    })();
+                    let _ = tx.send(result);
+                });
+                match rx.recv_timeout(bound) {
+                    Ok(Ok(status)) => {
+                        if !(200..300).contains(&status) {
+                            eprintln!("MCP http: session DELETE answered http {status}");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("MCP http: session DELETE failed (ignored): {e}");
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        eprintln!("MCP http: session DELETE timed out (ignored)");
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        eprintln!("MCP http: session DELETE worker exited (ignored)");
+                    }
+                }
+            }
+        }
         self.cancel.cancel();
     }
 
@@ -4053,6 +4185,16 @@ impl McpTransport for HttpTransport {
     }
 
     fn on_initialized(&self) {
+        // Go `sessionUpdated`: protocol >= 2026-07-28 removed the
+        // standalone GET stream — stay POST-only.
+        if let Some(version) = lock(&self.protocol_version).clone()
+            && !standalone_sse_supported(&version)
+        {
+            eprintln!(
+                "MCP http: standalone SSE stream skipped for protocol version {version} (removed in {STANDALONE_SSE_REMOVED_VERSION})"
+            );
+            return;
+        }
         if self.get_started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -4668,6 +4810,18 @@ mod tests {
     }
 
     #[test]
+    fn standalone_sse_version_gate_matches_go_sdk() {
+        // Legacy versions keep the standalone GET stream.
+        assert!(standalone_sse_supported("2025-11-25"));
+        assert!(standalone_sse_supported("2025-06-18"));
+        assert!(standalone_sse_supported("2026-07-27"));
+        // >= 2026-07-28 removed it (lexicographic date compare).
+        assert!(!standalone_sse_supported(STANDALONE_SSE_REMOVED_VERSION));
+        assert!(!standalone_sse_supported("2026-07-29"));
+        assert!(!standalone_sse_supported("2027-01-01"));
+    }
+
+    #[test]
     fn filter_tools_allow_then_deny() {
         let cfg = McpServerConfig {
             enabled_tools: vec!["a".into(), "b".into()],
@@ -4902,6 +5056,7 @@ mod tests {
             channel_tx,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(HTTP_POST_TIMEOUT.as_millis() as u64)),
         ));
         {
             let mut inner = lock(&session.inner);
