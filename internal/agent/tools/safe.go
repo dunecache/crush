@@ -586,7 +586,15 @@ func flagDenied(tok string, deny []string) bool {
 		return true
 	}
 	if strings.HasPrefix(tok, "--") {
-		return false
+		// git's parse-options accepts any unambiguous abbreviation of a
+		// long option (e.g. git grep --open-files-in-pa=cat means
+		// --open-files-in-pager=cat). Deny any prefix of a denied long
+		// flag, failing closed even when the abbreviation is ambiguous
+		// between several denied flags (#54).
+		name := flagName(tok)
+		return slices.ContainsFunc(deny, func(d string) bool {
+			return strings.HasPrefix(d, "--") && strings.HasPrefix(d, name)
+		})
 	}
 	for _, r := range tok[1:] {
 		if slices.Contains(deny, "-"+string(r)) {
