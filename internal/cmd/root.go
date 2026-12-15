@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -358,28 +359,40 @@ func supportsProgressBar() bool {
 	return isWindowsTerminal || xstrings.ContainsAnyOf(strings.ToLower(termProg), "ghostty", "iterm2", "rio")
 }
 
+// clientServerGOOS is the GOOS the unset client_server default is
+// evaluated against. It is a variable so tests can pin the Windows
+// default (local mode) on any host, mirroring the goos parameter of
+// [resolveSupervisorMode].
+var clientServerGOOS = runtime.GOOS
+
 // useClientServer reports whether to use the client/server architecture
-// without reading the config: when the CRUSH_CLIENT_SERVER environment
-// variable enables it, or when --host names a server to connect to.
+// without reading the config: when --host names a server to connect
+// to, or when the CRUSH_CLIENT_SERVER environment variable decides it.
+// With neither, it reports the unset default (on off Windows), which
+// only the no-config-reader callers observe.
 func useClientServer(cmd *cobra.Command) bool {
 	return cmd.Flags().Changed("host") || clientServerEnabled(nil)
 }
 
 // clientServerEnabled reports whether the client/server architecture is
 // on. The CRUSH_CLIENT_SERVER environment variable decides when set;
-// otherwise options.experimental.client_server does.
+// otherwise options.experimental.client_server does, with an unset
+// value defaulting on off Windows (see
+// [config.ExperimentalOptions.GetClientServerForGOOS]).
 func clientServerEnabled(opts *config.ExperimentalOptions) bool {
 	if v := os.Getenv("CRUSH_CLIENT_SERVER"); v != "" {
 		on, _ := strconv.ParseBool(v)
 		return on
 	}
-	return opts.GetClientServer()
+	return opts.GetClientServerForGOOS(clientServerGOOS)
 }
 
-// clientServerMode decides between local and client/server mode. When the
-// environment does not decide, it fully loads the config, which local mode
-// needs anyway, and returns the store for reuse (nil otherwise). --host
-// always picks client/server mode. When client/server mode wins, the
+// clientServerMode decides between local and client/server mode, by
+// precedence: --host, then CRUSH_CLIENT_SERVER, then an explicit
+// client_server config value, then the default (on off Windows). When
+// the environment does not decide, it fully loads the config, which
+// local mode needs anyway, and returns the store for reuse (nil
+// otherwise). When client/server mode wins, the
 // experimental options are exported so the server timeouts apply here and
 // in any server this process spawns; only then, and only if the
 // environment or --host chose the mode, is the config read a second,
@@ -406,7 +419,7 @@ func clientServerMode(cmd *cobra.Command) (bool, *config.ConfigStore, error) {
 		return false, nil, err
 	}
 	opts := store.Config().Options.Experimental
-	if !opts.GetClientServer() {
+	if !opts.GetClientServerForGOOS(clientServerGOOS) {
 		return false, store, nil
 	}
 	opts.ExportEnv()

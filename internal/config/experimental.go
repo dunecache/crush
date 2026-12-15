@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"os"
+	"runtime"
 	"strconv"
 )
 
@@ -18,10 +19,24 @@ func LoadExperimental(ctx context.Context, workingDir string) (*ExperimentalOpti
 	return cfg.Options.Experimental, nil
 }
 
-// GetClientServer reports whether client/server mode is configured on,
-// ignoring the environment.
+// GetClientServer reports whether client/server mode is on, ignoring
+// the environment. An explicit client_server value always wins; when
+// it is unset the mode defaults on off Windows and stays local on
+// Windows (pending Windows server support), so an unset config
+// auto-starts a server on Linux and macOS.
 func (e *ExperimentalOptions) GetClientServer() bool {
-	return e != nil && e.ClientServer != nil && *e.ClientServer
+	return e.GetClientServerForGOOS(runtime.GOOS)
+}
+
+// GetClientServerForGOOS is GetClientServer evaluated against an
+// explicit GOOS, so tests can pin the Windows default on any host.
+// It mirrors the goos parameter of the cmd package's supervisor-mode
+// resolver.
+func (e *ExperimentalOptions) GetClientServerForGOOS(goos string) bool {
+	if e != nil && e.ClientServer != nil {
+		return *e.ClientServer
+	}
+	return goos != "windows"
 }
 
 // GetDelegationTree reports whether the inline delegation tree is enabled.
