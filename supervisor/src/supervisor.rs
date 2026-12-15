@@ -4262,8 +4262,7 @@ impl Supervisor {
                 // Provider-executed calls are never repair-settled
                 // into a local tool message: their unpaired state
                 // (cancel between the call and result parts)
-                // replays as a lone web_search_call item or
-                // nothing, never a function_call_output.
+                // replays as nothing, never a function_call_output.
                 if tc.provider_executed {
                     continue;
                 }

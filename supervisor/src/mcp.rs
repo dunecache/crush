@@ -475,7 +475,7 @@ impl PartialEq for McpServerConfig {
 /// first successful authorization so later starts refresh without
 /// rediscovery. `auth_style` is the `golang.org/x/oauth2` style
 /// number (0 = auto-detect, 1 = in-header, 2 = in-params).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct McpOAuthClient {
     /// `client_id`.
     pub client_id: String,
@@ -487,6 +487,27 @@ pub struct McpOAuthClient {
     pub token_url: String,
     /// `auth_style`.
     pub auth_style: i64,
+}
+
+/// Manual `Debug`: the client secret is a credential and must never
+/// reach logs via `{:?}` formatting.
+impl std::fmt::Debug for McpOAuthClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpOAuthClient")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &if self.client_secret.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("auth_url", &self.auth_url)
+            .field("token_url", &self.token_url)
+            .field("auth_style", &self.auth_style)
+            .finish()
+    }
 }
 
 impl McpOAuthClient {
@@ -541,7 +562,7 @@ impl McpOAuthClient {
 /// Persisted MCP OAuth token (Go `oauth.Token` shape): `access_token`,
 /// `expires_in`, and `expires_at` always serialize; the rest are
 /// `omitempty`, mirroring the Go struct tags.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct McpOAuthToken {
     /// `access_token`.
     pub access_token: String,
@@ -553,10 +574,29 @@ pub struct McpOAuthToken {
     pub account_id: String,
     /// `expires_in` (seconds; drives the `IsExpired` buffer).
     pub expires_in: i64,
-    /// `expires_at` (unix seconds; 0 = already expired).
+    /// `expires_at` (unix seconds; 0 = no expiry was granted, which
+    /// the MCP token path treats as never-expired — see
+    /// `is_expired_at`).
     pub expires_at: i64,
     /// `client`: registration + endpoints captured at authorization.
     pub client: Option<McpOAuthClient>,
+}
+
+/// Manual `Debug`: access/refresh/id tokens are credentials and must
+/// never reach logs via `{:?}` formatting.
+impl std::fmt::Debug for McpOAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |s: &str| if s.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("McpOAuthToken")
+            .field("access_token", &redacted(&self.access_token))
+            .field("refresh_token", &redacted(&self.refresh_token))
+            .field("id_token", &redacted(&self.id_token))
+            .field("account_id", &self.account_id)
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field("client", &self.client)
+            .finish()
+    }
 }
 
 impl McpOAuthToken {
@@ -629,6 +669,16 @@ impl McpOAuthToken {
     }
 
     fn is_expired_at(&self, now: i64) -> bool {
+        // Go `oauth2.Token.expired` (x/oauth2): a zero Expiry is
+        // never expired. Tokens minted without `expires_in` carry
+        // `expires_at = 0` (`build_grant_token`); without this guard
+        // they read permanently expired and every request would
+        // re-exchange/re-refresh. MCP path only — the provider
+        // token check (`provider::oauth_token_is_expired`) keeps
+        // Go `oauth.Token.IsExpired` semantics for provider tokens.
+        if self.expires_at == 0 {
+            return false;
+        }
         let buffer = (self.expires_in / 10).max(30);
         now >= self.expires_at - buffer
     }
@@ -1328,6 +1378,12 @@ struct SessionInner {
     /// the 401 refresh-once bound holds per token, not per
     /// handler instance).
     oauth_refreshed_access: String,
+    /// The stored token was cleared as dead (revoked/`invalid_grant`
+    /// — Go `clearOAuthToken`): handler spawns must not resurrect
+    /// it from the session's stale config copy on renew. Set by
+    /// the handler clearer path, cleared when a token is persisted
+    /// or re-seeded from a fresh snapshot pass.
+    oauth_token_cleared: bool,
 }
 
 impl SessionInner {
@@ -1355,6 +1411,7 @@ impl SessionInner {
             channel_gate_pending: Vec::new(),
             oauth_token: None,
             oauth_refreshed_access: String::new(),
+            oauth_token_cleared: false,
         }
     }
 }
@@ -1387,9 +1444,10 @@ struct ServerSession {
     /// when a new connect episode starts (`connect`).
     refresh_killed: AtomicBool,
     renew_lock: AsyncMutex<()>,
-    /// Serializes user-triggered `authenticate` episodes for this
-    /// server (Go `BeginAuth`'s per-server suppress lock): a second
-    /// caller waits, then observes the landed state.
+    /// User-triggered `authenticate` admission for this server
+    /// (Go `BeginAuth`'s per-server suppress lock): TryLock-only —
+    /// a second concurrent caller fails immediately with
+    /// `already has an authentication in progress`.
     auth_lock: AsyncMutex<()>,
     /// Live OAuth handler built at transport spawn (any state);
     /// `auth_url` reads its recorded flight URL (Go `MCPAuthURL`).
@@ -1897,6 +1955,23 @@ async fn terminate_transport(
     immediate_kill: bool,
     reason: &str,
 ) {
+    terminate_transport_inner(session, timeout, immediate_kill, reason, None).await;
+}
+
+/// [`terminate_transport`] with an optional episode guard on the
+/// OAuth handler close (I4): a losing connect episode must not
+/// close the handler a winning episode registered meanwhile —
+/// that would settle the winner's in-flight flight with
+/// `OAuth callback listener closed`. Only when the session's
+/// current episode is still `expected_episode` (or no guard is
+/// given) is the currently-registered handler closed.
+async fn terminate_transport_inner(
+    session: &Arc<ServerSession>,
+    timeout: Duration,
+    immediate_kill: bool,
+    reason: &str,
+    expected_episode: Option<u64>,
+) {
     let pending: Vec<oneshot::Sender<Result<Value, McpError>>> = {
         let mut inner = lock(&session.inner);
         inner.shutdown = true;
@@ -1915,8 +1990,14 @@ async fn terminate_transport(
         token.cancel();
     }
     // Settle any in-flight OAuth flight (Go `clearMCPData` closes
-    // the handler): the callback listener drops promptly.
-    if let Some(handler) = lock(&session.oauth_handler).clone() {
+    // the handler): the callback listener drops promptly. Guarded
+    // on the connect-error path (see `terminate_transport_inner`):
+    // a superseded episode leaves the winner's handler alone.
+    let close_handler = match expected_episode {
+        None => true,
+        Some(episode) => lock(&session.inner).episode == episode,
+    };
+    if close_handler && let Some(handler) = lock(&session.oauth_handler).clone() {
         handler.close();
     }
     // Retire reader/waiter/dispatcher tasks from this generation.
@@ -2235,6 +2316,9 @@ struct ManagerInner {
     ///
     /// Lock ordering: `start_lock` -> per-session `renew_lock` ->
     /// `SessionInner` mutex (leaf, never held across an await).
+    /// `authenticate` takes `auth_lock` (TryLock) before
+    /// `start_lock`; no other path takes `auth_lock`, so that
+    /// order is uncontended.
     /// `connect` itself acquires neither async lock — start
     /// passes hold `start_lock` across their connect tasks and
     /// the renew path holds `renew_lock` across its connect — and
@@ -2672,6 +2756,9 @@ impl McpManager {
                         if inner.oauth_token != config.oauth_token {
                             inner.oauth_token.clone_from(&config.oauth_token);
                         }
+                        // A fresh snapshot token supersedes an
+                        // earlier in-session clear.
+                        inner.oauth_token_cleared = false;
                     }
                     continue;
                 }
@@ -3474,12 +3561,20 @@ impl McpManager {
     }
 
     /// Runs the user-triggered OAuth flow for one server (Go
-    /// `AuthenticateMCP` / `BeginAuth`): an interactive connect
-    /// whose 401 starts the single authorization flight (browser
-    /// suppressed — the caller surfaces `auth_url`), persists the
-    /// token through the saver, and lands Ready without a restart.
-    /// Serialized per server (Go's per-server suppress lock):
-    /// concurrent callers wait, then observe the landed state.
+    /// `BeginAuth`): an interactive connect whose 401 starts the
+    /// single authorization flight (browser suppressed — the
+    /// caller surfaces `auth_url`), persists the token through
+    /// the saver, and lands Ready without a restart.
+    ///
+    /// Concurrency parity with Go: acquisition is a TryLock — a
+    /// second concurrent caller fails immediately with
+    /// `mcp '<name>' already has an authentication in progress`
+    /// (never waits, never starts a second flight). There is no
+    /// Ready shortcut: Go always runs `runAuthFlow`, so a
+    /// Ready-but-revoked server re-authenticates here too. The
+    /// flow also holds `start_lock`, serializing it against
+    /// start passes so a racing pass cannot replace the session
+    /// (and close this flight's handler) mid-authentication.
     /// Errors carry Go's `mcp '<name>' ...` texts for the auth
     /// endpoint validation; flight failures park `NeedsAuth`.
     pub async fn authenticate(
@@ -3517,14 +3612,26 @@ impl McpManager {
         if token.is_cancelled() {
             return Err(McpError::Cancelled);
         }
-        let _guard = tokio::select! {
+        // Go `BeginAuth` TryLock (`init.go:893-895`): a concurrent
+        // authentication is an immediate error, not a wait and not
+        // a silent second flight. Taken before `start_lock` so a
+        // concurrent second caller errors immediately even though
+        // the winner must still serialize against start passes;
+        // no other path takes both locks, so the order cannot
+        // deadlock.
+        let _auth_guard = match session.auth_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(McpError::InvalidConfig(format!(
+                    "mcp '{name}' already has an authentication in progress"
+                )));
+            }
+        };
+        let _start_guard = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(McpError::Cancelled),
-            guard = session.auth_lock.lock() => guard,
+            guard = self.inner.start_lock.lock() => guard,
         };
-        if session.state_info().0 == McpState::Ready {
-            return Ok(());
-        }
         if session.config.disabled {
             // Go AuthenticateMCP connects through a fresh
             // forced-style session; mirror by swapping in a
@@ -4028,12 +4135,15 @@ const OAUTH_STYLE_PARAMS: i64 = 2;
 
 /// Random 32-byte base64url token (PKCE verifier / state material).
 /// `oauth2.GenerateVerifier` is 32 random bytes, base64url-encoded.
-fn random_b64url() -> String {
+/// RNG failure is an error, never a silently weak zero verifier/state.
+fn random_b64url() -> Result<String, String> {
     use base64::Engine;
     use ring::rand::SecureRandom;
     let mut buf = [0u8; 32];
-    let _ = ring::rand::SystemRandom::new().fill(&mut buf);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| "failed to generate random bytes for OAuth verifier/state".to_string())?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
 
 fn pkce_s256_challenge(verifier: &str) -> String {
@@ -4176,6 +4286,37 @@ struct ProtectedResource {
     scopes_supported: Vec<String>,
 }
 
+/// SDK `protectedResourceMetadataURLs`
+/// (`authorization_code.go:465-492`): challenge URL first
+/// (resource = request URL, untrimmed), then the path-inserted
+/// well-known (`TrimLeft(path, "/")` only — a trailing slash in the
+/// server path survives into both the candidate URL and the
+/// expected resource), then the root well-known (resource = the
+/// request URL with an empty path, i.e. the bare origin).
+fn protected_resource_metadata_urls(
+    metadata_url: &str,
+    resource_url: &str,
+) -> Vec<(String, String)> {
+    let mut urls: Vec<(String, String)> = Vec::new();
+    if !metadata_url.is_empty() {
+        urls.push((metadata_url.to_string(), resource_url.to_string()));
+    }
+    let Ok(parsed) = reqwest::Url::parse(resource_url) else {
+        return urls;
+    };
+    let origin = parsed.origin().ascii_serialization();
+    let path = parsed.path().trim_start_matches('/');
+    urls.push((
+        format!("{origin}/.well-known/oauth-protected-resource/{path}"),
+        resource_url.to_string(),
+    ));
+    urls.push((
+        format!("{origin}/.well-known/oauth-protected-resource"),
+        origin,
+    ));
+    urls
+}
+
 /// PRM discovery in SDK order (`getProtectedResourceMetadata`):
 /// challenge `resource_metadata` URL, path-inserted well-known,
 /// root well-known — first response whose `resource` matches the
@@ -4187,32 +4328,11 @@ async fn fetch_protected_resource(
     server_url: &str,
     challenge: &WwwAuthenticate,
 ) -> Result<ProtectedResource, String> {
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    if !challenge.metadata_url.is_empty() {
-        candidates.push((challenge.metadata_url.clone(), server_url.to_string()));
-    }
     let Ok(parsed) = reqwest::Url::parse(server_url) else {
         return Err(format!("failed to parse MCP server URL: {server_url:?}"));
     };
     let origin = parsed.origin().ascii_serialization();
-    // Rust `Url` reports an empty path as "/" (Go reports "");
-    // trim both sides so a root server yields no trailing slash.
-    let path_suffix = parsed.path().trim_matches('/');
-    if path_suffix.is_empty() {
-        candidates.push((
-            format!("{origin}/.well-known/oauth-protected-resource"),
-            origin.clone(),
-        ));
-    } else {
-        candidates.push((
-            format!("{origin}/.well-known/oauth-protected-resource/{path_suffix}"),
-            server_url.to_string(),
-        ));
-    }
-    candidates.push((
-        format!("{origin}/.well-known/oauth-protected-resource"),
-        origin.clone(),
-    ));
+    let candidates = protected_resource_metadata_urls(&challenge.metadata_url, server_url);
     for (url, resource) in &candidates {
         if !is_https_or_loopback(url) {
             continue;
@@ -4299,6 +4419,33 @@ fn string_list(value: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// SDK `authorizationServerMetadataURLs` (`auth/shared.go:40-72`):
+/// a root issuer tries the bare well-knowns; a path issuer tries
+/// path-insertion for both documents (`TrimLeft(path, "/")` — a
+/// trailing slash survives), then the path-appended OIDC document
+/// (`Trim(path, "/")` both sides). Rust `Url` reports an empty
+/// path as `/`, so `/` reads as root here (Go's insertion branch
+/// for a literal `/` path is indistinguishable through `Url`).
+fn authorization_server_metadata_urls(issuer_url: &str) -> Vec<String> {
+    let Ok(parsed) = reqwest::Url::parse(issuer_url) else {
+        return Vec::new();
+    };
+    let origin = parsed.origin().ascii_serialization();
+    let path_left = parsed.path().trim_start_matches('/');
+    if path_left.is_empty() {
+        return vec![
+            format!("{origin}/.well-known/oauth-authorization-server"),
+            format!("{origin}/.well-known/openid-configuration"),
+        ];
+    }
+    let path_both = parsed.path().trim_matches('/');
+    vec![
+        format!("{origin}/.well-known/oauth-authorization-server/{path_left}"),
+        format!("{origin}/.well-known/openid-configuration/{path_left}"),
+        format!("{origin}/{path_both}/.well-known/openid-configuration"),
+    ]
+}
+
 /// AS metadata discovery (`GetAuthServerMetadata`): well-known
 /// candidates per issuer path shape; 4xx tries the next candidate,
 /// issuer mismatch / missing PKCE / dangerous endpoint URLs are
@@ -4317,24 +4464,9 @@ async fn fetch_auth_server_meta(
         token_endpoint_auth_methods_supported: Vec::new(),
         iss_supported: false,
     };
-    let Ok(parsed) = reqwest::Url::parse(issuer) else {
-        return Ok(fallback(issuer));
-    };
-    let origin = parsed.origin().ascii_serialization();
-    let mut candidates: Vec<String> = Vec::new();
-    // Rust `Url` reports an empty path as "/" (Go reports "");
-    // trim both sides so root issuers get the bare well-knowns.
-    let path = parsed.path().trim_matches('/');
-    if path.is_empty() {
-        candidates.push(format!("{origin}/.well-known/oauth-authorization-server"));
-        candidates.push(format!("{origin}/.well-known/openid-configuration"));
-    } else {
-        candidates.push(format!(
-            "{origin}/.well-known/oauth-authorization-server/{path}"
-        ));
-        candidates.push(format!("{origin}/.well-known/openid-configuration/{path}"));
-        candidates.push(format!("{origin}/{path}/.well-known/openid-configuration"));
-    }
+    // An unparseable issuer yields no candidates and the
+    // predefined-endpoint fallback below (Go parity).
+    let candidates = authorization_server_metadata_urls(issuer);
     for url in &candidates {
         if !is_https_or_loopback(url) {
             return Err(format!("metadataURL: {url} is not https or loopback"));
@@ -4521,32 +4653,56 @@ impl std::fmt::Display for TokenGrantError {
 }
 
 /// One form grant against the token endpoint (code exchange and
-/// refresh share the client-auth application). Auto-detect with a
-/// secret uses the header style (the `x/oauth2` first try).
+/// refresh share the client-auth application). Auto-detect
+/// (`auth_style == 0`) with a secret probes like `x/oauth2`
+/// `RetrieveToken` (`token.go:215-245`): try Basic in the header
+/// first, and on any failure retry with the credentials in the
+/// form params — post-only endpoints reject the header attempt.
 async fn post_token_grant(
     client: &reqwest::Client,
     token_url: &str,
     resolved: &ResolvedClient,
     form: &[(String, String)],
 ) -> Result<TokenGrantResponse, TokenGrantError> {
-    let mut pairs: Vec<(String, String)> = form.to_vec();
-    let mut basic = false;
-    match resolved.auth_style {
-        x if x == OAUTH_STYLE_HEADER => basic = true,
-        x if x == OAUTH_STYLE_PARAMS => {
-            pairs.push(("client_id".to_string(), resolved.client_id.clone()));
-            if !resolved.client_secret.is_empty() {
-                pairs.push(("client_secret".to_string(), resolved.client_secret.clone()));
-            }
+    // Attempts as (extra form pairs, use Basic header): the
+    // auto-detect probe gets both entries, every pinned style one.
+    let params_pairs = |include_secret: bool| {
+        let mut extra = vec![("client_id".to_string(), resolved.client_id.clone())];
+        if include_secret && !resolved.client_secret.is_empty() {
+            extra.push(("client_secret".to_string(), resolved.client_secret.clone()));
         }
-        _ => {
-            if resolved.client_secret.is_empty() {
-                pairs.push(("client_id".to_string(), resolved.client_id.clone()));
-            } else {
-                basic = true;
-            }
+        extra
+    };
+    let attempts: Vec<(Vec<(String, String)>, bool)> = match resolved.auth_style {
+        x if x == OAUTH_STYLE_HEADER => vec![(Vec::new(), true)],
+        x if x == OAUTH_STYLE_PARAMS => vec![(params_pairs(true), false)],
+        _ if resolved.client_secret.is_empty() => vec![(params_pairs(false), false)],
+        _ => vec![(Vec::new(), true), (params_pairs(true), false)],
+    };
+    let mut last_err: Option<TokenGrantError> = None;
+    for (extra, basic) in attempts {
+        match post_token_grant_once(client, token_url, resolved, form, &extra, basic).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => last_err = Some(e),
         }
     }
+    Err(last_err
+        .unwrap_or_else(|| TokenGrantError::Other("token request made no attempt".to_string())))
+}
+
+/// One token-endpoint attempt with a fixed client-auth style.
+/// Split out of `post_token_grant` so the auto-detect probe can
+/// retry the other style without duplicating the wire handling.
+async fn post_token_grant_once(
+    client: &reqwest::Client,
+    token_url: &str,
+    resolved: &ResolvedClient,
+    form: &[(String, String)],
+    extra: &[(String, String)],
+    basic: bool,
+) -> Result<TokenGrantResponse, TokenGrantError> {
+    let mut pairs: Vec<(String, String)> = form.to_vec();
+    pairs.extend(extra.iter().cloned());
     let mut body = String::new();
     for (k, v) in &pairs {
         if !body.is_empty() {
@@ -4685,6 +4841,12 @@ struct OAuthFlight {
     finished: Mutex<Option<Result<(), String>>>,
     finished_notify: Notify,
     joined: AtomicU64,
+    /// Flight-scoped cancellation (Go creator-context cancel
+    /// settles the receiver): cancelled by the creator guard when
+    /// the flight-creator future drops, and by nothing else. The
+    /// detached flight task races its callback wait against this
+    /// token; the listener loop observes it and releases the port.
+    cancel: CancellationToken,
 }
 
 impl OAuthFlight {
@@ -4695,6 +4857,7 @@ impl OAuthFlight {
             finished: Mutex::new(None),
             finished_notify: Notify::new(),
             joined: AtomicU64::new(0),
+            cancel: CancellationToken::new(),
         })
     }
 
@@ -4729,6 +4892,21 @@ impl OAuthFlight {
     }
 }
 
+/// Drops the flight-creator future's claim: cancelling the
+/// flight-scoped token settles the detached flight task (listener
+/// released, port freed, waiters errored) — Go's receiver settle on
+/// creator-context cancellation. Held only by the creator's
+/// `authorize` future while it awaits the finished outcome.
+struct FlightCreatorGuard {
+    cancel: CancellationToken,
+}
+
+impl Drop for FlightCreatorGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 struct OAuthHandlerState {
     cached: Option<McpOAuthToken>,
     auth_url: String,
@@ -4753,7 +4931,12 @@ struct McpOAuthHandler {
     name: String,
     server_url: String,
     interactive: bool,
-    callback_port: i64,
+    /// Pinned callback port (Go `receiver.fixedPort`): resolved at
+    /// handler construction (config port, else the first free
+    /// 40704-40713 candidate) so every flight's redirect URI is
+    /// stable — a persisted DCR client's registered redirect URI
+    /// stays valid across flights and restarts of the handler.
+    callback_port: u16,
     preregistered: Option<McpOAuthClient>,
     saver: Option<McpOAuthSaver>,
     clearer: Option<McpOAuthClearer>,
@@ -4765,7 +4948,7 @@ struct McpOAuthHandler {
     /// fixed-port bind race cannot fail a would-be joiner.
     flight_lock: AsyncMutex<()>,
     refresh_lock: AsyncMutex<()>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     flight_timeout_ms: Arc<AtomicU64>,
 }
@@ -4776,7 +4959,7 @@ impl McpOAuthHandler {
         name: String,
         server_url: String,
         interactive: bool,
-        callback_port: i64,
+        callback_port: u16,
         preregistered: Option<McpOAuthClient>,
         saved: Option<McpOAuthToken>,
         refreshed_access: String,
@@ -4817,7 +5000,7 @@ impl McpOAuthHandler {
             flight: Mutex::new(None),
             flight_lock: AsyncMutex::new(()),
             refresh_lock: AsyncMutex::new(()),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             close_notify: Arc::new(Notify::new()),
             flight_timeout_ms,
         })
@@ -4857,7 +5040,9 @@ impl McpOAuthHandler {
             state.cached = Some(tok.clone());
         }
         if let Some(session) = self.session.upgrade() {
-            lock(&session.inner).oauth_token = Some(tok.clone());
+            let mut inner = lock(&session.inner);
+            inner.oauth_token = Some(tok.clone());
+            inner.oauth_token_cleared = false;
         }
         if let Some(saver) = &self.saver {
             saver(&self.name, tok);
@@ -4875,6 +5060,7 @@ impl McpOAuthHandler {
             let mut inner = lock(&session.inner);
             inner.oauth_token = None;
             inner.oauth_refreshed_access.clear();
+            inner.oauth_token_cleared = true;
         }
         if let Some(clearer) = &self.clearer {
             clearer(&self.name);
@@ -4908,9 +5094,18 @@ impl McpOAuthHandler {
             Ok(fresh) => Ok(Some(fresh)),
             Err(TokenGrantError::Invalid(e)) => {
                 self.clear_stored();
-                Err(McpError::OAuthRequired(format!(
-                    "oauth token refresh failed: {e}"
-                )))
+                if self.interactive {
+                    // Go streamable/SSE parity: an `invalid_grant`
+                    // on refresh skips the header and the transport's
+                    // own 401 drives `Authorize` in the same call —
+                    // surfacing OAuthRequired here would force the
+                    // caller to retry the whole request.
+                    Ok(None)
+                } else {
+                    Err(McpError::OAuthRequired(format!(
+                        "oauth token refresh failed: {e}"
+                    )))
+                }
             }
             Err(TokenGrantError::Other(e)) => Err(McpError::Transport(format!(
                 "oauth token refresh failed: {e}"
@@ -4927,7 +5122,7 @@ impl McpOAuthHandler {
     /// SDK); a second 401 after a fresh token is the caller's
     /// error outcome, never another retry.
     async fn bearer_after_401(
-        &self,
+        self: &Arc<Self>,
         status: u16,
         www_authenticate: &[String],
         cancel: &CancellationToken,
@@ -4947,9 +5142,18 @@ impl McpOAuthHandler {
         }
         match self.refresh_for_retry().await? {
             Some(tok) => Ok(Some(tok.access_token)),
-            None => Err(McpError::OAuthRequired(
-                "interactive OAuth authorization required".to_string(),
-            )),
+            None => {
+                // Background revoke (no refresh token, or the
+                // just-refreshed token still draws 401): the stored
+                // token is dead — clear it before parking NeedsAuth
+                // (Go `clearOAuthToken` on ErrInteractiveAuthRequired).
+                if self.cached_token().is_some() {
+                    self.clear_stored();
+                }
+                Err(McpError::OAuthRequired(
+                    "interactive OAuth authorization required".to_string(),
+                ))
+            }
         }
     }
 
@@ -5036,8 +5240,18 @@ impl McpOAuthHandler {
     /// wait → exchange → persist. Background handlers refuse
     /// instantly (Go `ErrInteractiveAuthRequired`); interactive
     /// ones join or create the single flight.
+    ///
+    /// The creator's flight runs in a supervised detached task
+    /// (the item-1 singleflight finisher pattern): the creator
+    /// handler future only awaits the shared finished outcome, so
+    /// a dropped/disconnected creator future cannot strand the
+    /// listener — its [`FlightCreatorGuard`] cancels the
+    /// flight-scoped token on drop, the task settles (releasing
+    /// the pinned callback port), and every waiter errors. Normal
+    /// completion drops the guard after settlement, which is a
+    /// no-op.
     async fn authorize(
-        &self,
+        self: &Arc<Self>,
         challenge: &WwwAuthenticate,
         cancel: &CancellationToken,
     ) -> Result<(), McpError> {
@@ -5061,18 +5275,44 @@ impl McpOAuthHandler {
                 Err(e) => Err(McpError::OAuthFailed(e)),
             };
         }
-        let result = self.run_flight(&flight, port, challenge, cancel).await;
-        match &result {
-            Ok(_) => flight.settle_finished(Ok(())),
-            Err(e) => flight.settle_finished(Err(e.to_string())),
-        }
-        {
-            let mut slot = lock(&self.flight);
-            if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+        // Dropping this future (client disconnect, authenticate
+        // task abort) cancels the flight for every waiter — Go's
+        // creator-context-cancel receiver settle.
+        let _creator_guard = FlightCreatorGuard {
+            cancel: flight.cancel.clone(),
+        };
+        let handler = Arc::clone(self);
+        let flight_t = Arc::clone(&flight);
+        let challenge = challenge.clone();
+        let flight_cancel = flight.cancel.clone();
+        tokio::spawn(async move {
+            let inner = tokio::spawn({
+                let handler = Arc::clone(&handler);
+                let flight_inner = Arc::clone(&flight_t);
+                let challenge = challenge.clone();
+                let flight_cancel = flight_cancel.clone();
+                async move {
+                    handler
+                        .run_flight(&flight_inner, port, &challenge, &flight_cancel)
+                        .await
+                }
+            });
+            let outcome = match inner.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) if e.is_panic() => Err("oauth flight panicked".to_string()),
+                Err(_) => Err("oauth flight lost".to_string()),
+            };
+            flight_t.settle_finished(outcome);
+            let mut slot = lock(&handler.flight);
+            if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight_t)) {
                 *slot = None;
             }
+        });
+        match self.await_finished(&flight, cancel).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(McpError::OAuthFailed(e)),
         }
-        result.map(|_| ())
     }
 
     async fn begin_flight(&self) -> Result<(Arc<OAuthFlight>, bool, u16), McpError> {
@@ -5084,11 +5324,10 @@ impl McpOAuthHandler {
                 return Ok((Arc::clone(flight), false, 0));
             }
         }
-        let bind_port: u16 = if self.callback_port > 0 {
-            self.callback_port.min(65_535) as u16
-        } else {
-            0
-        };
+        // The port is pinned at handler construction (never 0), so
+        // the redirect URI is stable across flights — including
+        // reauth flights reusing a persisted DCR client.
+        let bind_port: u16 = self.callback_port;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
             .await
             .map_err(|e| {
@@ -5111,6 +5350,7 @@ impl McpOAuthHandler {
             listener,
             self.name.clone(),
             Arc::clone(&self.close_notify),
+            Arc::clone(&self.closed),
         );
         Ok((flight, true, actual_port))
     }
@@ -5133,6 +5373,9 @@ impl McpOAuthHandler {
             return Err(McpError::OAuthFailed("state mismatch".to_string()));
         }
         validate_issuer_response(&outcome.iss, &prepared.asm).map_err(McpError::OAuthFailed)?;
+        if cancel.is_cancelled() {
+            return Err(McpError::OAuthFailed("context canceled".to_string()));
+        }
         let exchange_client = McpOAuthClient {
             client_id: prepared.client.client_id.clone(),
             client_secret: prepared.client.client_secret.clone(),
@@ -5191,8 +5434,8 @@ impl McpOAuthHandler {
                 scopes.push(granted);
             }
         }
-        let verifier = random_b64url();
-        let state_value = random_b64url();
+        let verifier = random_b64url()?;
+        let state_value = random_b64url()?;
         let mut url = reqwest::Url::parse(&asm.authorization_endpoint)
             .map_err(|e| format!("invalid authorization endpoint: {e}"))?;
         {
@@ -5324,6 +5567,50 @@ struct PreparedAuthorize {
     client: ResolvedClient,
 }
 
+/// Callback ports probed (in order) when no fixed
+/// `oauth_callback_port` is configured (Go `callbackPorts`,
+/// `handler.go:138-155`).
+const OAUTH_CALLBACK_PORT_CANDIDATES: [u16; 10] = [
+    40704, 40705, 40706, 40707, 40708, 40709, 40710, 40711, 40712, 40713,
+];
+
+/// Resolves the pinned callback port at handler construction
+/// (Go `NewHandler`): a fixed config port wins; otherwise the
+/// first free candidate from 40704-40713 is probed (bind, learn,
+/// drop — not a reservation) and pinned for the handler's
+/// lifetime, so every flight's redirect URI is identical —
+/// including reauth flights reusing a persisted DCR client whose
+/// registered `redirect_uris` name this port. All candidates
+/// busy is the Go construction error.
+fn resolve_callback_port(config_port: i64) -> Result<u16, McpError> {
+    if config_port > 0 {
+        return Ok(config_port.min(65_535) as u16);
+    }
+    for port in OAUTH_CALLBACK_PORT_CANDIDATES {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(McpError::OAuthFailed(
+        "failed to start OAuth callback listener: all candidate ports in use".to_string(),
+    ))
+}
+
+/// Installs a transport spawn's handler into the session slot,
+/// closing the previous handler first (C1): an overwritten
+/// handler's in-flight flight settles `OAuth callback listener
+/// closed` and its listener releases the pinned port instead of
+/// orphaning it unreachable in a dropped slot.
+fn install_oauth_handler(session: &Arc<ServerSession>, handler: Arc<McpOAuthHandler>) {
+    let old = {
+        let mut slot = lock(&session.oauth_handler);
+        slot.replace(handler)
+    };
+    if let Some(old) = old {
+        old.close();
+    }
+}
+
 /// Builds the handler for one transport spawn (Go `createTransport`
 /// OAuth branches): pre-registered credentials resolved through the
 /// existing env expansion (`$(...)` stays literal under the pinned
@@ -5335,10 +5622,17 @@ fn make_oauth_handler(
     interactive: bool,
 ) -> Result<Arc<McpOAuthHandler>, McpError> {
     let config = &session.config;
-    let saved = lock(&session.inner)
-        .oauth_token
-        .clone()
-        .or_else(|| config.oauth_token.clone());
+    // A token cleared as dead this session must not be resurrected
+    // from the config copy on renew (the snapshot field was
+    // removed by the clearer; the session config is stale).
+    let saved = {
+        let inner = lock(&session.inner);
+        inner.oauth_token.clone().or_else(|| {
+            (!inner.oauth_token_cleared)
+                .then(|| config.oauth_token.clone())
+                .flatten()
+        })
+    };
     if lock(&session.inner).oauth_token.is_none()
         && let Some(tok) = &saved
     {
@@ -5366,12 +5660,16 @@ fn make_oauth_handler(
     {
         preregistered = Some(client);
     }
-    let server_url = url.strip_suffix('/').unwrap_or(url).to_string();
+    // The server URL flows into PRM discovery untrimmed (Go
+    // `resource` expectation = the request URL as configured,
+    // trailing slash included).
+    let server_url = url.to_string();
+    let callback_port = resolve_callback_port(config.oauth_callback_port)?;
     Ok(McpOAuthHandler::new(
         session.name.clone(),
         server_url,
         interactive,
-        config.oauth_callback_port,
+        callback_port,
         preregistered,
         saved,
         lock(&session.inner).oauth_refreshed_access.clone(),
@@ -5392,10 +5690,15 @@ fn spawn_callback_listener(
     listener: tokio::net::TcpListener,
     server_name: String,
     close_notify: Arc<Notify>,
+    closed: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         loop {
-            if flight.is_finished() || flight.callback_outcome().is_some() {
+            if flight.is_finished()
+                || flight.callback_outcome().is_some()
+                || flight.cancel.is_cancelled()
+                || closed.load(Ordering::SeqCst)
+            {
                 break;
             }
             let accepted =
@@ -5404,7 +5707,20 @@ fn spawn_callback_listener(
                 Ok(Ok(conn)) => conn,
                 Ok(Err(_)) => break,
                 Err(_) => {
+                    // Timeout branch MUST re-check the close/cancel
+                    // signals: without this the loop only exits on a
+                    // settled callback, and a dropped flight-creator
+                    // future (which never settles the callback from
+                    // the handler side) would leak the listener —
+                    // and the pinned port — forever.
                     let _ = &close_notify;
+                    if flight.is_finished()
+                        || flight.callback_outcome().is_some()
+                        || flight.cancel.is_cancelled()
+                        || closed.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -6349,7 +6665,7 @@ async fn spawn_sse_transport(
         resolve_url_and_headers(config, "mcp sse config requires a non-empty 'url' field")?;
     let oauth = if config.oauth {
         let handler = make_oauth_handler(session, &url, interactive)?;
-        *lock(&session.oauth_handler) = Some(Arc::clone(&handler));
+        install_oauth_handler(session, Arc::clone(&handler));
         // Refresh-before-GET (Go roundTripper `TokenSource` call):
         // an invalid_grant here parks NeedsAuth via the caller.
         let bearer = handler.token_for_request().await?.map(|t| t.access_token);
@@ -6365,6 +6681,18 @@ async fn spawn_sse_transport(
         .unwrap_or_else(|_| reqwest::Client::new());
     let handshake_timeout =
         Duration::from_millis(session.http_handshake_timeout_ms.load(Ordering::SeqCst));
+    // An interactive OAuth spawn waits for the endpoint behind a
+    // possible authorization flight, so the GET+endpoint wait is
+    // bounded by the flight timeout, not the 30s handshake bound
+    // (HTTP flights get OAUTH_FLIGHT_TIMEOUT the same way). A
+    // timeout there parks NeedsAuth (OAuthRequired) below instead
+    // of surfacing as a generic missing-endpoint transport error.
+    let oauth_interactive = config.oauth && interactive;
+    let endpoint_timeout = if oauth_interactive {
+        Duration::from_millis(session.oauth_flight_timeout_ms.load(Ordering::SeqCst))
+    } else {
+        handshake_timeout
+    };
     let generation = {
         let mut inner = lock(&session.inner);
         inner.generation += 1;
@@ -6472,13 +6800,20 @@ async fn spawn_sse_transport(
         _ = transport.cancel.cancelled() => Err(McpError::Transport(
             "missing endpoint: transport cancelled".to_string(),
         )),
-        waited = tokio::time::timeout(handshake_timeout, connect) => {
+        waited = tokio::time::timeout(endpoint_timeout, connect) => {
             match waited {
                 Ok(result) => result,
-                Err(_) => Err(McpError::Transport(format!(
-                    "missing endpoint: timed out waiting for endpoint event after {}",
-                    format_go_duration(handshake_timeout)
-                ))),
+                Err(_) => {
+                    let msg = format!(
+                        "missing endpoint: timed out waiting for endpoint event after {}",
+                        format_go_duration(endpoint_timeout)
+                    );
+                    if oauth_interactive {
+                        Err(McpError::OAuthRequired(msg))
+                    } else {
+                        Err(McpError::Transport(msg))
+                    }
+                }
             }
         }
     };
@@ -6566,7 +6901,7 @@ async fn spawn_http_transport(
         resolve_url_and_headers(config, "mcp http config requires a non-empty 'url' field")?;
     let oauth = if config.oauth {
         let handler = make_oauth_handler(session, &url, interactive)?;
-        *lock(&session.oauth_handler) = Some(Arc::clone(&handler));
+        install_oauth_handler(session, Arc::clone(&handler));
         Some(handler)
     } else {
         None
@@ -6676,6 +7011,13 @@ impl McpTransport for HttpTransport {
                             || (retry_code == 403
                                 && parse_www_authenticate(&www).error == "insufficient_scope")
                         {
+                            // Background revoke: refresh succeeded
+                            // but the retry still draws 401 — the
+                            // stored token is dead; clear it before
+                            // parking NeedsAuth (Go parity).
+                            if !handler.interactive {
+                                handler.clear_stored();
+                            }
                             return Err(McpError::OAuthRequired(format!(
                                 "http {retry_status} from mcp server: unauthorized after oauth retry"
                             )));
@@ -7310,8 +7652,17 @@ async fn connect(
             // not orphan its process), but commit Failed only when
             // this episode is still current and no terminal
             // lifecycle state has landed meanwhile — a mid-handshake
-            // disable keeps its Disabled state.
-            terminate_transport(session, Duration::from_secs(1), true, "connection closed").await;
+            // disable keeps its Disabled state. The handler close
+            // inside terminate is episode-guarded so a losing
+            // episode cannot kill a winner's in-flight flight.
+            terminate_transport_inner(
+                session,
+                Duration::from_secs(1),
+                true,
+                "connection closed",
+                Some(episode),
+            )
+            .await;
             {
                 let mut inner = lock(&session.inner);
                 if inner.episode == episode
@@ -7465,6 +7816,189 @@ async fn connect_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fix round 1 unit pins: zero-expiry semantics (C2), port
+    /// pinning (I6), discovery candidate shapes (I7), redacted
+    /// Debug, and handler-overwrite flight settle (C1).
+    #[test]
+    fn oauth_token_zero_expiry_never_expires() {
+        let no_expiry = McpOAuthToken {
+            access_token: "a".to_string(),
+            expires_at: 0,
+            ..Default::default()
+        };
+        assert!(!no_expiry.is_expired_at(i64::MAX / 2));
+        let past = McpOAuthToken {
+            access_token: "a".to_string(),
+            expires_in: 3600,
+            expires_at: 1_700_000_000,
+            ..Default::default()
+        };
+        assert!(past.is_expired_at(1_800_000_000));
+        let future = McpOAuthToken {
+            expires_at: 1_800_000_000,
+            ..past.clone()
+        };
+        assert!(!future.is_expired_at(1_700_000_000));
+    }
+
+    #[test]
+    fn oauth_token_and_client_debug_redact_secrets() {
+        let tok = McpOAuthToken {
+            access_token: "access-secret".to_string(),
+            refresh_token: "refresh-secret".to_string(),
+            id_token: "id-secret".to_string(),
+            expires_at: 123,
+            client: Some(McpOAuthClient {
+                client_id: "cid".to_string(),
+                client_secret: "client-secret".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rendered = format!("{tok:?}");
+        assert!(rendered.contains("<redacted>"), "redacted: {rendered}");
+        for secret in [
+            "access-secret",
+            "refresh-secret",
+            "id-secret",
+            "client-secret",
+        ] {
+            assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+        }
+        assert!(
+            rendered.contains("cid"),
+            "client id still shown: {rendered}"
+        );
+    }
+
+    #[test]
+    fn callback_port_resolution_pins_fixed_and_probes_range() {
+        assert_eq!(resolve_callback_port(45_001).expect("fixed"), 45_001);
+        let probed = resolve_callback_port(0).expect("probe finds a candidate");
+        assert!(
+            OAUTH_CALLBACK_PORT_CANDIDATES.contains(&probed),
+            "probed port {probed} in candidate range"
+        );
+        let negative = resolve_callback_port(-5).expect("negative probes");
+        assert!(OAUTH_CALLBACK_PORT_CANDIDATES.contains(&negative));
+    }
+
+    #[test]
+    fn discovery_candidate_urls_match_go_sdk() {
+        // PRM: challenge first (resource untrimmed), path-inserted
+        // (TrimLeft only, trailing slash preserved), root last
+        // (resource = bare origin).
+        let urls = protected_resource_metadata_urls("", "http://h:9/mcp/");
+        assert_eq!(
+            urls,
+            vec![
+                (
+                    "http://h:9/.well-known/oauth-protected-resource/mcp/".to_string(),
+                    "http://h:9/mcp/".to_string()
+                ),
+                (
+                    "http://h:9/.well-known/oauth-protected-resource".to_string(),
+                    "http://h:9".to_string()
+                ),
+            ]
+        );
+        let root = protected_resource_metadata_urls("", "http://h:9");
+        assert_eq!(
+            root[0],
+            (
+                "http://h:9/.well-known/oauth-protected-resource/".to_string(),
+                "http://h:9".to_string()
+            ),
+            "root server: trailing-slash path candidate first"
+        );
+        let challenged = protected_resource_metadata_urls("http://h:9/prm", "http://h:9/mcp");
+        assert_eq!(challenged[0].0, "http://h:9/prm");
+        assert_eq!(challenged[0].1, "http://h:9/mcp");
+
+        // AS: root bare well-knowns; path insertion preserves the
+        // trailing slash, path appending trims both sides.
+        assert_eq!(
+            authorization_server_metadata_urls("http://h:9"),
+            vec![
+                "http://h:9/.well-known/oauth-authorization-server".to_string(),
+                "http://h:9/.well-known/openid-configuration".to_string(),
+            ]
+        );
+        assert_eq!(
+            authorization_server_metadata_urls("http://h:9/tenant/"),
+            vec![
+                "http://h:9/.well-known/oauth-authorization-server/tenant/".to_string(),
+                "http://h:9/.well-known/openid-configuration/tenant/".to_string(),
+                "http://h:9/tenant/.well-known/openid-configuration".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_handler_overwrite_closes_previous_flight() {
+        // C1 compounding: installing a new handler settles the
+        // previous handler's flight and frees its pinned port.
+        let (channel_tx, _channel_rx) = mpsc::channel(1);
+        let session = Arc::new(ServerSession::new(
+            "x".to_string(),
+            McpServerConfig::default(),
+            channel_tx,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(HTTP_POST_TIMEOUT.as_millis() as u64)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicU64::new(OAUTH_FLIGHT_TIMEOUT.as_millis() as u64)),
+        ));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("free port")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let make = |session: &Arc<ServerSession>| {
+            McpOAuthHandler::new(
+                "x".to_string(),
+                "http://127.0.0.1/mcp".to_string(),
+                true,
+                port,
+                None,
+                None,
+                String::new(),
+                None,
+                None,
+                Arc::downgrade(session),
+                Arc::new(AtomicU64::new(OAUTH_FLIGHT_TIMEOUT.as_millis() as u64)),
+            )
+        };
+        let first = make(&session);
+        install_oauth_handler(&session, Arc::clone(&first));
+        let (flight, creator, bound_port) = first.begin_flight().await.expect("flight begins");
+        assert!(creator);
+        assert_eq!(bound_port, port);
+
+        let second = make(&session);
+        install_oauth_handler(&session, second);
+        let outcome = flight.finished_outcome().expect("flight settled");
+        assert!(
+            outcome
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("OAuth callback listener closed")),
+            "overwritten flight settled closed: {outcome:?}"
+        );
+        // Listener released the pinned port.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut rebound = false;
+        while Instant::now() < deadline {
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                rebound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(rebound, "pinned port freed after overwrite-close");
+    }
 
     #[test]
     fn config_parsing_matches_go_json_tags() {

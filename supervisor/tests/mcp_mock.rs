@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3554,9 +3554,26 @@ struct OAuthMock {
     url: String,
     captured: Arc<Mutex<Vec<OAuthCaptured>>>,
     accepted: Arc<Mutex<Vec<String>>>,
+    /// Tokens the mock refuses even though accepted (revocation
+    /// tests remove authorization without losing the ability to
+    /// re-allow by clearing the rejection mid-flight).
+    rejected: Arc<Mutex<Vec<String>>>,
     always_401: AtomicBool,
     invalid_grant_refresh: AtomicBool,
     sse_mode: AtomicBool,
+    /// Token responses omit `expires_in` entirely (C2).
+    omit_expires_in: AtomicBool,
+    /// Token endpoint rejects Basic-auth attempts with 400
+    /// `invalid_client` (I8 probe-retry).
+    reject_basic_auth: AtomicBool,
+    /// 401 challenges omit `resource_metadata` (discovery must
+    /// derive the PRM URL from the server URL, I7).
+    bare_challenge: AtomicBool,
+    /// Path-inserted PRM answers with a mismatched `resource`, so
+    /// discovery falls through to the root PRM candidate (I7).
+    path_prm_wrong_resource: AtomicBool,
+    /// Delay before the SSE `endpoint` event is written (I2).
+    sse_endpoint_delay_ms: AtomicU64,
     sse_get_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
 }
 
@@ -3585,6 +3602,58 @@ impl OAuthMock {
             .filter(|c| c.method == "POST" && c.path_only() == "/mcp")
             .collect()
     }
+
+    /// A bearer is accepted when listed and not currently rejected.
+    fn token_accepted(&self, bearer: &str) -> bool {
+        self.accepted
+            .lock()
+            .expect("accepted")
+            .iter()
+            .any(|t| t == bearer)
+            && !self
+                .rejected
+                .lock()
+                .expect("rejected")
+                .iter()
+                .any(|t| t == bearer)
+    }
+
+    fn reject_token(&self, token: &str) {
+        self.rejected
+            .lock()
+            .expect("rejected")
+            .push(token.to_string());
+    }
+
+    fn allow_token(&self, token: &str) {
+        self.rejected
+            .lock()
+            .expect("rejected")
+            .retain(|t| t != token);
+    }
+
+    /// 401 challenge header; with `bare_challenge` the
+    /// `resource_metadata` param is omitted (I7) and `extra`
+    /// (e.g. scope) is appended when given.
+    fn challenge(&self, extra: &str) -> String {
+        if self.bare_challenge.load(Ordering::SeqCst) {
+            if extra.is_empty() {
+                "Bearer".to_string()
+            } else {
+                format!("Bearer {extra}")
+            }
+        } else if extra.is_empty() {
+            format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+                self.base
+            )
+        } else {
+            format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", {extra}",
+                self.base
+            )
+        }
+    }
 }
 
 async fn spawn_oauth_mock() -> Arc<OAuthMock> {
@@ -3598,9 +3667,15 @@ async fn spawn_oauth_mock() -> Arc<OAuthMock> {
         base,
         captured: Arc::new(Mutex::new(Vec::new())),
         accepted: Arc::new(Mutex::new(Vec::new())),
+        rejected: Arc::new(Mutex::new(Vec::new())),
         always_401: AtomicBool::new(false),
         invalid_grant_refresh: AtomicBool::new(false),
         sse_mode: AtomicBool::new(false),
+        omit_expires_in: AtomicBool::new(false),
+        reject_basic_auth: AtomicBool::new(false),
+        bare_challenge: AtomicBool::new(false),
+        path_prm_wrong_resource: AtomicBool::new(false),
+        sse_endpoint_delay_ms: AtomicU64::new(0),
         sse_get_writer: Arc::new(tokio::sync::Mutex::new(None)),
     });
     let shared = Arc::clone(&state);
@@ -3675,19 +3750,14 @@ async fn spawn_oauth_mock() -> Arc<OAuthMock> {
                 let base = conn.base.clone();
                 let path_only = captured.path_only().to_string();
                 if path_only == "/mcp" && method == "GET" && conn.sse_mode.load(Ordering::SeqCst) {
-                    let accepted = conn.accepted.lock().expect("accepted").clone();
                     let bearer = captured
                         .bearer()
                         .unwrap_or_default()
                         .strip_prefix("Bearer ")
                         .unwrap_or_default()
                         .to_string();
-                    if conn.always_401.load(Ordering::SeqCst)
-                        || !accepted.iter().any(|t| t == &bearer)
-                    {
-                        let challenge = format!(
-                            "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\""
-                        );
+                    if conn.always_401.load(Ordering::SeqCst) || !conn.token_accepted(&bearer) {
+                        let challenge = conn.challenge("");
                         let out = format!(
                             "HTTP/1.1 401 X\r\ncontent-type: text/plain\r\ncontent-length: 12\r\nwww-authenticate: {challenge}\r\nconnection: close\r\n\r\nunauthorized"
                         );
@@ -3700,6 +3770,10 @@ async fn spawn_oauth_mock() -> Arc<OAuthMock> {
                     }
                     let _ = sock.flush().await;
                     let (mut read_half, mut write_half) = sock.into_split();
+                    let endpoint_delay_ms = conn.sse_endpoint_delay_ms.load(Ordering::SeqCst);
+                    if endpoint_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(endpoint_delay_ms)).await;
+                    }
                     if write_half
                         .write_all(b"event: endpoint\ndata: /mcp\n\n")
                         .await
@@ -3740,10 +3814,15 @@ async fn spawn_oauth_mock() -> Arc<OAuthMock> {
                 };
 
                 let out: Vec<u8> = if path_only == "/.well-known/oauth-protected-resource/mcp" {
+                    let resource = if conn.path_prm_wrong_resource.load(Ordering::SeqCst) {
+                        format!("{base}/other")
+                    } else {
+                        format!("{base}/mcp")
+                    };
                     json_out(
                         200,
                         &json!({
-                            "resource": format!("{base}/mcp"),
+                            "resource": resource,
                             "authorization_servers": [base],
                             "scopes_supported": ["read"],
                         }),
@@ -3781,32 +3860,37 @@ async fn spawn_oauth_mock() -> Arc<OAuthMock> {
                 } else if path_only == "/token" {
                     let form = captured.form_pairs();
                     let grant = form_lookup(&form, "grant_type");
-                    if grant == "refresh_token" && conn.invalid_grant_refresh.load(Ordering::SeqCst)
+                    let token_json = |access: &str, refresh: &str| {
+                        let mut value = json!({
+                            "access_token": access,
+                            "refresh_token": refresh,
+                            "token_type": "Bearer",
+                        });
+                        if !conn.omit_expires_in.load(Ordering::SeqCst) {
+                            value["expires_in"] = json!(3600);
+                        }
+                        value
+                    };
+                    let basic_rejected = conn.reject_basic_auth.load(Ordering::SeqCst)
+                        && captured
+                            .header("authorization")
+                            .is_some_and(|h| h.starts_with("Basic "));
+                    if basic_rejected {
+                        json_out(
+                            400,
+                            &json!({"error": "invalid_client", "error_description": "basic auth not accepted"}),
+                        )
+                    } else if grant == "refresh_token"
+                        && conn.invalid_grant_refresh.load(Ordering::SeqCst)
                     {
                         json_out(
                             400,
                             &json!({"error": "invalid_grant", "error_description": "revoked"}),
                         )
                     } else if grant == "refresh_token" {
-                        json_out(
-                            200,
-                            &json!({
-                                "access_token": "refreshed-access",
-                                "refresh_token": "next-refresh",
-                                "token_type": "Bearer",
-                                "expires_in": 3600,
-                            }),
-                        )
+                        json_out(200, &token_json("refreshed-access", "next-refresh"))
                     } else {
-                        json_out(
-                            200,
-                            &json!({
-                                "access_token": "minted-access",
-                                "refresh_token": "minted-refresh",
-                                "token_type": "Bearer",
-                                "expires_in": 3600,
-                            }),
-                        )
+                        json_out(200, &token_json("minted-access", "minted-refresh"))
                     }
                 } else if path_only == "/authorize" {
                     let pairs = captured.query_pairs();
@@ -3820,19 +3904,14 @@ async fn spawn_oauth_mock() -> Arc<OAuthMock> {
                 } else if path_only == "/mcp" && method == "GET" {
                     respond(405, "text/plain", &[], b"")
                 } else if path_only == "/mcp" {
-                    let accepted = conn.accepted.lock().expect("accepted").clone();
                     let bearer = captured
                         .bearer()
                         .unwrap_or_default()
                         .strip_prefix("Bearer ")
                         .unwrap_or_default()
                         .to_string();
-                    if conn.always_401.load(Ordering::SeqCst)
-                        || !accepted.iter().any(|t| t == &bearer)
-                    {
-                        let challenge = format!(
-                            "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"read\""
-                        );
+                    if conn.always_401.load(Ordering::SeqCst) || !conn.token_accepted(&bearer) {
+                        let challenge = conn.challenge("scope=\"read\"");
                         respond(
                             401,
                             "text/plain",
@@ -4070,6 +4149,51 @@ async fn wait_auth_url(manager: &McpManager, name: &str) -> String {
     }
 }
 
+/// A currently-free loopback port to pin as `oauth_callback_port`
+/// for one flight-driving test (parallel tests must not collide on
+/// the probed 40704 default while their flights overlap).
+fn free_callback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral")
+        .local_addr()
+        .expect("addr")
+        .port()
+}
+
+fn auth_url_params(auth_url: &str) -> Vec<(String, String)> {
+    let parsed = reqwest::Url::parse(auth_url).expect("auth url");
+    parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+fn callback_port_of(auth_url: &str) -> u16 {
+    let params = auth_url_params(auth_url);
+    let redirect_uri = form_lookup(&params, "redirect_uri");
+    reqwest::Url::parse(&redirect_uri)
+        .expect("redirect uri")
+        .port()
+        .expect("callback port")
+}
+
+/// Drives the browser leg for a published auth URL: authorize
+/// endpoint 302s into the loopback callback, which settles the
+/// flight. Returns the callback port the flight pinned.
+async fn drive_auth_callback(auth_url: &str) -> u16 {
+    let port = callback_port_of(auth_url);
+    let (status, headers, _) = http_get(auth_url).await;
+    assert_eq!(status, 302, "authorize redirects: {headers:?}");
+    let location = headers
+        .iter()
+        .find(|(k, _)| k == "location")
+        .map(|(_, v)| v.clone())
+        .expect("redirect location");
+    let (cb_status, _, _) = http_get(&location).await;
+    assert_eq!(cb_status, 200, "callback page succeeds");
+    port
+}
+
 fn b64url_nopad(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -4082,7 +4206,7 @@ async fn mcp_oauth_full_flow_dcr_pkce_persist_connect() {
         .lock()
         .expect("accepted")
         .push("minted-access".to_string());
-    let snap = oauth_snapshot(&mock, json!({}));
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": free_callback_port()}));
     let manager = McpManager::new(std::env::temp_dir());
     manager.set_oauth_flight_timeout(Duration::from_secs(20));
     let spy = SaverSpy::new();
@@ -4223,6 +4347,7 @@ async fn mcp_oauth_preregistered_client_skips_dcr() {
         json!({
             "oauth_client_id": "$CRUSH_MCP_OAUTH_TEST_CLIENT",
             "oauth_client_secret": "cfg-secret",
+            "oauth_callback_port": free_callback_port(),
         }),
     );
     let manager = McpManager::new(std::env::temp_dir());
@@ -4428,6 +4553,12 @@ async fn mcp_oauth_mid_session_401_parks_needs_auth_bounded() {
         manager.pending_auth().iter().any(|(n, _)| n == "remote"),
         "pending-auth lists the revoked server"
     );
+    // I5: refresh-then-401 clears the stored token before parking.
+    let cleared = spy.cleared.lock().expect("spy").clone();
+    assert!(
+        cleared.iter().filter(|n| *n == "remote").count() >= 1,
+        "background revoke cleared the stored token: {cleared:?}"
+    );
     let _ = err;
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
@@ -4435,7 +4566,7 @@ async fn mcp_oauth_mid_session_401_parks_needs_auth_bounded() {
 #[tokio::test]
 async fn mcp_oauth_callback_state_mismatch_and_error_fail_clean() {
     let mock = spawn_oauth_mock().await;
-    let snap = oauth_snapshot(&mock, json!({}));
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": free_callback_port()}));
     let manager = McpManager::new(std::env::temp_dir());
     manager.set_oauth_flight_timeout(Duration::from_secs(20));
     let spy = SaverSpy::new();
@@ -4577,5 +4708,920 @@ async fn mcp_oauth_sse_expired_token_refreshes_on_get() {
         .collect::<Vec<_>>();
     assert_eq!(gets.len(), 1, "one SSE GET");
     assert_eq!(gets[0].bearer(), Some("Bearer refreshed-access"));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+// --- Fix round 1 (findings C1/C2, I1-I8) ---
+
+#[tokio::test]
+async fn mcp_oauth_no_expires_in_token_usable_no_reexchange() {
+    // C2: a token endpoint that omits `expires_in` must not loop
+    // the authorization flight — Go x/oauth2: zero Expiry is never
+    // expired, so the minted token stays usable for later requests.
+    let mock = spawn_oauth_mock().await;
+    mock.omit_expires_in.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": free_callback_port()}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "authenticate: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    let saved = spy.saved.lock().expect("spy").clone();
+    assert_eq!(saved.len(), 1, "saver fired once: {saved:?}");
+    assert_eq!(saved[0].1.expires_in, 0);
+    assert_eq!(saved[0].1.expires_at, 0, "no expires_in -> expires_at 0");
+    assert_eq!(mock.find_all("/token").len(), 1, "one exchange");
+
+    // Second request rides the zero-expiry token: no re-exchange,
+    // no refresh grant.
+    let token = CancellationToken::new();
+    assert!(
+        manager
+            .call_tool("remote", "echo", &json!({"text": "again"}), &token)
+            .await
+            .is_ok(),
+        "second call works on the no-expires_in token"
+    );
+    assert_eq!(
+        mock.find_all("/token").len(),
+        1,
+        "no re-exchange/re-refresh loop on later requests"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_no_expires_in_refresh_no_loop() {
+    // C2 (refresh leg): a refresh response without `expires_in`
+    // must not re-refresh on every request.
+    let mock = spawn_oauth_mock().await;
+    mock.omit_expires_in.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("refreshed-access".to_string());
+    let past = 1_700_000_000i64;
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(mock.find_all("/token").len(), 1, "one refresh at connect");
+    let saved = spy.saved.lock().expect("spy").clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].1.expires_at, 0, "refresh without expires_in -> 0");
+
+    let token = CancellationToken::new();
+    for text in ["one", "two"] {
+        assert!(
+            manager
+                .call_tool("remote", "echo", &json!({"text": text}), &token)
+                .await
+                .is_ok(),
+            "call {text} works"
+        );
+    }
+    assert_eq!(
+        mock.find_all("/token").len(),
+        1,
+        "no per-request refresh loop"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_interactive_invalid_grant_flights_same_call() {
+    // I1: interactive `invalid_grant` on refresh is swallowed to a
+    // headerless send; the transport 401 drives the authorize
+    // flight inside the SAME authenticate call (no 500 + retry).
+    let mock = spawn_oauth_mock().await;
+    mock.invalid_grant_refresh.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let past = 1_700_000_000i64;
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_callback_port": free_callback_port(),
+            "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    // Background start: refresh invalid_grant parks NeedsAuth.
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    // Re-seed the expired token the background park cleared, so
+    // the interactive call itself hits the invalid_grant path.
+    let snap2 = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_callback_port": free_callback_port(),
+            "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+        }),
+    );
+    manager.start_all(&snap2).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(
+        result.is_ok(),
+        "one authenticate call flights through invalid_grant: {result:?}"
+    );
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(mock.hits("/authorize"), 1, "the 401 drove one flight");
+    assert!(
+        mock.find_all("/token")
+            .iter()
+            .any(|c| c.form_get("grant_type") == "authorization_code"),
+        "exchange ran: {:?}",
+        mock.find_all("/token").len()
+    );
+    // The headerless first send carried no bearer.
+    let posts = mock.mcp_posts();
+    assert!(
+        posts.iter().any(|c| c.bearer().is_none()),
+        "headerless send after swallowed invalid_grant: {posts:?}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_sse_interactive_invalid_grant_flights_same_call() {
+    // I1 (SSE spawn leg): the pre-GET token fetch swallows
+    // interactive invalid_grant to headerless; the GET 401 drives
+    // the flight in the same authenticate call.
+    let mock = spawn_oauth_mock().await;
+    mock.sse_mode.store(true, Ordering::SeqCst);
+    mock.invalid_grant_refresh.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let past = 1_700_000_000i64;
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": mock.url,
+                "oauth": true,
+                "timeout": 5,
+                "oauth_callback_port": free_callback_port(),
+                "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::NeedsAuth),
+        "background invalid_grant parks: {:?}",
+        manager.server_state("remote")
+    );
+
+    // Re-seed for the interactive leg (background park cleared it).
+    let snap2 = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": mock.url,
+                "oauth": true,
+                "timeout": 5,
+                "oauth_callback_port": free_callback_port(),
+                "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+            }
+        }
+    }));
+    manager.start_all(&snap2).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "SSE interactive flight: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(mock.hits("/authorize"), 1);
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_sse_interactive_endpoint_within_flight_bound_connects() {
+    // I2: a delayed SSE endpoint beyond the handshake seam but
+    // within the OAuth flight bound still connects.
+    let mock = spawn_oauth_mock().await;
+    mock.sse_mode.store(true, Ordering::SeqCst);
+    mock.sse_endpoint_delay_ms.store(700, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("saved-access".to_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": mock.url,
+                "oauth": true,
+                "timeout": 5,
+                "oauth_token": saved_token_value(&mock.base, "saved-access", "good-refresh", now + 3600, "saved-client"),
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_http_handshake_timeout(Duration::from_millis(150));
+    manager.set_oauth_flight_timeout(Duration::from_secs(15));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    // Background spawn is handshake-bound (150ms < 700ms delay):
+    // the endpoint wait times out before the endpoint arrives.
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "background delayed endpoint misses the handshake bound: {:?}",
+        manager.server_state("remote")
+    );
+
+    // Interactive authenticate gets the flight bound: connects.
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        manager.authenticate("remote", &CancellationToken::new()),
+    )
+    .await
+    .expect("authenticate settles");
+    assert!(result.is_ok(), "interactive delayed endpoint: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_sse_interactive_endpoint_beyond_flight_bound_parks_needs_auth() {
+    // I2: an endpoint delayed beyond even the flight bound parks
+    // NeedsAuth (OAuthRequired), not Failed.
+    let mock = spawn_oauth_mock().await;
+    mock.sse_mode.store(true, Ordering::SeqCst);
+    mock.sse_endpoint_delay_ms.store(4_000, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("saved-access".to_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": mock.url,
+                "oauth": true,
+                "timeout": 5,
+                "oauth_token": saved_token_value(&mock.base, "saved-access", "good-refresh", now + 3600, "saved-client"),
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_http_handshake_timeout(Duration::from_millis(150));
+    manager.set_oauth_flight_timeout(Duration::from_millis(400));
+    manager.start_all(&snap).await;
+    assert_ne!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "background spawn misses the delayed endpoint"
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        manager.authenticate("remote", &CancellationToken::new()),
+    )
+    .await
+    .expect("authenticate settles");
+    let err = result.expect_err("beyond flight bound must fail");
+    assert!(
+        err.to_string().contains("timed out waiting for endpoint"),
+        "endpoint timeout named: {err}"
+    );
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::NeedsAuth),
+        "parks NeedsAuth, not Failed: {:?}",
+        manager.server_state("remote")
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_authenticate_concurrent_second_errors_immediately() {
+    // I3: Go TryLock semantics — a second POST /mcp/auth while a
+    // flight is in progress errors immediately; no second flight.
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": free_callback_port()}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let first = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.authenticate("remote", &CancellationToken::new()),
+    )
+    .await
+    .expect("second authenticate returns immediately, never waits");
+    let err = second.expect_err("concurrent authenticate must error");
+    assert!(
+        err.to_string()
+            .contains("mcp 'remote' already has an authentication in progress"),
+        "Go TryLock text: {err}"
+    );
+
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), first)
+        .await
+        .expect("first settles")
+        .expect("task join");
+    assert!(result.is_ok(), "first flight completes: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(mock.hits("/authorize"), 1, "exactly one flight ran");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_authenticate_ready_but_revoked_flights() {
+    // I3: no Ready shortcut — Go always runs runAuthFlow, so a
+    // Ready server whose token was revoked re-authenticates.
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .extend(["saved-access".to_string(), "minted-access".to_string()]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_callback_port": free_callback_port(),
+            "oauth_token": saved_token_value(&mock.base, "saved-access", "good-refresh", now + 3600, "saved-client"),
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+
+    // Revoke the saved token server-side; Ready must not shortcut.
+    mock.reject_token("saved-access");
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "revoked-but-Ready flights: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(mock.hits("/authorize"), 1, "a flight ran despite Ready");
+    let saved = spy.saved.lock().expect("spy").clone();
+    assert!(
+        saved.iter().any(|(_, t)| t.access_token == "minted-access"),
+        "minted token persisted: {saved:?}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_authenticate_serializes_with_start_pass() {
+    // I4: authenticate holds start_lock, so a racing start pass
+    // cannot replace the session and kill the winner's flight;
+    // the outcome is one coherent Ready.
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let port = free_callback_port();
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": port}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+
+    // Racing start pass with identical configs: must serialize
+    // behind the authenticate, not tear its session down.
+    let start_manager = manager.clone();
+    let snap2 = oauth_snapshot(&mock, json!({"oauth_callback_port": port}));
+    let start_task = tokio::spawn(async move { start_manager.start_all(&snap2).await });
+
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(
+        result.is_ok(),
+        "winner flight not killed by racing start pass: {result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(15), start_task)
+        .await
+        .expect("start pass settles")
+        .expect("task join");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(mock.hits("/authorize"), 1, "one flight, one exchange");
+    assert_eq!(
+        mock.find_all("/token")
+            .iter()
+            .filter(|c| c.form_get("grant_type") == "authorization_code")
+            .count(),
+        1,
+        "exactly one code exchange"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_dropped_flight_releases_fixed_port() {
+    // C1: dropping the authenticate future mid-flight (client
+    // disconnect) settles the flight: the pinned callback port is
+    // rebindable and a second flight succeeds.
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let port = free_callback_port();
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": port}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let dropped = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    assert_eq!(callback_port_of(&auth_url), port, "fixed port pinned");
+
+    // Client disconnect: abort drops the handler future.
+    dropped.abort();
+    let _ = dropped.await;
+
+    // The detached flight must release the listener promptly.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rebound = false;
+    while Instant::now() < deadline {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            rebound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rebound, "fixed callback port {port} rebindable after drop");
+
+    // Second flight on the same session/port succeeds.
+    let auth_manager = manager.clone();
+    let second = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url2 = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let url = manager.auth_url("remote");
+            if !url.is_empty() && url != auth_url {
+                break url;
+            }
+            assert!(Instant::now() < deadline, "second flight never published");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    drive_auth_callback(&auth_url2).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), second)
+        .await
+        .expect("second authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "second flight succeeds: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_callback_port_pinned_across_flights_and_dcr() {
+    // I6: with no configured port, the handler pins a probed
+    // 40704-40713 port for its lifetime; redirect URIs are stable
+    // across flights, including a reauth flight reusing the
+    // persisted DCR client (no second registration).
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(&mock, json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let first = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    let port1 = callback_port_of(&auth_url);
+    assert!(
+        (40704..=40713).contains(&port1),
+        "probed pin in 40704-40713: {port1}"
+    );
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), first)
+        .await
+        .expect("first settles")
+        .expect("task join");
+    assert!(result.is_ok(), "first flight: {result:?}");
+    assert_eq!(mock.hits("/register"), 1, "DCR once");
+    let register_hits = mock.find_all("/register");
+    let registered: Value =
+        serde_json::from_str(&register_hits[0].body).expect("register body json");
+    let redirect_uris = registered["redirect_uris"]
+        .as_array()
+        .expect("redirect_uris array");
+    assert_eq!(redirect_uris.len(), 1);
+    let dcr_uri = redirect_uris[0].as_str().expect("redirect uri");
+    assert_eq!(
+        reqwest::Url::parse(dcr_uri).expect("dcr uri").port(),
+        Some(port1),
+        "DCR registered the pinned port: {dcr_uri}"
+    );
+
+    // Second flight on the SAME handler: revoke the minted
+    // token, then a tool call 401s into a fresh flight on the
+    // live transport's handler. The persisted DCR client is
+    // reused (no new registration) and the redirect URI port is
+    // identical. Re-allow minted once the flight is published so
+    // the post-exchange retry is accepted deterministically.
+    mock.reject_token("minted-access");
+    let call_manager = manager.clone();
+    let call_token = CancellationToken::new();
+    let call_task = tokio::spawn(async move {
+        call_manager
+            .call_tool("remote", "echo", &json!({"text": "reauth"}), &call_token)
+            .await
+    });
+    let auth_url2 = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let url = manager.auth_url("remote");
+            if !url.is_empty() && url != auth_url {
+                break url;
+            }
+            assert!(Instant::now() < deadline, "reauth flight never published");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let port2 = callback_port_of(&auth_url2);
+    assert_eq!(port2, port1, "redirect port stable across flights");
+    mock.allow_token("minted-access");
+    drive_auth_callback(&auth_url2).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), call_task)
+        .await
+        .expect("call settles")
+        .expect("task join");
+    assert!(result.is_ok(), "call reauthenticates: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+
+    // Reauth on a NEW handler (via authenticate): the persisted
+    // DCR client captured in the saved token acts pre-registered,
+    // so registration does not run again. (The same-handler leg
+    // above re-registers because that handler captured no client
+    // at construction; pinning, not reuse, is its assertion.)
+    let registers_before = mock.hits("/register");
+    mock.reject_token("minted-access");
+    let auth_manager = manager.clone();
+    let third = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url3 = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let url = manager.auth_url("remote");
+            if !url.is_empty() && url != auth_url2 {
+                break url;
+            }
+            assert!(Instant::now() < deadline, "reauth flight never published");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    mock.allow_token("minted-access");
+    drive_auth_callback(&auth_url3).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), third)
+        .await
+        .expect("third settles")
+        .expect("task join");
+    assert!(result.is_ok(), "reauth authenticate: {result:?}");
+    assert_eq!(
+        mock.hits("/register"),
+        registers_before,
+        "saved DCR client reused on new handler (no re-registration)"
+    );
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_background_revoke_without_refresh_clears_stored() {
+    // I5: background 401 with no refresh token clears the stored
+    // token before parking NeedsAuth.
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("saved-access".to_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    let token = json!({
+        "access_token": "saved-access",
+        "expires_in": 3600,
+        "expires_at": now + 3600,
+        "client": {
+            "client_id": "saved-client",
+            "auth_url": format!("{}/authorize", mock.base),
+            "token_url": format!("{}/token", mock.base),
+        },
+    });
+    let snap = oauth_snapshot(&mock, json!({"oauth_token": token}));
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+
+    mock.reject_token("saved-access");
+    let token = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.call_tool("remote", "echo", &json!({"text": "x"}), &token),
+    )
+    .await
+    .expect("call settles")
+    .expect_err("revoked no-refresh token must fail");
+    let _ = err;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::NeedsAuth),
+        "parks NeedsAuth: {:?}",
+        manager.server_state("remote")
+    );
+    let cleared = spy.cleared.lock().expect("spy").clone();
+    assert_eq!(
+        cleared,
+        vec!["remote".to_string()],
+        "stored token cleared on background revoke"
+    );
+    assert_eq!(mock.find_all("/token").len(), 0, "no refresh attempted");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_discovery_path_prm_without_challenge_metadata() {
+    // I7: with no `resource_metadata` in the challenge, discovery
+    // derives the path-inserted PRM URL from the server URL.
+    let mock = spawn_oauth_mock().await;
+    mock.bare_challenge.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": free_callback_port()}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "path-mounted PRM discovery: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert!(
+        mock.hits("/.well-known/oauth-protected-resource/mcp") >= 1,
+        "path-inserted PRM candidate fetched"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_discovery_root_prm_fallback() {
+    // I7: path PRM with a mismatched resource falls through to the
+    // root PRM candidate (resource = origin).
+    let mock = spawn_oauth_mock().await;
+    mock.bare_challenge.store(true, Ordering::SeqCst);
+    mock.path_prm_wrong_resource.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(&mock, json!({"oauth_callback_port": free_callback_port()}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    drive_auth_callback(&auth_url).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "root PRM fallback: {result:?}");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    assert_eq!(
+        mock.hits("/.well-known/oauth-protected-resource/mcp"),
+        1,
+        "path candidate tried (and rejected on resource mismatch)"
+    );
+    assert_eq!(
+        mock.hits("/.well-known/oauth-protected-resource"),
+        1,
+        "root candidate then matched"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_autodetect_probe_retries_in_params() {
+    // I8: persisted auth_style=0 with a secret probes Basic first;
+    // a post-only token endpoint rejects it and the retry with
+    // in-params credentials succeeds (x/oauth2 `RetrieveToken`).
+    let mock = spawn_oauth_mock().await;
+    mock.reject_basic_auth.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("refreshed-access".to_string());
+    let past = 1_700_000_000i64;
+    let token = json!({
+        "access_token": "stale-access",
+        "refresh_token": "old-refresh",
+        "expires_in": 3600,
+        "expires_at": past,
+        "client": {
+            "client_id": "saved-client",
+            "client_secret": "s3cret",
+            "auth_url": format!("{}/authorize", mock.base),
+            "token_url": format!("{}/token", mock.base),
+            "auth_style": 0,
+        },
+    });
+    let snap = oauth_snapshot(&mock, json!({"oauth_token": token}));
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "probe retry refreshes: {:?}",
+        manager.server_state("remote")
+    );
+    let token_hits = mock.find_all("/token");
+    assert_eq!(
+        token_hits.len(),
+        2,
+        "header attempt + params retry: {token_hits:?}"
+    );
+    assert!(
+        token_hits[0]
+            .header("authorization")
+            .is_some_and(|h| h.starts_with("Basic ")),
+        "first attempt probes Basic"
+    );
+    assert!(
+        token_hits[1].header("authorization").is_none(),
+        "retry sends no Basic header"
+    );
+    assert_eq!(token_hits[1].form_get("client_id"), "saved-client");
+    assert_eq!(token_hits[1].form_get("client_secret"), "s3cret");
+    assert_eq!(token_hits[1].form_get("grant_type"), "refresh_token");
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
