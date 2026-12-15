@@ -105,6 +105,10 @@ type Overlay struct {
 	// dialog was opened via OpenDialogWithGrace.
 	graceOpenedAt    time.Time
 	graceLastInputAt time.Time
+	// graceBuffered holds keystrokes absorbed during the grace period.
+	// They are replayed to the dialog in order once it arms, so typing
+	// that raced the dialog opening is not silently lost (#38).
+	graceBuffered []tea.Msg
 
 	// Track recently closed dialog IDs so that reopening the same
 	// dialog type can skip the grace period. This prevents rapid
@@ -169,6 +173,7 @@ func (d *Overlay) OpenDialogWithGrace(dialog Dialog) {
 	d.dialogs = append(d.dialogs, dialog)
 
 	// Skip grace when reopening the same dialog type immediately.
+	d.graceBuffered = nil
 	if dialog.ID() == d.lastClosedID && now.Sub(d.lastClosedAt) < reopenGraceWindow {
 		d.graceOpenedAt = time.Time{}
 		d.graceLastInputAt = time.Time{}
@@ -226,6 +231,7 @@ func (d *Overlay) removeDialog(idx int) {
 	if idx == len(d.dialogs) {
 		d.graceOpenedAt = time.Time{}
 		d.graceLastInputAt = time.Time{}
+		d.graceBuffered = nil
 	}
 }
 
@@ -259,15 +265,23 @@ func (d *Overlay) BringToFront(dialogID string) {
 	}
 }
 
+// graceBufferCap bounds keys held during the grace period, so a stuck
+// key-repeat cannot grow memory without limit.
+const graceBufferCap = 64
+
 // Update handles dialog updates.
 func (d *Overlay) Update(msg tea.Msg) tea.Msg {
 	if len(d.dialogs) == 0 {
 		return nil
 	}
 
-	// Absorb keystrokes during the grace period for async dialogs.
+	// Buffer keystrokes during the grace period for async dialogs.
+	// They replay to the dialog once it arms (#38).
 	if _, ok := msg.(tea.KeyPressMsg); ok && d.inGracePeriod() {
 		d.graceLastInputAt = time.Now()
+		if len(d.graceBuffered) < graceBufferCap {
+			d.graceBuffered = append(d.graceBuffered, msg)
+		}
 		return nil
 	}
 
@@ -275,6 +289,14 @@ func (d *Overlay) Update(msg tea.Msg) tea.Msg {
 	dialog := d.dialogs[idx]
 	if dialog == nil {
 		return nil
+	}
+
+	if len(d.graceBuffered) > 0 {
+		buffered := d.graceBuffered
+		d.graceBuffered = nil
+		for _, bufferedMsg := range buffered {
+			dialog.HandleMsg(bufferedMsg)
+		}
 	}
 
 	return dialog.HandleMsg(msg)
