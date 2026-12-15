@@ -60,25 +60,13 @@ func (s *service) Create(ctx context.Context, sessionID, path, content string) (
 }
 
 // CreateVersion creates a new version of a file with auto-incremented version
-// number. If no previous versions exist for the path, it creates the initial
-// version. The provided content is stored as the new version.
+// number scoped per (session, path). If no previous versions exist for
+// this session and path, it creates the initial version. The next version
+// is computed inside the insert transaction via MAX(version) (#32), so
+// concurrent writers collide on UNIQUE(path, session_id, version) and
+// retry instead of scanning all history content first.
 func (s *service) CreateVersion(ctx context.Context, sessionID, path, content string) (File, error) {
-	// Get the latest version for this path
-	files, err := s.q.ListFilesByPath(ctx, path)
-	if err != nil {
-		return File{}, err
-	}
-
-	if len(files) == 0 {
-		// No previous versions, create initial
-		return s.Create(ctx, sessionID, path, content)
-	}
-
-	// Get the latest version
-	latestFile := files[0] // Files are ordered by version DESC, created_at DESC
-	nextVersion := latestFile.Version + 1
-
-	return s.createWithVersion(ctx, sessionID, path, content, nextVersion)
+	return s.createWithVersion(ctx, sessionID, path, content, -1)
 }
 
 func (s *service) createWithVersion(ctx context.Context, sessionID, path, content string, version int64) (File, error) {
@@ -97,6 +85,17 @@ func (s *service) createWithVersion(ctx context.Context, sessionID, path, conten
 
 		// Create a new queries instance with the transaction
 		qtx := s.q.WithTx(tx)
+
+		// Version -1 means "next per-session version": MAX+1 inside the
+		// transaction (#32). Explicit versions (Create) pass through.
+		if version < 0 {
+			maxVersion, maxErr := qtx.GetMaxFileVersion(ctx, path, sessionID)
+			if maxErr != nil {
+				tx.Rollback()
+				return File{}, fmt.Errorf("failed to compute next version: %w", maxErr)
+			}
+			version = maxVersion + 1
+		}
 
 		// Try to create the file within the transaction
 		dbFile, txErr := qtx.CreateFile(ctx, db.CreateFileParams{

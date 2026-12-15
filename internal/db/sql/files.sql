@@ -16,6 +16,11 @@ FROM files
 WHERE session_id = ?
 ORDER BY version ASC, created_at ASC;
 
+-- name: GetMaxFileVersion :one
+SELECT COALESCE(MAX(version), -1) AS max_version
+FROM files
+WHERE path = ? AND session_id = ?;
+
 -- name: ListFilesByPath :many
 SELECT *
 FROM files
