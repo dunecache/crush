@@ -135,8 +135,9 @@ type service struct {
 	q        db.Querier
 	debounce time.Duration
 
-	mu      sync.Mutex
-	pending map[string]*pendingState
+	mu        sync.Mutex
+	pending   map[string]*pendingState
+	baselines map[string]flushBaseline
 }
 
 // ServiceOption configures a [Service] at construction.
@@ -162,10 +163,11 @@ func CoalesceKey(ev pubsub.Event[Message]) string {
 
 func NewService(q db.Querier, opts ...ServiceOption) Service {
 	s := &service{
-		Broker:   pubsub.NewCoalescingBroker(CoalesceKey),
-		q:        q,
-		debounce: defaultUpdateDebounce,
-		pending:  make(map[string]*pendingState),
+		Broker:    pubsub.NewCoalescingBroker(CoalesceKey),
+		q:         q,
+		debounce:  defaultUpdateDebounce,
+		pending:   make(map[string]*pendingState),
+		baselines: make(map[string]flushBaseline),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -191,6 +193,7 @@ func (s *service) Delete(ctx context.Context, id string) error {
 		}
 		delete(s.pending, id)
 	}
+	delete(s.baselines, id)
 	s.mu.Unlock()
 	// Clone the message before publishing to avoid race conditions with
 	// concurrent modifications to the Parts slice.
@@ -240,6 +243,23 @@ func (s *service) DeleteSessionMessages(ctx context.Context, sessionID string) e
 	if err != nil {
 		return err
 	}
+	// Cancel debounce timers first so a pending flush cannot write (or
+	// publish) for a message this bulk delete is about to remove (#28).
+	s.mu.Lock()
+	for _, message := range messages {
+		if message.SessionID != sessionID {
+			continue
+		}
+		if p, ok := s.pending[message.ID]; ok {
+			if p.timer != nil {
+				p.timer.Stop()
+				p.timer = nil
+			}
+			p.dirty = false
+			p.latest = Message{}
+		}
+	}
+	s.mu.Unlock()
 	for _, message := range messages {
 		if message.SessionID == sessionID {
 			err = s.Delete(ctx, message.ID)
@@ -277,6 +297,10 @@ func (s *service) Update(ctx context.Context, msg Message) error {
 	p, ok := s.pending[msg.ID]
 	if !ok {
 		p = &pendingState{}
+		if base, has := s.baselines[msg.ID]; has {
+			p.baseline = base
+			p.hasFlushed = true
+		}
 		s.pending[msg.ID] = p
 	}
 	p.latest = cloned
@@ -323,21 +347,54 @@ func (s *service) Flush(ctx context.Context, id string) error {
 // FlushAll cannot return while a timer-fired write is still mid-SQL,
 // which is what shutdown and session-switch callers rely on.
 func (s *service) FlushAll(ctx context.Context) error {
+	var firstErr error
+	// Loop until no dirty/flushing entries remain: flushOne evicts clean
+	// entries, and a concurrent Update may re-dirty an ID mid-drain (#29).
+	for {
+		s.mu.Lock()
+		ids := make([]string, 0, len(s.pending))
+		for id, p := range s.pending {
+			if p.dirty || p.flushing {
+				ids = append(ids, id)
+			}
+		}
+		s.mu.Unlock()
+		if len(ids) == 0 {
+			// Evict any remaining clean/timer-only entries too.
+			s.evictCleanPending()
+			return firstErr
+		}
+		for _, id := range ids {
+			if err := s.flushOne(ctx, id, true); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+}
+
+// evictCleanPending drops non-dirty, non-flushing pending entries and
+// stops their timers (#29).
+func (s *service) evictCleanPending() {
 	s.mu.Lock()
-	ids := make([]string, 0, len(s.pending))
+	defer s.mu.Unlock()
 	for id, p := range s.pending {
 		if p.dirty || p.flushing {
-			ids = append(ids, id)
+			continue
 		}
-	}
-	s.mu.Unlock()
-	var firstErr error
-	for _, id := range ids {
-		if err := s.flushOne(ctx, id, true); err != nil && firstErr == nil {
-			firstErr = err
+		if p.timer != nil {
+			p.timer.Stop()
 		}
+		if p.hasFlushed {
+			if s.baselines == nil {
+				s.baselines = make(map[string]flushBaseline)
+			}
+			s.baselines[id] = p.baseline
+		}
+		delete(s.pending, id)
 	}
-	return firstErr
 }
 
 // flushOne drains a single message ID. When syncCaller is true the
@@ -371,6 +428,13 @@ func (s *service) flushOne(ctx context.Context, id string, syncCaller bool) erro
 			continue
 		}
 		if !p.dirty {
+			// Clean entry with no flush in flight: evict it so the
+			// pending map does not grow for every message ever updated
+			// (#29). Baselines are rebuilt on the next Update.
+			if p.timer != nil {
+				p.timer.Stop()
+			}
+			delete(s.pending, id)
 			s.mu.Unlock()
 			return nil
 		}
@@ -407,11 +471,16 @@ func (s *service) flushOne(ctx context.Context, id string, syncCaller bool) erro
 		// If a delta arrived during the SQL write and we are a sync
 		// caller, the user expects that delta to land too.
 		wasDirty := p.dirty
-		if !wasDirty {
-			// Nothing left to write, so drop the snapshot. Pending
-			// entries outlive the streams that created them; holding
-			// latest here would pin every finished message's parts
-			// for the life of the process.
+		if !wasDirty && err == nil {
+			// Fully flushed: evict the pending entry (#29) but keep the
+			// compact baseline (bools + timestamp, no payload) so the
+			// next Update's terminal detection stays precise.
+			if s.baselines == nil {
+				s.baselines = make(map[string]flushBaseline)
+			}
+			s.baselines[id] = p.baseline
+			delete(s.pending, id)
+		} else if !wasDirty {
 			p.latest = Message{}
 		}
 		s.mu.Unlock()
