@@ -291,6 +291,39 @@ func runReadTool(t *testing.T, tool fantasy.AgentTool, ctx context.Context, para
 
 var _ filetracker.Service = mockFileTracker{}
 
+type denyReadPermissions struct {
+	testutil.MockPermissionService
+	requests []permission.CreatePermissionRequest
+}
+
+func (m *denyReadPermissions) Request(_ context.Context, req permission.CreatePermissionRequest) (bool, error) {
+	m.requests = append(m.requests, req)
+	return false, nil
+}
+
+// TestReadSymlinkOutsideWorkdirRequiresPermission verifies that a symlink
+// inside the working directory pointing outside it does not bypass the
+// outside-workdir permission prompt (#52).
+func TestReadSymlinkOutsideWorkdirRequiresPermission(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	outsideDir := t.TempDir()
+	secret := filepath.Join(outsideDir, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("top secret"), 0o644))
+	link := filepath.Join(workingDir, "link.txt")
+	require.NoError(t, os.Symlink(secret, link))
+
+	perms := &denyReadPermissions{}
+	tool := NewReadTool(nil, perms, mockFileTracker{}, nil, workingDir)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+	resp := runReadTool(t, tool, ctx, ReadParams{FilePath: link})
+
+	require.Len(t, perms.requests, 1, "symlink escape must request permission")
+	require.True(t, resp.IsError)
+	require.NotContains(t, resp.Content, "top secret")
+}
+
 func TestReadBuiltinFile(t *testing.T) {
 	t.Parallel()
 
