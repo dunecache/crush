@@ -9,6 +9,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestSupervisorConfigFileMode pins the step-1a cutover switch:
+// CRUSH_SUPERVISOR_CONFIG_FILE uses strconv.ParseBool semantics on
+// both sides (Go gate here, Rust loader in the supervisor), and
+// the default — unset or unparseable — stays snapshot mode.
+func TestSupervisorConfigFileMode(t *testing.T) {
+	// Not parallel: it sets the env var the helper reads.
+	for _, tt := range []struct {
+		value string
+		want  bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"bogus", false},
+		{"1", true},
+		{"true", true},
+		{"True", true},
+		{"TRUE", true},
+		{"t", true},
+		{"T", true},
+	} {
+		t.Setenv("CRUSH_SUPERVISOR_CONFIG_FILE", tt.value)
+		require.Equal(t, tt.want, supervisorConfigFileMode(), "value %q", tt.value)
+	}
+}
+
 func TestHasTerminal(t *testing.T) {
 	t.Parallel()
 

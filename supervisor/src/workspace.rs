@@ -860,8 +860,12 @@ impl Registry {
         // skip-with-warning is the backstop — but loud admission
         // beats a silent 200. Valid duplicates still join
         // first-wins unchanged, snapshot discarded as before.
+        // Step 1a cutover: in file mode the carried snapshot is
+        // ignored entirely (the Rust loader validates the files
+        // it loads), so it is not pre-validated here either.
+        let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
         let carried = ConfigSnapshot::new(args.config.clone());
-        if let Err(msg) = crate::gate::validate_hook_matchers(carried.as_value()) {
+        if !file_mode && let Err(msg) = crate::gate::validate_hook_matchers(carried.as_value()) {
             return Err(RegistryError::InvalidConfig(msg));
         }
 
@@ -920,29 +924,51 @@ impl Registry {
         client_id: &str,
         key: &str,
     ) -> (Result<proto::Workspace, RegistryError>, Vec<HoldTimerArm>) {
-        // The carried config snapshot is validated before anything
-        // is admitted, mirroring Go's load-time `ValidateHooks`
+        // Config source selection (step 1a cutover): file mode
+        // (`CRUSH_SUPERVISOR_CONFIG_FILE=1`) loads and validates
+        // crush.json from disk here and ignores any carried
+        // snapshot; the default snapshot mode keeps the carried
+        // snapshot, validated before anything is admitted,
+        // mirroring Go's load-time `ValidateHooks`
         // (`internal/config/load.go:287`): an invalid hook matcher
         // regex fails the create loudly, naming the bad pattern,
         // rather than reaching the gate. The Go client pre-validates
         // its own config; this guards direct proto entry.
-        let config = ConfigSnapshot::new(args.config.clone());
-        if let Err(msg) = crate::gate::validate_hook_matchers(config.as_value()) {
-            return (Err(RegistryError::InvalidConfig(msg)), Vec::new());
-        }
+        let mut effective_args = args.clone();
+        let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
+        let config = if file_mode {
+            let loaded = match crate::config_file::load_workspace_config(
+                Path::new(key),
+                Path::new(&args.data_dir),
+            ) {
+                Ok(loaded) => loaded,
+                Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
+            };
+            for warning in &loaded.warnings {
+                eprintln!("Config warning: {warning}");
+            }
+            effective_args.config = Some(loaded.value.clone());
+            ConfigSnapshot::from_value(loaded.value)
+        } else {
+            let config = ConfigSnapshot::new(args.config.clone());
+            if let Err(msg) = crate::gate::validate_hook_matchers(config.as_value()) {
+                return (Err(RegistryError::InvalidConfig(msg)), Vec::new());
+            }
+            config
+        };
         // Per-workspace data directory (Go parity: `config.Init`
         // resolves it from the workspace path, the client's
         // `--data-dir`, and the config snapshot). Opening goes
         // through the refcounted pool, which takes the directory
         // flock on first use — a `DataDirLocked` failure (with the
         // owner pid) surfaces verbatim as the create error.
-        let resolved_dir = resolve_data_dir(args, key);
+        let resolved_dir = resolve_data_dir(&effective_args, key);
         let db_key = match self.db_pool.acquire(&resolved_dir) {
             Ok(key) => key,
             Err(e) => return (Err(RegistryError::Db(e.to_string())), Vec::new()),
         };
         let id = new_uuid();
-        let mut proto_ws = args.clone();
+        let mut proto_ws = effective_args;
         proto_ws.id = id.clone();
         proto_ws.data_dir = resolved_dir.display().to_string();
         if proto_ws.version.is_empty() {
@@ -2217,7 +2243,7 @@ pub fn resolve_key(path: &str) -> String {
     }
 }
 
-fn clean_lexically(path: &Path) -> PathBuf {
+pub(crate) fn clean_lexically(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -2239,7 +2265,7 @@ fn clean_lexically(path: &Path) -> PathBuf {
 /// Mirrors Go's `filepathext.SmartJoin`: an absolute second path
 /// wins as-is; a relative one is joined onto the first. The result
 /// is lexically cleaned, as Go's `filepath.Clean(SmartJoin(...))`.
-fn smart_join(one: &Path, two: &str) -> PathBuf {
+pub(crate) fn smart_join(one: &Path, two: &str) -> PathBuf {
     let two_path = Path::new(two);
     if two_path.is_absolute() {
         clean_lexically(two_path)
@@ -2368,6 +2394,102 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve_data_dir(&args, base), PathBuf::from("/proj/.crush"));
+    }
+
+    #[test]
+    fn config_file_mode_create_loads_from_disk_snapshot_mode_unchanged() {
+        // Step 1a cutover: with CRUSH_SUPERVISOR_CONFIG_FILE=1 (sent
+        // in the create request env), workspace create loads
+        // crush.json from disk and ignores any carried snapshot;
+        // with the switch off (the default), the carried snapshot
+        // stays the source of truth, unchanged.
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let unique = format!(
+            "crush-sup-cfgfile-decision-{}-{}",
+            std::process::id(),
+            new_uuid()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let project = root.join("project");
+        let home = root.join("home");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(project.join("crush.json"), r#"{"marker":"from-disk"}"#)
+            .expect("project crush.json");
+
+        // Isolate global discovery from the developer's real config.
+        let keys = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CRUSH_GLOBAL_CONFIG",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_DATA_DIR",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let set = |k: &str, v: &Path| unsafe { std::env::set_var(k, v) };
+        set("HOME", &home);
+        set("XDG_CONFIG_HOME", &root.join("xdg-config"));
+        set("XDG_DATA_HOME", &root.join("xdg-data"));
+        set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
+        set("CRUSH_GLOBAL_DATA", &root.join("global-data"));
+        unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
+
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+        let registry = Registry::new(PathBuf::new());
+
+        // Default (switch off): carried snapshot wins, disk ignored.
+        let created = registry
+            .create(proto::Workspace {
+                path: project.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({"marker": "from-snapshot"})),
+                ..Default::default()
+            })
+            .expect("snapshot-mode create");
+        assert_eq!(
+            created.config.as_ref().and_then(|c| c.get("marker")),
+            Some(&serde_json::json!("from-snapshot"))
+        );
+        registry
+            .delete(&created.id, client_id)
+            .expect("delete snapshot-mode workspace");
+
+        // Switch on: disk wins, carried snapshot ignored.
+        let created = registry
+            .create(proto::Workspace {
+                path: project.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({"marker": "from-snapshot"})),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()],
+                ..Default::default()
+            })
+            .expect("file-mode create");
+        assert_eq!(
+            created.config.as_ref().and_then(|c| c.get("marker")),
+            Some(&serde_json::json!("from-disk")),
+            "file mode must load crush.json from disk: {:?}",
+            created.config
+        );
+        assert_eq!(
+            created
+                .config
+                .as_ref()
+                .and_then(|c| c.get("options"))
+                .and_then(|o| o.get("data_directory"))
+                .and_then(Value::as_str),
+            Some(project.join(".crush").display().to_string()).as_deref()
+        );
+
+        for (key, old) in saved {
+            match old {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

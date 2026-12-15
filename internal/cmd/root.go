@@ -611,6 +611,17 @@ func setupClientServerWorkspace(cmd *cobra.Command) (workspace.Workspace, func()
 	return clientWs, clientWs.Shutdown, nil
 }
 
+// supervisorConfigFileMode reports whether the Rust supervisor
+// should load crush.json itself instead of consuming the config
+// snapshot this client sends at workspace create. It reads
+// CRUSH_SUPERVISOR_CONFIG_FILE with strconv.ParseBool semantics,
+// mirroring the Rust side's parsing: unset, empty, or unparseable
+// is off (the step-1a default; snapshot mode).
+func supervisorConfigFileMode() bool {
+	on, err := strconv.ParseBool(os.Getenv("CRUSH_SUPERVISOR_CONFIG_FILE"))
+	return err == nil && on
+}
+
 // connectToServer ensures the server is running, creates a client and
 // workspace, and returns a cleanup function that deletes the workspace.
 func connectToServer(cmd *cobra.Command) (*client.Client, *proto.Workspace, func(), error) {
@@ -644,9 +655,17 @@ func connectToServer(cmd *cobra.Command) (*client.Client, *proto.Workspace, func
 	// snapshot (plus the agents map, which Config keeps off the wire)
 	// as its config source. Best effort: a load failure leaves the
 	// request snapshot-free and the Go server path is unaffected.
+	//
+	// Step 1a cutover: with CRUSH_SUPERVISOR_CONFIG_FILE=1 the Rust
+	// supervisor loads crush.json itself, so the snapshot (and the
+	// local load feeding it) is skipped entirely; the switch
+	// defaults off and Task 3 flips it once Rust-side enrichment
+	// reaches Go Load parity.
 	var cfgSnapshot *config.Config
 	var agentsSnapshot map[string]config.Agent
-	if store, err := loadLocalConfig(cmd); err != nil {
+	if supervisorConfigFileMode() {
+		slog.Debug("Skipping config snapshot; Rust supervisor loads crush.json itself")
+	} else if store, err := loadLocalConfig(cmd); err != nil {
 		slog.Warn("Failed to load local config for workspace snapshot", "error", err)
 	} else {
 		cfgSnapshot = store.Config()
