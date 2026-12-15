@@ -2171,7 +2171,45 @@ async fn request(
         (id, rx)
     };
     let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    if let Err(err) = write_line(session, &message, token).await {
+    // The write phase races the request timeout too (connect-phase
+    // list calls carry the session init-budget timeout): a server
+    // stalling response headers must not hang the write past the
+    // bound. On timeout the pending entry is dropped; stdio also
+    // tears down (a queued frame may be partial), HTTP just drops
+    // the aborted POST future.
+    let write_result = match timeout {
+        Some(d) => {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(d) => {
+                    lock(&session.inner).pending.remove(&id);
+                    let tears = session
+                        .transport_arc()
+                        .await
+                        .is_some_and(|t| t.cancel_tears_down());
+                    if tears {
+                        session.set_failed_unless_terminal(
+                            "call timed out mid-write; transport torn down".to_string(),
+                        );
+                        terminate_transport(
+                            session,
+                            Duration::from_secs(1),
+                            true,
+                            "call timed out mid-write",
+                        )
+                        .await;
+                    }
+                    return Err(McpError::Timeout {
+                        server: session.name.clone(),
+                        timeout: d,
+                    });
+                }
+                r = write_line(session, &message, token) => r,
+            }
+        }
+        None => write_line(session, &message, token).await,
+    };
+    if let Err(err) = write_result {
         lock(&session.inner).pending.remove(&id);
         if matches!(err, McpError::Cancelled) {
             // Stdio: the frame may be queued or partly written:
