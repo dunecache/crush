@@ -110,3 +110,25 @@ func TestBackgroundedAgentCallIsADispatch(t *testing.T) {
 	item.MarkDispatchReported()
 	require.False(t, running(t, item))
 }
+
+// TestDispatchStatusWaitingForPermission verifies a running subagent
+// whose nested tool awaits permission reports WaitingPermission with the
+// tool name (#36).
+func TestDispatchStatusWaitingForPermission(t *testing.T) {
+	t.Parallel()
+
+	dispatch := dispatchItem(t)
+	require.True(t, running(t, dispatch))
+
+	// Simulate a nested tool awaiting permission.
+	dispatch.MarkNestedToolAwaitingPermission("shell")
+
+	status, ok := dispatch.DispatchStatus()
+	require.True(t, ok)
+	require.True(t, status.WaitingPermission)
+	require.Equal(t, "shell", status.WaitingTool)
+
+	dispatch.MarkNestedToolRunning("shell")
+	status, _ = dispatch.DispatchStatus()
+	require.False(t, status.WaitingPermission)
+}
