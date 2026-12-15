@@ -40,7 +40,9 @@ type Attachments struct {
 	keyMap   Keymap
 	list     []message.Attachment
 	deleting bool
-	preview  *Preview
+	// deleteBuf accumulates multi-digit indices in delete mode (#42).
+	deleteBuf string
+	preview   *Preview
 }
 
 func (m *Attachments) List() []message.Attachment { return m.list }
@@ -110,23 +112,45 @@ func (m *Attachments) Update(msg tea.Msg) bool {
 			return true
 		case m.deleting && key.Matches(msg, m.keyMap.Escape):
 			m.deleting = false
+			m.deleteBuf = ""
 			return true
-		case m.deleting && key.Matches(msg, m.keyMap.DeleteAll):
+		case m.deleting && key.Matches(msg, m.keyMap.DeleteAll) && m.deleteBuf == "":
 			m.deleting = false
 			m.list = nil
 			m.preview.Reset()
 			return true
-		case m.deleting:
-			// Handle digit keys for individual attachment deletion.
-			r := msg.Code
-			if r >= '0' && r <= '9' {
-				num := int(r - '0')
-				if num < len(m.list) {
+		case m.deleting && msg.Code == tea.KeyEnter:
+			if m.deleteBuf != "" {
+				if num, err := strconv.Atoi(m.deleteBuf); err == nil && num >= 0 && num < len(m.list) {
 					m.list = slices.Delete(m.list, num, num+1)
 					m.preview.Prune(m.list)
 				}
+			}
+			m.deleting = false
+			m.deleteBuf = ""
+			return true
+		case m.deleting && msg.Code == tea.KeyBackspace:
+			if len(m.deleteBuf) > 0 {
+				m.deleteBuf = m.deleteBuf[:len(m.deleteBuf)-1]
+			} else {
 				m.deleting = false
 			}
+			return true
+		case m.deleting:
+			// Accumulate digits for multi-digit indices (#42). A
+			// single digit followed by any other key still deletes
+			// immediately below via Enter/backspace handling; digits
+			// alone only buffer until Enter so 1,1 means index 11.
+			r := msg.Code
+			if r >= '0' && r <= '9' {
+				if len(m.deleteBuf) < 4 {
+					m.deleteBuf += string(r)
+				}
+				return true
+			}
+			// Any other key cancels delete mode with the buffer.
+			m.deleting = false
+			m.deleteBuf = ""
 			return true
 		}
 	}
@@ -253,7 +277,16 @@ func (r *Renderer) Render(attachments []message.Attachment, deleting, showRemove
 		offset += chipW
 	}
 
-	return ansi.Truncate(lipgloss.JoinHorizontal(lipgloss.Left, chips...), max(width, 0), "")
+	row := ansi.Truncate(lipgloss.JoinHorizontal(lipgloss.Left, chips...), max(width, 0), "")
+	if deleting {
+		// Visible mode hint so the modal never consumes keys silently
+		// (#42), appended only when it fits inside the width budget.
+		hint := r.styles.More.Render(" · type index + enter · esc cancels")
+		if lipgloss.Width(row)+lipgloss.Width(hint) <= width {
+			return row + hint
+		}
+	}
+	return row
 }
 
 func (r *Renderer) track(chipEnd, removeW, width int) {
