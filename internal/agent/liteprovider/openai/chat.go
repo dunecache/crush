@@ -749,7 +749,7 @@ func chatStreamError(body *chatErrorBody) error {
 		Title:          "stream error",
 		Message:        message,
 		ErrorType:      errType,
-		TransientError: fantasy.TransientStreamErrorTypes[errType],
+		TransientError: transport.IsTransientProviderError(0, errType),
 	}
 }
 

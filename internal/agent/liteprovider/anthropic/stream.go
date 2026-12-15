@@ -13,6 +13,7 @@ import (
 	"charm.land/fantasy"
 
 	"github.com/charmbracelet/crush/internal/agent/liteprovider/sse"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/transport"
 )
 
 type sseMessage struct {
@@ -103,7 +104,7 @@ func streamErrorPart(payload *ssePayload) error {
 		Title:          title,
 		Message:        message,
 		ErrorType:      errType,
-		TransientError: fantasy.TransientStreamErrorTypes[errType],
+		TransientError: transport.IsTransientProviderError(0, errType),
 	}
 }
 

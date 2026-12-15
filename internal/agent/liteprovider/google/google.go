@@ -51,6 +51,11 @@ type options struct {
 	skipAuth   bool
 	objectMode fantasy.ObjectMode
 
+	// invalid records a deferred configuration error from an Option
+	// (e.g. WithVertex with empty project/location), surfaced by New
+	// instead of panicking at option-construction time (#51).
+	invalid error
+
 	toolCallIDFunc func() string
 }
 
@@ -67,6 +72,12 @@ func New(opts ...Option) (fantasy.Provider, error) {
 	}
 	for _, opt := range opts {
 		opt(&providerOptions)
+	}
+	if providerOptions.invalid != nil {
+		return nil, providerOptions.invalid
+	}
+	if providerOptions.backend == backendVertex && (providerOptions.project == "" || providerOptions.location == "") {
+		return nil, fmt.Errorf("google: vertex project and location must be provided")
 	}
 	providerOptions.name = cmp.Or(providerOptions.name, Name)
 	return &provider{options: providerOptions}, nil
@@ -89,16 +100,18 @@ func WithGeminiAPIKey(apiKey string) Option {
 	}
 }
 
-// WithVertex configures the Google provider to use Vertex AI.
+// WithVertex configures the Google provider to use Vertex AI. Empty
+// project/location is recorded and reported by [New] as an error
+// instead of panicking (#51).
 func WithVertex(project, location string) Option {
-	if project == "" || location == "" {
-		panic("project and location must be provided")
-	}
 	return func(o *options) {
 		o.backend = backendVertex
 		o.apiKey = ""
 		o.project = project
 		o.location = location
+		if project == "" || location == "" {
+			o.invalid = fmt.Errorf("google: vertex project and location must be provided")
+		}
 	}
 }
 

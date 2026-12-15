@@ -3,17 +3,19 @@
 package google
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"strconv"
-	"strings"
 
 	"charm.land/fantasy"
+	"github.com/charmbracelet/crush/internal/agent/liteprovider/transport"
 )
 
 type generateContentResponse struct {
@@ -253,49 +255,47 @@ type apiError struct {
 	Status  string `json:"status"`
 }
 
+// errorFromResponse delegates to the shared transport helper (#51),
+// which owns body parsing, header capture, and transient
+// classification. Google-specific enrichment (body error code winning
+// over HTTP status, context-too-large parsing) is layered on top.
 func errorFromResponse(resp *http.Response) error {
-	body := []byte{}
+	// Peek the body code first: transport consumes the body, so read
+	// and restore it for the shared parser.
+	var bodyCode int
+	var bodyStatus string
+	var body []byte
 	if resp.Body != nil {
-		read, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if err != nil {
 			return fmt.Errorf("read error response body: %w", err)
 		}
-		body = read
+		body = data
+		var envelope apiErrorEnvelope
+		if json.Unmarshal(body, &envelope) == nil && envelope.Error != nil {
+			bodyCode = envelope.Error.Code
+			bodyStatus = envelope.Error.Status
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
 	}
 
-	var envelope apiErrorEnvelope
-	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Error != nil {
-		code := cmp.Or(envelope.Error.Code, resp.StatusCode)
-		providerErr := &fantasy.ProviderError{
-			Message:         envelope.Error.Message,
-			Title:           cmp.Or(fantasy.ErrorTitleForStatusCode(code), "provider request failed"),
-			StatusCode:      code,
-			ResponseBody:    body,
-			ResponseHeaders: headerMap(resp.Header),
-			ErrorType:       envelope.Error.Status,
+	err := transport.ErrorFromResponse(resp)
+	var providerErr *fantasy.ProviderError
+	if errors.As(err, &providerErr) {
+		if bodyCode != 0 {
+			providerErr.StatusCode = bodyCode
+			if title := fantasy.ErrorTitleForStatusCode(bodyCode); title != "" {
+				providerErr.Title = title
+			}
 		}
-		if resp.Request != nil && resp.Request.URL != nil {
-			providerErr.URL = resp.Request.URL.String()
+		if bodyStatus != "" {
+			providerErr.ErrorType = bodyStatus
 		}
-		if providerErr.Message == "" {
-			providerErr.Message = resp.Status
-		}
-		parseContextTooLargeError(envelope.Error.Message, providerErr)
-		return providerErr
+		providerErr.TransientError = transport.IsTransientProviderError(providerErr.StatusCode, providerErr.ErrorType) || providerErr.TransientError
+		parseContextTooLargeError(providerErr.Message, providerErr)
 	}
-
-	providerErr := &fantasy.ProviderError{
-		Message:         resp.Status,
-		Title:           fantasy.ErrorTitleForStatusCode(resp.StatusCode),
-		StatusCode:      resp.StatusCode,
-		ResponseBody:    body,
-		ResponseHeaders: headerMap(resp.Header),
-	}
-	if resp.Request != nil && resp.Request.URL != nil {
-		providerErr.URL = resp.Request.URL.String()
-	}
-	return providerErr
+	return err
 }
 
 func parseContextTooLargeError(message string, providerErr *fantasy.ProviderError) {
@@ -306,20 +306,4 @@ func parseContextTooLargeError(message string, providerErr *fantasy.ProviderErro
 	providerErr.ContextTooLargeErr = true
 	providerErr.ContextUsedTokens, _ = strconv.Atoi(matches[1])
 	providerErr.ContextMaxTokens, _ = strconv.Atoi(matches[2])
-}
-
-func headerMap(in http.Header) map[string]string {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string]string, len(in)*2)
-	for key, values := range in {
-		if len(values) == 0 {
-			continue
-		}
-		value := values[len(values)-1]
-		out[key] = value
-		out[strings.ToLower(key)] = value
-	}
-	return out
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -18,6 +19,13 @@ import (
 
 func testCall(prompt fantasy.Prompt) fantasy.Call {
 	return fantasy.Call{Prompt: prompt}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	return u
 }
 
 func userPrompt(text string) fantasy.Prompt {
@@ -331,4 +339,60 @@ func TestErrorMapping(t *testing.T) {
 	require.Equal(t, 100, providerErr.ContextUsedTokens)
 	require.Equal(t, 50, providerErr.ContextMaxTokens)
 	require.True(t, strings.Contains(providerErr.Message, "exceeds maximum"))
+}
+
+// TestWithVertexEmptyDoesNotPanic verifies missing project/location is a
+// construction error (deferred to New), not a panic (#51).
+func TestWithVertexEmptyDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("WithVertex panicked: %v", r)
+		}
+	}()
+	p, err := New(WithVertex("", ""))
+	require.Error(t, err)
+	require.Nil(t, p)
+}
+
+// TestToGooglePromptUnsupportedRoleWarns verifies an unknown message
+// role is skipped with a warning instead of panicking (#51).
+func TestToGooglePromptUnsupportedRoleWarns(t *testing.T) {
+	t.Parallel()
+
+	_, contents, warnings := toGooglePrompt(fantasy.Prompt{
+		fantasy.NewUserMessage("hi"),
+		{Role: "bogus-role"},
+	}, false)
+	require.Len(t, contents, 1)
+	require.NotEmpty(t, warnings)
+}
+
+// TestGoogleErrorFromResponseParity verifies google HTTP errors come
+// through transport.ErrorFromResponse: transient marking, headers, and
+// context-too-large enrichment all present (#51).
+func TestGoogleErrorFromResponseParity(t *testing.T) {
+	t.Parallel()
+
+	body := `{"error":{"code":429,"message":"input token count (200000) exceeds the maximum number of tokens (100000)","status":"RESOURCE_EXHAUSTED"}}`
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Status:     "429 Too Many Requests",
+		Header:     http.Header{"Retry-After": {"2"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    &http.Request{URL: mustURL(t, "https://example.com/v1beta/models")},
+	}
+
+	err := errorFromResponse(resp)
+	require.Error(t, err)
+	var providerErr *fantasy.ProviderError
+	require.ErrorAs(t, err, &providerErr)
+	require.Equal(t, http.StatusTooManyRequests, providerErr.StatusCode)
+	require.True(t, providerErr.TransientError, "RESOURCE_EXHAUSTED must classify transient via shared helper")
+	require.Equal(t, "2", providerErr.ResponseHeaders["Retry-After"])
+	require.True(t, providerErr.ContextTooLargeErr)
+	require.Equal(t, 200000, providerErr.ContextUsedTokens)
+	require.Equal(t, 100000, providerErr.ContextMaxTokens)
+	require.Contains(t, providerErr.Message, "input token count")
 }
