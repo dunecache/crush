@@ -107,6 +107,8 @@ func newSlashTestUI(t *testing.T, sessionID string) (*UI, *testWorkspace) {
 		sty.Completions.Focused,
 		sty.Completions.Match,
 	)
+	// Real layout so the popup counts as visible (Dy>=14) for routing (#37).
+	u.updateLayoutAndSize()
 	return u, ws
 }
 
