@@ -355,3 +355,75 @@ func (q *Queries) UpdateSessionTitleAndUsage(ctx context.Context, arg UpdateSess
 	)
 	return err
 }
+
+const setSessionUsageValues = `-- name: SetSessionUsageValues :exec
+UPDATE sessions
+SET
+    prompt_tokens = ?,
+    completion_tokens = ?,
+    updated_at = strftime('%s', 'now')
+WHERE id = ?
+`
+
+type SetSessionUsageValuesParams struct {
+	PromptTokens     int64  `json:"prompt_tokens"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	ID               string `json:"id"`
+}
+
+func (q *Queries) SetSessionUsageValues(ctx context.Context, arg SetSessionUsageValuesParams) error {
+	_, err := q.exec(ctx, nil, setSessionUsageValues,
+		arg.PromptTokens,
+		arg.CompletionTokens,
+		arg.ID,
+	)
+	return err
+}
+
+const incrementSessionCost = `-- name: IncrementSessionCost :exec
+UPDATE sessions
+SET
+    cost = cost + ?,
+    updated_at = strftime('%s', 'now')
+WHERE id = ?
+`
+
+type IncrementSessionCostParams struct {
+	Cost float64 `json:"cost"`
+	ID   string  `json:"id"`
+}
+
+func (q *Queries) IncrementSessionCost(ctx context.Context, arg IncrementSessionCostParams) error {
+	_, err := q.exec(ctx, nil, incrementSessionCost,
+		arg.Cost,
+		arg.ID,
+	)
+	return err
+}
+
+const setSessionSummary = `-- name: SetSessionSummary :exec
+UPDATE sessions
+SET
+    summary_message_id = ?,
+    prompt_tokens = ?,
+    completion_tokens = ?,
+    updated_at = strftime('%s', 'now')
+WHERE id = ?
+`
+
+type SetSessionSummaryParams struct {
+	SummaryMessageID sql.NullString `json:"summary_message_id"`
+	PromptTokens     int64          `json:"prompt_tokens"`
+	CompletionTokens int64          `json:"completion_tokens"`
+	ID               string         `json:"id"`
+}
+
+func (q *Queries) SetSessionSummary(ctx context.Context, arg SetSessionSummaryParams) error {
+	_, err := q.exec(ctx, nil, setSessionSummary,
+		arg.SummaryMessageID,
+		arg.PromptTokens,
+		arg.CompletionTokens,
+		arg.ID,
+	)
+	return err
+}

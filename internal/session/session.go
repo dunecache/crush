@@ -52,6 +52,10 @@ type Service interface {
 	SetChannel(ctx context.Context, sessionID, channel string) (Session, error)
 	SetDirectory(ctx context.Context, sessionID, directory string) (Session, error)
 	UpdateTitleAndUsage(ctx context.Context, sessionID, title string, promptTokens, completionTokens int64, cost float64) error
+	AddUsage(ctx context.Context, sessionID string, promptTokens, completionTokens int64, cost float64) error
+	SetUsageValues(ctx context.Context, sessionID string, promptTokens, completionTokens int64) error
+	AddCost(ctx context.Context, sessionID string, cost float64) error
+	SetSummary(ctx context.Context, sessionID, summaryMessageID string, promptTokens, completionTokens int64) error
 	Rename(ctx context.Context, id string, title string) error
 	Delete(ctx context.Context, id string) error
 	MCPDisabledServers(ctx context.Context) ([]string, error)
@@ -262,6 +266,69 @@ func (s *service) UpdateTitleAndUsage(ctx context.Context, sessionID, title stri
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		Cost:             cost,
+	}); err != nil {
+		return err
+	}
+	s.publishSessionUpdate(ctx, sessionID)
+	return nil
+}
+
+// AddUsage assigns token counters and atomically adds cost (#26).
+// Token counters are per-step assignments ("latest context size"), so
+// they are set, not incremented; cost accumulates via IncrementSessionCost.
+func (s *service) AddUsage(ctx context.Context, sessionID string, promptTokens, completionTokens int64, cost float64) error {
+	if err := s.q.SetSessionUsageValues(ctx, db.SetSessionUsageValuesParams{
+		ID:               sessionID,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+	}); err != nil {
+		return err
+	}
+	if cost != 0 {
+		if err := s.q.IncrementSessionCost(ctx, db.IncrementSessionCostParams{
+			ID:   sessionID,
+			Cost: cost,
+		}); err != nil {
+			return err
+		}
+	}
+	s.publishSessionUpdate(ctx, sessionID)
+	return nil
+}
+
+// SetUsageValues assigns token counters without touching cost (#26).
+func (s *service) SetUsageValues(ctx context.Context, sessionID string, promptTokens, completionTokens int64) error {
+	if err := s.q.SetSessionUsageValues(ctx, db.SetSessionUsageValuesParams{
+		ID:               sessionID,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+	}); err != nil {
+		return err
+	}
+	s.publishSessionUpdate(ctx, sessionID)
+	return nil
+}
+
+// AddCost atomically increments cost only (#26).
+func (s *service) AddCost(ctx context.Context, sessionID string, cost float64) error {
+	if err := s.q.IncrementSessionCost(ctx, db.IncrementSessionCostParams{
+		ID:   sessionID,
+		Cost: cost,
+	}); err != nil {
+		return err
+	}
+	s.publishSessionUpdate(ctx, sessionID)
+	return nil
+}
+
+// SetSummary sets the summary message and resets token counters to the
+// summarized values without touching cost or title (#26).
+func (s *service) SetSummary(ctx context.Context, sessionID, summaryMessageID string, promptTokens, completionTokens int64) error {
+	if err := s.q.SetSessionSummary(ctx, db.SetSessionSummaryParams{
+		ID:               sessionID,
+		SummaryMessageID: sql.NullString{String: summaryMessageID, Valid: summaryMessageID != ""},
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
 	}); err != nil {
 		return err
 	}
