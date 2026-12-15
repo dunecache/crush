@@ -277,7 +277,7 @@ async fn form_refresh(
 
 /// URL-form encoding mirroring Go `url.Values.Encode` (query escape:
 /// space as `+`, unreserved `[A-Za-z0-9-_.~]` literal).
-fn form_encode(s: &str) -> String {
+pub(crate) fn form_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         match b {

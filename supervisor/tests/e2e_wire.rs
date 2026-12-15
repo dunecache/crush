@@ -6532,8 +6532,8 @@ fn mcp_management_surface_states_prompts_resources_and_errors() {
     .expect("refresh-prompts unknown ws");
     assert_eq!(status, 200, "refresh-prompts unknown ws stays 200 (Go)");
 
-    // Auth surface: name required, validation errors mirror Go, the
-    // OAuth flow itself is an explicit 501 (Task 4).
+    // Auth surface: name required, validation errors mirror Go; the
+    // OAuth flow itself runs (Task 3) and fails cleanly below.
     let (status, body) =
         http(&server, "GET", &format!("{base}/auth-url"), None).expect("auth-url no name");
     assert_eq!(status, 400, "auth-url without name: {body}");
@@ -6577,37 +6577,39 @@ fn mcp_management_surface_states_prompts_resources_and_errors() {
         "mcp 'nope' not found in configuration",
         "body: {body}"
     );
+    // The OAuth flow is implemented (Task 3): POST auth now runs
+    // the real flight against the (unreachable-as-MCP)
+    // example.com endpoint and fails cleanly at 500 — never the
+    // old 501 stub. The connect failure is a plain transport
+    // error (Go `StateError` parity for non-OAuth-init errors),
+    // so the server leaves the pending-auth list.
     let (status, body) = http(
         &server,
         "POST",
         &format!("{base}/auth"),
         Some(r#"{"name":"remote"}"#),
     )
-    .expect("auth oauth deferred");
-    assert_eq!(status, 501, "oauth flow deferred must be 501: {body}");
+    .expect("auth oauth runs");
+    assert_eq!(status, 500, "oauth flow attempts and fails: {body}");
     let msg = json(&body)["message"]
         .as_str()
         .unwrap_or_default()
         .to_string();
     assert!(
-        msg.contains("oauth") && msg.contains("not implemented"),
-        "501 must name the deferred oauth flow: {msg}"
+        !msg.contains("not implemented"),
+        "the deferred-flow 501 stub is gone: {msg}"
     );
 
-    // Pending-auth lists the OAuth HTTP server with its URL.
+    // Pending-auth no longer lists remote: the failed auth
+    // attempt moved it out of NeedsAuth.
     let (status, body) =
         http(&server, "GET", &format!("{base}/pending-auth"), None).expect("pending-auth");
     assert_eq!(status, 200, "pending-auth: {body}");
     let pending = json(&body);
     assert_eq!(
         pending.as_array().map(|a| a.len()),
-        Some(1),
-        "pending: {body}"
-    );
-    assert_eq!(pending[0]["name"], "remote", "pending: {body}");
-    assert_eq!(
-        pending[0]["url"], "https://example.com/mcp",
-        "pending: {body}"
+        Some(0),
+        "remote left pending-auth after the failed flow: {body}"
     );
 
     // Docker: enable answers Go's availability error when docker is

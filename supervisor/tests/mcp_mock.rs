@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 
 use crush_supervisor::config_sync::ConfigSnapshot;
 use crush_supervisor::mcp::{
-    McpError, McpManager, McpState, client_info_value, mcp_configs_from_snapshot,
+    McpError, McpManager, McpOAuthToken, McpState, client_info_value, mcp_configs_from_snapshot,
 };
 use crush_supervisor::supervisor::CancellationToken;
 use serde_json::{Value, json};
@@ -3445,5 +3445,1137 @@ async fn mcp_http_empty_url_precedes_header_error() {
         !err_text.contains("need header set"),
         "header error must not surface first: {err_text}"
     );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+// --- MCP OAuth mock (Task 3) ---
+//
+// One loopback server speaking protected-resource metadata, AS
+// metadata, dynamic registration, the authorize redirect, the token
+// endpoint (code exchange + refresh grants), and a bearer-gated MCP
+// endpoint. Captures every request for form/header assertions.
+
+#[derive(Debug, Default, Clone)]
+struct OAuthCaptured {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl OAuthCaptured {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn bearer(&self) -> Option<&str> {
+        self.header("authorization")
+    }
+
+    fn path_only(&self) -> &str {
+        self.path.split('?').next().unwrap_or(&self.path)
+    }
+
+    fn query_pairs(&self) -> Vec<(String, String)> {
+        let query = self.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        parse_form_pairs(query)
+    }
+
+    fn query_get(&self, key: &str) -> String {
+        form_lookup(&self.query_pairs(), key)
+    }
+
+    fn form_pairs(&self) -> Vec<(String, String)> {
+        parse_form_pairs(&self.body)
+    }
+
+    fn form_get(&self, key: &str) -> String {
+        form_lookup(&self.form_pairs(), key)
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_form_pairs(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.push((percent_decode(k), percent_decode(v)));
+    }
+    out
+}
+
+fn form_lookup(pairs: &[(String, String)], key: &str) -> String {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+struct OAuthMock {
+    base: String,
+    url: String,
+    captured: Arc<Mutex<Vec<OAuthCaptured>>>,
+    accepted: Arc<Mutex<Vec<String>>>,
+    always_401: AtomicBool,
+    invalid_grant_refresh: AtomicBool,
+    sse_mode: AtomicBool,
+    sse_get_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+}
+
+impl OAuthMock {
+    fn captured(&self) -> Vec<OAuthCaptured> {
+        self.captured.lock().expect("captures").clone()
+    }
+
+    fn hits(&self, path_only: &str) -> usize {
+        self.captured()
+            .iter()
+            .filter(|c| c.path_only() == path_only)
+            .count()
+    }
+
+    fn find_all(&self, path_only: &str) -> Vec<OAuthCaptured> {
+        self.captured()
+            .into_iter()
+            .filter(|c| c.path_only() == path_only)
+            .collect()
+    }
+
+    fn mcp_posts(&self) -> Vec<OAuthCaptured> {
+        self.captured()
+            .into_iter()
+            .filter(|c| c.method == "POST" && c.path_only() == "/mcp")
+            .collect()
+    }
+}
+
+async fn spawn_oauth_mock() -> Arc<OAuthMock> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind oauth mock");
+    let addr = listener.local_addr().expect("oauth mock addr");
+    let base = format!("http://{addr}");
+    let state = Arc::new(OAuthMock {
+        url: format!("{base}/mcp"),
+        base,
+        captured: Arc::new(Mutex::new(Vec::new())),
+        accepted: Arc::new(Mutex::new(Vec::new())),
+        always_401: AtomicBool::new(false),
+        invalid_grant_refresh: AtomicBool::new(false),
+        sse_mode: AtomicBool::new(false),
+        sse_get_writer: Arc::new(tokio::sync::Mutex::new(None)),
+    });
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let conn = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = (0..buf.len().saturating_sub(3))
+                                .find(|&i| &buf[i..i + 4] == b"\r\n\r\n")
+                            {
+                                break pos + 4;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let mut method = String::new();
+                let mut path = String::new();
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut content_length = 0usize;
+                for (i, line) in head.lines().enumerate() {
+                    if i == 0 {
+                        method = line
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        path = line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                    } else if let Some((k, v)) = line.split_once(':') {
+                        let name = k.trim().to_ascii_lowercase();
+                        let value = v.trim().to_string();
+                        if name == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                while buf.len() < head_end + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(
+                    &buf[head_end..(head_end + content_length).min(buf.len())],
+                )
+                .into_owned();
+                let captured = OAuthCaptured {
+                    method: method.clone(),
+                    path: path.clone(),
+                    headers,
+                    body: body.clone(),
+                };
+                conn.captured
+                    .lock()
+                    .expect("captures")
+                    .push(captured.clone());
+                let base = conn.base.clone();
+                let path_only = captured.path_only().to_string();
+                if path_only == "/mcp" && method == "GET" && conn.sse_mode.load(Ordering::SeqCst) {
+                    let accepted = conn.accepted.lock().expect("accepted").clone();
+                    let bearer = captured
+                        .bearer()
+                        .unwrap_or_default()
+                        .strip_prefix("Bearer ")
+                        .unwrap_or_default()
+                        .to_string();
+                    if conn.always_401.load(Ordering::SeqCst)
+                        || !accepted.iter().any(|t| t == &bearer)
+                    {
+                        let challenge = format!(
+                            "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\""
+                        );
+                        let out = format!(
+                            "HTTP/1.1 401 X\r\ncontent-type: text/plain\r\ncontent-length: 12\r\nwww-authenticate: {challenge}\r\nconnection: close\r\n\r\nunauthorized"
+                        );
+                        let _ = sock.write_all(out.as_bytes()).await;
+                        return;
+                    }
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n";
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    let (mut read_half, mut write_half) = sock.into_split();
+                    if write_half
+                        .write_all(b"event: endpoint\ndata: /mcp\n\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = write_half.flush().await;
+                    *conn.sse_get_writer.lock().await = Some(write_half);
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 1024];
+                        loop {
+                            match read_half.read(&mut b).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    });
+                    return;
+                }
+
+                let respond = |status: u16, ct: &str, extra: &[(&str, &str)], payload: &[u8]| {
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n",
+                        payload.len()
+                    );
+                    for (k, v) in extra {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let mut out = resp.into_bytes();
+                    out.extend_from_slice(payload);
+                    out
+                };
+                let json_out = |status: u16, value: &Value| {
+                    let payload = value.to_string();
+                    respond(status, "application/json", &[], payload.as_bytes())
+                };
+
+                let out: Vec<u8> = if path_only == "/.well-known/oauth-protected-resource/mcp" {
+                    json_out(
+                        200,
+                        &json!({
+                            "resource": format!("{base}/mcp"),
+                            "authorization_servers": [base],
+                            "scopes_supported": ["read"],
+                        }),
+                    )
+                } else if path_only == "/.well-known/oauth-protected-resource" {
+                    json_out(
+                        200,
+                        &json!({
+                            "resource": base,
+                            "authorization_servers": [base],
+                            "scopes_supported": ["read"],
+                        }),
+                    )
+                } else if path_only == "/.well-known/oauth-authorization-server" {
+                    json_out(
+                        200,
+                        &json!({
+                            "issuer": base,
+                            "authorization_endpoint": format!("{base}/authorize"),
+                            "token_endpoint": format!("{base}/token"),
+                            "registration_endpoint": format!("{base}/register"),
+                            "code_challenge_methods_supported": ["S256"],
+                            "scopes_supported": ["offline_access"],
+                            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                        }),
+                    )
+                } else if path_only == "/register" {
+                    json_out(
+                        201,
+                        &json!({
+                            "client_id": "dcr-client",
+                            "token_endpoint_auth_method": "none",
+                        }),
+                    )
+                } else if path_only == "/token" {
+                    let form = captured.form_pairs();
+                    let grant = form_lookup(&form, "grant_type");
+                    if grant == "refresh_token" && conn.invalid_grant_refresh.load(Ordering::SeqCst)
+                    {
+                        json_out(
+                            400,
+                            &json!({"error": "invalid_grant", "error_description": "revoked"}),
+                        )
+                    } else if grant == "refresh_token" {
+                        json_out(
+                            200,
+                            &json!({
+                                "access_token": "refreshed-access",
+                                "refresh_token": "next-refresh",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            }),
+                        )
+                    } else {
+                        json_out(
+                            200,
+                            &json!({
+                                "access_token": "minted-access",
+                                "refresh_token": "minted-refresh",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            }),
+                        )
+                    }
+                } else if path_only == "/authorize" {
+                    let pairs = captured.query_pairs();
+                    let redirect = form_lookup(&pairs, "redirect_uri");
+                    let state = form_lookup(&pairs, "state");
+                    let sep = if redirect.contains('?') { '&' } else { '?' };
+                    let location = format!("{redirect}{sep}code=authcode-1&state={state}");
+                    respond(302, "text/plain", &[("location", &location)], b"")
+                } else if path_only == "/mcp" && method == "DELETE" {
+                    respond(204, "text/plain", &[], b"")
+                } else if path_only == "/mcp" && method == "GET" {
+                    respond(405, "text/plain", &[], b"")
+                } else if path_only == "/mcp" {
+                    let accepted = conn.accepted.lock().expect("accepted").clone();
+                    let bearer = captured
+                        .bearer()
+                        .unwrap_or_default()
+                        .strip_prefix("Bearer ")
+                        .unwrap_or_default()
+                        .to_string();
+                    if conn.always_401.load(Ordering::SeqCst)
+                        || !accepted.iter().any(|t| t == &bearer)
+                    {
+                        let challenge = format!(
+                            "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"read\""
+                        );
+                        respond(
+                            401,
+                            "text/plain",
+                            &[("www-authenticate", &challenge)],
+                            b"unauthorized",
+                        )
+                    } else {
+                        let body_value: Value =
+                            serde_json::from_str(&captured.body).unwrap_or(Value::Null);
+                        let m = body_value["method"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let id = body_value.get("id").cloned().unwrap_or(Value::Null);
+                        let session_hdr = [("mcp-session-id", "oauth-session-1")];
+                        let json_result = |result: Value| {
+                            let payload =
+                                json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                            respond(200, "application/json", &session_hdr, payload.as_bytes())
+                        };
+                        if conn.sse_mode.load(Ordering::SeqCst) {
+                            if !m.is_empty() && id != Value::Null {
+                                let result = if m == "initialize" {
+                                    json!({
+                                        "protocolVersion": "2025-11-25",
+                                        "capabilities": {
+                                            "tools": {"listChanged": true},
+                                            "prompts": {},
+                                            "resources": {},
+                                        },
+                                        "serverInfo": {"name": "oauthmock", "version": "1.0.0"},
+                                    })
+                                } else if m == "ping" {
+                                    json!({})
+                                } else if m == "tools/list" {
+                                    json!({"tools": http_tools(false)})
+                                } else if m == "tools/call" {
+                                    let text = body_value["params"]["arguments"]["text"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    json!({
+                                        "content": [{"type": "text", "text": text}],
+                                        "isError": false,
+                                    })
+                                } else if m == "prompts/list" {
+                                    json!({"prompts": []})
+                                } else if m == "resources/list" {
+                                    json!({"resources": []})
+                                } else {
+                                    json!({})
+                                };
+                                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                                let frame = format!("event: message\ndata: {resp}\n\n");
+                                let mut guard = conn.sse_get_writer.lock().await;
+                                if let Some(writer) = guard.as_mut() {
+                                    let _ = writer.write_all(frame.as_bytes()).await;
+                                    let _ = writer.flush().await;
+                                }
+                            }
+                            respond(202, "text/plain", &session_hdr, b"")
+                        } else if m == "initialize" {
+                            json_result(json!({
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": {
+                                    "tools": {"listChanged": true},
+                                    "prompts": {},
+                                    "resources": {},
+                                },
+                                "serverInfo": {"name": "oauthmock", "version": "1.0.0"},
+                            }))
+                        } else if m.is_empty() {
+                            respond(202, "text/plain", &session_hdr, b"")
+                        } else if m == "ping" {
+                            json_result(json!({}))
+                        } else if m == "tools/list" {
+                            json_result(json!({"tools": http_tools(false)}))
+                        } else if m == "tools/call" {
+                            let text = body_value["params"]["arguments"]["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            json_result(json!({
+                                "content": [{"type": "text", "text": text}],
+                                "isError": false,
+                            }))
+                        } else if m == "prompts/list" {
+                            json_result(json!({"prompts": []}))
+                        } else if m == "resources/list" {
+                            json_result(json!({"resources": []}))
+                        } else {
+                            let payload = json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32601, "message": format!("Method not found: {m}")},
+                            })
+                            .to_string();
+                            respond(200, "application/json", &session_hdr, payload.as_bytes())
+                        }
+                    }
+                } else {
+                    respond(404, "text/plain", &[], b"not found")
+                };
+                let _ = sock.write_all(&out).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    state
+}
+
+/// Minimal loopback HTTP GET for driving the authorize redirect and the
+/// OAuth callback receiver (connection: close, content-length body).
+async fn http_get(url: &str) -> (u16, Vec<(String, String)>, String) {
+    let parsed = reqwest::Url::parse(url).expect("absolute url");
+    let host = parsed.host_str().expect("host").to_string();
+    let port = parsed.port().unwrap_or(80);
+    let target = if parsed.query().is_some() {
+        format!("{}?{}", parsed.path(), parsed.query().unwrap_or(""))
+    } else {
+        parsed.path().to_string()
+    };
+    let target = if target.is_empty() {
+        "/".to_string()
+    } else {
+        target
+    };
+    let mut stream = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .expect("connect callback");
+    let req = format!("GET {target} HTTP/1.1\r\nhost: {host}:{port}\r\nconnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut headers = Vec::new();
+    for line in text.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, headers, body)
+}
+
+fn oauth_snapshot(mock: &OAuthMock, extra: Value) -> ConfigSnapshot {
+    let mut server = json!({
+        "type": "http",
+        "url": mock.url,
+        "oauth": true,
+        "timeout": 5,
+    });
+    if let (Some(dst), Some(src)) = (server.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    ConfigSnapshot::from_value(json!({"mcp": {"remote": server}}))
+}
+
+fn saved_token_value(
+    base: &str,
+    access: &str,
+    refresh: &str,
+    expires_at: i64,
+    client_id: &str,
+) -> Value {
+    json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": 3600,
+        "expires_at": expires_at,
+        "client": {
+            "client_id": client_id,
+            "auth_url": format!("{base}/authorize"),
+            "token_url": format!("{base}/token"),
+        },
+    })
+}
+
+struct SaverSpy {
+    saved: Arc<Mutex<Vec<(String, McpOAuthToken)>>>,
+    cleared: Arc<Mutex<Vec<String>>>,
+}
+
+impl SaverSpy {
+    fn new() -> Arc<Self> {
+        Arc::new(SaverSpy {
+            saved: Arc::new(Mutex::new(Vec::new())),
+            cleared: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn wire(&self, manager: &McpManager) {
+        let saved = Arc::clone(&self.saved);
+        manager.set_oauth_token_saver(Arc::new(move |name: &str, tok: McpOAuthToken| {
+            saved.lock().expect("spy").push((name.to_string(), tok));
+        }));
+        let cleared = Arc::clone(&self.cleared);
+        manager.set_oauth_token_clearer(Arc::new(move |name: &str| {
+            cleared.lock().expect("spy").push(name.to_string());
+        }));
+    }
+}
+
+async fn wait_auth_url(manager: &McpManager, name: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let url = manager.auth_url(name);
+        if !url.is_empty() {
+            return url;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "oauth flight never published an auth URL (state {:?})",
+            manager.state(name)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn b64url_nopad(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[tokio::test]
+async fn mcp_oauth_full_flow_dcr_pkce_persist_connect() {
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(&mock, json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+    assert_eq!(
+        manager.pending_auth(),
+        vec![("remote".to_string(), mock.url.clone())]
+    );
+    assert_eq!(mock.hits("/mcp"), 0, "no connect attempt without a token");
+    assert_eq!(
+        mock.hits("/.well-known/oauth-protected-resource/mcp"),
+        0,
+        "no discovery on the background park"
+    );
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    let parsed = reqwest::Url::parse(&auth_url).expect("auth url");
+    let params: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(form_lookup(&params, "response_type"), "code");
+    assert_eq!(form_lookup(&params, "client_id"), "dcr-client");
+    assert!(
+        !form_lookup(&params, "state").is_empty(),
+        "state param present: {auth_url}"
+    );
+    let challenge = form_lookup(&params, "code_challenge");
+    assert!(!challenge.is_empty(), "code_challenge present: {auth_url}");
+    assert_eq!(form_lookup(&params, "code_challenge_method"), "S256");
+    let redirect_uri = form_lookup(&params, "redirect_uri");
+    assert!(
+        redirect_uri.starts_with("http://127.0.0.1:") && redirect_uri.ends_with("/callback"),
+        "loopback callback: {redirect_uri}"
+    );
+
+    // Drive the browser leg: authorize endpoint 302s to the callback,
+    // which completes the flight and triggers the code exchange.
+    let (status, headers, _) = http_get(&auth_url).await;
+    assert_eq!(status, 302, "authorize redirects: {headers:?}");
+    let location = headers
+        .iter()
+        .find(|(k, _)| k == "location")
+        .map(|(_, v)| v.clone())
+        .expect("redirect location");
+    let (cb_status, _, _) = http_get(&location).await;
+    assert_eq!(cb_status, 200, "callback page succeeds");
+
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "authenticate: {result:?}");
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    // DCR ran exactly once; token exchange sent the verifier matching
+    // the S256 challenge from the authorize leg.
+    assert_eq!(mock.hits("/register"), 1, "one DCR registration");
+    let authorize_hits = mock.find_all("/authorize");
+    assert_eq!(authorize_hits.len(), 1);
+    assert_eq!(
+        authorize_hits[0].query_get("code_challenge"),
+        challenge,
+        "the authorize leg carried the same challenge"
+    );
+    let token_hits = mock.find_all("/token");
+    assert_eq!(token_hits.len(), 1, "one code exchange: {token_hits:?}");
+    let exchange = &token_hits[0];
+    assert_eq!(exchange.form_get("grant_type"), "authorization_code");
+    assert_eq!(exchange.form_get("code"), "authcode-1");
+    assert_eq!(exchange.form_get("client_id"), "dcr-client");
+    assert!(
+        exchange.header("authorization").is_none(),
+        "public DCR client sends no basic auth"
+    );
+    let verifier = exchange.form_get("code_verifier");
+    assert!(!verifier.is_empty(), "code_verifier sent");
+    use sha2::Digest;
+    let recomputed = b64url_nopad(&sha2::Sha256::digest(verifier.as_bytes()));
+    assert_eq!(
+        recomputed, challenge,
+        "S256(verifier) matches the authorize challenge"
+    );
+
+    // The saver persisted the token with the DCR client + endpoints.
+    let saved = spy.saved.lock().expect("spy").clone();
+    assert_eq!(saved.len(), 1, "saver fired once: {saved:?}");
+    let (name, tok) = &saved[0];
+    assert_eq!(name, "remote");
+    assert_eq!(tok.access_token, "minted-access");
+    assert_eq!(tok.refresh_token, "minted-refresh");
+    let client = tok.client.as_ref().expect("persisted client");
+    assert_eq!(client.client_id, "dcr-client");
+    assert_eq!(client.token_url, format!("{}/token", mock.base));
+    assert_eq!(client.auth_url, format!("{}/authorize", mock.base));
+
+    // The MCP endpoint only accepted requests carrying the minted token.
+    assert!(
+        mock.mcp_posts().iter().any(|c| {
+            c.body.contains("\"initialize\"") && c.bearer() == Some("Bearer minted-access")
+        }),
+        "initialize posted with the minted bearer"
+    );
+
+    // Tools work against the authenticated session.
+    let token = CancellationToken::new();
+    let call = manager
+        .call_tool("remote", "echo", &json!({"text": "hi"}), &token)
+        .await;
+    assert!(call.is_ok(), "tool call after auth: {call:?}");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_preregistered_client_skips_dcr() {
+    // SAFETY: unique var name for this test.
+    unsafe { std::env::set_var("CRUSH_MCP_OAUTH_TEST_CLIENT", "cfg-client") };
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("minted-access".to_string());
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_client_id": "$CRUSH_MCP_OAUTH_TEST_CLIENT",
+            "oauth_client_secret": "cfg-secret",
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    let auth_manager = manager.clone();
+    let auth_task = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    let (status, headers, _) = http_get(&auth_url).await;
+    assert_eq!(status, 302);
+    let location = headers
+        .iter()
+        .find(|(k, _)| k == "location")
+        .map(|(_, v)| v.clone())
+        .expect("redirect location");
+    assert_eq!(http_get(&location).await.0, 200);
+    let result = tokio::time::timeout(Duration::from_secs(15), auth_task)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    assert!(result.is_ok(), "authenticate: {result:?}");
+    assert_eq!(mock.hits("/register"), 0, "preregistered client skips DCR");
+    let token_hits = mock.find_all("/token");
+    assert_eq!(token_hits.len(), 1);
+    assert_eq!(token_hits[0].form_get("client_id"), "cfg-client");
+    assert_eq!(
+        token_hits[0].form_get("client_secret"),
+        "cfg-secret",
+        "client_secret_post per AS metadata preference"
+    );
+    let saved = spy.saved.lock().expect("spy").clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].1.client.as_ref().expect("client").client_id,
+        "cfg-client"
+    );
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_expired_token_refreshes_before_request() {
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("refreshed-access".to_string());
+    let past = 1_700_000_000i64;
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    // Refresh grant ran before any MCP request; no authorize flight.
+    let token_hits = mock.find_all("/token");
+    assert_eq!(token_hits.len(), 1, "one refresh: {token_hits:?}");
+    assert_eq!(token_hits[0].form_get("grant_type"), "refresh_token");
+    assert_eq!(token_hits[0].form_get("refresh_token"), "old-refresh");
+    assert_eq!(token_hits[0].form_get("client_id"), "saved-client");
+    assert_eq!(mock.hits("/authorize"), 0, "no authorize flight on refresh");
+    assert_eq!(mock.hits("/register"), 0, "saved client: no DCR");
+    let init = mock
+        .mcp_posts()
+        .into_iter()
+        .find(|c| c.body.contains("\"initialize\""))
+        .expect("initialize posted");
+    assert_eq!(init.bearer(), Some("Bearer refreshed-access"));
+    // Refreshed token persisted exactly once (access changed).
+    let saved = spy.saved.lock().expect("spy").clone();
+    assert_eq!(saved.len(), 1, "saver: {saved:?}");
+    assert_eq!(saved[0].1.access_token, "refreshed-access");
+    assert_eq!(saved[0].1.refresh_token, "next-refresh");
+    assert!(
+        manager.auth_url("remote").is_empty(),
+        "no flight URL after silent refresh"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_refresh_invalid_grant_parks_needs_auth_and_clears() {
+    let mock = spawn_oauth_mock().await;
+    mock.invalid_grant_refresh.store(true, Ordering::SeqCst);
+    let past = 1_700_000_000i64;
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::NeedsAuth),
+        "invalid_grant parks NeedsAuth, not Failed: {:?}",
+        manager.server_state("remote")
+    );
+    assert_eq!(mock.find_all("/token").len(), 1, "one refresh attempt");
+    assert_eq!(mock.hits("/authorize"), 0, "background never discovers");
+    assert_eq!(mock.hits("/.well-known/oauth-protected-resource/mcp"), 0);
+    let cleared = spy.cleared.lock().expect("spy").clone();
+    assert_eq!(cleared, vec!["remote".to_string()], "stale token cleared");
+    assert!(spy.saved.lock().expect("spy").is_empty());
+    // No retry storm on a follow-up call.
+    let token = CancellationToken::new();
+    let err = manager
+        .call_tool("remote", "echo", &json!({"text": "x"}), &token)
+        .await
+        .expect_err("pending-auth server not callable");
+    assert!(matches!(
+        err,
+        McpError::NotReady {
+            state: McpState::NeedsAuth,
+            ..
+        }
+    ));
+    assert_eq!(mock.find_all("/token").len(), 1, "no second refresh storm");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_mid_session_401_parks_needs_auth_bounded() {
+    let mock = spawn_oauth_mock().await;
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("saved-access".to_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    let snap = oauth_snapshot(
+        &mock,
+        json!({
+            "oauth_token": saved_token_value(&mock.base, "saved-access", "good-refresh", now + 3600, "saved-client"),
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    let token = CancellationToken::new();
+    assert!(
+        manager
+            .call_tool("remote", "echo", &json!({"text": "before"}), &token)
+            .await
+            .is_ok(),
+        "call works before revocation"
+    );
+    let mcp_before = mock.mcp_posts().len();
+    // Revoke server-side: every MCP request now 401s, refresh would
+    // mint a token the endpoint still refuses.
+    mock.always_401.store(true, Ordering::SeqCst);
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.call_tool("remote", "echo", &json!({"text": "after"}), &token),
+    )
+    .await
+    .expect("call settles bounded")
+    .expect_err("revoked token must fail the call");
+    let hits_after = mock.mcp_posts().len() - mcp_before;
+    assert!(
+        hits_after <= 6,
+        "401 handling bounded (no retry storm): {hits_after} MCP posts, err {err:?}"
+    );
+    assert!(
+        mock.find_all("/token").len() <= 1,
+        "at most one refresh attempt: {:?}",
+        mock.find_all("/token").len()
+    );
+    assert_eq!(mock.hits("/register"), 0);
+    assert_eq!(mock.hits("/authorize"), 0, "background session: no flight");
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::NeedsAuth),
+        "revoked mid-session parks NeedsAuth: {:?}",
+        manager.server_state("remote")
+    );
+    assert!(
+        manager.pending_auth().iter().any(|(n, _)| n == "remote"),
+        "pending-auth lists the revoked server"
+    );
+    let _ = err;
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_callback_state_mismatch_and_error_fail_clean() {
+    let mock = spawn_oauth_mock().await;
+    let snap = oauth_snapshot(&mock, json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+
+    // Flight 1: forged state.
+    let auth_manager = manager.clone();
+    let task1 = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url = wait_auth_url(&manager, "remote").await;
+    let parsed = reqwest::Url::parse(&auth_url).expect("auth url");
+    let params: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let redirect_uri = form_lookup(&params, "redirect_uri");
+    let (status, _, _) = http_get(&format!("{redirect_uri}?code=whatever&state=forged")).await;
+    assert_eq!(status, 200, "receiver still renders its page");
+    let result = tokio::time::timeout(Duration::from_secs(15), task1)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    let err = result.expect_err("state mismatch must fail the flight");
+    assert!(
+        err.to_string().contains("state mismatch"),
+        "state mismatch named: {err}"
+    );
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+    assert_eq!(mock.hits("/token"), 0, "no exchange on forged state");
+
+    // Flight 2: AS returns an OAuth error. The recorded URL still
+    // holds flight 1's value (Go `AuthURL` keeps the last URL), so
+    // wait for the new flight's URL to replace it.
+    let auth_manager = manager.clone();
+    let task2 = tokio::spawn(async move {
+        auth_manager
+            .authenticate("remote", &CancellationToken::new())
+            .await
+    });
+    let auth_url2 = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let url = manager.auth_url("remote");
+            if !url.is_empty() && url != auth_url {
+                break url;
+            }
+            assert!(Instant::now() < deadline, "second flight never published");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let parsed2 = reqwest::Url::parse(&auth_url2).expect("auth url");
+    let params2: Vec<(String, String)> = parsed2
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let redirect2 = form_lookup(&params2, "redirect_uri");
+    let (status2, _, _) = http_get(&format!(
+        "{redirect2}?error=access_denied&error_description=user+said+no"
+    ))
+    .await;
+    assert_eq!(status2, 400, "denied callback renders failure page");
+    let result2 = tokio::time::timeout(Duration::from_secs(15), task2)
+        .await
+        .expect("authenticate settles")
+        .expect("task join");
+    let err2 = result2.expect_err("denied consent must fail the flight");
+    assert!(
+        err2.to_string().contains("access_denied"),
+        "oauth error named: {err2}"
+    );
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+    assert_eq!(mock.hits("/token"), 0, "no exchange after denial");
+    assert!(
+        spy.saved.lock().expect("spy").is_empty(),
+        "nothing persisted on failed flights"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_background_park_never_discovers_or_spawns_browser() {
+    // Non-interactive semantics (Go `ErrInteractiveAuthRequired`):
+    // startup with no token parks in NeedsAuth without discovery and
+    // without opening a browser; the auth URL only appears once the
+    // user-triggered flight runs, and the supervisor never spawns a
+    // browser process itself (the URL is data for the TUI to open).
+    let mock = spawn_oauth_mock().await;
+    let snap = oauth_snapshot(&mock, json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_oauth_flight_timeout(Duration::from_secs(20));
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::NeedsAuth));
+    assert!(manager.auth_url("remote").is_empty());
+    assert_eq!(mock.captured().len(), 0, "background park hits nothing");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_sse_expired_token_refreshes_on_get() {
+    let mock = spawn_oauth_mock().await;
+    mock.sse_mode.store(true, Ordering::SeqCst);
+    mock.accepted
+        .lock()
+        .expect("accepted")
+        .push("refreshed-access".to_string());
+    let past = 1_700_000_000i64;
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": mock.url,
+                "oauth": true,
+                "timeout": 5,
+                "oauth_token": saved_token_value(&mock.base, "stale-access", "old-refresh", past, "saved-client"),
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    let spy = SaverSpy::new();
+    spy.wire(&manager);
+    manager.start_all(&snap).await;
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    let token_hits = mock.find_all("/token");
+    assert_eq!(
+        token_hits.len(),
+        1,
+        "refresh before SSE GET: {token_hits:?}"
+    );
+    assert_eq!(token_hits[0].form_get("grant_type"), "refresh_token");
+    let gets = mock
+        .captured()
+        .into_iter()
+        .filter(|c| c.method == "GET" && c.path_only() == "/mcp")
+        .collect::<Vec<_>>();
+    assert_eq!(gets.len(), 1, "one SSE GET");
+    assert_eq!(gets[0].bearer(), Some("Bearer refreshed-access"));
     manager.shutdown_all(Duration::from_secs(2)).await;
 }

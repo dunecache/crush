@@ -58,15 +58,24 @@
 //!   reader). Only the supervisor's server-side
 //!   injection path can turn a push into a session turn; nothing
 //!   on the client wire can.
-//! - OAuth deferred (port is a later task on top of Task 1's
-//!   streamable HTTP transport): Go's flow (`internal/oauth/mcp`,
-//!   ~800 lines of discovery, dynamic registration,
-//!   browser/callback handling, and token persistence) is not yet
-//!   ported. OAuth HTTP configs therefore still park in the
-//!   `NeedsAuth` state, surface in `pending_auth`, and error
-//!   cleanly on calls (`NotReady`) and at the management endpoints
-//!   (`501` auth, empty auth-url) — never silently. Non-OAuth HTTP
-//!   configs authenticate only via config `headers` (Task 1).
+//! - OAuth (HTTP/SSE, Go `internal/oauth/mcp` + the go-sdk
+//!   `AuthorizationCodeHandler`): protected-resource metadata and
+//!   authorization-server discovery from the `WWW-Authenticate`
+//!   challenge / well-known URL candidates, dynamic client
+//!   registration (or a pre-registered `oauth_client_id`/`secret`),
+//!   PKCE (S256) authorization-code flow against a loopback
+//!   callback receiver (single-flight, fixed `oauth_callback_port`
+//!   or ephemeral), and token persistence to the snapshot
+//!   `mcp.<name>.oauth_token` through the manager's saver (the
+//!   registry store in production). Background connects never
+//!   discover or open a browser (Go `ErrInteractiveAuthRequired`):
+//!   they park in `NeedsAuth` until the user-triggered auth flight
+//!   (`POST .../mcp/auth`, browser suppressed server-side exactly
+//!   as Go's `BeginAuth`) records the URL for `auth-url` and waits
+//!   for the callback. Expired tokens refresh silently (persisted
+//!   only when the access token changes); a 401 refreshes/authorizes
+//!   once and a second 401 parks `NeedsAuth` — never a retry storm.
+//!   Non-OAuth HTTP configs authenticate via config `headers`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -75,6 +84,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::Digest;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::config_sync::ConfigSnapshot;
@@ -83,7 +94,7 @@ use crate::supervisor::CancellationToken;
 #[cfg(unix)]
 use std::process::Stdio;
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 #[cfg(unix)]
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -124,6 +135,23 @@ fn standalone_sse_supported(negotiated_version: &str) -> bool {
 /// TCP connect timeout for HTTP transports (`oauth_exchange`
 /// builder pattern: explicit client timeouts).
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on one interactive OAuth authorization flight (the wait
+/// for the AS redirect on the loopback callback listener). Go binds
+/// the wait to the caller's context (the connect/request context);
+/// the supervisor's auth endpoint has no such deadline, so the
+/// flight carries this named bound instead — tests shrink it via
+/// [`McpManager::set_oauth_flight_timeout`].
+pub const OAUTH_FLIGHT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Persists a minted/refreshed MCP OAuth token (Go handler
+/// `onTokenRefresh` saver): production writes snapshot
+/// `mcp.<name>.oauth_token` through the registry store and
+/// publishes the config change; tests install a spy.
+pub type McpOAuthSaver = Arc<dyn Fn(&str, McpOAuthToken) + Send + Sync>;
+/// Removes a stored MCP OAuth token known to be invalid (Go
+/// `clearOAuthToken`): production removes the snapshot field.
+pub type McpOAuthClearer = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Bounds the best-effort session-termination DELETE on teardown
 /// (Go SDK `closeDeleteTimeout`, 5s): a peer that accepts the
@@ -281,6 +309,16 @@ pub enum McpError {
     },
     /// Caller cancellation token fired.
     Cancelled,
+    /// OAuth authorization is required but unavailable
+    /// (Go `ErrInteractiveAuthRequired` on background connects, or
+    /// a token that can no longer be refreshed): the session parks
+    /// in `NeedsAuth` instead of `Failed` (Go `isOAuthInitErr`
+    /// mapping in `initClient`).
+    OAuthRequired(String),
+    /// An interactive OAuth flight failed cleanly (callback error,
+    /// state mismatch, bind conflict, discovery/exchange failure):
+    /// the session parks in `NeedsAuth` with this reason.
+    OAuthFailed(String),
 }
 
 impl McpError {
@@ -327,6 +365,7 @@ impl std::fmt::Display for McpError {
                 write!(f, "JSON-RPC error {code}: {message}")
             }
             McpError::Cancelled => write!(f, "context canceled"),
+            McpError::OAuthRequired(msg) | McpError::OAuthFailed(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -350,7 +389,7 @@ fn format_go_duration(d: Duration) -> String {
 
 /// One MCP server's config, mirroring Go `config.MCPConfig` JSON
 /// tags (`internal/config/config.go`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct McpServerConfig {
     /// `command`: executable for stdio servers.
     pub command: String,
@@ -376,15 +415,25 @@ pub struct McpServerConfig {
     /// sessionless by construction when the server never issues
     /// an `Mcp-Session-Id` (no echo, no DELETE — Go SDK parity).
     pub sessionless: Option<bool>,
-    /// `oauth`: enables OAuth for HTTP transports (deferred — see
-    /// module docs; the server parks in `NeedsAuth`).
+    /// `oauth`: enables OAuth for HTTP/SSE transports (see module
+    /// docs; without a usable token the server parks in
+    /// `NeedsAuth`).
     pub oauth: bool,
-    /// `oauth_client_id` (deferred HTTP/OAuth surface).
+    /// `oauth_client_id`: pre-registered OAuth client id (env
+    /// expanded at transport construction, Go parity).
     pub oauth_client_id: String,
-    /// `oauth_client_secret` (deferred HTTP/OAuth surface).
+    /// `oauth_client_secret`: paired pre-registered secret.
     pub oauth_client_secret: String,
-    /// `oauth_callback_port` (deferred HTTP/OAuth surface).
+    /// `oauth_callback_port`: fixed loopback callback port for the
+    /// OAuth redirect listener (Go `OAuthCallbackPort`); 0 picks an
+    /// ephemeral port per flight.
     pub oauth_callback_port: i64,
+    /// `oauth_token`: persisted OAuth token (Go `OAuthToken`,
+    /// `internal/oauth/token.go` shape), written back by the token
+    /// saver to snapshot `mcp.<name>.oauth_token`. Excluded from
+    /// equality and from [`session_key`] (Go excludes it too), so a
+    /// token write never restarts a session by itself.
+    pub oauth_token: Option<McpOAuthToken>,
     /// `channel_enabled`: opts this server in as a channel (push
     /// source); the gate also requires the declared capability.
     pub channel_enabled: bool,
@@ -392,6 +441,204 @@ pub struct McpServerConfig {
     /// originating from this channel (Go `MCPChannelReply`).
     /// Excluded from the session key (Go `sessionKey` parity).
     pub channel_reply: Option<McpChannelReply>,
+}
+
+impl PartialEq for McpServerConfig {
+    /// Compares every field EXCEPT `oauth_token`: Go's `sessionKey`
+    /// excludes the internally-managed token, so a saver write-back
+    /// alone must not tear down and replace a live session. The
+    /// live token rides the session instead (see
+    /// `SessionInner::oauth_token`).
+    fn eq(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.args == other.args
+            && self.env == other.env
+            && self.transport == other.transport
+            && self.url == other.url
+            && self.headers == other.headers
+            && self.disabled == other.disabled
+            && self.disabled_tools == other.disabled_tools
+            && self.enabled_tools == other.enabled_tools
+            && self.timeout == other.timeout
+            && self.sessionless == other.sessionless
+            && self.oauth == other.oauth
+            && self.oauth_client_id == other.oauth_client_id
+            && self.oauth_client_secret == other.oauth_client_secret
+            && self.oauth_callback_port == other.oauth_callback_port
+            && self.channel_enabled == other.channel_enabled
+            && self.channel_reply == other.channel_reply
+    }
+}
+
+/// Persisted OAuth client registration + endpoints (Go
+/// `oauth.OAuthClient`, `internal/oauth/token.go`): captured on the
+/// first successful authorization so later starts refresh without
+/// rediscovery. `auth_style` is the `golang.org/x/oauth2` style
+/// number (0 = auto-detect, 1 = in-header, 2 = in-params).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct McpOAuthClient {
+    /// `client_id`.
+    pub client_id: String,
+    /// `client_secret`.
+    pub client_secret: String,
+    /// `auth_url` (discovered authorization endpoint).
+    pub auth_url: String,
+    /// `token_url` (discovered token endpoint).
+    pub token_url: String,
+    /// `auth_style`.
+    pub auth_style: i64,
+}
+
+impl McpOAuthClient {
+    fn parse(value: &Value) -> Option<McpOAuthClient> {
+        let obj = value.as_object()?;
+        Some(McpOAuthClient {
+            client_id: obj
+                .get("client_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            client_secret: obj
+                .get("client_secret")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            auth_url: obj
+                .get("auth_url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            token_url: obj
+                .get("token_url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            auth_style: obj.get("auth_style").and_then(Value::as_i64).unwrap_or(0),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        if !self.client_id.is_empty() {
+            m.insert("client_id".to_string(), json!(self.client_id));
+        }
+        if !self.client_secret.is_empty() {
+            m.insert("client_secret".to_string(), json!(self.client_secret));
+        }
+        if !self.auth_url.is_empty() {
+            m.insert("auth_url".to_string(), json!(self.auth_url));
+        }
+        if !self.token_url.is_empty() {
+            m.insert("token_url".to_string(), json!(self.token_url));
+        }
+        if self.auth_style != 0 {
+            m.insert("auth_style".to_string(), json!(self.auth_style));
+        }
+        Value::Object(m)
+    }
+}
+
+/// Persisted MCP OAuth token (Go `oauth.Token` shape): `access_token`,
+/// `expires_in`, and `expires_at` always serialize; the rest are
+/// `omitempty`, mirroring the Go struct tags.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct McpOAuthToken {
+    /// `access_token`.
+    pub access_token: String,
+    /// `refresh_token`.
+    pub refresh_token: String,
+    /// `id_token`.
+    pub id_token: String,
+    /// `account_id`.
+    pub account_id: String,
+    /// `expires_in` (seconds; drives the `IsExpired` buffer).
+    pub expires_in: i64,
+    /// `expires_at` (unix seconds; 0 = already expired).
+    pub expires_at: i64,
+    /// `client`: registration + endpoints captured at authorization.
+    pub client: Option<McpOAuthClient>,
+}
+
+impl McpOAuthToken {
+    /// Tolerant snapshot parse (wrongly-typed fields fall back to
+    /// defaults, like the other snapshot parsers in this module).
+    /// A non-object value parses to `None`.
+    pub fn parse(value: &Value) -> Option<McpOAuthToken> {
+        let obj = value.as_object()?;
+        let str_field = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Some(McpOAuthToken {
+            access_token: str_field("access_token"),
+            refresh_token: str_field("refresh_token"),
+            id_token: str_field("id_token"),
+            account_id: str_field("account_id"),
+            expires_in: obj.get("expires_in").and_then(Value::as_i64).unwrap_or(0),
+            expires_at: obj.get("expires_at").and_then(Value::as_i64).unwrap_or(0),
+            client: obj.get("client").and_then(McpOAuthClient::parse),
+        })
+    }
+
+    /// Go `oauth.Token` JSON shape (struct field order, omitempty
+    /// semantics) — the value the saver writes to the snapshot.
+    pub fn to_value(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("access_token".to_string(), json!(self.access_token));
+        if !self.refresh_token.is_empty() {
+            m.insert("refresh_token".to_string(), json!(self.refresh_token));
+        }
+        if !self.id_token.is_empty() {
+            m.insert("id_token".to_string(), json!(self.id_token));
+        }
+        if !self.account_id.is_empty() {
+            m.insert("account_id".to_string(), json!(self.account_id));
+        }
+        m.insert("expires_in".to_string(), json!(self.expires_in));
+        m.insert("expires_at".to_string(), json!(self.expires_at));
+        if let Some(client) = &self.client {
+            m.insert("client".to_string(), client.to_value());
+        }
+        Value::Object(m)
+    }
+
+    /// Go `hasUsableToken`: a non-empty access token can be used or
+    /// refreshed; an empty one is structurally invalid (treated as
+    /// missing, and cleared from the snapshot at park time).
+    pub fn has_usable(&self) -> bool {
+        !self.access_token.is_empty()
+    }
+
+    /// Go `hasRefreshableToken`: access token plus the token
+    /// endpoint captured at authorization — enough to use and
+    /// silently refresh without a browser round-trip.
+    pub fn has_refreshable(&self) -> bool {
+        self.has_usable()
+            && self
+                .client
+                .as_ref()
+                .is_some_and(|c| !c.token_url.is_empty())
+    }
+
+    /// Go `oauth.Token.IsExpired`: buffer of
+    /// `max(expires_in/10, 30s)` before `expires_at`.
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(now_unix_secs())
+    }
+
+    fn is_expired_at(&self, now: i64) -> bool {
+        let buffer = (self.expires_in / 10).max(30);
+        now >= self.expires_at - buffer
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// One channel reply route (Go `config.MCPChannelReplyRoute`).
@@ -538,6 +785,7 @@ pub fn parse_server_config(value: &Value) -> McpServerConfig {
         oauth_client_id: get_str(value, "oauth_client_id").to_string(),
         oauth_client_secret: get_str(value, "oauth_client_secret").to_string(),
         oauth_callback_port: get_i64(value, "oauth_callback_port"),
+        oauth_token: value.get("oauth_token").and_then(McpOAuthToken::parse),
         channel_enabled: get_bool(value, "channel_enabled"),
         channel_reply: value.get("channel_reply").and_then(parse_channel_reply),
     }
@@ -1068,6 +1316,18 @@ struct SessionInner {
     /// Channel gate for this session (reset per connect episode).
     channel_gate_state: ChannelGateState,
     channel_gate_pending: Vec<Value>,
+    /// Live OAuth token for this session (seeded from the snapshot
+    /// config at park/spawn time, updated by the handler saver on
+    /// every exchange/refresh so renews after a config-equal start
+    /// pass still see the minted token). Token-only snapshot
+    /// changes do not replace the session (config equality
+    /// excludes the token), so this is the token's home.
+    oauth_token: Option<McpOAuthToken>,
+    /// Access token last minted by a refresh grant on this
+    /// session (survives handler recreation across connects, so
+    /// the 401 refresh-once bound holds per token, not per
+    /// handler instance).
+    oauth_refreshed_access: String,
 }
 
 impl SessionInner {
@@ -1093,6 +1353,8 @@ impl SessionInner {
             stderr_tail: VecDeque::new(),
             channel_gate_state: ChannelGateState::Undecided,
             channel_gate_pending: Vec::new(),
+            oauth_token: None,
+            oauth_refreshed_access: String::new(),
         }
     }
 }
@@ -1125,6 +1387,21 @@ struct ServerSession {
     /// when a new connect episode starts (`connect`).
     refresh_killed: AtomicBool,
     renew_lock: AsyncMutex<()>,
+    /// Serializes user-triggered `authenticate` episodes for this
+    /// server (Go `BeginAuth`'s per-server suppress lock): a second
+    /// caller waits, then observes the landed state.
+    auth_lock: AsyncMutex<()>,
+    /// Live OAuth handler built at transport spawn (any state);
+    /// `auth_url` reads its recorded flight URL (Go `MCPAuthURL`).
+    oauth_handler: Mutex<Option<Arc<McpOAuthHandler>>>,
+    /// Manager-shared OAuth saver/clearer slots (production:
+    /// registry snapshot write-back; tests: spies). Shared Arcs so
+    /// sessions created before wiring still observe the saver.
+    oauth_saver: Arc<Mutex<Option<McpOAuthSaver>>>,
+    oauth_clearer: Arc<Mutex<Option<McpOAuthClearer>>>,
+    /// Manager-shared OAuth flight timeout (test seam; default
+    /// [`OAUTH_FLIGHT_TIMEOUT`]).
+    oauth_flight_timeout_ms: Arc<AtomicU64>,
     exit_notify: Notify,
     notifications: broadcast::Sender<Value>,
     /// Must-deliver queue for validated channel pushes (Go
@@ -1144,6 +1421,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl ServerSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
         config: McpServerConfig,
@@ -1151,6 +1429,9 @@ impl ServerSession {
         channel_overrides: Arc<Mutex<Vec<String>>>,
         channel_dropped: Arc<AtomicU64>,
         http_handshake_timeout_ms: Arc<AtomicU64>,
+        oauth_saver: Arc<Mutex<Option<McpOAuthSaver>>>,
+        oauth_clearer: Arc<Mutex<Option<McpOAuthClearer>>>,
+        oauth_flight_timeout_ms: Arc<AtomicU64>,
     ) -> Self {
         ServerSession {
             name,
@@ -1161,6 +1442,11 @@ impl ServerSession {
             http_handshake_timeout_ms,
             refresh_killed: AtomicBool::new(false),
             renew_lock: AsyncMutex::new(()),
+            auth_lock: AsyncMutex::new(()),
+            oauth_handler: Mutex::new(None),
+            oauth_saver,
+            oauth_clearer,
+            oauth_flight_timeout_ms,
             exit_notify: Notify::new(),
             notifications: broadcast::channel(64).0,
             channel_tx,
@@ -1628,6 +1914,11 @@ async fn terminate_transport(
     if let Some(token) = lock(&session.pending_cancel).take() {
         token.cancel();
     }
+    // Settle any in-flight OAuth flight (Go `clearMCPData` closes
+    // the handler): the callback listener drops promptly.
+    if let Some(handler) = lock(&session.oauth_handler).clone() {
+        handler.close();
+    }
     // Retire reader/waiter/dispatcher tasks from this generation.
     {
         let mut inner = lock(&session.inner);
@@ -1675,6 +1966,11 @@ fn terminate_session_sync(session: &Arc<ServerSession>, timeout: Duration) {
         && let Some(token) = slot.take()
     {
         token.cancel();
+    }
+    if let Ok(handler) = session.oauth_handler.try_lock()
+        && let Some(handler) = handler.as_ref()
+    {
+        handler.close();
     }
     {
         let mut inner = lock(&session.inner);
@@ -1960,6 +2256,15 @@ struct ManagerInner {
     channel_dropped: Arc<AtomicU64>,
     /// Configs of the last completed start_all pass.
     last_started: Mutex<Option<BTreeMap<String, McpServerConfig>>>,
+    /// OAuth token saver slot shared with every session (see
+    /// [`McpManager::set_oauth_token_saver`]).
+    oauth_saver: Arc<Mutex<Option<McpOAuthSaver>>>,
+    /// OAuth token clearer slot (see
+    /// [`McpManager::set_oauth_token_clearer`]).
+    oauth_clearer: Arc<Mutex<Option<McpOAuthClearer>>>,
+    /// OAuth flight timeout in milliseconds (test seam; default
+    /// [`OAUTH_FLIGHT_TIMEOUT`]). Shared Arc with sessions.
+    oauth_flight_timeout_ms: Arc<AtomicU64>,
 }
 
 /// Per-workspace MCP manager: owns every server session spawned
@@ -2007,6 +2312,11 @@ impl McpManager {
                 channel_overrides: Arc::new(Mutex::new(Vec::new())),
                 channel_dropped: Arc::new(AtomicU64::new(0)),
                 last_started: Mutex::new(None),
+                oauth_saver: Arc::new(Mutex::new(None)),
+                oauth_clearer: Arc::new(Mutex::new(None)),
+                oauth_flight_timeout_ms: Arc::new(AtomicU64::new(
+                    OAUTH_FLIGHT_TIMEOUT.as_millis() as u64
+                )),
             }),
         }
     }
@@ -2293,7 +2603,19 @@ impl McpManager {
             } else if config.is_stdio() {
                 state == McpState::Ready
             } else if config.oauth {
-                state == McpState::NeedsAuth
+                // Parked when no usable token exists anywhere;
+                // a usable (even expired) token connects and must
+                // land Ready — Go `initClient` parity.
+                let usable = config.oauth_token.as_ref().is_some_and(|t| t.has_usable())
+                    || lock(&session.inner)
+                        .oauth_token
+                        .as_ref()
+                        .is_some_and(|t| t.has_usable());
+                if usable {
+                    state == McpState::Ready
+                } else {
+                    state == McpState::NeedsAuth
+                }
             } else if config.is_http() || config.is_sse() {
                 state == McpState::Ready
             } else {
@@ -2342,6 +2664,15 @@ impl McpManager {
                         McpState::Ready | McpState::Connecting | McpState::Disabled
                     )
                 {
+                    // Token-only snapshot change (config equality
+                    // excludes the token): refresh the session's
+                    // live token so a later renew sees it.
+                    if config.oauth_token.is_some() {
+                        let mut inner = lock(&existing.inner);
+                        if inner.oauth_token != config.oauth_token {
+                            inner.oauth_token.clone_from(&config.oauth_token);
+                        }
+                    }
                     continue;
                 }
                 // Changed config, or a failed session: replace it.
@@ -2366,6 +2697,9 @@ impl McpManager {
                 manager.inner.channel_overrides.clone(),
                 manager.inner.channel_dropped.clone(),
                 manager.inner.http_handshake_timeout_ms.clone(),
+                manager.inner.oauth_saver.clone(),
+                manager.inner.oauth_clearer.clone(),
+                manager.inner.oauth_flight_timeout_ms.clone(),
             ));
             lock(&manager.inner.sessions).insert(name.clone(), Arc::clone(&session));
 
@@ -2396,15 +2730,22 @@ impl McpManager {
                 continue;
             }
             if (config.is_http() || config.is_sse()) && config.oauth {
-                // Go parks OAuth HTTP servers without a usable
-                // token in StateNeedsAuth; the OAuth flow rides
-                // on a later task, so Task 1 keeps the park (the
-                // error text records why, never a silent stub).
-                session.set_state(
-                    McpState::NeedsAuth,
-                    Some("oauth flow not yet supported (deferred)".to_string()),
-                );
-                continue;
+                // Go `initClient`: OAuth without a usable token
+                // parks StateNeedsAuth (a structurally invalid
+                // stored token is cleared first); a usable token —
+                // even expired — connects so the transport can
+                // refresh silently or surface NeedsAuth on 401.
+                lock(&session.inner)
+                    .oauth_token
+                    .clone_from(&config.oauth_token);
+                let usable = config.oauth_token.as_ref().is_some_and(|t| t.has_usable());
+                if !usable {
+                    if config.oauth_token.is_some() {
+                        self.clear_oauth_token_stored(name);
+                    }
+                    session.set_state(McpState::NeedsAuth, None);
+                    continue;
+                }
             }
             if config.is_stdio() && config.command.trim().is_empty() {
                 session.set_state(
@@ -2430,7 +2771,7 @@ impl McpManager {
             let budget = manager.init_budget();
             handles.push(tokio::spawn(async move {
                 let token = CancellationToken::new();
-                if let Err(err) = connect(&connect_session, &dir, &token, budget).await {
+                if let Err(err) = connect(&connect_session, &dir, &token, budget, false).await {
                     eprintln!(
                         "MCP server {} failed to initialize: {err}",
                         connect_session.name
@@ -2581,8 +2922,11 @@ impl McpManager {
         if session.is_dead() {
             return Err(McpError::NotAvailable(name.to_string()));
         }
-        let connectable = session.config.is_stdio()
-            || ((session.config.is_http() || session.config.is_sse()) && !session.config.oauth);
+        // OAuth sessions renew through connect too (the handler
+        // refreshes/parks NeedsAuth as needed); NeedsAuth itself
+        // returned above, so this never storms a parked server.
+        let connectable =
+            session.config.is_stdio() || session.config.is_http() || session.config.is_sse();
         if !connectable || session.config.disabled {
             let (state, error) = session.state_info();
             return Err(McpError::NotReady {
@@ -2642,7 +2986,14 @@ impl McpManager {
         // (a wedged-but-alive server must not survive the renew),
         // then reconnect under a fresh anchored deadline.
         terminate_transport(&session, Duration::from_secs(1), true, "session renew").await;
-        connect(&session, &self.workspace_dir, token, self.init_budget()).await?;
+        connect(
+            &session,
+            &self.workspace_dir,
+            token,
+            self.init_budget(),
+            false,
+        )
+        .await?;
         let (state, error) = session.state_info();
         if state == McpState::Ready {
             Ok(Arc::clone(&session))
@@ -2951,6 +3302,9 @@ impl McpManager {
             self.inner.channel_overrides.clone(),
             self.inner.channel_dropped.clone(),
             self.inner.http_handshake_timeout_ms.clone(),
+            self.inner.oauth_saver.clone(),
+            self.inner.oauth_clearer.clone(),
+            self.inner.oauth_flight_timeout_ms.clone(),
         ));
         lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
         if !forced.is_stdio() && !forced.is_http() && !forced.is_sse() {
@@ -2966,13 +3320,19 @@ impl McpManager {
             return Err(err);
         }
         if (forced.is_http() || forced.is_sse()) && forced.oauth {
-            // OAuth flow deferred (Task 3): park like the start
-            // pass and report Ok (Go's no-token path).
-            session.set_state(
-                McpState::NeedsAuth,
-                Some("oauth flow not yet supported (deferred)".to_string()),
-            );
-            return Ok(());
+            // Go's no-token path: park NeedsAuth and report Ok;
+            // a usable token falls through to the connect below.
+            lock(&session.inner)
+                .oauth_token
+                .clone_from(&forced.oauth_token);
+            let usable = forced.oauth_token.as_ref().is_some_and(|t| t.has_usable());
+            if !usable {
+                if forced.oauth_token.is_some() {
+                    self.clear_oauth_token_stored(name);
+                }
+                session.set_state(McpState::NeedsAuth, None);
+                return Ok(());
+            }
         }
         if (forced.is_http() || forced.is_sse()) && forced.url.trim().is_empty() {
             let msg = if forced.is_sse() {
@@ -2991,7 +3351,14 @@ impl McpManager {
             session.set_state(McpState::Failed, Some(err.to_string()));
             return Err(err);
         }
-        connect(&session, &self.workspace_dir, token, self.init_budget()).await?;
+        connect(
+            &session,
+            &self.workspace_dir,
+            token,
+            self.init_budget(),
+            false,
+        )
+        .await?;
         Ok(())
     }
 
@@ -3016,6 +3383,9 @@ impl McpManager {
                 self.inner.channel_overrides.clone(),
                 self.inner.channel_dropped.clone(),
                 self.inner.http_handshake_timeout_ms.clone(),
+                self.inner.oauth_saver.clone(),
+                self.inner.oauth_clearer.clone(),
+                self.inner.oauth_flight_timeout_ms.clone(),
             ));
             lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
             session
@@ -3061,13 +3431,138 @@ impl McpManager {
         pending
     }
 
-    /// Current OAuth authorization URL for a server. The OAuth
-    /// flow is deferred (see module docs: it needs the unported
-    /// HTTP transport first), so this is always empty; the
-    /// auth-url endpoint surfaces that honestly instead of a
-    /// fabricated URL.
-    pub fn auth_url(&self, _name: &str) -> String {
-        String::new()
+    /// Current OAuth authorization URL for a server (Go
+    /// `MCPAuthURL`): the URL recorded by the in-progress flight,
+    /// empty when no flight is running. The supervisor never opens
+    /// it (Go's server topology suppresses the browser the same
+    /// way) — the TUI opens it on the user's machine.
+    pub fn auth_url(&self, name: &str) -> String {
+        self.session(name)
+            .and_then(|s| lock(&s.oauth_handler).clone())
+            .map(|h| h.auth_url())
+            .unwrap_or_default()
+    }
+
+    /// Installs the OAuth token saver shared by every session
+    /// (production: the supervisor wires the registry snapshot
+    /// write-back `mcp.<name>.oauth_token` + config-changed
+    /// publish; tests install a spy).
+    pub fn set_oauth_token_saver(&self, saver: McpOAuthSaver) {
+        *lock(&self.inner.oauth_saver) = Some(saver);
+    }
+
+    /// Installs the OAuth token clearer (removes the stored token
+    /// known to be invalid; production: snapshot field removal).
+    pub fn set_oauth_token_clearer(&self, clearer: McpOAuthClearer) {
+        *lock(&self.inner.oauth_clearer) = Some(clearer);
+    }
+
+    /// Overrides the OAuth flight timeout (test seam; default
+    /// [`OAUTH_FLIGHT_TIMEOUT`]).
+    pub fn set_oauth_flight_timeout(&self, timeout: Duration) {
+        self.inner
+            .oauth_flight_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Removes the stored token for `name` through the clearer
+    /// slot (Go `clearOAuthToken`), if one is wired.
+    fn clear_oauth_token_stored(&self, name: &str) {
+        if let Some(clearer) = lock(&self.inner.oauth_clearer).clone() {
+            clearer(name);
+        }
+    }
+
+    /// Runs the user-triggered OAuth flow for one server (Go
+    /// `AuthenticateMCP` / `BeginAuth`): an interactive connect
+    /// whose 401 starts the single authorization flight (browser
+    /// suppressed — the caller surfaces `auth_url`), persists the
+    /// token through the saver, and lands Ready without a restart.
+    /// Serialized per server (Go's per-server suppress lock):
+    /// concurrent callers wait, then observe the landed state.
+    /// Errors carry Go's `mcp '<name>' ...` texts for the auth
+    /// endpoint validation; flight failures park `NeedsAuth`.
+    pub async fn authenticate(
+        &self,
+        name: &str,
+        token: &CancellationToken,
+    ) -> Result<(), McpError> {
+        let session = match self.session(name) {
+            Some(session) => session,
+            None => {
+                let config = lock(&self.inner.last_started)
+                    .as_ref()
+                    .and_then(|configs| configs.get(name).cloned())
+                    .ok_or_else(|| McpError::UnknownServer(name.to_string()))?;
+                let session = Arc::new(ServerSession::new(
+                    name.to_string(),
+                    config,
+                    self.inner.channel_tx.clone(),
+                    self.inner.channel_overrides.clone(),
+                    self.inner.channel_dropped.clone(),
+                    self.inner.http_handshake_timeout_ms.clone(),
+                    self.inner.oauth_saver.clone(),
+                    self.inner.oauth_clearer.clone(),
+                    self.inner.oauth_flight_timeout_ms.clone(),
+                ));
+                lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
+                session
+            }
+        };
+        if !(session.config.oauth && (session.config.is_http() || session.config.is_sse())) {
+            return Err(McpError::InvalidConfig(format!(
+                "mcp '{name}' does not use OAuth authentication"
+            )));
+        }
+        if token.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(McpError::Cancelled),
+            guard = session.auth_lock.lock() => guard,
+        };
+        if session.state_info().0 == McpState::Ready {
+            return Ok(());
+        }
+        if session.config.disabled {
+            // Go AuthenticateMCP connects through a fresh
+            // forced-style session; mirror by swapping in a
+            // disabled=false twin under the same name.
+            let mut forced = session.config.clone();
+            forced.disabled = false;
+            forced
+                .oauth_token
+                .clone_from(&lock(&session.inner).oauth_token);
+            let replacement = Arc::new(ServerSession::new(
+                name.to_string(),
+                forced,
+                self.inner.channel_tx.clone(),
+                self.inner.channel_overrides.clone(),
+                self.inner.channel_dropped.clone(),
+                self.inner.http_handshake_timeout_ms.clone(),
+                self.inner.oauth_saver.clone(),
+                self.inner.oauth_clearer.clone(),
+                self.inner.oauth_flight_timeout_ms.clone(),
+            ));
+            lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&replacement));
+            return connect(
+                &replacement,
+                &self.workspace_dir,
+                token,
+                self.init_budget(),
+                true,
+            )
+            .await;
+        }
+        connect(
+            &session,
+            &self.workspace_dir,
+            token,
+            self.init_budget(),
+            true,
+        )
+        .await
     }
 }
 
@@ -3508,6 +4003,1554 @@ impl McpTransport for StdioTransport {
     }
 }
 
+// --- MCP OAuth handler (Task 3) ---
+//
+// Port of Go `internal/oauth/mcp/handler.go` over the go-sdk
+// `AuthorizationCodeHandler` (`auth/authorization_code.go`):
+// discovery (PRM → AS metadata), client registration order
+// (pre-registered → DCR), PKCE S256 authorization URL, single-flight
+// loopback callback (`/callback`, state single-use via the flight),
+// code exchange, and the saving token source (persist on access
+// change). Deviations forced by the supervisor topology, each
+// pinned in the Task 3 report: discovery+registration run after
+// the listener binds (ephemeral port must be known for the
+// redirect URI; Go pre-pins a probed candidate port), the flight
+// is in-process (no cross-process flock), the browser is never
+// opened here (Go server topology suppresses it too — the TUI
+// opens the `auth-url` value), and step-up scope union is kept
+// per-handler only.
+
+const OAUTH_CALLBACK_PATH: &str = "/callback";
+/// `oauth2.AuthStyleInHeader`.
+const OAUTH_STYLE_HEADER: i64 = 1;
+/// `oauth2.AuthStyleInParams`.
+const OAUTH_STYLE_PARAMS: i64 = 2;
+
+/// Random 32-byte base64url token (PKCE verifier / state material).
+/// `oauth2.GenerateVerifier` is 32 random bytes, base64url-encoded.
+fn random_b64url() -> String {
+    use base64::Engine;
+    use ring::rand::SecureRandom;
+    let mut buf = [0u8; 32];
+    let _ = ring::rand::SystemRandom::new().fill(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn pkce_s256_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()))
+}
+
+/// The `WWW-Authenticate` Bearer parameters the SDK flow consumes
+/// (`resource_metadata`, `scope`, `error`, `authorization_code.go`).
+#[derive(Debug, Default, Clone)]
+struct WwwAuthenticate {
+    metadata_url: String,
+    scopes: Vec<String>,
+    error: String,
+}
+
+/// Minimal challenge scanner: first `key="value"` (or token value)
+/// per known key across all header values. The SDK parses full
+/// RFC 9110 challenges; for the three consumed params a scan is
+/// equivalent on well-formed Bearer challenges.
+fn parse_www_authenticate(values: &[String]) -> WwwAuthenticate {
+    let mut out = WwwAuthenticate::default();
+    for header in values {
+        if out.metadata_url.is_empty()
+            && let Some(value) = scan_challenge_param(header, "resource_metadata")
+        {
+            out.metadata_url = value;
+        }
+        if out.scopes.is_empty()
+            && let Some(value) = scan_challenge_param(header, "scope")
+        {
+            out.scopes = value.split_whitespace().map(str::to_string).collect();
+        }
+        if out.error.is_empty()
+            && let Some(value) = scan_challenge_param(header, "error")
+        {
+            out.error = value;
+        }
+    }
+    out
+}
+
+fn scan_challenge_param(header: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        let at_start = i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b',';
+        if at_start && header[i..].starts_with(&needle) {
+            let rest = &header[i + needle.len()..];
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let mut value = String::new();
+                let mut chars = quoted.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(next) = chars.next() {
+                                value.push(next);
+                            }
+                        }
+                        '"' => return Some(value),
+                        _ => value.push(c),
+                    }
+                }
+                return None;
+            }
+            let end = rest
+                .find(|c: char| c == ',' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let value = rest[..end].trim().to_string();
+            return if value.is_empty() { None } else { Some(value) };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// SDK endpoint validation: HTTPS, or HTTP on a loopback host
+/// (`checkHTTPSOrLoopback`, `oauthex`).
+fn is_https_or_loopback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() == "https" {
+        return true;
+    }
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+fn issuers_equal(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// GET JSON with a 1MiB cap; non-2xx is an error naming the status.
+async fn fetch_json_capped(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(u16, Result<Value, String>), String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("get {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    use futures_util::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("read {url}: {e}"))?;
+        if buf.len() + chunk.len() > 1 << 20 {
+            buf.extend_from_slice(&chunk[..(1 << 20) - buf.len()]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if !(200..300).contains(&status) {
+        return Ok((status, Err(format!("http {status}"))));
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Ok((
+        status,
+        serde_json::from_str(&text).map_err(|e| e.to_string()),
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct ProtectedResource {
+    resource: String,
+    authorization_servers: Vec<String>,
+    scopes_supported: Vec<String>,
+}
+
+/// PRM discovery in SDK order (`getProtectedResourceMetadata`):
+/// challenge `resource_metadata` URL, path-inserted well-known,
+/// root well-known — first response whose `resource` matches the
+/// candidate wins; a found PRM with no authorization servers is a
+/// hard error; total failure falls back to the 2025-03-26 shape
+/// (server origin as the authorization server).
+async fn fetch_protected_resource(
+    client: &reqwest::Client,
+    server_url: &str,
+    challenge: &WwwAuthenticate,
+) -> Result<ProtectedResource, String> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if !challenge.metadata_url.is_empty() {
+        candidates.push((challenge.metadata_url.clone(), server_url.to_string()));
+    }
+    let Ok(parsed) = reqwest::Url::parse(server_url) else {
+        return Err(format!("failed to parse MCP server URL: {server_url:?}"));
+    };
+    let origin = parsed.origin().ascii_serialization();
+    // Rust `Url` reports an empty path as "/" (Go reports "");
+    // trim both sides so a root server yields no trailing slash.
+    let path_suffix = parsed.path().trim_matches('/');
+    if path_suffix.is_empty() {
+        candidates.push((
+            format!("{origin}/.well-known/oauth-protected-resource"),
+            origin.clone(),
+        ));
+    } else {
+        candidates.push((
+            format!("{origin}/.well-known/oauth-protected-resource/{path_suffix}"),
+            server_url.to_string(),
+        ));
+    }
+    candidates.push((
+        format!("{origin}/.well-known/oauth-protected-resource"),
+        origin.clone(),
+    ));
+    for (url, resource) in &candidates {
+        if !is_https_or_loopback(url) {
+            continue;
+        }
+        let Ok((_, Ok(value))) = fetch_json_capped(client, url).await else {
+            continue;
+        };
+        let meta_resource = value
+            .get("resource")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if meta_resource != resource.as_str() {
+            continue;
+        }
+        let authorization_servers: Vec<String> = value
+            .get("authorization_servers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // SDK validates every AS URL (dangerous schemes rejected).
+        let mut valid = true;
+        for u in &authorization_servers {
+            let scheme_ok =
+                reqwest::Url::parse(u).is_ok_and(|p| p.scheme() == "http" || p.scheme() == "https");
+            if !scheme_ok || !is_https_or_loopback(u) {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if authorization_servers.is_empty() {
+            return Err(
+                "protected resource metadata has no authorization servers specified".to_string(),
+            );
+        }
+        let scopes_supported = value
+            .get("scopes_supported")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(ProtectedResource {
+            resource: meta_resource.to_string(),
+            authorization_servers,
+            scopes_supported,
+        });
+    }
+    Ok(ProtectedResource {
+        resource: server_url.to_string(),
+        authorization_servers: vec![origin],
+        scopes_supported: Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct AuthServerMeta {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    registration_endpoint: String,
+    scopes_supported: Vec<String>,
+    token_endpoint_auth_methods_supported: Vec<String>,
+    iss_supported: bool,
+}
+
+fn string_list(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// AS metadata discovery (`GetAuthServerMetadata`): well-known
+/// candidates per issuer path shape; 4xx tries the next candidate,
+/// issuer mismatch / missing PKCE / dangerous endpoint URLs are
+/// hard errors; all-404 falls back to predefined `/authorize`,
+/// `/token`, `/register` endpoints (2025-03-26).
+async fn fetch_auth_server_meta(
+    client: &reqwest::Client,
+    issuer: &str,
+) -> Result<AuthServerMeta, String> {
+    let fallback = |issuer: &str| AuthServerMeta {
+        issuer: issuer.to_string(),
+        authorization_endpoint: format!("{issuer}/authorize"),
+        token_endpoint: format!("{issuer}/token"),
+        registration_endpoint: format!("{issuer}/register"),
+        scopes_supported: Vec::new(),
+        token_endpoint_auth_methods_supported: Vec::new(),
+        iss_supported: false,
+    };
+    let Ok(parsed) = reqwest::Url::parse(issuer) else {
+        return Ok(fallback(issuer));
+    };
+    let origin = parsed.origin().ascii_serialization();
+    let mut candidates: Vec<String> = Vec::new();
+    // Rust `Url` reports an empty path as "/" (Go reports "");
+    // trim both sides so root issuers get the bare well-knowns.
+    let path = parsed.path().trim_matches('/');
+    if path.is_empty() {
+        candidates.push(format!("{origin}/.well-known/oauth-authorization-server"));
+        candidates.push(format!("{origin}/.well-known/openid-configuration"));
+    } else {
+        candidates.push(format!(
+            "{origin}/.well-known/oauth-authorization-server/{path}"
+        ));
+        candidates.push(format!("{origin}/.well-known/openid-configuration/{path}"));
+        candidates.push(format!("{origin}/{path}/.well-known/openid-configuration"));
+    }
+    for url in &candidates {
+        if !is_https_or_loopback(url) {
+            return Err(format!("metadataURL: {url} is not https or loopback"));
+        }
+        let (status, parsed_json) = fetch_json_capped(client, url).await?;
+        if (400..500).contains(&status) {
+            continue;
+        }
+        let value = parsed_json?;
+        let meta_issuer = value
+            .get("issuer")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !issuers_equal(meta_issuer, issuer) {
+            return Err(format!(
+                "metadata issuer {meta_issuer:?} does not match issuer URL {issuer:?}"
+            ));
+        }
+        if string_list(&value, "code_challenge_methods_supported").is_empty() {
+            return Err(format!(
+                "authorization server at {issuer} does not implement PKCE"
+            ));
+        }
+        let asm = AuthServerMeta {
+            issuer: meta_issuer.to_string(),
+            authorization_endpoint: value
+                .get("authorization_endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            token_endpoint: value
+                .get("token_endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            registration_endpoint: value
+                .get("registration_endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            scopes_supported: string_list(&value, "scopes_supported"),
+            token_endpoint_auth_methods_supported: string_list(
+                &value,
+                "token_endpoint_auth_methods_supported",
+            ),
+            iss_supported: value
+                .get("authorization_response_iss_parameter_supported")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        for (field, endpoint) in [
+            ("authorization_endpoint", &asm.authorization_endpoint),
+            ("token_endpoint", &asm.token_endpoint),
+            ("registration_endpoint", &asm.registration_endpoint),
+        ] {
+            if !endpoint.is_empty()
+                && (!endpoint.starts_with("http://") && !endpoint.starts_with("https://")
+                    || !is_https_or_loopback(endpoint))
+            {
+                return Err(format!("{field}: {endpoint} is not https or loopback"));
+            }
+        }
+        return Ok(asm);
+    }
+    Ok(fallback(issuer))
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedClient {
+    client_id: String,
+    client_secret: String,
+    auth_style: i64,
+}
+
+/// SDK `selectTokenAuthMethod`: prefer `client_secret_post`, then
+/// `client_secret_basic`, else auto-detect.
+fn select_token_auth_style(supported: &[String]) -> i64 {
+    if supported.iter().any(|m| m == "client_secret_post") {
+        OAUTH_STYLE_PARAMS
+    } else if supported.iter().any(|m| m == "client_secret_basic") {
+        OAUTH_STYLE_HEADER
+    } else {
+        0
+    }
+}
+
+/// SDK `authMethodToStyle` for a DCR response method.
+fn dcr_auth_style(method: &str) -> i64 {
+    match method {
+        "client_secret_post" | "none" => OAUTH_STYLE_PARAMS,
+        _ => OAUTH_STYLE_HEADER,
+    }
+}
+
+/// Dynamic client registration (RFC 7591; SDK `RegisterClient`
+/// with Crush's metadata: name `Crush`, the loopback redirect,
+/// `authorization_code` + `refresh_token` grants, `native` app
+/// type inferred from the loopback redirect URI).
+async fn register_dynamic_client(
+    client: &reqwest::Client,
+    endpoint: &str,
+    redirect_uri: &str,
+) -> Result<ResolvedClient, String> {
+    let payload = json!({
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "client_name": "Crush",
+        "application_type": "native",
+    })
+    .to_string();
+    let resp = client
+        .post(endpoint)
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .map_err(|e| format!("registration request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let (_, body) = ((), resp.text().await.unwrap_or_default());
+    if status == 200 || status == 201 {
+        let value: Value =
+            serde_json::from_str(&body).map_err(|e| format!("decode registration: {e}"))?;
+        let client_id = value
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if client_id.is_empty() {
+            return Err("registration response is missing required 'client_id' field".to_string());
+        }
+        let method = value
+            .get("token_endpoint_auth_method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Ok(ResolvedClient {
+            client_id,
+            client_secret: value
+                .get("client_secret")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            auth_style: dcr_auth_style(method),
+        });
+    }
+    if status == 400 {
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let desc = value
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Err(format!("registration failed: {error} ({desc})"));
+    }
+    Err(format!("registration failed with status {status}: {body}"))
+}
+
+#[derive(Debug)]
+struct TokenGrantResponse {
+    access_token: String,
+    refresh_token: String,
+    id_token: String,
+    expires_in: i64,
+}
+
+#[derive(Debug)]
+enum TokenGrantError {
+    /// `invalid_grant` / `invalid_client` (or a 401 from the token
+    /// endpoint): the credential itself is rejected — Go
+    /// `isOAuthInitErr` territory → `NeedsAuth` + clear.
+    Invalid(String),
+    Other(String),
+}
+
+impl std::fmt::Display for TokenGrantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenGrantError::Invalid(m) | TokenGrantError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// One form grant against the token endpoint (code exchange and
+/// refresh share the client-auth application). Auto-detect with a
+/// secret uses the header style (the `x/oauth2` first try).
+async fn post_token_grant(
+    client: &reqwest::Client,
+    token_url: &str,
+    resolved: &ResolvedClient,
+    form: &[(String, String)],
+) -> Result<TokenGrantResponse, TokenGrantError> {
+    let mut pairs: Vec<(String, String)> = form.to_vec();
+    let mut basic = false;
+    match resolved.auth_style {
+        x if x == OAUTH_STYLE_HEADER => basic = true,
+        x if x == OAUTH_STYLE_PARAMS => {
+            pairs.push(("client_id".to_string(), resolved.client_id.clone()));
+            if !resolved.client_secret.is_empty() {
+                pairs.push(("client_secret".to_string(), resolved.client_secret.clone()));
+            }
+        }
+        _ => {
+            if resolved.client_secret.is_empty() {
+                pairs.push(("client_id".to_string(), resolved.client_id.clone()));
+            } else {
+                basic = true;
+            }
+        }
+    }
+    let mut body = String::new();
+    for (k, v) in &pairs {
+        if !body.is_empty() {
+            body.push('&');
+        }
+        body.push_str(&crate::oauth_exchange::form_encode(k));
+        body.push('=');
+        body.push_str(&crate::oauth_exchange::form_encode(v));
+    }
+    let mut req = client
+        .post(token_url)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body);
+    if basic {
+        use base64::Engine;
+        let raw = format!("{}:{}", resolved.client_id, resolved.client_secret);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        req = req.header("authorization", format!("Basic {encoded}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| TokenGrantError::Other(format!("token request failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if status != 200 {
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if status == 401 || error == "invalid_grant" || error == "invalid_client" {
+            return Err(TokenGrantError::Invalid(format!(
+                "token endpoint rejected the grant: {error} (status {status})"
+            )));
+        }
+        return Err(TokenGrantError::Other(format!(
+            "token endpoint answered http {status}: {error}"
+        )));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| TokenGrantError::Other(format!("decode token response: {e}")))?;
+    let access_token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if access_token.is_empty() {
+        return Err(TokenGrantError::Other(
+            "token response contained no access token".to_string(),
+        ));
+    }
+    Ok(TokenGrantResponse {
+        access_token,
+        refresh_token: value
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        id_token: value
+            .get("id_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        expires_in: value.get("expires_in").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+fn build_grant_token(
+    resp: TokenGrantResponse,
+    client: McpOAuthClient,
+    keep_refresh: &str,
+) -> McpOAuthToken {
+    let refresh_token = if resp.refresh_token.is_empty() {
+        keep_refresh.to_string()
+    } else {
+        resp.refresh_token
+    };
+    let expires_at = if resp.expires_in > 0 {
+        now_unix_secs() + resp.expires_in
+    } else {
+        0
+    };
+    McpOAuthToken {
+        access_token: resp.access_token,
+        refresh_token,
+        id_token: resp.id_token,
+        account_id: String::new(),
+        expires_in: resp.expires_in,
+        expires_at,
+        client: Some(client),
+    }
+}
+
+/// SDK `validateIssuerResponse` with Crush's
+/// `AcceptUnadvertisedIss: true`.
+fn validate_issuer_response(iss: &str, asm: &AuthServerMeta) -> Result<(), String> {
+    if asm.iss_supported {
+        if iss.is_empty() {
+            return Err(
+                "authorization server advertises RFC 9207 iss parameter support but none was received in the authorization response"
+                    .to_string(),
+            );
+        }
+        if !issuers_equal(iss, &asm.issuer) {
+            return Err(format!(
+                "authorization response issuer {iss:?} does not match expected issuer {:?}",
+                asm.issuer
+            ));
+        }
+        return Ok(());
+    }
+    if !iss.is_empty() && !issuers_equal(iss, &asm.issuer) {
+        return Err(format!(
+            "authorization response issuer {iss:?} does not match expected issuer {:?}",
+            asm.issuer
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct CallbackOutcome {
+    code: String,
+    state: String,
+    iss: String,
+}
+
+/// One authorization flight (Go `authFlight`): settles exactly
+/// once per phase. The callback phase settles when the redirect
+/// lands; the finished phase settles when the creator's exchange
+/// completes (joiners wait on finished, not on the raw callback).
+struct OAuthFlight {
+    callback: Mutex<Option<Result<CallbackOutcome, String>>>,
+    callback_notify: Notify,
+    finished: Mutex<Option<Result<(), String>>>,
+    finished_notify: Notify,
+    joined: AtomicU64,
+}
+
+impl OAuthFlight {
+    fn new() -> Arc<Self> {
+        Arc::new(OAuthFlight {
+            callback: Mutex::new(None),
+            callback_notify: Notify::new(),
+            finished: Mutex::new(None),
+            finished_notify: Notify::new(),
+            joined: AtomicU64::new(0),
+        })
+    }
+
+    fn settle_callback(&self, outcome: Result<CallbackOutcome, String>) {
+        let mut slot = lock(&self.callback);
+        if slot.is_none() {
+            *slot = Some(outcome);
+            drop(slot);
+            self.callback_notify.notify_waiters();
+        }
+    }
+
+    fn settle_finished(&self, outcome: Result<(), String>) {
+        let mut slot = lock(&self.finished);
+        if slot.is_none() {
+            *slot = Some(outcome);
+            drop(slot);
+            self.finished_notify.notify_waiters();
+        }
+    }
+
+    fn callback_outcome(&self) -> Option<Result<CallbackOutcome, String>> {
+        lock(&self.callback).clone()
+    }
+
+    fn finished_outcome(&self) -> Option<Result<(), String>> {
+        lock(&self.finished).clone()
+    }
+
+    fn is_finished(&self) -> bool {
+        lock(&self.finished).is_some()
+    }
+}
+
+struct OAuthHandlerState {
+    cached: Option<McpOAuthToken>,
+    auth_url: String,
+    /// Access token last handed to the saver (Go saving source
+    /// seed): refreshes persist only on change.
+    last_saved_access: String,
+    /// Access token last minted by a refresh grant: a 401 carrying
+    /// exactly this token must not trigger a second refresh.
+    refreshed_access: String,
+    /// Scopes granted by earlier flights on this handler (SDK
+    /// step-up union, SEP-2350).
+    granted_scopes: Vec<String>,
+}
+
+/// MCP OAuth handler port (Go `internal/oauth/mcp.Handler`): the
+/// token source the transports inject, with discovery/DCR/PKCE
+/// behind `authorize` and silent refresh behind `token_for_request`.
+/// The browser is never opened here: interactive flights record
+/// the URL (`auth_url`) and wait for the callback, exactly Go's
+/// server-side suppressed mode.
+struct McpOAuthHandler {
+    name: String,
+    server_url: String,
+    interactive: bool,
+    callback_port: i64,
+    preregistered: Option<McpOAuthClient>,
+    saver: Option<McpOAuthSaver>,
+    clearer: Option<McpOAuthClearer>,
+    session: std::sync::Weak<ServerSession>,
+    client: reqwest::Client,
+    state: Mutex<OAuthHandlerState>,
+    flight: Mutex<Option<Arc<OAuthFlight>>>,
+    /// Serializes flight creation (check → bind → insert) so a
+    /// fixed-port bind race cannot fail a would-be joiner.
+    flight_lock: AsyncMutex<()>,
+    refresh_lock: AsyncMutex<()>,
+    closed: AtomicBool,
+    close_notify: Arc<Notify>,
+    flight_timeout_ms: Arc<AtomicU64>,
+}
+
+impl McpOAuthHandler {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        server_url: String,
+        interactive: bool,
+        callback_port: i64,
+        preregistered: Option<McpOAuthClient>,
+        saved: Option<McpOAuthToken>,
+        refreshed_access: String,
+        saver: Option<McpOAuthSaver>,
+        clearer: Option<McpOAuthClearer>,
+        session: std::sync::Weak<ServerSession>,
+        flight_timeout_ms: Arc<AtomicU64>,
+    ) -> Arc<Self> {
+        // Go seeds the initial token source only from a refreshable
+        // saved token (access token + captured token endpoint).
+        let cached = saved.filter(|t| t.has_refreshable());
+        let last_saved_access = cached
+            .as_ref()
+            .map(|t| t.access_token.clone())
+            .unwrap_or_default();
+        let client = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Arc::new(McpOAuthHandler {
+            name,
+            server_url,
+            interactive,
+            callback_port,
+            preregistered,
+            saver,
+            clearer,
+            session,
+            client,
+            state: Mutex::new(OAuthHandlerState {
+                cached,
+                auth_url: String::new(),
+                last_saved_access,
+                refreshed_access,
+                granted_scopes: Vec::new(),
+            }),
+            flight: Mutex::new(None),
+            flight_lock: AsyncMutex::new(()),
+            refresh_lock: AsyncMutex::new(()),
+            closed: AtomicBool::new(false),
+            close_notify: Arc::new(Notify::new()),
+            flight_timeout_ms,
+        })
+    }
+
+    fn auth_url(&self) -> String {
+        lock(&self.state).auth_url.clone()
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(flight) = lock(&self.flight).clone() {
+            flight.settle_callback(Err("OAuth callback listener closed".to_string()));
+            flight.settle_finished(Err("OAuth callback listener closed".to_string()));
+        }
+        self.close_notify.notify_waiters();
+    }
+
+    fn cached_token(&self) -> Option<McpOAuthToken> {
+        lock(&self.state).cached.clone()
+    }
+
+    /// Synchronous peek for teardown DELETEs (never refreshes on
+    /// the teardown path).
+    fn cached_access_token(&self) -> Option<String> {
+        lock(&self.state)
+            .cached
+            .as_ref()
+            .map(|t| t.access_token.clone())
+            .filter(|a| !a.is_empty())
+    }
+
+    fn persist(&self, tok: McpOAuthToken) {
+        {
+            let mut state = lock(&self.state);
+            state.last_saved_access = tok.access_token.clone();
+            state.cached = Some(tok.clone());
+        }
+        if let Some(session) = self.session.upgrade() {
+            lock(&session.inner).oauth_token = Some(tok.clone());
+        }
+        if let Some(saver) = &self.saver {
+            saver(&self.name, tok);
+        }
+    }
+
+    fn clear_stored(&self) {
+        {
+            let mut state = lock(&self.state);
+            state.cached = None;
+            state.last_saved_access.clear();
+            state.refreshed_access.clear();
+        }
+        if let Some(session) = self.session.upgrade() {
+            let mut inner = lock(&session.inner);
+            inner.oauth_token = None;
+            inner.oauth_refreshed_access.clear();
+        }
+        if let Some(clearer) = &self.clearer {
+            clearer(&self.name);
+        }
+    }
+
+    fn flight_timeout(&self) -> Duration {
+        Duration::from_millis(self.flight_timeout_ms.load(Ordering::SeqCst))
+    }
+
+    /// Bearer token for one outgoing request (Go SDK
+    /// `setMCPHeaders` + `InitialTokenSource`): the cached token,
+    /// refreshed first when expired and refreshable. No usable
+    /// token yields `Ok(None)` (headerless — the transport's 401
+    /// handling decides); `invalid_grant` refresh failures clear
+    /// the stored token and park `NeedsAuth`.
+    async fn token_for_request(&self) -> Result<Option<McpOAuthToken>, McpError> {
+        let Some(tok) = self.cached_token() else {
+            return Ok(None);
+        };
+        if !tok.has_usable() {
+            return Ok(None);
+        }
+        if !tok.is_expired() {
+            return Ok(Some(tok));
+        }
+        if tok.refresh_token.is_empty() || !tok.has_refreshable() {
+            return Ok(None);
+        }
+        match self.refresh_grant().await {
+            Ok(fresh) => Ok(Some(fresh)),
+            Err(TokenGrantError::Invalid(e)) => {
+                self.clear_stored();
+                Err(McpError::OAuthRequired(format!(
+                    "oauth token refresh failed: {e}"
+                )))
+            }
+            Err(TokenGrantError::Other(e)) => Err(McpError::Transport(format!(
+                "oauth token refresh failed: {e}"
+            ))),
+        }
+    }
+
+    /// The 401/403 retry decision shared by both transports (Go
+    /// SDK streamable: Authorize then retry once; Go SSE
+    /// `oauthRoundTripper`: same). Interactive handlers run the
+    /// authorization flight; background handlers refresh once.
+    /// `Ok(None)` means "fall through to existing error handling"
+    /// (a 403 that is not `insufficient_scope` step-up, per the
+    /// SDK); a second 401 after a fresh token is the caller's
+    /// error outcome, never another retry.
+    async fn bearer_after_401(
+        &self,
+        status: u16,
+        www_authenticate: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, McpError> {
+        let challenge = parse_www_authenticate(www_authenticate);
+        if status == 403 && challenge.error != "insufficient_scope" {
+            return Ok(None);
+        }
+        if self.interactive {
+            self.authorize(&challenge, cancel).await?;
+            return match self.token_for_request().await? {
+                Some(tok) => Ok(Some(tok.access_token)),
+                None => Err(McpError::OAuthRequired(
+                    "oauth authorization did not yield a token".to_string(),
+                )),
+            };
+        }
+        match self.refresh_for_retry().await? {
+            Some(tok) => Ok(Some(tok.access_token)),
+            None => Err(McpError::OAuthRequired(
+                "interactive OAuth authorization required".to_string(),
+            )),
+        }
+    }
+
+    /// One refresh attempt in response to a 401 (never storms: a
+    /// token minted by an earlier refresh that still draws 401 is
+    /// not refreshed again).
+    async fn refresh_for_retry(&self) -> Result<Option<McpOAuthToken>, McpError> {
+        let Some(tok) = self.cached_token() else {
+            return Ok(None);
+        };
+        if !tok.has_usable() || tok.refresh_token.is_empty() || !tok.has_refreshable() {
+            return Ok(None);
+        }
+        if lock(&self.state).refreshed_access == tok.access_token && !tok.access_token.is_empty() {
+            return Ok(None);
+        }
+        match self.refresh_grant().await {
+            Ok(fresh) => Ok(Some(fresh)),
+            Err(TokenGrantError::Invalid(e)) => {
+                self.clear_stored();
+                Err(McpError::OAuthRequired(format!(
+                    "oauth token refresh failed: {e}"
+                )))
+            }
+            Err(TokenGrantError::Other(e)) => Err(McpError::Transport(format!(
+                "oauth token refresh failed: {e}"
+            ))),
+        }
+    }
+
+    async fn refresh_grant(&self) -> Result<McpOAuthToken, TokenGrantError> {
+        let before = self
+            .cached_token()
+            .ok_or_else(|| TokenGrantError::Other("no token available".to_string()))?;
+        let _guard = self.refresh_lock.lock().await;
+        // Recheck under the lock: a concurrent refresh may already
+        // have minted a fresh token.
+        let current = self
+            .cached_token()
+            .ok_or_else(|| TokenGrantError::Other("no token available".to_string()))?;
+        if current.access_token != before.access_token && !current.is_expired() {
+            return Ok(current);
+        }
+        let client_info = current
+            .client
+            .clone()
+            .ok_or_else(|| TokenGrantError::Other("no token available".to_string()))?;
+        let resolved = ResolvedClient {
+            client_id: client_info.client_id.clone(),
+            client_secret: client_info.client_secret.clone(),
+            auth_style: client_info.auth_style,
+        };
+        let resp = post_token_grant(
+            &self.client,
+            &client_info.token_url,
+            &resolved,
+            &[
+                ("grant_type".to_string(), "refresh_token".to_string()),
+                ("refresh_token".to_string(), current.refresh_token.clone()),
+            ],
+        )
+        .await?;
+        let fresh = build_grant_token(resp, client_info, &current.refresh_token);
+        let changed = fresh.access_token != lock(&self.state).last_saved_access;
+        lock(&self.state)
+            .refreshed_access
+            .clone_from(&fresh.access_token);
+        if let Some(session) = self.session.upgrade() {
+            lock(&session.inner)
+                .oauth_refreshed_access
+                .clone_from(&fresh.access_token);
+        }
+        if changed {
+            // Go saving token source: persist only on change.
+            self.persist(fresh.clone());
+        } else {
+            lock(&self.state).cached = Some(fresh.clone());
+        }
+        Ok(fresh)
+    }
+
+    /// The authorization flight (Go `Handler.Authorize` + SDK
+    /// `Authorize`): discovery → registration → PKCE URL → callback
+    /// wait → exchange → persist. Background handlers refuse
+    /// instantly (Go `ErrInteractiveAuthRequired`); interactive
+    /// ones join or create the single flight.
+    async fn authorize(
+        &self,
+        challenge: &WwwAuthenticate,
+        cancel: &CancellationToken,
+    ) -> Result<(), McpError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(McpError::OAuthFailed(
+                "OAuth callback listener closed".to_string(),
+            ));
+        }
+        if !self.interactive {
+            if self.cached_token().is_some() {
+                self.clear_stored();
+            }
+            return Err(McpError::OAuthRequired(
+                "interactive OAuth authorization required".to_string(),
+            ));
+        }
+        let (flight, creator, port) = self.begin_flight().await?;
+        if !creator {
+            return match self.await_finished(&flight, cancel).await {
+                Ok(()) => Ok(()),
+                Err(e) => Err(McpError::OAuthFailed(e)),
+            };
+        }
+        let result = self.run_flight(&flight, port, challenge, cancel).await;
+        match &result {
+            Ok(_) => flight.settle_finished(Ok(())),
+            Err(e) => flight.settle_finished(Err(e.to_string())),
+        }
+        {
+            let mut slot = lock(&self.flight);
+            if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                *slot = None;
+            }
+        }
+        result.map(|_| ())
+    }
+
+    async fn begin_flight(&self) -> Result<(Arc<OAuthFlight>, bool, u16), McpError> {
+        let _guard = self.flight_lock.lock().await;
+        {
+            let slot = lock(&self.flight);
+            if let Some(flight) = slot.as_ref() {
+                flight.joined.fetch_add(1, Ordering::SeqCst);
+                return Ok((Arc::clone(flight), false, 0));
+            }
+        }
+        let bind_port: u16 = if self.callback_port > 0 {
+            self.callback_port.min(65_535) as u16
+        } else {
+            0
+        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
+            .await
+            .map_err(|e| {
+                McpError::OAuthFailed(format!(
+                    "failed to bind OAuth callback port {bind_port}: {e}"
+                ))
+            })?;
+        let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(bind_port);
+        let flight = OAuthFlight::new();
+        {
+            let mut slot = lock(&self.flight);
+            if let Some(existing) = slot.as_ref() {
+                existing.joined.fetch_add(1, Ordering::SeqCst);
+                return Ok((Arc::clone(existing), false, 0));
+            }
+            *slot = Some(Arc::clone(&flight));
+        }
+        spawn_callback_listener(
+            Arc::clone(&flight),
+            listener,
+            self.name.clone(),
+            Arc::clone(&self.close_notify),
+        );
+        Ok((flight, true, actual_port))
+    }
+
+    async fn run_flight(
+        &self,
+        flight: &Arc<OAuthFlight>,
+        port: u16,
+        challenge: &WwwAuthenticate,
+        cancel: &CancellationToken,
+    ) -> Result<CallbackOutcome, McpError> {
+        let redirect_uri = format!("http://127.0.0.1:{port}{OAUTH_CALLBACK_PATH}");
+        let prepared = self
+            .prepare_authorize(challenge, &redirect_uri)
+            .await
+            .map_err(McpError::OAuthFailed)?;
+        lock(&self.state).auth_url.clone_from(&prepared.auth_url);
+        let outcome = self.await_callback(flight, cancel).await?;
+        if outcome.state != prepared.state {
+            return Err(McpError::OAuthFailed("state mismatch".to_string()));
+        }
+        validate_issuer_response(&outcome.iss, &prepared.asm).map_err(McpError::OAuthFailed)?;
+        let exchange_client = McpOAuthClient {
+            client_id: prepared.client.client_id.clone(),
+            client_secret: prepared.client.client_secret.clone(),
+            auth_url: prepared.asm.authorization_endpoint.clone(),
+            token_url: prepared.asm.token_endpoint.clone(),
+            auth_style: prepared.client.auth_style,
+        };
+        let resp = {
+            let _guard = self.refresh_lock.lock().await;
+            post_token_grant(
+                &self.client,
+                &prepared.asm.token_endpoint.clone(),
+                &prepared.client,
+                &[
+                    ("grant_type".to_string(), "authorization_code".to_string()),
+                    ("code".to_string(), outcome.code.clone()),
+                    ("redirect_uri".to_string(), redirect_uri.clone()),
+                    ("code_verifier".to_string(), prepared.verifier.clone()),
+                    ("resource".to_string(), prepared.resource.clone()),
+                ],
+            )
+            .await
+            .map_err(|e| McpError::OAuthFailed(format!("token exchange failed: {e}")))?
+        };
+        let tok = build_grant_token(resp, exchange_client, "");
+        {
+            let mut state = lock(&self.state);
+            state.granted_scopes.clone_from(&prepared.scopes);
+        }
+        self.persist(tok);
+        Ok(outcome)
+    }
+
+    async fn prepare_authorize(
+        &self,
+        challenge: &WwwAuthenticate,
+        redirect_uri: &str,
+    ) -> Result<PreparedAuthorize, String> {
+        let prm = fetch_protected_resource(&self.client, &self.server_url, challenge).await?;
+        let asm = fetch_auth_server_meta(&self.client, &prm.authorization_servers[0])
+            .await
+            .map_err(|e| format!("failed to get authorization server metadata: {e}"))?;
+        let client = self.resolve_client(&asm, redirect_uri).await?;
+        let mut scopes: Vec<String> = if !challenge.scopes.is_empty() {
+            challenge.scopes.clone()
+        } else {
+            prm.scopes_supported.clone()
+        };
+        if asm.scopes_supported.iter().any(|s| s == "offline_access")
+            && !scopes.iter().any(|s| s == "offline_access")
+        {
+            scopes.push("offline_access".to_string());
+        }
+        for granted in lock(&self.state).granted_scopes.clone() {
+            if !scopes.contains(&granted) {
+                scopes.push(granted);
+            }
+        }
+        let verifier = random_b64url();
+        let state_value = random_b64url();
+        let mut url = reqwest::Url::parse(&asm.authorization_endpoint)
+            .map_err(|e| format!("invalid authorization endpoint: {e}"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("response_type", "code");
+            pairs.append_pair("client_id", &client.client_id);
+            pairs.append_pair("redirect_uri", redirect_uri);
+            if !scopes.is_empty() {
+                pairs.append_pair("scope", &scopes.join(" "));
+            }
+            pairs.append_pair("state", &state_value);
+            pairs.append_pair("code_challenge", &pkce_s256_challenge(&verifier));
+            pairs.append_pair("code_challenge_method", "S256");
+            // The SDK adds `resource` here; Crush's receiver strips
+            // it from the browser URL (`stripResourceParam`) while
+            // keeping it on the token exchange — net effect: absent.
+        }
+        Ok(PreparedAuthorize {
+            auth_url: url.to_string(),
+            verifier,
+            state: state_value,
+            resource: prm.resource,
+            scopes,
+            asm,
+            client,
+        })
+    }
+
+    async fn resolve_client(
+        &self,
+        asm: &AuthServerMeta,
+        redirect_uri: &str,
+    ) -> Result<ResolvedClient, String> {
+        if let Some(pre) = &self.preregistered
+            && !pre.client_id.is_empty()
+        {
+            return Ok(ResolvedClient {
+                client_id: pre.client_id.clone(),
+                client_secret: pre.client_secret.clone(),
+                auth_style: select_token_auth_style(&asm.token_endpoint_auth_methods_supported),
+            });
+        }
+        if !asm.registration_endpoint.is_empty() {
+            return register_dynamic_client(&self.client, &asm.registration_endpoint, redirect_uri)
+                .await
+                .map_err(|e| format!("failed to register client: {e}"));
+        }
+        Err(format!(
+            "{} does not support automatic OAuth client registration; register an OAuth app with the provider and set oauth_client_id (and oauth_client_secret if required) for this MCP server: no configured client registration methods are supported by the authorization server",
+            crate::oauth_exchange::go_quote_str(&self.server_url)
+        ))
+    }
+
+    async fn await_callback(
+        &self,
+        flight: &Arc<OAuthFlight>,
+        cancel: &CancellationToken,
+    ) -> Result<CallbackOutcome, McpError> {
+        let timeout = self.flight_timeout();
+        let wait = async {
+            loop {
+                let notified = flight.callback_notify.notified();
+                tokio::pin!(notified);
+                if let Some(outcome) = flight.callback_outcome() {
+                    return outcome;
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                flight.settle_callback(Err("context canceled".to_string()));
+                Err(McpError::OAuthFailed("context canceled".to_string()))
+            }
+            _ = self.close_notify.notified() => {
+                Err(McpError::OAuthFailed("OAuth callback listener closed".to_string()))
+            }
+            waited = tokio::time::timeout(timeout, wait) => {
+                match waited {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(e)) => Err(McpError::OAuthFailed(e)),
+                    Err(_) => {
+                        flight.settle_callback(Err("oauth authorization timed out".to_string()));
+                        Err(McpError::OAuthFailed("oauth authorization timed out".to_string()))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn await_finished(
+        &self,
+        flight: &Arc<OAuthFlight>,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let timeout = self.flight_timeout();
+        let wait = async {
+            loop {
+                let notified = flight.finished_notify.notified();
+                tokio::pin!(notified);
+                if let Some(outcome) = flight.finished_outcome() {
+                    return outcome;
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("context canceled".to_string()),
+            _ = self.close_notify.notified() => Err("OAuth callback listener closed".to_string()),
+            waited = tokio::time::timeout(timeout, wait) => {
+                match waited {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err("oauth authorization timed out".to_string()),
+                }
+            }
+        }
+    }
+}
+
+struct PreparedAuthorize {
+    auth_url: String,
+    verifier: String,
+    state: String,
+    resource: String,
+    scopes: Vec<String>,
+    asm: AuthServerMeta,
+    client: ResolvedClient,
+}
+
+/// Builds the handler for one transport spawn (Go `createTransport`
+/// OAuth branches): pre-registered credentials resolved through the
+/// existing env expansion (`$(...)` stays literal under the pinned
+/// `expand_value` subset), saved-client fallback, saver/clearer
+/// slots, and the session's live token.
+fn make_oauth_handler(
+    session: &Arc<ServerSession>,
+    url: &str,
+    interactive: bool,
+) -> Result<Arc<McpOAuthHandler>, McpError> {
+    let config = &session.config;
+    let saved = lock(&session.inner)
+        .oauth_token
+        .clone()
+        .or_else(|| config.oauth_token.clone());
+    if lock(&session.inner).oauth_token.is_none()
+        && let Some(tok) = &saved
+    {
+        lock(&session.inner).oauth_token = Some(tok.clone());
+    }
+    let mut preregistered: Option<McpOAuthClient> = None;
+    if !config.oauth_client_id.trim().is_empty() {
+        let client_id = expand_value(&config.oauth_client_id)
+            .map_err(|e| McpError::InvalidConfig(format!("oauth_client_id: {e}")))?
+            .trim()
+            .to_string();
+        let client_secret = expand_value(&config.oauth_client_secret)
+            .map_err(|e| McpError::InvalidConfig(format!("oauth_client_secret: {e}")))?
+            .trim()
+            .to_string();
+        preregistered = Some(McpOAuthClient {
+            client_id,
+            client_secret,
+            ..Default::default()
+        });
+    }
+    if preregistered.is_none()
+        && let Some(client) = saved.as_ref().and_then(|t| t.client.clone())
+        && !client.client_id.is_empty()
+    {
+        preregistered = Some(client);
+    }
+    let server_url = url.strip_suffix('/').unwrap_or(url).to_string();
+    Ok(McpOAuthHandler::new(
+        session.name.clone(),
+        server_url,
+        interactive,
+        config.oauth_callback_port,
+        preregistered,
+        saved,
+        lock(&session.inner).oauth_refreshed_access.clone(),
+        lock(&session.oauth_saver).clone(),
+        lock(&session.oauth_clearer).clone(),
+        Arc::downgrade(session),
+        Arc::clone(&session.oauth_flight_timeout_ms),
+    ))
+}
+
+/// Runs the loopback callback listener for one flight (Go
+/// `callbackReceiver.serve`): accepts on 127.0.0.1 only, answers
+/// non-`/callback` paths with 404 without settling, renders the
+/// result page BEFORE settling (so listener release cannot
+/// truncate the response), then exits and drops the listener.
+fn spawn_callback_listener(
+    flight: Arc<OAuthFlight>,
+    listener: tokio::net::TcpListener,
+    server_name: String,
+    close_notify: Arc<Notify>,
+) {
+    tokio::spawn(async move {
+        loop {
+            if flight.is_finished() || flight.callback_outcome().is_some() {
+                break;
+            }
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+            let (mut sock, _) = match accepted {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    let _ = &close_notify;
+                    continue;
+                }
+            };
+            let target = match read_request_target(&mut sock).await {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    let _ = write_http_response(&mut sock, 400, "bad request").await;
+                    continue;
+                }
+                Err(_) => {
+                    flight
+                        .settle_callback(Err("failed to read OAuth callback request".to_string()));
+                    break;
+                }
+            };
+            let (path, query_pairs) = split_target(&target);
+            if path != OAUTH_CALLBACK_PATH {
+                let _ = write_http_response(&mut sock, 404, "not found").await;
+                continue;
+            }
+            let get = |k: &str| form_lookup_local(&query_pairs, k);
+            if form_lookup_local(&query_pairs, "error").is_empty() {
+                let page = format!(
+                    "<html><body><h1>You&rsquo;re all set</h1><p>Authorization for {server_name} completed. You can close this tab.</p></body></html>"
+                );
+                let _ = write_http_response(&mut sock, 200, &page).await;
+                flight.settle_callback(Ok(CallbackOutcome {
+                    code: get("code"),
+                    state: get("state"),
+                    iss: get("iss"),
+                }));
+            } else {
+                let error = get("error");
+                let description = get("error_description");
+                let page = format!(
+                    "<html><body><h1>Authorization failed</h1><p>{server_name}: {}: {}</p></body></html>",
+                    escape_html(&error),
+                    escape_html(&description)
+                );
+                let _ = write_http_response(&mut sock, 400, &page).await;
+                flight.settle_callback(Err(format!("OAuth error: {error}: {description}")));
+            }
+            break;
+        }
+    });
+}
+
+fn form_lookup_local(pairs: &[(String, String)], key: &str) -> String {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+fn split_target(target: &str) -> (String, Vec<(String, String)>) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut pairs = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        pairs.push((percent_decode_local(k), percent_decode_local(v)));
+    }
+    (path.to_string(), pairs)
+}
+
+fn percent_decode_local(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn read_request_target(sock: &mut tokio::net::TcpStream) -> Result<Option<String>, ()> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let head = async {
+        loop {
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16_384 {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        text.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
+    };
+    match tokio::time::timeout(Duration::from_secs(10), head).await {
+        Ok(target) => Ok(target),
+        Err(_) => Err(()),
+    }
+}
+
+async fn write_http_response(
+    sock: &mut tokio::net::TcpStream,
+    status: u16,
+    body: &str,
+) -> Result<(), ()> {
+    let resp = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+    sock.flush().await.map_err(|_| ())
+}
+
 /// Streamable HTTP transport (Go SDK `StreamableClientTransport`
 /// subset — see the [`McpTransport`] doc for skipped features).
 ///
@@ -3557,6 +5600,10 @@ struct HttpTransport {
     /// `Arc<dyn McpTransport>` is the strong owner) so
     /// `on_initialized` can spawn the GET stream task.
     self_weak: Mutex<Option<std::sync::Weak<HttpTransport>>>,
+    /// OAuth handler when `oauth: true` (Task 3): bearer injection
+    /// per request plus the bounded 401 retry. `None` keeps the
+    /// Task 1 headers-only behavior byte-identical.
+    oauth: Option<Arc<McpOAuthHandler>>,
 }
 
 const HTTP_SESSION_ID_HEADER: &str = "mcp-session-id";
@@ -3596,6 +5643,9 @@ impl HttpTransport {
             .headers
             .iter()
             .filter(|(name, _)| !is_reserved_http_header(name))
+            // Go's oauth layers `Set` the bearer after config
+            // headers, replacing any config Authorization value.
+            .filter(|(name, _)| self.oauth.is_none() || !name.eq_ignore_ascii_case("authorization"))
             .cloned()
             .collect();
         if let Some(accept) = accept {
@@ -3630,6 +5680,79 @@ impl HttpTransport {
         req
     }
 
+    /// Current bearer access token (refreshing first when the
+    /// cached token expired); `None` for non-OAuth transports or
+    /// when no usable token exists (headerless send — the 401 path
+    /// decides what happens next).
+    async fn oauth_bearer(&self) -> Result<Option<String>, McpError> {
+        match &self.oauth {
+            None => Ok(None),
+            Some(handler) => Ok(handler
+                .token_for_request()
+                .await?
+                .map(|tok| tok.access_token)),
+        }
+    }
+
+    fn apply_bearer(req: reqwest::RequestBuilder, bearer: Option<&str>) -> reqwest::RequestBuilder {
+        match bearer {
+            Some(token) => req.header("authorization", format!("Bearer {token}")),
+            None => req,
+        }
+    }
+
+    /// One POST attempt with the handshake bound + cancel races
+    /// (shared by the first send and the single OAuth retry).
+    async fn send_post_once(
+        &self,
+        body: Vec<u8>,
+        bearer: Option<&str>,
+        handshake_bounded: bool,
+    ) -> Result<reqwest::Response, McpError> {
+        let mut req = self.client.post(&self.url).body(body);
+        req = self.apply_headers(req, Some("application/json, text/event-stream"));
+        req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+        req = Self::apply_bearer(req, bearer);
+        let send_fut = req.send();
+        let sent = if handshake_bounded {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(McpError::Transport(
+                        "http post cancelled: transport torn down".to_string(),
+                    ));
+                }
+                waited = tokio::time::timeout(self.handshake_timeout, send_fut) => {
+                    match waited {
+                        Ok(sent) => sent,
+                        Err(_) => {
+                            return Err(McpError::Transport(format!(
+                                "http post timed out after {}",
+                                format_go_duration(self.handshake_timeout)
+                            )));
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(McpError::Transport(
+                        "http post cancelled: transport torn down".to_string(),
+                    ));
+                }
+                sent = send_fut => sent,
+            }
+        };
+        match sent {
+            Ok(r) => Ok(r),
+            Err(e) => Err(McpError::Transport(format!(
+                "failed to send mcp request: {e}"
+            ))),
+        }
+    }
+
     fn spawn_get_stream(self: &Arc<Self>) {
         let transport = Arc::clone(self);
         tokio::spawn(async move {
@@ -3638,8 +5761,19 @@ impl HttpTransport {
     }
 
     async fn run_get_stream(&self) {
+        // Bearer first (Go `setMCPHeaders` on the GET stream too);
+        // a token failure leaves the stream POST-only rather than
+        // failing a session whose POSTs still work.
+        let bearer = match self.oauth_bearer().await {
+            Ok(bearer) => bearer,
+            Err(e) => {
+                eprintln!("MCP http: standalone SSE stream skipped (oauth token unavailable): {e}");
+                return;
+            }
+        };
         let mut req = self.client.get(&self.url);
         req = self.apply_headers(req, Some("text/event-stream"));
+        req = Self::apply_bearer(req, bearer.as_deref());
         let resp = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return,
@@ -3938,6 +6072,9 @@ struct SseTransport {
     session: std::sync::Weak<ServerSession>,
     generation: u64,
     handshake_timeout: Duration,
+    /// OAuth handler when `oauth: true` (Go `oauthRoundTripper`):
+    /// bearer on GET + POSTs, one refresh/authorize retry on 401.
+    oauth: Option<Arc<McpOAuthHandler>>,
 }
 
 impl SseTransport {
@@ -3959,6 +6096,7 @@ impl SseTransport {
             .headers
             .iter()
             .filter(|(name, _)| !is_reserved_http_header(name))
+            .filter(|(name, _)| self.oauth.is_none() || !name.eq_ignore_ascii_case("authorization"))
             .cloned()
             .collect();
         if let Some(accept) = accept {
@@ -3974,6 +6112,71 @@ impl SseTransport {
             }
         }
         req
+    }
+
+    async fn oauth_bearer(&self) -> Result<Option<String>, McpError> {
+        match &self.oauth {
+            None => Ok(None),
+            Some(handler) => Ok(handler
+                .token_for_request()
+                .await?
+                .map(|tok| tok.access_token)),
+        }
+    }
+
+    /// One POST attempt (handshake bound + cancel races shared by
+    /// the first send and the single OAuth retry).
+    async fn send_post_once(
+        &self,
+        body: Vec<u8>,
+        bearer: Option<&str>,
+        handshake_bounded: bool,
+    ) -> Result<reqwest::Response, McpError> {
+        let endpoint = lock(&self.endpoint).clone();
+        let mut req = self.client.post(endpoint).body(body);
+        req = self.apply_headers(req, None);
+        req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(token) = bearer {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let send_fut = req.send();
+        let sent = if handshake_bounded {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(McpError::Transport(
+                        "http post cancelled: transport torn down".to_string(),
+                    ));
+                }
+                waited = tokio::time::timeout(self.handshake_timeout, send_fut) => {
+                    match waited {
+                        Ok(sent) => sent,
+                        Err(_) => {
+                            return Err(McpError::Transport(format!(
+                                "http post timed out after {}",
+                                format_go_duration(self.handshake_timeout)
+                            )));
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(McpError::Transport(
+                        "http post cancelled: transport torn down".to_string(),
+                    ));
+                }
+                sent = send_fut => sent,
+            }
+        };
+        match sent {
+            Ok(r) => Ok(r),
+            Err(e) => Err(McpError::Transport(format!(
+                "failed to send mcp request: {e}"
+            ))),
+        }
     }
 
     async fn feed_incoming(&self, value: Value) -> Result<(), mpsc::error::SendError<Value>> {
@@ -4059,55 +6262,34 @@ impl McpTransport for SseTransport {
                 parsed.get("method").and_then(Value::as_str),
                 Some("initialize" | "ping")
             );
-            let endpoint = lock(&self.endpoint).clone();
-            let mut req = self.client.post(endpoint).body(bytes);
-            req = self.apply_headers(req, None);
-            req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
-            // Race the transport cancel token too (not just the
-            // session-layer caller token in `write_line`): replies
-            // sent from the dispatcher carry no caller token, and
-            // teardown must abort an in-flight POST promptly
-            // instead of leaving the waiter hung on headers.
-            let send_fut = req.send();
-            let sent = if handshake_bounded {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => {
-                        return Err(McpError::Transport(
-                            "http post cancelled: transport torn down".to_string(),
-                        ));
-                    }
-                    waited = tokio::time::timeout(self.handshake_timeout, send_fut) => {
-                        match waited {
-                            Ok(sent) => sent,
-                            Err(_) => {
-                                return Err(McpError::Transport(format!(
-                                    "http post timed out after {}",
-                                    format_go_duration(self.handshake_timeout)
-                                )));
-                            }
-                        }
+            let mut bearer = self.oauth_bearer().await?;
+            let mut resp = self
+                .send_post_once(bytes.clone(), bearer.as_deref(), handshake_bounded)
+                .await?;
+            // Go `oauthRoundTripper`: on 401/403 authorize (or, for
+            // background sessions here, refresh) once and retry the
+            // POST once; a second refusal surfaces as the plain
+            // `failed to write` transport error below.
+            if let Some(handler) = &self.oauth {
+                let status_code = resp.status().as_u16();
+                if status_code == 401 || status_code == 403 {
+                    let www: Vec<String> = resp
+                        .headers()
+                        .get_all("www-authenticate")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok().map(str::to_string))
+                        .collect();
+                    if let Some(fresh) = handler
+                        .bearer_after_401(status_code, &www, &self.cancel)
+                        .await?
+                    {
+                        bearer = Some(fresh);
+                        resp = self
+                            .send_post_once(bytes.clone(), bearer.as_deref(), handshake_bounded)
+                            .await?;
                     }
                 }
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => {
-                        return Err(McpError::Transport(
-                            "http post cancelled: transport torn down".to_string(),
-                        ));
-                    }
-                    sent = send_fut => sent,
-                }
-            };
-            let resp = match sent {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(McpError::Transport(format!(
-                        "failed to send mcp request: {e}"
-                    )));
-                }
-            };
+            }
             let status = resp.status();
             if status.is_success() {
                 Ok(())
@@ -4160,10 +6342,21 @@ fn resolve_sse_endpoint(base: &reqwest::Url, announced: &str) -> Result<reqwest:
 async fn spawn_sse_transport(
     session: &Arc<ServerSession>,
     caller_token: &CancellationToken,
+    interactive: bool,
 ) -> Result<(), McpError> {
     let config = &session.config;
     let (url, headers) =
         resolve_url_and_headers(config, "mcp sse config requires a non-empty 'url' field")?;
+    let oauth = if config.oauth {
+        let handler = make_oauth_handler(session, &url, interactive)?;
+        *lock(&session.oauth_handler) = Some(Arc::clone(&handler));
+        // Refresh-before-GET (Go roundTripper `TokenSource` call):
+        // an invalid_grant here parks NeedsAuth via the caller.
+        let bearer = handler.token_for_request().await?.map(|t| t.access_token);
+        Some((handler, bearer))
+    } else {
+        None
+    };
     let base_url = reqwest::Url::parse(&url)
         .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
     let client = reqwest::Client::builder()
@@ -4190,16 +6383,51 @@ async fn spawn_sse_transport(
         session: Arc::downgrade(session),
         generation,
         handshake_timeout,
+        oauth: oauth.as_ref().map(|(h, _)| Arc::clone(h)),
     });
 
     // GET + first-event acquisition (Go `Connect`, `sse.go:408-484`).
+    let initial_bearer = oauth.as_ref().and_then(|(_, b)| b.clone());
     let connect = async {
+        let mut bearer = initial_bearer;
         let mut req = client.get(base_url.as_str());
         req = transport.apply_headers(req, Some("text/event-stream"));
+        if let Some(token) = &bearer {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
         let mut resp = req
             .send()
             .await
             .map_err(|e| McpError::Transport(format!("failed to connect: {e}")))?;
+        // Go `oauthRoundTripper`: a refused GET authorizes (or, on
+        // background sessions here, refreshes) once and retries.
+        if let Some(handler) = &oauth {
+            let status_code = resp.status().as_u16();
+            if status_code == 401 || status_code == 403 {
+                let www: Vec<String> = resp
+                    .headers()
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(str::to_string))
+                    .collect();
+                if let Some(fresh) = handler
+                    .0
+                    .bearer_after_401(status_code, &www, &transport.cancel)
+                    .await?
+                {
+                    bearer = Some(fresh);
+                    let mut retry = client.get(base_url.as_str());
+                    retry = transport.apply_headers(retry, Some("text/event-stream"));
+                    if let Some(token) = &bearer {
+                        retry = retry.header("authorization", format!("Bearer {token}"));
+                    }
+                    resp = retry
+                        .send()
+                        .await
+                        .map_err(|e| McpError::Transport(format!("failed to connect: {e}")))?;
+                }
+            }
+        }
         let status = resp.status();
         if !status.is_success() {
             return Err(McpError::Transport(format!("failed to connect: {status}")));
@@ -4329,10 +6557,20 @@ fn resolve_url_and_headers(
 /// headers whose expansion is empty are omitted (Go
 /// `config.MCPConfig` parity). Expansion or parse failure fails
 /// the connect cleanly with no transport installed.
-async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
+async fn spawn_http_transport(
+    session: &Arc<ServerSession>,
+    interactive: bool,
+) -> Result<(), McpError> {
     let config = &session.config;
     let (url, headers) =
         resolve_url_and_headers(config, "mcp http config requires a non-empty 'url' field")?;
+    let oauth = if config.oauth {
+        let handler = make_oauth_handler(session, &url, interactive)?;
+        *lock(&session.oauth_handler) = Some(Arc::clone(&handler));
+        Some(handler)
+    } else {
+        None
+    };
     let client = reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
@@ -4362,6 +6600,7 @@ async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpErr
         ),
         get_started: AtomicBool::new(false),
         self_weak: Mutex::new(None),
+        oauth,
     });
     *lock(&transport.self_weak) = Some(Arc::downgrade(&transport));
     let dyn_transport: Arc<dyn McpTransport> = transport;
@@ -4376,11 +6615,12 @@ async fn spawn_transport(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
     token: &CancellationToken,
+    interactive: bool,
 ) -> Result<(), McpError> {
     match session.config.effective_transport() {
         "stdio" => spawn_stdio_transport(session, workspace_dir).await,
-        "http" => spawn_http_transport(session).await,
-        "sse" => spawn_sse_transport(session, token).await,
+        "http" => spawn_http_transport(session, interactive).await,
+        "sse" => spawn_sse_transport(session, token, interactive).await,
         other => Err(McpError::UnsupportedTransport {
             server: session.name.clone(),
             transport: other.to_string(),
@@ -4395,9 +6635,6 @@ impl McpTransport for HttpTransport {
             let is_call = parsed.get("method").is_some() && parsed.get("id").is_some();
             let call_id = parsed.get("id").and_then(Value::as_u64);
 
-            let mut req = self.client.post(&self.url).body(bytes);
-            req = self.apply_headers(req, Some("application/json, text/event-stream"));
-            req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
             // Header bound applies ONLY to handshake-class methods
             // (initialize/ping — the session layer bounds those
             // with mcpTimeout too). Tool calls and everything else
@@ -4408,50 +6645,44 @@ impl McpTransport for HttpTransport {
                 parsed.get("method").and_then(Value::as_str),
                 Some("initialize" | "ping")
             );
-            // Race the transport cancel token as well as the
-            // session-layer caller token (`write_line`): dispatcher
-            // replies carry no caller token, and teardown must
-            // abort an in-flight POST instead of hanging waiters.
-            let send_fut = req.send();
-            let sent = if handshake_bounded {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => {
-                        return Err(McpError::Transport(
-                            "http post cancelled: transport torn down".to_string(),
-                        ));
-                    }
-                    waited = tokio::time::timeout(self.handshake_timeout, send_fut) => {
-                        match waited {
-                            Ok(sent) => sent,
-                            Err(_) => {
-                                return Err(McpError::Transport(format!(
-                                    "http post timed out after {}",
-                                    format_go_duration(self.handshake_timeout)
-                                )));
-                            }
+            let mut bearer = self.oauth_bearer().await?;
+            let mut resp = self
+                .send_post_once(bytes.clone(), bearer.as_deref(), handshake_bounded)
+                .await?;
+            // OAuth 401 handling (Go SDK streamable): authorize or
+            // refresh ONCE, retry ONCE; a second 401 parks
+            // NeedsAuth via OAuthRequired — never a retry storm.
+            // Non-OAuth transports keep the Task 1 error paths.
+            if let Some(handler) = &self.oauth {
+                let status_code = resp.status().as_u16();
+                if status_code == 401 || status_code == 403 {
+                    let www: Vec<String> = resp
+                        .headers()
+                        .get_all("www-authenticate")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok().map(str::to_string))
+                        .collect();
+                    if let Some(fresh) = handler
+                        .bearer_after_401(status_code, &www, &self.cancel)
+                        .await?
+                    {
+                        bearer = Some(fresh);
+                        resp = self
+                            .send_post_once(bytes.clone(), bearer.as_deref(), handshake_bounded)
+                            .await?;
+                        let retry_status = resp.status();
+                        let retry_code = retry_status.as_u16();
+                        if retry_code == 401
+                            || (retry_code == 403
+                                && parse_www_authenticate(&www).error == "insufficient_scope")
+                        {
+                            return Err(McpError::OAuthRequired(format!(
+                                "http {retry_status} from mcp server: unauthorized after oauth retry"
+                            )));
                         }
                     }
                 }
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => {
-                        return Err(McpError::Transport(
-                            "http post cancelled: transport torn down".to_string(),
-                        ));
-                    }
-                    sent = send_fut => sent,
-                }
-            };
-            let resp = match sent {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(McpError::Transport(format!(
-                        "failed to send mcp request: {e}"
-                    )));
-                }
-            };
+            }
             let status = resp.status();
             let resp_session_id = resp
                 .headers()
@@ -4565,6 +6796,11 @@ impl McpTransport for HttpTransport {
                     .max(Duration::from_millis(500));
                 let mut req = self.client.delete(&self.url);
                 req = self.apply_headers(req, None);
+                if let Some(handler) = &self.oauth
+                    && let Some(access) = handler.cached_access_token()
+                {
+                    req = req.header("authorization", format!("Bearer {access}"));
+                }
                 match tokio::time::timeout(bound, req.send()).await {
                     Ok(Ok(resp)) => {
                         if !resp.status().is_success() {
@@ -4598,7 +6834,12 @@ impl McpTransport for HttpTransport {
                 eprintln!("MCP http: session DELETE skipped (zero teardown budget)");
             } else {
                 let url = self.url.clone();
-                let headers = self.resolved_headers(None);
+                let mut headers = self.resolved_headers(None);
+                if let Some(handler) = &self.oauth
+                    && let Some(access) = handler.cached_access_token()
+                {
+                    headers.push(("authorization".to_string(), format!("Bearer {access}")));
+                }
                 let (tx, rx) = std::sync::mpsc::channel::<Result<u16, String>>();
                 std::thread::spawn(move || {
                     let result = (|| -> Result<u16, String> {
@@ -5024,6 +7265,7 @@ async fn connect(
     workspace_dir: &Path,
     token: &CancellationToken,
     budget: Duration,
+    interactive: bool,
 ) -> Result<(), McpError> {
     // Episode entry (Go `goInitClient` generation capture): bump
     // + capture the lifecycle generation and stamp Connecting
@@ -5060,7 +7302,7 @@ async fn connect(
     // refresh-kill marker alongside the shutdown reset
     // `spawn_transport` performs for the fresh transport.
     session.refresh_killed.store(false, Ordering::SeqCst);
-    match connect_inner(session, workspace_dir, token, episode).await {
+    match connect_inner(session, workspace_dir, token, episode, interactive).await {
         Ok(()) => Ok(()),
         Err(err) => {
             // Go: session context cancel SIGKILLs the whole group.
@@ -5078,7 +7320,19 @@ async fn connect(
                     // terminate sets shutdown; clear it so lazy renew
                     // is allowed, then record the failure.
                     inner.shutdown = false;
-                    inner.state = McpState::Failed;
+                    // Go `initClient` OAuth mapping (`isOAuthInitErr`):
+                    // a token that is missing/unrefreshable parks
+                    // NeedsAuth (prompting re-auth) instead of
+                    // Failed — interactive-flight failures park the
+                    // same way so `pending-auth` keeps listing the
+                    // server and a retry never storms.
+                    if session.config.oauth
+                        && matches!(err, McpError::OAuthRequired(_) | McpError::OAuthFailed(_))
+                    {
+                        inner.state = McpState::NeedsAuth;
+                    } else {
+                        inner.state = McpState::Failed;
+                    }
                     inner.error = Some(err.to_string());
                 }
             }
@@ -5092,8 +7346,9 @@ async fn connect_inner(
     workspace_dir: &Path,
     token: &CancellationToken,
     episode: u64,
+    interactive: bool,
 ) -> Result<(), McpError> {
-    spawn_transport(session, workspace_dir, token).await?;
+    spawn_transport(session, workspace_dir, token, interactive).await?;
     let timeout = session.config.timeout_duration();
 
     let params = json!({
@@ -5562,6 +7817,9 @@ mod tests {
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(HTTP_POST_TIMEOUT.as_millis() as u64)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicU64::new(OAUTH_FLIGHT_TIMEOUT.as_millis() as u64)),
         ));
         {
             let mut inner = lock(&session.inner);
@@ -5581,6 +7839,7 @@ mod tests {
             Path::new("."),
             &CancellationToken::new(),
             Duration::from_secs(1),
+            false,
         )
         .await
         .expect_err("connect on a Disabled session refuses");

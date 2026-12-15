@@ -1760,6 +1760,54 @@ impl Registry {
         Ok(())
     }
 
+    /// Writes a minted/refreshed MCP OAuth token back to the
+    /// snapshot at `mcp.<name>.oauth_token` (Go
+    /// `ConfigStore.SetConfigField(ScopeGlobal, "mcp.<name>.oauth_token",
+    /// tok)` from the MCP token saver in `init.go`): the value is
+    /// the Go `oauth.Token` shape (access/refresh/expires/client).
+    /// Scope mapping follows the item-1 ruling: Go's global scope
+    /// lands in the one workspace snapshot here (no persisted
+    /// global config store exists). Hook-matcher validation with
+    /// rollback, mirroring `config_apply_refreshed_token`.
+    pub fn config_apply_mcp_oauth_token(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        token: &Value,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let previous = ws.config.clone();
+        ws.config
+            .apply_set(&format!("mcp.{name}.oauth_token"), token.clone());
+        if let Err(msg) = crate::gate::validate_hook_matchers(ws.config.as_value()) {
+            ws.config = previous;
+            return Err(RegistryError::InvalidConfig(msg));
+        }
+        Ok(())
+    }
+
+    /// Removes the stored MCP OAuth token at
+    /// `mcp.<name>.oauth_token` (Go `clearOAuthToken` →
+    /// `RemoveConfigField(ScopeGlobal, ...)`), so a known-bad
+    /// refresh token is not retried on the next start.
+    pub fn config_remove_mcp_oauth_token(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.config.apply_remove(&format!("mcp.{name}.oauth_token"));
+        Ok(())
+    }
+
     /// Applies a `config/model` mutation to the workspace snapshot at
     /// `models.<model_type>`.
     pub fn config_apply_model(
@@ -2993,5 +3041,48 @@ mod tests {
             seen.lock().expect("seen mutex")
         );
         lifecycle_cleanup(&registry, &dir);
+    }
+
+    #[test]
+    fn mcp_oauth_token_writeback_round_trips_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "crush-sup-mcpoauth-token-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let registry = Registry::new(PathBuf::new());
+        let created = registry
+            .create(proto::Workspace {
+                path: dir.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440003".to_string(),
+                config: Some(serde_json::json!({
+                    "mcp": {"remote": {"type": "http", "url": "http://127.0.0.1:9/mcp", "oauth": true}}
+                })),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let token = serde_json::json!({
+            "access_token": "acc",
+            "refresh_token": "ref",
+            "expires_in": 3600,
+            "expires_at": 4102444800i64,
+            "client": {"client_id": "cid", "token_url": "http://127.0.0.1:9/token"},
+        });
+        registry
+            .config_apply_mcp_oauth_token(&created.id, "remote", &token)
+            .expect("token write-back");
+        let read_token = |registry: &Registry| {
+            let inner = registry.lock();
+            let ws = inner.workspaces.get(&created.id).expect("live workspace");
+            ws.config.get_path("mcp.remote.oauth_token").cloned()
+        };
+        assert_eq!(read_token(&registry), Some(token));
+        registry
+            .config_remove_mcp_oauth_token(&created.id, "remote")
+            .expect("token removal");
+        assert_eq!(read_token(&registry), None);
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

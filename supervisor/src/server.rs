@@ -71,13 +71,6 @@ pub const ERR_WORKSPACE_CLOSING: &str = "workspace closing";
 /// Message carried by a rejected unauthenticated TCP request.
 pub const ERR_UNAUTHORIZED: &str = "unauthorized";
 
-/// Message carried by the deferred OAuth flow (501). Deferral
-/// rationale (recorded in `mcp.rs` module docs): Go's flow needs
-/// the streamable-HTTP transport, which is itself unported, so
-/// there is no bounded subset. Unknown-server and non-OAuth
-/// validation still mirror Go's errors at 500.
-pub const ERR_MCP_OAUTH_NOT_IMPLEMENTED: &str = "oauth flow not implemented in rust supervisor";
-
 /// Bounds the wait for another process binding the same socket path,
 /// mirroring the Go server's socket lock timeout.
 const SOCKET_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2623,8 +2616,8 @@ async fn mcp_pending_auth(
 }
 
 /// `GET .../mcp/auth-url?name=`: the in-progress OAuth URL, or
-/// `{}` when no flow is running (always, while the flow is
-/// deferred). Go does not 404 unknown workspaces here.
+/// `{}` when no flow is running. Go does not 404 unknown
+/// workspaces here.
 async fn mcp_auth_url(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2643,9 +2636,15 @@ async fn mcp_auth_url(
     }
 }
 
-/// `POST .../mcp/auth`: Go validation parity (unknown server /
-/// non-OAuth server at 500); the OAuth flow itself is deferred
-/// (see the `mcp.rs` module docs) and answers an explicit 501.
+/// `POST .../mcp/auth`: runs the OAuth flow for a named server
+/// (Go `handlePostWorkspaceMCPAuth` → `Backend.MCPAuthenticate` →
+/// `BeginAuth`): the browser stays suppressed server-side, the
+/// client polls `pending-auth` / `auth-url` to open the URL on the
+/// user's machine, and the call blocks until the flight completes
+/// or fails (bounded by the flight timeout, the supervisor-side
+/// mirror of Go's request-context bound). Validation errors keep
+/// Go's exact texts at 500; success answers `{}` (Go
+/// `MCPAuthResponse{}` with the URL field omitted).
 async fn mcp_auth(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2665,13 +2664,22 @@ async fn mcp_auth(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("mcp '{}' not found in configuration", body.name),
         ),
-        Some(config) if !(config.oauth && config.effective_transport() == "http") => {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("mcp '{}' does not use OAuth authentication", body.name),
-            )
+        Some(config) if !(config.oauth && (config.is_http() || config.is_sse())) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("mcp '{}' does not use OAuth authentication", body.name),
+        ),
+        Some(_) => {
+            let supervisor = state.supervisor_for(&id);
+            let token = supervisor.workspace_token().child();
+            match supervisor
+                .mcp_manager()
+                .authenticate(&body.name, &token)
+                .await
+            {
+                Ok(()) => json_response(StatusCode::OK, &serde_json::json!({})),
+                Err(err) => mcp_error_response(&err),
+            }
         }
-        Some(_) => error_response(StatusCode::NOT_IMPLEMENTED, ERR_MCP_OAUTH_NOT_IMPLEMENTED),
     }
 }
 

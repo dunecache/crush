@@ -1428,6 +1428,58 @@ impl Supervisor {
             .unwrap_or_else(|_| PathBuf::from("."));
         let mcp = crate::mcp::McpManager::new(cwd.clone());
         mcp.set_channel_overrides(initial_channels);
+        // MCP OAuth token write-back (Go `tokenSaver` in
+        // `init.go`): every exchange/refresh persists
+        // `mcp.<name>.oauth_token` to the snapshot store and
+        // publishes the config change (item-1 pattern). The
+        // in-process handler flight replaces Go's cross-process
+        // flock; see the Task 3 report residuals.
+        {
+            let saver_registry = registry.clone();
+            let saver_broker = broker.clone();
+            let saver_ws = workspace_id.clone();
+            mcp.set_oauth_token_saver(Arc::new(
+                move |name: &str, tok: crate::mcp::McpOAuthToken| match saver_registry
+                    .config_apply_mcp_oauth_token(&saver_ws, name, &tok.to_value())
+                {
+                    Ok(()) => {
+                        saver_broker.publish(
+                            &saver_ws,
+                            crate::events::payload_type::CONFIG_CHANGED,
+                            crate::events::event_type::UPDATED,
+                            crate::events::ConfigChanged {
+                                workspace_id: saver_ws.clone(),
+                            }
+                            .as_value(),
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("Failed to persist MCP OAuth token for {name}: {err}");
+                    }
+                },
+            ));
+            let clearer_registry = registry.clone();
+            let clearer_broker = broker.clone();
+            let clearer_ws = workspace_id.clone();
+            mcp.set_oauth_token_clearer(Arc::new(move |name: &str| {
+                match clearer_registry.config_remove_mcp_oauth_token(&clearer_ws, name) {
+                    Ok(()) => {
+                        clearer_broker.publish(
+                            &clearer_ws,
+                            crate::events::payload_type::CONFIG_CHANGED,
+                            crate::events::event_type::UPDATED,
+                            crate::events::ConfigChanged {
+                                workspace_id: clearer_ws.clone(),
+                            }
+                            .as_value(),
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("Failed to clear stale MCP OAuth token for {name}: {err}");
+                    }
+                }
+            }));
+        }
         let permission_broker = Arc::new(
             PermissionBroker::new(workspace_id.clone(), broker.clone(), cwd, initial_mode)
                 .with_registry(registry.clone()),
