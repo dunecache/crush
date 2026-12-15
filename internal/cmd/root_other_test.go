@@ -37,6 +37,10 @@ func TestStartDetachedServerReapsExitedServer(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "server.pid")
 	t.Setenv(fakeServerPIDFileEnv, pidFile)
+	// This test re-executes the test binary as the Go server; select Go
+	// explicitly so the flipped Rust default does not target a
+	// crush-supervisor sibling instead.
+	t.Setenv(supervisorEnv, "go")
 	t.Setenv("CRUSH_CACHE_DIR", filepath.Join(dir, "cache"))
 	hostURL, err := server.ParseHostURL("unix://" + filepath.Join(dir, "crush.sock"))
 	require.NoError(t, err)

@@ -625,6 +625,21 @@ func connectToServer(cmd *cobra.Command) (*client.Client, *proto.Workspace, func
 		return nil, nil, nil, err
 	}
 
+	// Send the locally resolved config snapshot with the create
+	// request. The Go server loads config itself and ignores it, but
+	// the Rust supervisor owns no config loader and treats this
+	// snapshot (plus the agents map, which Config keeps off the wire)
+	// as its config source. Best effort: a load failure leaves the
+	// request snapshot-free and the Go server path is unaffected.
+	var cfgSnapshot *config.Config
+	var agentsSnapshot map[string]config.Agent
+	if store, err := loadLocalConfig(cmd); err != nil {
+		slog.Warn("Failed to load local config for workspace snapshot", "error", err)
+	} else {
+		cfgSnapshot = store.Config()
+		agentsSnapshot = cfgSnapshot.Agents
+	}
+
 	c, err := client.NewClient(cwd, hostURL.Scheme, hostURL.Host)
 	if err != nil {
 		return nil, nil, nil, err
@@ -646,6 +661,8 @@ func connectToServer(cmd *cobra.Command) (*client.Client, *proto.Workspace, func
 		Prompts:        prompts,
 		Version:        version.Version,
 		Env:            os.Environ(),
+		Config:         cfgSnapshot,
+		Agents:         agentsSnapshot,
 	}
 
 	ws, err := createWorkspaceOnLiveServer(cmd.Context(), c, wsReq, func() error {
@@ -1169,7 +1186,24 @@ func restartIfStale(cmd *cobra.Command, hostURL *url.URL) (restarted bool, err e
 	if err != nil {
 		return false, err
 	}
-	if vi.Version == version.Version && vi.BuildID == version.BuildID {
+	// A compatible Rust supervisor (protocol 1) is never stale-killed
+	// by a client that itself selected rust, regardless of
+	// version/build differences. A go-mode client does not accept
+	// it: an idle rust server is treated as stale below (the
+	// shutdown_if_idle stand-down path), and a busy one falls
+	// through to the same reuse-with-warn outcome. Lifecycle timers
+	// (create/detach grace, idle self-shutdown) landed in the Rust
+	// supervisor with P5; they are not implied by this handshake gate.
+	isRustV1 := vi.Supervisor != nil && vi.Supervisor.Protocol == proto.SupervisorProtocolV1
+	if isRustV1 {
+		mode, modeErr := supervisorMode()
+		if modeErr == nil && mode == "rust" {
+			return false, nil
+		}
+		if modeErr != nil {
+			slog.Warn("Ignoring supervisor selection while checking the running server", "error", modeErr)
+		}
+	} else if vi.Version == version.Version && vi.BuildID == version.BuildID {
 		return false, nil
 	}
 	versionFields := []any{
@@ -1342,9 +1376,13 @@ func (s *spawnedServer) exitError() error {
 // startDetachedServer launches `crush server` detached from this process.
 // It is a variable so tests can observe spawns without starting a server.
 var startDetachedServer = func(cmd *cobra.Command, hostURL *url.URL) (*spawnedServer, error) {
-	exe, err := os.Executable()
+	rawExe, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get executable path: %v", err)
+	}
+	exe, prefix, err := serverSpawnTarget(rawExe)
+	if err != nil {
+		return nil, err
 	}
 
 	chDir, err := perHostServerDir(hostURL)
@@ -1355,7 +1393,7 @@ var startDetachedServer = func(cmd *cobra.Command, hostURL *url.URL) (*spawnedSe
 	// Pass the parsed host rather than the flag as typed, so a relative
 	// socket path reaches the server already resolved against the directory
 	// crush was started in, not against --cwd.
-	cmdArgs := []string{"server"}
+	cmdArgs := append([]string{}, prefix...)
 	if clientHost != server.DefaultHost() {
 		cmdArgs = append(cmdArgs, "--host", hostURL.Scheme+"://"+hostURL.Host+hostURL.Path)
 	}
@@ -1420,11 +1458,16 @@ func detachedServerCmd(exe, dir string, args ...string) *exec.Cmd {
 }
 
 func shouldEnableMetrics(cfg *config.Config) bool {
+	// Env opt-outs are checked before the config is consulted, so
+	// they are honored even when no config was loaded (cfg nil).
 	if v, _ := strconv.ParseBool(os.Getenv("CRUSH_DISABLE_METRICS")); v {
 		return false
 	}
 	if v, _ := strconv.ParseBool(os.Getenv("DO_NOT_TRACK")); v {
 		return false
+	}
+	if cfg == nil || cfg.Options == nil {
+		return true
 	}
 	if cfg.Options.DisableMetrics {
 		return false
