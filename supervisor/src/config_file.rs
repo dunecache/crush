@@ -133,6 +133,16 @@ pub enum ConfigError {
     /// A load-gating validator failure, already wrapped Go-style
     /// (`invalid hook configuration: ...`, etc.).
     Validation(String),
+    /// A loader-read field carries the wrong JSON type. Go gates
+    /// these at `json.Unmarshal` into the `Config` struct
+    /// (`load.go:1181`) with Go-specific field-path text; Rust
+    /// uses a clear field-pathed message instead (divergence in
+    /// exact text only, pinned in the task report).
+    TypeMismatch {
+        path: String,
+        expected: &'static str,
+        actual: &'static str,
+    },
     /// An atomic write failed; the original file is intact.
     Write { path: PathBuf, message: String },
 }
@@ -150,6 +160,14 @@ impl std::fmt::Display for ConfigError {
                     path.display()
                 )
             }
+            ConfigError::TypeMismatch {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "invalid config field {path}: expected {expected}, got {actual}"
+            ),
             ConfigError::Merge(message) => write!(f, "{message}"),
             ConfigError::Validation(message) => write!(f, "{message}"),
             ConfigError::Write { path, message } => {
@@ -164,6 +182,26 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// JSON kind name for a value, used in [`ConfigError::TypeMismatch`].
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn type_mismatch(path: impl Into<String>, expected: &'static str, actual: &Value) -> ConfigError {
+    ConfigError::TypeMismatch {
+        path: path.into(),
+        expected,
+        actual: json_kind(actual),
+    }
+}
 
 /// The result of a successful load: the merged, migrated,
 /// defaulted, validated snapshot value plus the bookkeeping
@@ -346,7 +384,7 @@ pub fn load_workspace_config_with_env(
     } else {
         env.data_dir_env.clone().unwrap_or_default()
     };
-    apply_pure_defaults(&mut merged, &working, &data_param, env, &boundary);
+    apply_pure_defaults(&mut merged, &working, &data_param, env, &boundary)?;
     let resolved_data_dir = data_directory_of(&merged);
 
     // The workspace file (`<data_directory>/crush.json`) merges
@@ -374,17 +412,30 @@ pub fn load_workspace_config_with_env(
         let mut candidate = merged.clone();
         match merge_into(&mut candidate, ws_value) {
             Ok(()) => {
-                merged = candidate;
                 // Preserve the resolved data directory across
                 // the re-default (Go passes the saved value).
-                apply_pure_defaults(
-                    &mut merged,
+                // A typed-field failure in the workspace file
+                // keeps the pre-workspace config, mirroring
+                // Go's ignored `loadFromBytes` error on this
+                // path (load.go:274-282).
+                match apply_pure_defaults(
+                    &mut candidate,
                     &working,
                     &resolved_data_dir.display().to_string(),
                     env,
                     &boundary,
-                );
-                loaded_paths.push(workspace_path.clone());
+                ) {
+                    Ok(()) => {
+                        merged = candidate;
+                        loaded_paths.push(workspace_path.clone());
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "ignoring workspace config {}: {e}",
+                            workspace_path.display()
+                        ));
+                    }
+                }
             }
             Err(e) => {
                 warnings.push(format!(
@@ -437,7 +488,28 @@ pub fn load_workspace_config_with_env(
 /// file remains. The parent directory is created when missing
 /// (Go's `lockConfig` `MkdirAll`).
 pub fn write_config_field(path: &Path, dotted_key: &str, value: &Value) -> Result<(), ConfigError> {
-    write_config_field_with_writer(path, dotted_key, value, &|p, b| std::fs::write(p, b))
+    write_config_field_with_writer(path, dotted_key, value, &|p, b| {
+        write_temp_file_create_new(p, b)
+    })
+}
+
+/// Creates `path` with `create_new` (O_EXCL: never truncates a
+/// pre-existing file, Go `os.CreateTemp` parity) and mode 0o600
+/// at creation on Unix, so the temp file is never briefly
+/// world-readable under the process umask. The caller's chmod
+/// to the target perm still runs afterwards.
+fn write_temp_file_create_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(data)?;
+    file.flush()
 }
 
 /// Writes `data` to `path` atomically (temp file in the same
@@ -447,22 +519,27 @@ pub fn write_config_field(path: &Path, dotted_key: &str, value: &Value) -> Resul
 /// Unlike Go's store layer this does not create parent
 /// directories — [`write_config_field`] does that itself.
 pub fn atomic_write_file(path: &Path, data: &[u8], perm: u32) -> Result<(), ConfigError> {
-    atomic_write_file_with_writer(path, data, perm, &|p, b| std::fs::write(p, b))
+    atomic_write_file_with_writer(path, data, perm, &|p, b| write_temp_file_create_new(p, b))
 }
 
-fn atomic_write_file_with_writer(
+/// [`atomic_write_file`] with a forced temp file name (the
+/// create_new collision seam for tests; production names are
+/// generated unique per call).
+#[cfg(test)]
+fn atomic_write_file_with_tmp_name(
     path: &Path,
     data: &[u8],
     perm: u32,
-    writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    tmp_name: &str,
 ) -> Result<(), ConfigError> {
+    atomic_write_file_impl(path, data, perm, tmp_name, &|p, b| {
+        write_temp_file_create_new(p, b)
+    })
+}
+
+fn generated_tmp_name(path: &Path) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
     let base = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -472,7 +549,31 @@ fn atomic_write_file_with_writer(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or_default();
-    let tmp_name = format!(".{base}.{}-{unique}-{nanos}.tmp", std::process::id());
+    format!(".{base}.{}-{unique}-{nanos}.tmp", std::process::id())
+}
+
+fn atomic_write_file_with_writer(
+    path: &Path,
+    data: &[u8],
+    perm: u32,
+    writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    let tmp_name = generated_tmp_name(path);
+    atomic_write_file_impl(path, data, perm, &tmp_name, writer)
+}
+
+fn atomic_write_file_impl(
+    path: &Path,
+    data: &[u8],
+    perm: u32,
+    tmp_name: &str,
+    writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let tmp = dir.join(tmp_name);
     let attempt = (|| -> std::io::Result<()> {
         writer(&tmp, data)?;
@@ -488,7 +589,13 @@ fn atomic_write_file_with_writer(
     match attempt {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            // On an AlreadyExists collision the temp path is a
+            // pre-existing file that is not ours: leave it alone
+            // (create_new semantics). Every other failure removes
+            // the temp we created.
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(&tmp);
+            }
             Err(ConfigError::Write {
                 path: path.to_path_buf(),
                 message: e.to_string(),
@@ -505,8 +612,8 @@ pub fn config_file_mode_enabled_for_value(value: Option<&str>) -> bool {
 }
 
 /// [`write_config_field`] with an injectable temp-file writer
-/// (the fault-injection seam for tests; production passes the
-/// plain `fs::write` closure via [`write_config_field`]).
+/// (the fault-injection seam for tests; production passes
+/// [`write_temp_file_create_new`] via [`write_config_field`]).
 pub(crate) fn write_config_field_with_writer(
     path: &Path,
     dotted_key: &str,
@@ -656,8 +763,14 @@ fn merge_into(target: &mut Value, source: Value) -> Result<(), ConfigError> {
 }
 
 fn merge_values(target: &mut Value, source: Value, key: &str) -> Result<(), ConfigError> {
-    // A later null never overwrites (jsons mergeField).
+    // A later null never overwrites (jsons mergeField), and an
+    // existing null yields to any non-null source
+    // (`mergeOrderedField`: `if target == nil { return source }`).
     if source.is_null() {
+        return Ok(());
+    }
+    if target.is_null() {
+        *target = source;
         return Ok(());
     }
     match (&mut *target, source) {
@@ -888,16 +1001,31 @@ fn parse_go_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn string_list(map: &Map<String, Value>, key: &str) -> Vec<String> {
-    map.get(key)
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn string_list(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, ConfigError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(list)) => {
+            let mut out = Vec::with_capacity(list.len());
+            for (index, entry) in list.iter().enumerate() {
+                match entry.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => {
+                        return Err(type_mismatch(
+                            format!("options.{key}[{index}]"),
+                            "string",
+                            entry,
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Err(type_mismatch(
+            format!("options.{key}"),
+            "array of strings",
+            other,
+        )),
+    }
 }
 
 fn set_string_list(map: &mut Map<String, Value>, key: &str, list: Vec<String>) {
@@ -993,30 +1121,45 @@ fn global_agents_dirs(env: &DiscoveryEnv) -> Vec<String> {
     ]
 }
 
-fn insert_empty_object_if_absent(map: &mut Map<String, Value>, key: &str) {
-    match map.get(key) {
-        None | Some(Value::Null) => {
-            map.insert(key.to_string(), Value::Object(Map::new()));
-        }
-        Some(_) => {}
-    }
-}
-
 fn apply_pure_defaults(
     value: &mut Value,
     working: &Path,
     data_param: &str,
     env: &DiscoveryEnv,
     boundary: &Path,
-) {
+) -> Result<(), ConfigError> {
     let Some(root) = value.as_object_mut() else {
-        return;
+        return Err(type_mismatch("config", "object", value));
     };
     for key in ["providers", "models", "recent_models", "mcp"] {
-        insert_empty_object_if_absent(root, key);
+        match root.get(key) {
+            None | Some(Value::Null) => {
+                root.insert(key.to_string(), Value::Object(Map::new()));
+            }
+            Some(Value::Object(_)) => {}
+            Some(other) => return Err(type_mismatch(key, "object", other)),
+        }
     }
     // Prune orphaned MCP OAuth-only entries (Go `isOrphanedToken`).
+    // Entries the prune reads must be objects with string
+    // type/command/url fields (Go unmarshals MCPConfig); other
+    // deep MCP fields are passthrough until Task 3 reads them.
     if let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) {
+        for (name, entry) in mcp.iter() {
+            match entry {
+                Value::Object(fields) => {
+                    for field in ["type", "command", "url"] {
+                        if let Some(v) = fields.get(field)
+                            && !v.is_null()
+                            && !v.is_string()
+                        {
+                            return Err(type_mismatch(format!("mcp.{name}.{field}"), "string", v));
+                        }
+                    }
+                }
+                other => return Err(type_mismatch(format!("mcp.{name}"), "object", other)),
+            }
+        }
         mcp.retain(|_, entry| {
             let text = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
             let orphaned = text("type").is_empty()
@@ -1031,7 +1174,15 @@ fn apply_pure_defaults(
         None | Some(Value::Null) => {
             root.insert("options".to_string(), Value::Object(Map::new()));
         }
-        Some(v) if !v.is_object() => return,
+        Some(v) if !v.is_object() => {
+            // Borrow ends here; re-acquire after the match to report.
+            let actual = json_kind(v);
+            return Err(ConfigError::TypeMismatch {
+                path: "options".to_string(),
+                expected: "object",
+                actual,
+            });
+        }
         Some(_) => {}
     }
     let options = root
@@ -1043,10 +1194,17 @@ fn apply_pure_defaults(
         None | Some(Value::Null) => {
             options.insert("tui".to_string(), Value::Object(Map::new()));
         }
-        Some(_) => {}
+        Some(Value::Object(_)) => {}
+        Some(other) => return Err(type_mismatch("options.tui", "object", other)),
     }
     if let Some(tui) = options.get_mut("tui").and_then(Value::as_object_mut) {
         for key in ["scrollbar", "exit_banner"] {
+            if let Some(v) = tui.get(key)
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(type_mismatch(format!("options.tui.{key}"), "string", v));
+            }
             if is_unset_or_empty(tui.get(key)) {
                 tui.insert(key.to_string(), Value::String("default".to_string()));
             }
@@ -1054,7 +1212,7 @@ fn apply_pure_defaults(
     }
 
     // Global context paths.
-    let mut global_ctx = string_list(options, "global_context_paths");
+    let mut global_ctx = string_list(options, "global_context_paths")?;
     if global_ctx.is_empty() {
         let crush_config_dir = env
             .global_config
@@ -1074,6 +1232,12 @@ fn apply_pure_defaults(
 
     // Data directory: explicit param, then configured value, then
     // the closest bounded `.crush`, then `<working>/.crush`.
+    if let Some(v) = options.get("data_directory")
+        && !v.is_null()
+        && !v.is_string()
+    {
+        return Err(type_mismatch("options.data_directory", "string", v));
+    }
     let data_value = if !data_param.is_empty() {
         data_param.to_string()
     } else {
@@ -1101,12 +1265,12 @@ fn apply_pure_defaults(
         .iter()
         .map(|s| s.to_string())
         .collect();
-    context_paths.extend(string_list(options, "context_paths"));
+    context_paths.extend(string_list(options, "context_paths")?);
     set_string_list(options, "context_paths", sorted_dedup(context_paths));
 
     // Skills paths: globals appended when absent, project dirs
     // appended unconditionally (Go parity).
-    let mut skills = string_list(options, "skills_paths");
+    let mut skills = string_list(options, "skills_paths")?;
     for dir in global_skills_dirs(env) {
         if !skills.contains(&dir) {
             skills.push(dir);
@@ -1116,7 +1280,7 @@ fn apply_pure_defaults(
     set_string_list(options, "skills_paths", skills);
 
     // Agents paths: same shape as skills.
-    let mut agents = string_list(options, "agents_paths");
+    let mut agents = string_list(options, "agents_paths")?;
     for dir in global_agents_dirs(env) {
         if !agents.contains(&dir) {
             agents.push(dir);
@@ -1156,6 +1320,26 @@ fn apply_pure_defaults(
             );
         }
         Some(Value::Object(attr)) => {
+            if let Some(v) = attr.get("trailer_style")
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(type_mismatch(
+                    "options.attribution.trailer_style",
+                    "string",
+                    v,
+                ));
+            }
+            if let Some(v) = attr.get("co_authored_by")
+                && !v.is_null()
+                && !v.is_boolean()
+            {
+                return Err(type_mismatch(
+                    "options.attribution.co_authored_by",
+                    "bool",
+                    v,
+                ));
+            }
             if is_unset_or_empty(attr.get("trailer_style")) {
                 let style = match attr.get("co_authored_by").and_then(Value::as_bool) {
                     Some(true) => "co-authored-by",
@@ -1168,15 +1352,24 @@ fn apply_pure_defaults(
                 );
             }
         }
-        Some(_) => {}
+        Some(other) => {
+            return Err(type_mismatch("options.attribution", "object", other));
+        }
     }
 
+    if let Some(v) = options.get("initialize_as")
+        && !v.is_null()
+        && !v.is_string()
+    {
+        return Err(type_mismatch("options.initialize_as", "string", v));
+    }
     if is_unset_or_empty(options.get("initialize_as")) {
         options.insert(
             "initialize_as".to_string(),
             Value::String("AGENTS.md".to_string()),
         );
     }
+    Ok(())
 }
 
 fn data_directory_of(value: &Value) -> PathBuf {
@@ -1395,11 +1588,38 @@ fn validate_hooks(value: &mut Value) -> Result<(), ConfigError> {
             continue;
         };
         for (index, item) in list.iter().enumerate() {
+            if !item.is_object() && !item.is_null() {
+                return Err(type_mismatch(
+                    format!("hooks.{event}[{index}]"),
+                    "object",
+                    item,
+                ));
+            }
+            if let Some(v) = item.get("command")
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(type_mismatch(
+                    format!("hooks.{event}[{index}].command"),
+                    "string",
+                    v,
+                ));
+            }
             let command = item.get("command").and_then(Value::as_str).unwrap_or("");
             if command.is_empty() {
                 return Err(validation(format!(
                     "invalid hook configuration: hook {event}[{index}]: command is required"
                 )));
+            }
+            if let Some(v) = item.get("matcher")
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(type_mismatch(
+                    format!("hooks.{event}[{index}].matcher"),
+                    "string",
+                    v,
+                ));
             }
             let matcher = item.get("matcher").and_then(Value::as_str).unwrap_or("");
             if matcher.is_empty() {
@@ -1443,6 +1663,16 @@ fn validate_prompts(value: &Value) -> Result<(), ConfigError> {
     let mut names: Vec<&str> = prompts.keys().map(String::as_str).collect();
     names.sort();
     for name in names {
+        if let Some(v) = prompts.get(name)
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(type_mismatch(
+                format!("options.prompts.{name}"),
+                "string",
+                v,
+            ));
+        }
         if !PROMPT_NAMES.contains(&name) {
             return Err(validation(format!(
                 "invalid prompt configuration: unknown prompt {}, expected one of {}",
@@ -1458,8 +1688,14 @@ fn validate_coreutils(value: &Value) -> Result<(), ConfigError> {
     let Some(options) = options_map(value) else {
         return Ok(());
     };
-    let Some(mode) = options.get("coreutils").and_then(Value::as_str) else {
+    let Some(mode_value) = options.get("coreutils") else {
         return Ok(());
+    };
+    if mode_value.is_null() {
+        return Ok(());
+    }
+    let Some(mode) = mode_value.as_str() else {
+        return Err(type_mismatch("options.coreutils", "string", mode_value));
     };
     match mode {
         "" | "turtle" | "system" | "auto" | "off" => Ok(()),
@@ -1474,9 +1710,17 @@ fn validate_keybindings(value: &Value) -> Result<(), ConfigError> {
     let Some(options) = options_map(value) else {
         return Ok(());
     };
-    let Some(tui) = options.get("tui").and_then(Value::as_object) else {
-        return Ok(());
+    let tui = match options.get("tui") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(map)) => map,
+        Some(other) => return Err(type_mismatch("options.tui", "object", other)),
     };
+    if let Some(leader_value) = tui.get("leader")
+        && !leader_value.is_null()
+        && !leader_value.is_string()
+    {
+        return Err(type_mismatch("options.tui.leader", "string", leader_value));
+    }
     if let Some(leader) = tui.get("leader").and_then(Value::as_str)
         && !leader.is_empty()
         && leader.trim().is_empty()
@@ -1485,13 +1729,28 @@ fn validate_keybindings(value: &Value) -> Result<(), ConfigError> {
             "invalid keybinding configuration: leader key must not be empty".to_string(),
         ));
     }
-    let Some(bindings) = tui.get("keybindings").and_then(Value::as_object) else {
-        return Ok(());
+    let bindings = match tui.get("keybindings") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            return Err(type_mismatch("options.tui.keybindings", "object", other));
+        }
     };
     let mut actions: Vec<&str> = bindings.keys().map(String::as_str).collect();
     actions.sort();
     for action in actions {
-        let spec = bindings.get(action).and_then(Value::as_str).unwrap_or("");
+        let spec_value = bindings.get(action);
+        if let Some(v) = spec_value
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(type_mismatch(
+                format!("options.tui.keybindings.{action}"),
+                "string",
+                v,
+            ));
+        }
+        let spec = spec_value.and_then(Value::as_str).unwrap_or("");
         if !KEYBINDING_ACTIONS.contains(&action) {
             return Err(validation(format!(
                 "invalid keybinding configuration: unknown keybinding action {}, expected one of {}",
@@ -1665,6 +1924,20 @@ mod tests {
         assert_eq!(loaded.value["a"], json!(1), "null must not overwrite");
         assert_eq!(loaded.value["arr"], json!([1, 2]), "arrays concatenate");
         assert_eq!(loaded.value["n"], json!({"x": 1, "y": 2}));
+
+        // Reverse direction (fix I1): an existing null yields to a
+        // later non-null source, as in Go's mergeOrderedField
+        // (`if target == nil { return source }`).
+        let fx = fixture("merge-null-target");
+        fx.write(&fx.user(), r#"{"a":null,"n":null,"arr":null}"#);
+        fx.write(
+            &fx.working.join("crush.json"),
+            r#"{"a":5,"n":{"x":1},"arr":[2]}"#,
+        );
+        let loaded = fx.load().expect("null-target merge must succeed");
+        assert_eq!(loaded.value["a"], json!(5));
+        assert_eq!(loaded.value["n"], json!({"x": 1}));
+        assert_eq!(loaded.value["arr"], json!([2]));
 
         let fx = fixture("merge-mismatch");
         fx.write(&fx.user(), r#"{"a":true}"#);
@@ -2112,5 +2385,168 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(litter.is_empty(), "temp litter: {litter:?}");
+    }
+
+    #[test]
+    fn config_file_typed_field_gates_reject_malformed_known_fields() {
+        // Fix I2: fields the loader reads must gate with a typed
+        // error on type mismatch (Go json.Unmarshal parity,
+        // load.go:1181), never silently load/default. Each row:
+        // (case name, project config, expected field path).
+        let cases: Vec<(&str, &str, &str)> = vec![
+            (
+                "options non-object",
+                r#"{"options":"x"}"#,
+                "options: expected object",
+            ),
+            (
+                "tui non-object",
+                r#"{"options":{"tui":"x"}}"#,
+                "options.tui: expected object",
+            ),
+            (
+                "coreutils non-string",
+                r#"{"options":{"coreutils":123}}"#,
+                "options.coreutils: expected string",
+            ),
+            (
+                "context_paths non-array",
+                r#"{"options":{"context_paths":"x"}}"#,
+                "options.context_paths: expected array of strings",
+            ),
+            (
+                "context_paths entry non-string",
+                r#"{"options":{"context_paths":[1]}}"#,
+                "options.context_paths[0]: expected string",
+            ),
+            (
+                "skills_paths entry non-string",
+                r#"{"options":{"skills_paths":[true]}}"#,
+                "options.skills_paths[0]: expected string",
+            ),
+            (
+                "agents_paths non-array",
+                r#"{"options":{"agents_paths":5}}"#,
+                "options.agents_paths: expected array of strings",
+            ),
+            (
+                "global_context_paths entry non-string",
+                r#"{"options":{"global_context_paths":[null]}}"#,
+                "options.global_context_paths[0]: expected string",
+            ),
+            (
+                "data_directory non-string",
+                r#"{"options":{"data_directory":5}}"#,
+                "options.data_directory: expected string",
+            ),
+            (
+                "scrollbar non-string",
+                r#"{"options":{"tui":{"scrollbar":5}}}"#,
+                "options.tui.scrollbar: expected string",
+            ),
+            (
+                "attribution non-object",
+                r#"{"options":{"attribution":"x"}}"#,
+                "options.attribution: expected object",
+            ),
+            (
+                "initialize_as non-string",
+                r#"{"options":{"initialize_as":5}}"#,
+                "options.initialize_as: expected string",
+            ),
+            (
+                "providers non-object",
+                r#"{"providers":"x"}"#,
+                "providers: expected object",
+            ),
+            (
+                "mcp entry non-object",
+                r#"{"mcp":{"bad":5}}"#,
+                "mcp.bad: expected object",
+            ),
+            (
+                "hook matcher non-string",
+                r#"{"hooks":{"PreToolUse":[{"command":"true","matcher":123}]}}"#,
+                "hooks.PreToolUse[0].matcher: expected string",
+            ),
+            (
+                "hook command non-string",
+                r#"{"hooks":{"PreToolUse":[{"command":123}]}}"#,
+                "hooks.PreToolUse[0].command: expected string",
+            ),
+            (
+                "hook entry non-object",
+                r#"{"hooks":{"PreToolUse":[5]}}"#,
+                "hooks.PreToolUse[0]: expected object",
+            ),
+            (
+                "keybinding spec non-string",
+                r#"{"options":{"tui":{"keybindings":{"quit":123}}}}"#,
+                "options.tui.keybindings.quit: expected string",
+            ),
+            (
+                "keybindings non-object",
+                r#"{"options":{"tui":{"keybindings":"x"}}}"#,
+                "options.tui.keybindings: expected object",
+            ),
+            (
+                "leader non-string",
+                r#"{"options":{"tui":{"leader":5}}}"#,
+                "options.tui.leader: expected string",
+            ),
+            (
+                "prompt value non-string",
+                r#"{"options":{"prompts":{"coder":5}}}"#,
+                "options.prompts.coder: expected string",
+            ),
+        ];
+        for (index, (name, content, needle)) in cases.iter().enumerate() {
+            let fx = fixture(&format!("typed-gate-{index}"));
+            fx.write(&fx.working.join("crush.json"), content);
+            let err = match fx.load() {
+                Err(e) => e,
+                Ok(_) => panic!("case {name}: expected typed rejection, loaded ok"),
+            };
+            assert!(
+                matches!(err, ConfigError::TypeMismatch { .. }),
+                "case {name}: expected TypeMismatch, got {err:?}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("invalid config field {needle}")),
+                "case {name}: {text} lacks {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_file_atomic_create_new_collision_preserves_sentinel() {
+        // Fix I3+M4: temp creation is create_new (O_EXCL) at mode
+        // 0o600; a same-name pre-existing temp is never truncated
+        // or removed, and the destination stays intact.
+        let fx = fixture("atomic-collision");
+        let dir = fx.root.join("atomic-target");
+        std::fs::create_dir_all(&dir).expect("target dir");
+        let path = dir.join("crush.json");
+        std::fs::write(&path, r#"{"orig":1}"#).expect("seed dest");
+        let sentinel = dir.join(".crush.json.forced.tmp");
+        std::fs::write(&sentinel, "sentinel").expect("seed sentinel");
+        let result = atomic_write_file_with_tmp_name(
+            &path,
+            br#"{"orig":2}"#,
+            0o600,
+            ".crush.json.forced.tmp",
+        );
+        assert!(result.is_err(), "create_new collision must error");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).expect("read sentinel"),
+            "sentinel",
+            "pre-existing temp must not be truncated or removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read dest"),
+            r#"{"orig":1}"#,
+            "destination must stay intact"
+        );
     }
 }
