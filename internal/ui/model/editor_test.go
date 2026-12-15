@@ -67,3 +67,22 @@ func TestOpenEditorMsgReplacesComposer(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "edited in vim", ui.textarea.Value())
 }
+
+// TestOpenEditorMsgPreservesMentions verifies returning from the external
+// editor keeps mention linkage (attachment detach still works) instead
+// of resetting it (#41).
+func TestOpenEditorMsgPreservesMentions(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.dialog = dialog.NewOverlay()
+	u.textarea.SetValue("see @main.go please")
+	u.registerMention(mentionFile, "main.go", "main.go", "@main.go")
+	require.Len(t, u.mentions, 1)
+
+	updated, _ := u.Update(openEditorMsg{Text: "see @main.go please, edited"})
+	ui, ok := updated.(*UI)
+	require.True(t, ok)
+	require.Equal(t, "see @main.go please, edited", ui.textarea.Value())
+	require.Len(t, ui.mentions, 1, "mention linkage must survive the editor round-trip")
+}

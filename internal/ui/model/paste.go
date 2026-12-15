@@ -182,3 +182,16 @@ func runeIndexToByte(s string, n int) int {
 	}
 	return len(s)
 }
+
+// retainPresent returns a store keeping only blocks whose label still
+// appears in text, preserving paste linkage after an editor round-trip
+// when the label was retyped verbatim (#41).
+func (p pasteStore) retainPresent(text string) pasteStore {
+	kept := p.blocks[:0]
+	for _, block := range p.blocks {
+		if strings.Contains(text, block.label) {
+			kept = append(kept, block)
+		}
+	}
+	return pasteStore{blocks: kept}
+}
