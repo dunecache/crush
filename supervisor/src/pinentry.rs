@@ -109,14 +109,31 @@ pub async fn prompt_via_services(
     req: PinentryPromptRequest,
     token: &CancellationToken,
 ) -> Result<String, PromptError> {
-    let Some(chosen) = services
-        .iter()
-        .find(|svc| svc.has_subscribers())
-        .or_else(|| services.first())
-    else {
-        return Err(PromptError::NoPrompter);
+    // Single subscriber sample per service: one pass records the
+    // first service and stops at the first subscribed one, sampling
+    // each `has_subscribers` exactly once — re-sampling the chosen
+    // service could race a subscriber dropping and spuriously fail
+    // the gate even when another service stayed subscribed.
+    let mut first: Option<&Arc<PromptService>> = None;
+    let mut chosen: Option<(&Arc<PromptService>, bool)> = None;
+    for svc in services {
+        let has_subscribers = svc.has_subscribers();
+        if first.is_none() {
+            first = Some(svc);
+        }
+        if has_subscribers {
+            chosen = Some((svc, true));
+            break;
+        }
+    }
+    let (chosen, has_subscribers) = match chosen {
+        Some(pair) => pair,
+        None => match first {
+            Some(svc) => (svc, false),
+            None => return Err(PromptError::NoPrompter),
+        },
     };
-    if !chosen.has_subscribers() {
+    if !has_subscribers {
         return Err(PromptError::NoPrompter);
     }
     match chosen.pinentry_prompt(req, token).await {
@@ -788,9 +805,32 @@ async fn spool_stdin(source: &StdinSource) -> Result<SpoolGuard, RunnerError> {
         .map_err(|e| RunnerError::Message(format!("pinentry: spool stdin: {e}")))?
         .map_err(|e| RunnerError::Message(format!("pinentry: spool stdin: {e}")))?,
     };
-    std::fs::write(&path, &bytes)
+    write_spool_file(&path, &bytes)
         .map_err(|e| RunnerError::Message(format!("pinentry: spool stdin: {e}")))?;
     Ok(SpoolGuard(path))
+}
+
+/// Writes the spooled stdin payload with owner-only permissions
+/// (Go `os.CreateTemp` creates `0600`, `gpg.go:569`): the file holds
+/// the full plaintext payload in a shared temp dir for the
+/// operation's duration, so it must never be group/world-readable
+/// under the process umask.
+fn write_spool_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
 }
 
 /// The `PATH` an exec should search: the child's last `PATH` entry,
@@ -2037,6 +2077,36 @@ esac
         let empty = PassphraseCache::new(Duration::ZERO);
         empty.set("", "ignored");
         assert_eq!(empty.get(""), None, "empty key never stored (Go set)");
+    }
+
+    /// The spooled stdin payload sits in the shared temp dir for the
+    /// operation's duration; Go `os.CreateTemp` makes it `0600`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_spool_stdin_file_mode_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for source in [
+            super::StdinSource::Null,
+            super::StdinSource::Bytes(b"payload".to_vec()),
+        ] {
+            let guard = super::spool_stdin(&source).await.expect("spool");
+            let mode = std::fs::metadata(&guard.0)
+                .expect("stat spool")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "spool file must be owner-only");
+            let content = std::fs::read(&guard.0).expect("read spool");
+            let want: &[u8] = match &source {
+                super::StdinSource::Bytes(bytes) => bytes,
+                _ => b"",
+            };
+            assert_eq!(content, want);
+            let path = guard.0.clone();
+            drop(guard);
+            assert!(!path.exists(), "spool removed on drop");
+        }
     }
 
     #[tokio::test]

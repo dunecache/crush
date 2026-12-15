@@ -3586,47 +3586,54 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
         .registry
         .set_idle_shutdown_callback(state.idle_shutdown_callback());
 
-    let serve_result = match host {
-        Host::Unix(path) => {
-            ensure_parent_dir(&path)?;
-            let bound = bind_unix_locked(&path).await?;
-            if bound.removed_stale {
-                eprintln!("Removed stale socket before binding: {}", path.display());
+    // The whole bind+serve match runs inside one async block so the
+    // `?` exits on bind errors propagate as `serve_result` errors
+    // instead of bypassing the pinentry teardown below (previously
+    // those early returns skipped `clear_pinentry_integration`).
+    let serve_result: io::Result<()> = async {
+        match host {
+            Host::Unix(path) => {
+                ensure_parent_dir(&path)?;
+                let bound = bind_unix_locked(&path).await?;
+                if bound.removed_stale {
+                    eprintln!("Removed stale socket before binding: {}", path.display());
+                }
+                let bound_meta = bound.bound;
+                // Start the idle clock now that clients can reach us
+                // (Go `ArmIdleShutdown` in `ListenAndServe`).
+                state.registry.arm_idle_shutdown();
+                let serve_result = axum::serve(bound.listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+                // Remove the socket file only while the path still refers
+                // to the socket this listener bound, so a replacement
+                // server's socket is never deleted.
+                remove_bound_socket(&path, &bound_meta);
+                serve_result
             }
-            let bound_meta = bound.bound;
-            // Start the idle clock now that clients can reach us
-            // (Go `ArmIdleShutdown` in `ListenAndServe`).
-            state.registry.arm_idle_shutdown();
-            let serve_result = axum::serve(bound.listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
-            // Remove the socket file only while the path still refers
-            // to the socket this listener bound, so a replacement
-            // server's socket is never deleted.
-            remove_bound_socket(&path, &bound_meta);
-            serve_result
+            Host::Abstract(name) => {
+                let listener = bind_abstract(&name).await?;
+                state.registry.arm_idle_shutdown();
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+            }
+            Host::Tcp(addr) => {
+                let listener = TcpListener::bind(addr).await?;
+                state.registry.arm_idle_shutdown();
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+            }
         }
-        Host::Abstract(name) => {
-            let listener = bind_abstract(&name).await?;
-            state.registry.arm_idle_shutdown();
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-        }
-        Host::Tcp(addr) => {
-            let listener = TcpListener::bind(addr).await?;
-            state.registry.arm_idle_shutdown();
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-        }
-    };
+    }
+    .await;
     state.clear_pinentry_integration();
     serve_result
 }
