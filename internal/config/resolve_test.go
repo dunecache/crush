@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/crush/internal/env"
 	"github.com/stretchr/testify/require"
@@ -226,4 +227,34 @@ func TestNewShellVariableResolver(t *testing.T) {
 
 	require.NotNil(t, resolver)
 	require.Implements(t, (*VariableResolver)(nil), resolver)
+}
+
+// TestShellVariableResolverTimeoutBound verifies a single resolution is
+// bounded well under the old 5-minute ceiling (#50).
+func TestShellVariableResolverTimeoutBound(t *testing.T) {
+	t.Parallel()
+
+	require.LessOrEqual(t, resolveTimeout, 15*time.Second,
+		"per-value resolve must fail fast instead of wedging config loads")
+}
+
+// TestShellVariableResolverCachesPerCycle verifies repeated resolution of
+// the same template in one load cycle expands only once (#50).
+func TestShellVariableResolverCachesPerCycle(t *testing.T) {
+	t.Parallel()
+
+	fe := &fakeExpander{
+		expand: func(_ context.Context, value string, _ []string) (string, error) {
+			return "resolved", nil
+		},
+	}
+	e := env.NewFromMap(map[string]string{})
+	r := NewShellVariableResolver(e, WithExpander(fe.Expand))
+
+	for range 3 {
+		got, err := r.ResolveValue("$(slow-helper)")
+		require.NoError(t, err)
+		require.Equal(t, "resolved", got)
+	}
+	require.Equal(t, 1, fe.calls, "same template must expand once per resolver (load cycle)")
 }
