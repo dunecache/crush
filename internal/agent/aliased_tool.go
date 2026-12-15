@@ -36,6 +36,23 @@ func newAliasedTool(inner fantasy.AgentTool, alias, tool string, rawParams map[s
 	}
 }
 
+// MCP forwards the inner tool's MCP server name, if any, so tool-list
+// filtering sees through the alias wrapper (#16).
+func (t *aliasedTool) MCP() string {
+	if m, ok := t.inner.(interface{ MCP() string }); ok {
+		return m.MCP()
+	}
+	return ""
+}
+
+// MCPToolName forwards the inner tool's MCP tool name, if any.
+func (t *aliasedTool) MCPToolName() string {
+	if m, ok := t.inner.(interface{ MCPToolName() string }); ok {
+		return m.MCPToolName()
+	}
+	return ""
+}
+
 func (t *aliasedTool) Info() fantasy.ToolInfo {
 	info := t.inner.Info()
 	info.Name = t.alias
