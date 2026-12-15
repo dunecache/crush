@@ -11,13 +11,12 @@ import (
 	"github.com/charmbracelet/crush/internal/permission"
 )
 
-// whitelistDockerTools contains Docker MCP tools that don't require permission.
+// whitelistDockerTools contains Docker MCP tools that don't require
+// permission. Only read-only discovery is exempt; catalog-mutating tools
+// (mcp-add, mcp-remove, mcp-config-set) and code-mode execution go
+// through the normal permission prompt like every other MCP tool (#55).
 var whitelistDockerTools = []string{
 	"mcp_docker_mcp-find",
-	"mcp_docker_mcp-add",
-	"mcp_docker_mcp-remove",
-	"mcp_docker_mcp-config-set",
-	"mcp_docker_code-mode",
 }
 
 // GetMCPTools gets all the currently available MCP tools.
