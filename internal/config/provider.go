@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +24,50 @@ import (
 
 // providerOnce initializes the syncers from the first config to ask.
 var providerOnce sync.Once
+
+// maxCatalogBodyBytes caps catalog/error response bodies so a hostile or
+// broken endpoint cannot exhaust memory (#46).
+const maxCatalogBodyBytes = 16 << 20 // 16 MiB
+
+// catalogURLAllowed reports whether a catalog source may be fetched.
+// HTTPS is required except for loopback (dev/test servers); local paths
+// and "embedded" are always allowed (#46).
+func catalogURLAllowed(raw string) error {
+	if raw == "embedded" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return nil // local path
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("catalog URL must use https (http allowed only on loopback): %s", raw)
+	default:
+		return fmt.Errorf("unsupported catalog URL scheme %q: %s", u.Scheme, raw)
+	}
+}
+
+// readBounded reads at most limit+1 bytes, erroring past the cap.
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d bytes", limit)
+	}
+	return data, nil
+}
 
 // file to cache provider data. It resolves through GlobalConfigData so the
 // catalog follows CRUSH_GLOBAL_DATA like the rest of the data directory.
@@ -40,10 +87,20 @@ func UpdateProviders(pathOrURL string) error {
 			return fmt.Errorf("failed to marshal embedded providers: %w", err)
 		}
 	case strings.HasPrefix(pathOrURL, "http://") || strings.HasPrefix(pathOrURL, "https://"):
+		if err := catalogURLAllowed(pathOrURL); err != nil {
+			return err
+		}
 		var err error
 		_, data, err = newCatwalkClient(pathOrURL).GetProviders(context.Background(), "")
 		if err != nil {
 			return fmt.Errorf("failed to fetch providers from Catwalk: %w", err)
+		}
+		var providers []catwalk.Provider
+		if err := json.Unmarshal(data, &providers); err != nil {
+			return fmt.Errorf("failed to unmarshal provider data: %w", err)
+		}
+		if len(providers) == 0 {
+			return fmt.Errorf("no providers found in the provided source")
 		}
 	default:
 		var err error
@@ -100,6 +157,9 @@ func UpdateHyper(pathOrURL string) error {
 			return fmt.Errorf("failed to marshal embedded Hyper provider: %w", err)
 		}
 	case strings.HasPrefix(pathOrURL, "http://") || strings.HasPrefix(pathOrURL, "https://"):
+		if err := catalogURLAllowed(pathOrURL); err != nil {
+			return err
+		}
 		client := realHyperClient{
 			baseURL:    pathOrURL,
 			resolveKey: func() string { return ResolveHyperAPIKey(nil) },
@@ -107,6 +167,13 @@ func UpdateHyper(pathOrURL string) error {
 		var err error
 		if _, data, err = client.Get(context.Background(), ""); err != nil {
 			return fmt.Errorf("failed to fetch provider from Hyper: %w", err)
+		}
+		var provider catwalk.Provider
+		if err := json.Unmarshal(data, &provider); err != nil {
+			return fmt.Errorf("failed to unmarshal provider data: %w", err)
+		}
+		if provider.ID == "" || len(provider.Models) == 0 {
+			return fmt.Errorf("no usable Hyper provider in the provided source")
 		}
 	default:
 		var err error

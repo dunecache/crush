@@ -487,3 +487,20 @@ func TestCacheStore_ReplacesFileInsteadOfRewritingIt(t *testing.T) {
 	require.Len(t, entries, 1, "only the cache file should remain")
 	require.Equal(t, "providers.json", entries[0].Name())
 }
+
+// TestCatalogURLRequiresHTTPS verifies plaintext catalog URLs are
+// rejected except loopback, and validation applies on every branch (#46).
+func TestCatalogURLRequiresHTTPS(t *testing.T) {
+	t.Parallel()
+
+	require.Error(t, catalogURLAllowed("http://evil.example.com/providers"))
+	require.Error(t, catalogURLAllowed("http://8.8.8.8/providers"))
+	require.NoError(t, catalogURLAllowed("https://evil.example.com/providers"))
+	require.NoError(t, catalogURLAllowed("http://127.0.0.1:8080/providers"))
+	require.NoError(t, catalogURLAllowed("http://localhost:8080/providers"))
+	require.NoError(t, catalogURLAllowed("http://[::1]:8080/providers"))
+	require.NoError(t, catalogURLAllowed("/local/path/providers.json"))
+	require.NoError(t, catalogURLAllowed("embedded"))
+
+	require.Error(t, UpdateProviders("http://evil.example.com/providers"))
+}

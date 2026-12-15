@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -224,7 +223,7 @@ func getWithETag[T any](client *http.Client, req *http.Request, tag string) (T, 
 	default:
 		return v, nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBounded(resp.Body, maxCatalogBodyBytes)
 	if err != nil {
 		return v, nil, fmt.Errorf("failed to read response: %w", err)
 	}
