@@ -239,8 +239,16 @@ Known limitations / follow-ons (honest status):
   unprompted — parity with Go.
   Limitations: the MCP host (#115) has landed (stdio lifecycle,
   gated tools/resources/prompts, management endpoints, and
-  server-side channels — see the Channels gate below); its OAuth
-  flow and HTTP/SSE transports remain deferred; LSP was removed
+  server-side channels — see the Channels gate below); the
+  streamable HTTP and legacy SSE transports and the MCP OAuth
+  flow (discovery, dynamic registration, PKCE callback, token
+  persistence/refresh, bounded 401 handling) have landed on top
+  (#11). OAuth residuals: the refresh flock/disk adoption is
+  in-process per supervisor (no cross-process lockfile, no
+  on-disk token adoption between processes), metadata-document
+  client registration is not configured (pre-registered and DCR
+  only), and the supervisor never opens a browser itself (the
+  auth-url value is opened by the TUI); LSP was removed
   from main by design (no port planned): a call naming one (or a tool filtered out for the main
   agent, e.g. `write` under `plan`) returns a clear tool error
   result and the turn continues so the model can adapt (never a
@@ -503,10 +511,10 @@ existing client/server seam so the Go TUI keeps working throughout.
 
 - No Rust TUI in this project. The Go Bubble Tea TUI stays the only UI.
 - Config loading (`crushrc`/crush.json, Bash-builtin config format),
-  OAuth/login flows, and LSP host are
+  provider OAuth/login flows, and LSP host are
   **not** reimplemented here (MCP host process management landed
-  under #115; its OAuth flow and HTTP/SSE transports remain
-  deferred — see the Channels gate below). Rust receives resolved config via the
+  under #115; its HTTP/SSE transports and MCP OAuth flow landed
+  under #11 — see the Channels gate below). Rust receives resolved config via the
   wire (`proto.Workspace.Config` + live-sync events below) and owns
   prompts via the existing SSE request/response pairs
   (permission/question/pinentry/sshaskpass). Note: with no Go server
@@ -812,10 +820,17 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   reply back through the server's messaging tool (`channel_reply`
   config, or auto-discovered tools in yolo/sysadmin mode only;
   a fixed notice on failure, cut-off notes on truncated turns).
-  Deferred with the HTTP transport: the OAuth flow — OAuth HTTP
-  servers park in `needs auth`, surface via `pending-auth`, and
-  error cleanly (501 on auth, empty auth-url) rather than failing
-  silently; porting streamable HTTP is the prerequisite.
+  The OAuth flow has landed (#11, on the streamable HTTP and
+  legacy SSE transports): OAuth servers without a usable token
+  park in `needs auth` and surface via `pending-auth`; the auth
+  endpoint runs the discovery/DCR/PKCE flight (browser suppressed
+  server-side, URL via `auth-url`), persists the token to the
+  snapshot `mcp.<name>.oauth_token`, refreshes silently on expiry,
+  and parks `needs auth` again on a revoked refresh instead of
+  storming. Residuals: in-process refresh coordination only (no
+  cross-process flock or disk token adoption), and SSE 401
+  handling follows Go's round-tripper shape (authorize/refresh
+  once, then the plain transport error).
 
 ## Open questions for the approver
 
