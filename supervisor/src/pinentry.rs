@@ -104,34 +104,39 @@ pub type PrompterFn = Arc<
 /// `prompt.go:153-155`). Registration routes to the first subscribed
 /// service (map order is the caller's); with no subscriber anywhere
 /// the gate fails before any routing decision matters.
+/// Single subscriber sample across `services`: one pass records the
+/// first service and stops at the first subscribed one, sampling each
+/// `has_subscribers` exactly once — re-sampling the chosen service
+/// could race a subscriber dropping and spuriously fail the gate even
+/// when another service stayed subscribed. Returns the chosen service
+/// plus whether it had subscribers (false when none did, with the
+/// first service as the would-be registrant), or `None` when no
+/// services are installed. Shared by the pinentry and ssh askpass
+/// socket hosts (Go's process-global prompt singletons).
+pub(crate) fn choose_prompt_service(
+    services: &[Arc<PromptService>],
+) -> Option<(Arc<PromptService>, bool)> {
+    let mut first: Option<Arc<PromptService>> = None;
+    for svc in services {
+        let has_subscribers = svc.has_subscribers();
+        if first.is_none() {
+            first = Some(svc.clone());
+        }
+        if has_subscribers {
+            return Some((svc.clone(), true));
+        }
+    }
+    first.map(|svc| (svc, false))
+}
+
 pub async fn prompt_via_services(
     services: &[Arc<PromptService>],
     req: PinentryPromptRequest,
     token: &CancellationToken,
 ) -> Result<String, PromptError> {
-    // Single subscriber sample per service: one pass records the
-    // first service and stops at the first subscribed one, sampling
-    // each `has_subscribers` exactly once — re-sampling the chosen
-    // service could race a subscriber dropping and spuriously fail
-    // the gate even when another service stayed subscribed.
-    let mut first: Option<&Arc<PromptService>> = None;
-    let mut chosen: Option<(&Arc<PromptService>, bool)> = None;
-    for svc in services {
-        let has_subscribers = svc.has_subscribers();
-        if first.is_none() {
-            first = Some(svc);
-        }
-        if has_subscribers {
-            chosen = Some((svc, true));
-            break;
-        }
-    }
-    let (chosen, has_subscribers) = match chosen {
+    let (chosen, has_subscribers) = match choose_prompt_service(services) {
         Some(pair) => pair,
-        None => match first {
-            Some(svc) => (svc, false),
-            None => return Err(PromptError::NoPrompter),
-        },
+        None => return Err(PromptError::NoPrompter),
     };
     if !has_subscribers {
         return Err(PromptError::NoPrompter);
@@ -371,7 +376,7 @@ pub enum OutputSink {
 }
 
 impl OutputSink {
-    fn write_all(&self, bytes: &[u8]) {
+    pub(crate) fn write_all(&self, bytes: &[u8]) {
         use std::io::Write as _;
         match self {
             OutputSink::Memory(buf) => {
@@ -1308,11 +1313,19 @@ pub fn shell_quote(s: &str) -> String {
 /// Creates a `0700` temp directory `temp_dir()/<prefix><uuid>`
 /// (Go `os.MkdirTemp` creates `0700` dirs).
 #[cfg(unix)]
-fn make_temp_dir_0700(prefix: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn make_temp_dir_0700(prefix: &str) -> std::io::Result<PathBuf> {
+    make_temp_dir_0700_at(&std::env::temp_dir(), prefix)
+}
+
+/// Creates a `0700` directory `<base>/<prefix><uuid>` (see
+/// [`make_temp_dir_0700`]); the ssh askpass integration's
+/// start-failure path is exercised against an unwritable base.
+#[cfg(unix)]
+pub(crate) fn make_temp_dir_0700_at(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut last_err: Option<std::io::Error> = None;
     for _ in 0..16 {
-        let path = std::env::temp_dir().join(format!("{prefix}{}", new_uuid()));
+        let path = base.join(format!("{prefix}{}", new_uuid()));
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
         match builder.create(&path) {

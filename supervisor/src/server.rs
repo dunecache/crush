@@ -33,6 +33,7 @@ use crush_supervisor::pinentry::{DEFAULT_PROMPT_TIMEOUT, PinentryIntegration, Se
 use crush_supervisor::prompt_service::PromptService;
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
+use crush_supervisor::sshaskpass::{REQUEST_TIMEOUT, SshAskpassIntegration};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
 use crush_supervisor::workspace::{
     ProviderCredential, RefreshOAuthError, RefreshOutcome, Registry, RegistryError,
@@ -108,6 +109,10 @@ struct AppStateInner {
     /// `StartIntegration`): started once per server process by the
     /// first enabled workspace, torn down at serve exit.
     pinentry: std::sync::Mutex<Option<Arc<PinentryIntegration>>>,
+    /// Process-global integrated ssh askpass (Go's refcounted
+    /// `StartIntegration`, unconditional): started once per server
+    /// process by the first workspace, torn down at serve exit.
+    sshaskpass: std::sync::Mutex<Option<Arc<SshAskpassIntegration>>>,
 }
 
 /// The one graceful-shutdown signal, shared by the control
@@ -180,6 +185,7 @@ impl AppState {
                 closing: AtomicBool::new(false),
                 shutdown_tx: std::sync::Mutex::new(None),
                 pinentry: std::sync::Mutex::new(None),
+                sshaskpass: std::sync::Mutex::new(None),
             }),
             network: network.to_string(),
             addr: addr.to_string(),
@@ -303,6 +309,10 @@ impl AppState {
         // `app.go:204-215`); Rust starts it once per server process
         // under the first enabled workspace's config.
         self.ensure_pinentry_integration(&inserted);
+        // Go likewise starts the integrated ssh askpass per
+        // workspace app (refcounted, `app.go:222-231`), but with no
+        // config toggle; Rust starts it once per server process.
+        self.ensure_sshaskpass_integration();
         // Register the teardown hook for the winning entry.
         let hook_supervisor = inserted.clone();
         let _ = self
@@ -374,16 +384,7 @@ impl AppState {
                 return;
             }
         };
-        let supervisors = self.supervisors.clone();
-        let provider: ServicesProvider = Arc::new(move || {
-            let map = supervisors.lock().expect("supervisors mutex");
-            let mut ids: Vec<&String> = map.keys().collect();
-            ids.sort();
-            ids.into_iter()
-                .filter_map(|id| map.get(id))
-                .map(|s| s.prompt_service())
-                .collect()
-        });
+        let provider = self.prompt_services_provider();
         match PinentryIntegration::start(
             &executable,
             cache_timeout,
@@ -413,6 +414,79 @@ impl AppState {
             integration.shutdown();
         }
         crush_supervisor::pinentry::set_global_integration(None);
+    }
+
+    /// Supplies every installed supervisor's prompt service in
+    /// workspace-id order, per socket connection (shared by the
+    /// pinentry and ssh askpass hosts).
+    fn prompt_services_provider(&self) -> ServicesProvider {
+        let supervisors = self.supervisors.clone();
+        Arc::new(move || {
+            let map = supervisors.lock().expect("supervisors mutex");
+            let mut ids: Vec<&String> = map.keys().collect();
+            ids.sort();
+            ids.into_iter()
+                .filter_map(|id| map.get(id))
+                .map(|s| s.prompt_service())
+                .collect()
+        })
+    }
+
+    /// Starts the process-global integrated ssh askpass on first
+    /// use (Go `sshaskpass.StartIntegration`, `server.go:53-76`,
+    /// refcounted across workspace apps): unlike pinentry there is
+    /// no config toggle (`app.go:222-231` starts it unconditionally),
+    /// so this runs on the first workspace regardless of snapshot
+    /// options. Start failure logs a warning and continues
+    /// strip-only (Go `app.go:222-225`). Idempotent.
+    fn ensure_sshaskpass_integration(&self) {
+        if self
+            .inner
+            .sshaskpass
+            .lock()
+            .expect("sshaskpass mutex")
+            .is_some()
+        {
+            return;
+        }
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("Integrated ssh prompts unavailable: {e}");
+                return;
+            }
+        };
+        let provider = self.prompt_services_provider();
+        match SshAskpassIntegration::start(&executable, provider, REQUEST_TIMEOUT) {
+            Ok(integration) => {
+                let mut slot = self.inner.sshaskpass.lock().expect("sshaskpass mutex");
+                if slot.is_none() {
+                    *slot = Some(integration.clone());
+                    drop(slot);
+                    crush_supervisor::sshaskpass::set_global_integration(Some(integration));
+                }
+                // Lost a start race: the duplicate drops here and
+                // its Drop removes its own wrapper/socket dirs; the
+                // winner stays published.
+            }
+            Err(e) => eprintln!("Integrated ssh prompts unavailable: {e}"),
+        }
+    }
+
+    /// Tears down the integrated ssh askpass at serve exit (Go
+    /// cleanup stops the socket, removes the wrapper, disables
+    /// integration).
+    fn clear_sshaskpass_integration(&self) {
+        let integration = self
+            .inner
+            .sshaskpass
+            .lock()
+            .expect("sshaskpass mutex")
+            .take();
+        if let Some(integration) = integration {
+            integration.shutdown();
+        }
+        crush_supervisor::sshaskpass::set_global_integration(None);
     }
 
     /// Answers a pinentry prompt through [`Self::prompt_services_for`];
@@ -3588,8 +3662,9 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
 
     // The whole bind+serve match runs inside one async block so the
     // `?` exits on bind errors propagate as `serve_result` errors
-    // instead of bypassing the pinentry teardown below (previously
-    // those early returns skipped `clear_pinentry_integration`).
+    // instead of bypassing the pinentry/sshaskpass teardown below
+    // (previously those early returns skipped the integration
+    // teardown).
     let serve_result: io::Result<()> = async {
         match host {
             Host::Unix(path) => {
@@ -3635,6 +3710,7 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
     }
     .await;
     state.clear_pinentry_integration();
+    state.clear_sshaskpass_integration();
     serve_result
 }
 

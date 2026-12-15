@@ -29,6 +29,27 @@ async fn main() -> ExitCode {
         .await;
         return ExitCode::from((code & 0xff) as u8);
     }
+
+    // Hidden ssh askpass program (Go `__ssh-askpass`,
+    // `internal/cmd/ssh_askpass.go`): OpenSSH execs the wrapper
+    // script with the prompt text as argv; every argument belongs
+    // to the prompt, the answer goes to stdout, and a non-zero exit
+    // aborts the ssh authentication attempt.
+    if argv.first().map(String::as_str) == Some("__ssh-askpass") {
+        let token = crush_supervisor::supervisor::CancellationToken::new();
+        let socket = std::env::var_os("CRUSH_SSH_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let code = crush_supervisor::sshaskpass::run_ssh_askpass(
+            argv[1..].to_vec(),
+            socket,
+            std::path::Path::new("/dev/tty"),
+            &crush_supervisor::pinentry::OutputSink::Stdout,
+            &token,
+        )
+        .await;
+        return ExitCode::from((code & 0xff) as u8);
+    }
     let args = match cli::parse_args(&argv) {
         Ok(cli::ParseOutcome::Help) => {
             print!("{}", cli::USAGE);
@@ -102,5 +123,6 @@ async fn main() -> ExitCode {
     }
 }
 
-// The binary-level `__pinentry-gpg` dispatch test lives in
-// `tests/pinentry_dispatch.rs` (CARGO_BIN_EXE is only set there).
+// The binary-level `__pinentry-gpg` / `__ssh-askpass` dispatch
+// tests live in `tests/pinentry_dispatch.rs` and
+// `tests/ssh_askpass_dispatch.rs` (CARGO_BIN_EXE is only set there).
