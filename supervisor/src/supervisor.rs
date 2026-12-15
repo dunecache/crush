@@ -3073,6 +3073,14 @@ impl Supervisor {
         self.inner.prompt_service.clone()
     }
 
+    /// Live SSE subscriptions on this workspace's prompt broker
+    /// namespace (see `PromptService::subscriber_count`): the
+    /// zero-subscriber gate a pinentry/askpass producer samples at
+    /// prompt time to mirror Go's `ErrNoPrompter` fallback.
+    pub fn prompt_subscriber_count(&self) -> usize {
+        self.inner.prompt_service.subscriber_count()
+    }
+
     /// The currently enforced permission mode.
     pub fn permission_mode(&self) -> PermissionMode {
         self.inner.permission_broker.mode()

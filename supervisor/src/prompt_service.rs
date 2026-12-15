@@ -36,6 +36,10 @@
 //!   and still resolve via REST. [`PinentryAnswerOutcome::NoPrompter`]
 //!   / [`SSHAnswerOutcome::NoPrompter`] keep the Go outcome in the API
 //!   type for parity; the Rust entry points never produce them.
+//!   Producers that want Go's fallback gate sample
+//!   [`PromptService::subscriber_count`] (or `Supervisor`'s
+//!   `prompt_subscriber_count`) before calling in: zero subscribers
+//!   at prompt time is the Go `ErrNoPrompter` condition.
 //! - Go's services are process-global singletons
 //!   (`DefaultPrompts()`), so a prompt raised in one workspace can be
 //!   answered through any other workspace's route (the backend only
@@ -46,6 +50,7 @@
 //!   to the owning workspace's supervisor, whose broker Go's
 //!   fan-in would otherwise broadcast across workspaces.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -170,6 +175,11 @@ struct PendingSlot {
 struct PromptInner {
     pinentry: Option<PendingSlot>,
     ssh: Option<PendingSlot>,
+    /// Live ssh notices (`Notice` touch warnings) by request id →
+    /// generation. Notices take no pending slot and no turn; this map
+    /// exists only so a dropped/aborted notice future can publish its
+    /// dismissal notification exactly once (see `NoticeGuard`).
+    notices: HashMap<String, u64>,
     next_generation: u64,
 }
 
@@ -189,6 +199,24 @@ impl PromptInner {
         let slot = self.slot_mut(kind);
         if slot.as_ref().is_some_and(|s| s.generation == generation) {
             slot.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mints the next slot/notice generation (monotonic across kinds).
+    fn mint_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
+
+    /// Removes the live notice `id` only when it still carries
+    /// `generation` (the identity check on drop/cancel; a notice
+    /// re-registered under the same id survives its predecessor).
+    fn take_notice_if_mine(&mut self, id: &str, generation: u64) -> bool {
+        if self.notices.get(id) == Some(&generation) {
+            self.notices.remove(id);
             true
         } else {
             false
@@ -272,6 +300,34 @@ impl Drop for PromptPendingGuard {
     }
 }
 
+/// Drop guard for one live ssh notice. Go's `Notice` has no such
+/// hazard (it only exits via `ctx.Done()`, after which it notifies);
+/// Rust callers can abort the holding task instead, so dropping this
+/// guard without the token path having taken the notice publishes the
+/// dismissal notification — exactly once, generation-checked like
+/// [`PromptPendingGuard`]. The token path takes the notice first and
+/// publishes itself, so the guard's later removal finds nothing.
+struct NoticeGuard {
+    inner: Arc<Mutex<PromptInner>>,
+    id: String,
+    generation: u64,
+    notify: PromptNotifier,
+}
+
+impl Drop for NoticeGuard {
+    fn drop(&mut self) {
+        let removed = match self.inner.lock() {
+            Ok(mut inner) => inner.take_notice_if_mine(&self.id, self.generation),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .take_notice_if_mine(&self.id, self.generation),
+        };
+        if removed {
+            self.notify.publish(PromptKind::Ssh, &self.id);
+        }
+    }
+}
+
 /// The workspace's pinentry/ssh prompt relay: pending slots, turn
 /// queues, and SSE publish/resolve wiring over the workspace broker.
 /// One service serves one workspace supervisor (like
@@ -306,7 +362,35 @@ impl PromptService {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PromptInner> {
-        self.inner.lock().expect("prompt service mutex")
+        // Recover a poisoned mutex the way the drop guards do: the
+        // inner state stays structurally sound (slots are taken, never
+        // partially mutated), so a panicked holder must not wedge the
+        // service.
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Live SSE subscriptions on this workspace's broker namespace.
+    ///
+    /// Go's prompt services fast-fail with `ErrNoPrompter` when their
+    /// broker has zero subscribers at prompt time
+    /// (`pinentry/prompt.go:153-155`, `sshaskpass/prompt.go:204-207`),
+    /// and callers fall back (plain GPG execution / clean abort). Rust
+    /// registers prompts unconditionally (see the module docs), so
+    /// this accessor is the gate a producer (T2 pinentry watcher, T3
+    /// askpass) samples *before* calling `pinentry_prompt`/`ssh_prompt`
+    /// when it wants Go's fallback semantics: zero here means map to
+    /// [`PinentryAnswerOutcome::NoPrompter`] /
+    /// [`SSHAnswerOutcome::NoPrompter`] without registering.
+    pub fn subscriber_count(&self) -> usize {
+        self.broker.subscriber_count(&self.workspace_id)
+    }
+
+    /// Whether any SSE client is subscribed to this workspace's
+    /// prompts right now (see [`Self::subscriber_count`]).
+    pub fn has_subscribers(&self) -> bool {
+        self.subscriber_count() > 0
     }
 
     fn turn(&self, kind: PromptKind) -> &Arc<tokio::sync::Mutex<()>> {
@@ -357,8 +441,7 @@ impl PromptService {
         };
         let generation = {
             let mut inner = self.lock();
-            inner.next_generation = inner.next_generation.wrapping_add(1);
-            let generation = inner.next_generation;
+            let generation = inner.mint_generation();
             *inner.slot_mut(kind) = Some(PendingSlot {
                 id: id.clone(),
                 generation,
@@ -391,12 +474,37 @@ impl PromptService {
         tokio::select! {
             biased;
             _ = token.cancelled() => {
-                // Taking the slot decides the cancel vs resolve race:
-                // only the winner publishes a notification.
-                if self.lock().take_if_mine(kind, generation) {
-                    self.publish_notification(kind, &id);
+                // The biased token arm can win the poll after a REST
+                // answer already took the slot and sent its resolution
+                // (publishing the notification in `resolve_kind`).
+                // Drain that delivery first: a `resolved: true` answer
+                // is a hard delivery guarantee and must never be
+                // discarded as a context cancellation.
+                match receiver.try_recv() {
+                    Ok(PromptResolution::Secret(secret)) => PromptOutcome::Secret(secret),
+                    Ok(PromptResolution::Cancelled) => PromptOutcome::Cancelled,
+                    Err(_) => {
+                        // Taking the slot decides the cancel vs resolve
+                        // race: only the winner publishes a notification.
+                        if self.lock().take_if_mine(kind, generation) {
+                            self.publish_notification(kind, &id);
+                            PromptOutcome::ContextCancelled
+                        } else {
+                            // A resolver took the slot but has not sent
+                            // yet (publish-then-send in `resolve_kind`);
+                            // its send is imminent — await it instead of
+                            // discarding the answer.
+                            match (&mut receiver).await {
+                                Ok(PromptResolution::Secret(secret)) => {
+                                    PromptOutcome::Secret(secret)
+                                }
+                                Ok(PromptResolution::Cancelled) | Err(_) => {
+                                    PromptOutcome::Cancelled
+                                }
+                            }
+                        }
+                    }
                 }
-                PromptOutcome::ContextCancelled
             }
             resolution = &mut receiver => match resolution {
                 Ok(PromptResolution::Secret(secret)) => PromptOutcome::Secret(secret),
@@ -482,10 +590,29 @@ impl PromptService {
     /// pending slot, so a pending touch never holds up (or is
     /// resolvable as) a credential prompt. The kind is *not*
     /// defaulted, exactly as in Go (`stamp` only assigns the id).
+    /// Dropping/aborting this future without firing `token` first
+    /// still publishes the dismissal notification exactly once (the
+    /// `NoticeGuard` drop path).
     pub async fn ssh_notice(&self, mut req: SSHPromptRequest, token: &CancellationToken) {
         if req.id.is_empty() {
             req.id = new_uuid();
         }
+        // Register before publishing so an abort at any later await
+        // (including inside must-deliver) still dismisses the dialog
+        // via `NoticeGuard`. Go needs no guard — `Notice` only exits
+        // via `ctx.Done()` — but Rust callers may abort the task.
+        let generation = {
+            let mut inner = self.lock();
+            let generation = inner.mint_generation();
+            inner.notices.insert(req.id.clone(), generation);
+            generation
+        };
+        let _notice_guard = NoticeGuard {
+            inner: self.inner.clone(),
+            id: req.id.clone(),
+            generation,
+            notify: self.notifier(),
+        };
         let value = serde_json::to_value(&req).expect("ssh notice serializes");
         self.broker
             .publish_must_deliver(
@@ -496,7 +623,11 @@ impl PromptService {
             )
             .await;
         token.cancelled().await;
-        self.publish_notification(PromptKind::Ssh, &req.id);
+        // Token path takes the notice and publishes itself; the
+        // guard's drop afterwards finds nothing (exactly once).
+        if self.lock().take_notice_if_mine(&req.id, generation) {
+            self.publish_notification(PromptKind::Ssh, &req.id);
+        }
     }
 
     /// The pinentry prompt currently awaiting an answer, if any.
@@ -1045,6 +1176,134 @@ mod tests {
         assert_eq!(
             notif.payload["payload"],
             serde_json::json!({ "request_id": "touch-1" })
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_service_ssh_notice_abort_still_notifies_once() {
+        // Aborting the holding task without cancelling the token must
+        // still dismiss the touch dialog exactly once (NoticeGuard);
+        // Go cannot hit this path (`Notice` only exits via ctx done).
+        let (svc, broker) = service();
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let task_svc = svc.clone();
+        let task_token = token.clone();
+        let handle = tokio::spawn(async move {
+            task_svc
+                .ssh_notice(
+                    SSHPromptRequest {
+                        id: "touch-abort".to_string(),
+                        prompt: "Confirm user presence".to_string(),
+                        kind: "touch".to_string(),
+                        ..Default::default()
+                    },
+                    &task_token,
+                )
+                .await
+        });
+        let ev = recv_timeout(&mut sub).await;
+        assert_eq!(ev.payload["payload"]["id"], "touch-abort");
+
+        handle.abort();
+        let joined = handle.await;
+        assert!(joined.is_err(), "aborted notice task reports cancellation");
+
+        let notif = recv_timeout(&mut sub).await;
+        assert_eq!(
+            notif.payload_type,
+            events::payload_type::SSH_PROMPT_NOTIFICATION
+        );
+        assert_eq!(notif.payload["type"], "updated");
+        assert_eq!(
+            notif.payload["payload"],
+            serde_json::json!({ "request_id": "touch-abort" })
+        );
+        // Exactly once: no second dismissal follows.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.recv())
+                .await
+                .is_err(),
+            "abort dismissal must publish exactly one notification"
+        );
+    }
+
+    #[test]
+    fn prompt_service_subscriber_count_tracks_broker_subscriptions() {
+        // The Go `ErrNoPrompter` gate samples the subscriber count at
+        // prompt time; T2 producers gate on this accessor (T1 itself
+        // registers unconditionally).
+        let (svc, broker) = service();
+        assert_eq!(svc.subscriber_count(), 0, "no subscribers initially");
+        assert!(!svc.has_subscribers());
+        let sub = broker.subscribe("ws1");
+        assert_eq!(svc.subscriber_count(), 1);
+        assert!(svc.has_subscribers());
+        let other = broker.subscribe("ws2");
+        assert_eq!(
+            svc.subscriber_count(),
+            1,
+            "other workspaces' subscriptions do not count"
+        );
+        drop(other);
+        drop(sub);
+        assert_eq!(
+            svc.subscriber_count(),
+            0,
+            "dropped subscriptions stop counting"
+        );
+        assert!(!svc.has_subscribers());
+    }
+
+    #[tokio::test]
+    async fn prompt_service_token_arm_drains_delivered_answer() {
+        // Answer first (slot taken, resolution sent, notification
+        // published), token second, with no await between them: the
+        // biased token arm may win the next poll, but the delivered
+        // secret must survive — `resolved: true` is a hard guarantee.
+        let (svc, broker) = service();
+        let mut sub = broker.subscribe("ws1");
+        let token = CancellationToken::new();
+        let task_svc = svc.clone();
+        let task_token = token.clone();
+        let handle = tokio::spawn(async move {
+            task_svc
+                .pinentry_prompt(
+                    PinentryPromptRequest {
+                        id: "drain-1".to_string(),
+                        prompt: "unlock".to_string(),
+                        ..Default::default()
+                    },
+                    &task_token,
+                )
+                .await
+        });
+        let ev = recv_timeout(&mut sub).await;
+        assert_eq!(ev.payload["payload"]["id"], "drain-1");
+
+        assert!(svc.answer_pinentry("drain-1", "pw"), "answer resolves");
+        token.cancel();
+        assert_eq!(
+            handle.await.expect("prompt task"),
+            PinentryAnswerOutcome::Secret("pw".to_string()),
+            "delivered secret is drained, never discarded as cancelled"
+        );
+        // Exactly one notification (the resolver's); the drained
+        // token arm must not publish a second.
+        let notif = recv_timeout(&mut sub).await;
+        assert_eq!(
+            notif.payload_type,
+            events::payload_type::PINENTRY_PROMPT_NOTIFICATION
+        );
+        assert_eq!(
+            notif.payload["payload"],
+            serde_json::json!({ "request_id": "drain-1" })
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.recv())
+                .await
+                .is_err(),
+            "drained answer publishes no second notification"
         );
     }
 
