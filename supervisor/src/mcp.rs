@@ -1108,6 +1108,12 @@ struct ServerSession {
     /// notifications), ping/renew, watcher subscriptions — is
     /// transport-independent; see [`McpTransport`].
     transport: AsyncMutex<Option<Arc<dyn McpTransport>>>,
+    /// Cancel token of a transport still connecting (legacy SSE
+    /// GET/endpoint wait) before it is installed in `transport`.
+    /// Teardown paths that find `transport` empty take and cancel
+    /// this slot so the in-flight connect unwinds promptly
+    /// instead of running to its bound. Cleared at install.
+    pending_cancel: Mutex<Option<CancellationToken>>,
     /// Shared HTTP handshake/ping POST bound (manager seam,
     /// [`McpManager::set_http_handshake_timeout`]).
     http_handshake_timeout_ms: Arc<AtomicU64>,
@@ -1151,6 +1157,7 @@ impl ServerSession {
             config,
             inner: Mutex::new(SessionInner::new()),
             transport: AsyncMutex::new(None),
+            pending_cancel: Mutex::new(None),
             http_handshake_timeout_ms,
             refresh_killed: AtomicBool::new(false),
             renew_lock: AsyncMutex::new(()),
@@ -1616,6 +1623,11 @@ async fn terminate_transport(
     if let Some(transport) = transport {
         transport.teardown(session, timeout, immediate_kill).await;
     }
+    // A transport still connecting (no install yet) is cancelled
+    // via its pre-install slot so its connect unwinds now.
+    if let Some(token) = lock(&session.pending_cancel).take() {
+        token.cancel();
+    }
     // Retire reader/waiter/dispatcher tasks from this generation.
     {
         let mut inner = lock(&session.inner);
@@ -1658,6 +1670,11 @@ fn terminate_session_sync(session: &Arc<ServerSession>, timeout: Duration) {
         .and_then(|mut guard| guard.take());
     if let Some(transport) = transport {
         transport.teardown_sync(session, timeout);
+    }
+    if let Ok(mut slot) = session.pending_cancel.try_lock()
+        && let Some(token) = slot.take()
+    {
+        token.cancel();
     }
     {
         let mut inner = lock(&session.inner);
@@ -2385,7 +2402,7 @@ impl McpManager {
                 // error text records why, never a silent stub).
                 session.set_state(
                     McpState::NeedsAuth,
-                    Some("oauth flow not yet supported for http server".to_string()),
+                    Some("oauth flow not yet supported (deferred)".to_string()),
                 );
                 continue;
             }
@@ -2953,7 +2970,7 @@ impl McpManager {
             // pass and report Ok (Go's no-token path).
             session.set_state(
                 McpState::NeedsAuth,
-                Some("oauth flow not yet supported for http server".to_string()),
+                Some("oauth flow not yet supported (deferred)".to_string()),
             );
             return Ok(());
         }
@@ -3895,14 +3912,6 @@ impl SseParser {
     }
 }
 
-/// Creates the streamable HTTP transport for a session and starts
-/// its dispatcher. The URL and config headers are env-expanded
-/// here (the existing `expand_value` subset — same semantics as
-/// stdio command expansion, `$(...)` stays literal per the pinned
-/// divergence documented on `expand_value`; Go `ResolvedURL`/
-/// `ReresolvedHeaders` parity); headers whose expansion is empty
-/// are omitted (Go `config.MCPConfig` parity). Expansion or parse
-/// failure fails the connect cleanly with no transport installed.
 /// Legacy SSE transport (2024-11-05; Go `SSEClientTransport`,
 /// `sse.go:407-565`): a hanging GET streams server→client
 /// `message` events, its first event must be `endpoint` naming
@@ -4054,18 +4063,42 @@ impl McpTransport for SseTransport {
             let mut req = self.client.post(endpoint).body(bytes);
             req = self.apply_headers(req, None);
             req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+            // Race the transport cancel token too (not just the
+            // session-layer caller token in `write_line`): replies
+            // sent from the dispatcher carry no caller token, and
+            // teardown must abort an in-flight POST promptly
+            // instead of leaving the waiter hung on headers.
+            let send_fut = req.send();
             let sent = if handshake_bounded {
-                match tokio::time::timeout(self.handshake_timeout, req.send()).await {
-                    Ok(sent) => sent,
-                    Err(_) => {
-                        return Err(McpError::Transport(format!(
-                            "http post timed out after {}",
-                            format_go_duration(self.handshake_timeout)
-                        )));
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        return Err(McpError::Transport(
+                            "http post cancelled: transport torn down".to_string(),
+                        ));
+                    }
+                    waited = tokio::time::timeout(self.handshake_timeout, send_fut) => {
+                        match waited {
+                            Ok(sent) => sent,
+                            Err(_) => {
+                                return Err(McpError::Transport(format!(
+                                    "http post timed out after {}",
+                                    format_go_duration(self.handshake_timeout)
+                                )));
+                            }
+                        }
                     }
                 }
             } else {
-                req.send().await
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        return Err(McpError::Transport(
+                            "http post cancelled: transport torn down".to_string(),
+                        ));
+                    }
+                    sent = send_fut => sent,
+                }
             };
             let resp = match sent {
                 Ok(r) => r,
@@ -4105,19 +4138,32 @@ impl McpTransport for SseTransport {
     }
 }
 
+/// Resolves an announced endpoint value against the configured
+/// URL (Go `parsedURL.Parse`, `sse.go:452` — RFC 3986 reference
+/// resolution via `Url::join`).
+fn resolve_sse_endpoint(base: &reqwest::Url, announced: &str) -> Result<reqwest::Url, String> {
+    base.join(announced).map_err(|e| e.to_string())
+}
+
 /// Connects the hanging GET, waits (bounded by the handshake
 /// bound) for the leading `endpoint` event, resolves the POST
 /// endpoint, installs the transport, and starts the read loop.
-/// Any failure returns before install: no dispatcher, no session
-/// state change beyond the caller's Failed recording.
-async fn spawn_sse_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
+/// The wait races the caller token and the transport's own cancel
+/// token (published in the session's pre-install slot before the
+/// GET starts, so teardowns not holding `start_lock` can cancel
+/// it); a post-await generation/shutdown/state recheck fences a
+/// teardown that landed during the wait — stale connects abort
+/// before install and drop the just-opened stream, so no POST is
+/// ever sent from a dead episode. Any failure returns before
+/// install: no dispatcher, no session state change beyond the
+/// caller's Failed recording.
+async fn spawn_sse_transport(
+    session: &Arc<ServerSession>,
+    caller_token: &CancellationToken,
+) -> Result<(), McpError> {
     let config = &session.config;
-    let (url, headers) = resolve_url_and_headers(config)?;
-    if url.is_empty() {
-        return Err(McpError::InvalidConfig(
-            "mcp sse config requires a non-empty 'url' field".to_string(),
-        ));
-    }
+    let (url, headers) =
+        resolve_url_and_headers(config, "mcp sse config requires a non-empty 'url' field")?;
     let base_url = reqwest::Url::parse(&url)
         .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
     let client = reqwest::Client::builder()
@@ -4185,21 +4231,53 @@ async fn spawn_sse_transport(session: &Arc<ServerSession>) -> Result<(), McpErro
                 "missing endpoint: first event is {name:?}, want \"endpoint\""
             )));
         }
-        let endpoint = base_url
-            .join(&data)
+        let endpoint = resolve_sse_endpoint(&base_url, &data)
             .map_err(|e| McpError::Transport(format!("missing endpoint: {e}")))?;
         Ok::<_, McpError>((endpoint, resp, parser, queued))
     };
-    let (endpoint, resp, parser, queued) =
-        match tokio::time::timeout(handshake_timeout, connect).await {
-            Ok(result) => result?,
-            Err(_) => {
-                return Err(McpError::Transport(format!(
+    // Publish the cancel token BEFORE the GET starts: teardowns
+    // that find no installed transport cancel through this slot.
+    *lock(&session.pending_cancel) = Some(transport.cancel.clone());
+    let outcome = tokio::select! {
+        biased;
+        _ = caller_token.cancelled() => Err(McpError::Cancelled),
+        _ = transport.cancel.cancelled() => Err(McpError::Transport(
+            "missing endpoint: transport cancelled".to_string(),
+        )),
+        waited = tokio::time::timeout(handshake_timeout, connect) => {
+            match waited {
+                Ok(result) => result,
+                Err(_) => Err(McpError::Transport(format!(
                     "missing endpoint: timed out waiting for endpoint event after {}",
                     format_go_duration(handshake_timeout)
-                )));
+                ))),
             }
-        };
+        }
+    };
+    // Clear the pre-install slot (teardown may already have taken
+    // it — either way this connect no longer owns it).
+    let _ = lock(&session.pending_cancel).take();
+    let (endpoint, resp, parser, queued) = match outcome {
+        Ok(acquired) => acquired,
+        Err(err) => {
+            transport.cancel.cancel();
+            return Err(err);
+        }
+    };
+    // Fence: a teardown that raced the wait (disable parked,
+    // shutdown flag set, generation retired) must not see this
+    // transport installed — drop the stream, send nothing.
+    let stale = {
+        let inner = lock(&session.inner);
+        inner.generation != generation
+            || inner.shutdown
+            || matches!(inner.state, McpState::Disabled | McpState::Closed)
+    };
+    if stale {
+        transport.cancel.cancel();
+        drop(resp);
+        return Err(McpError::Transport("connection closed".to_string()));
+    }
     *lock(&transport.endpoint) = endpoint;
     let concrete = Arc::clone(&transport);
     let dyn_transport: Arc<dyn McpTransport> = transport;
@@ -4211,20 +4289,26 @@ async fn spawn_sse_transport(session: &Arc<ServerSession>) -> Result<(), McpErro
 /// Env-expands an HTTP/SSE config URL and headers (shared by the
 /// streamable HTTP and legacy SSE spawns; Go `ResolvedURL`/
 /// `ResolvedHeaders` parity — see `spawn_http_transport`).
-/// Returns the trimmed expanded URL (emptiness is the caller's
-/// check: the error wording differs per transport) and the
-/// expanded, non-empty header pairs.
+/// Returns the trimmed expanded URL and the expanded,
+/// non-empty header pairs. An empty expanded URL fails with
+/// `empty_url_msg` (wording differs per transport) before any
+/// header expansion runs.
 fn resolve_url_and_headers(
     config: &McpServerConfig,
+    empty_url_msg: &'static str,
 ) -> Result<(String, Vec<(String, String)>), McpError> {
     let url = expand_value(&config.url)
         .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url: {e}")))?
         .trim()
         .to_string();
-    if !url.is_empty() {
-        reqwest::Url::parse(&url)
-            .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
+    // Empty-URL error precedes header expansion (Go construction
+    // order, `init.go` MCPSSE/MCPHttp branches): a config with an
+    // empty URL *and* a bad header var reports the URL.
+    if url.is_empty() {
+        return Err(McpError::InvalidConfig(empty_url_msg.to_string()));
     }
+    reqwest::Url::parse(&url)
+        .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
     let mut headers: Vec<(String, String)> = Vec::new();
     for (key, value) in &config.headers {
         let expanded = expand_value(value)
@@ -4236,14 +4320,19 @@ fn resolve_url_and_headers(
     Ok((url, headers))
 }
 
+/// Creates the streamable HTTP transport for a session and starts
+/// its dispatcher. The URL and config headers are env-expanded
+/// via [`resolve_url_and_headers`] (the existing `expand_value`
+/// subset — same semantics as stdio command expansion, `$(...)`
+/// stays literal per the pinned divergence documented on
+/// `expand_value`; Go `ResolvedURL`/`ReresolvedHeaders` parity);
+/// headers whose expansion is empty are omitted (Go
+/// `config.MCPConfig` parity). Expansion or parse failure fails
+/// the connect cleanly with no transport installed.
 async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
     let config = &session.config;
-    let (url, headers) = resolve_url_and_headers(config)?;
-    if url.is_empty() {
-        return Err(McpError::InvalidConfig(
-            "mcp http config requires a non-empty 'url' field".to_string(),
-        ));
-    }
+    let (url, headers) =
+        resolve_url_and_headers(config, "mcp http config requires a non-empty 'url' field")?;
     let client = reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
@@ -4280,15 +4369,18 @@ async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpErr
     Ok(())
 }
 
-/// Dispatches transport creation by config type.
+/// Dispatches transport creation by config type. `token` is the
+/// connect caller's token (only legacy SSE races it during its
+/// pre-install GET/endpoint wait).
 async fn spawn_transport(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
+    token: &CancellationToken,
 ) -> Result<(), McpError> {
     match session.config.effective_transport() {
         "stdio" => spawn_stdio_transport(session, workspace_dir).await,
         "http" => spawn_http_transport(session).await,
-        "sse" => spawn_sse_transport(session).await,
+        "sse" => spawn_sse_transport(session, token).await,
         other => Err(McpError::UnsupportedTransport {
             server: session.name.clone(),
             transport: other.to_string(),
@@ -4316,18 +4408,41 @@ impl McpTransport for HttpTransport {
                 parsed.get("method").and_then(Value::as_str),
                 Some("initialize" | "ping")
             );
+            // Race the transport cancel token as well as the
+            // session-layer caller token (`write_line`): dispatcher
+            // replies carry no caller token, and teardown must
+            // abort an in-flight POST instead of hanging waiters.
+            let send_fut = req.send();
             let sent = if handshake_bounded {
-                match tokio::time::timeout(self.handshake_timeout, req.send()).await {
-                    Ok(sent) => sent,
-                    Err(_) => {
-                        return Err(McpError::Transport(format!(
-                            "http post timed out after {}",
-                            format_go_duration(self.handshake_timeout)
-                        )));
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        return Err(McpError::Transport(
+                            "http post cancelled: transport torn down".to_string(),
+                        ));
+                    }
+                    waited = tokio::time::timeout(self.handshake_timeout, send_fut) => {
+                        match waited {
+                            Ok(sent) => sent,
+                            Err(_) => {
+                                return Err(McpError::Transport(format!(
+                                    "http post timed out after {}",
+                                    format_go_duration(self.handshake_timeout)
+                                )));
+                            }
+                        }
                     }
                 }
             } else {
-                req.send().await
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        return Err(McpError::Transport(
+                            "http post cancelled: transport torn down".to_string(),
+                        ));
+                    }
+                    sent = send_fut => sent,
+                }
             };
             let resp = match sent {
                 Ok(r) => r,
@@ -4978,7 +5093,7 @@ async fn connect_inner(
     token: &CancellationToken,
     episode: u64,
 ) -> Result<(), McpError> {
-    spawn_transport(session, workspace_dir).await?;
+    spawn_transport(session, workspace_dir, token).await?;
     let timeout = session.config.timeout_duration();
 
     let params = json!({
@@ -5153,6 +5268,50 @@ mod tests {
         assert_eq!(r.type_, "media");
         assert_eq!(r.media_type, "audio/wav");
         assert_eq!(r.data, b"hi");
+    }
+
+    #[test]
+    fn sse_endpoint_resolution_rows() {
+        let base = reqwest::Url::parse("http://example.com/sse").expect("base");
+        // Query-only reference keeps the base path.
+        assert_eq!(
+            resolve_sse_endpoint(&base, "?sessionid=abc")
+                .expect("join")
+                .as_str(),
+            "http://example.com/sse?sessionid=abc"
+        );
+        // Absolute-path reference replaces the path.
+        assert_eq!(
+            resolve_sse_endpoint(&base, "/messages?sessionid=abc123")
+                .expect("join")
+                .as_str(),
+            "http://example.com/messages?sessionid=abc123"
+        );
+        // Relative merge against a file-like base drops its last segment.
+        let file_base = reqwest::Url::parse("http://example.com/a/b").expect("base");
+        assert_eq!(
+            resolve_sse_endpoint(&file_base, "messages")
+                .expect("join")
+                .as_str(),
+            "http://example.com/a/messages"
+        );
+        // Trailing-slash base keeps the directory segment.
+        let dir_base = reqwest::Url::parse("http://example.com/a/b/").expect("base");
+        assert_eq!(
+            resolve_sse_endpoint(&dir_base, "messages")
+                .expect("join")
+                .as_str(),
+            "http://example.com/a/b/messages"
+        );
+        // Absolute URL passes through unchanged.
+        assert_eq!(
+            resolve_sse_endpoint(&base, "http://other.test/x?y=1")
+                .expect("join")
+                .as_str(),
+            "http://other.test/x?y=1"
+        );
+        // Malformed absolute value errors.
+        assert!(resolve_sse_endpoint(&base, "http://[::1").is_err());
     }
 
     #[test]

@@ -1691,6 +1691,8 @@ struct HttpMock {
     init_delay_ms: std::sync::atomic::AtomicU64,
     echo_delay_ms: std::sync::atomic::AtomicU64,
     delete_delay_ms: std::sync::atomic::AtomicU64,
+    /// Delay (ms) before writing a POST response head.
+    post_delay_ms: std::sync::atomic::AtomicU64,
     /// Insert an empty-data SSE frame before the echo response.
     sse_empty_frame: AtomicBool,
     extra_tool: Arc<AtomicBool>,
@@ -1771,6 +1773,7 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
         init_delay_ms: std::sync::atomic::AtomicU64::new(0),
         echo_delay_ms: std::sync::atomic::AtomicU64::new(0),
         delete_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        post_delay_ms: std::sync::atomic::AtomicU64::new(0),
         sse_empty_frame: AtomicBool::new(false),
         extra_tool: Arc::new(AtomicBool::new(false)),
         get_writer: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1974,6 +1977,12 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                     .to_string();
                     respond(200, "application/json", &session_hdr, payload.as_bytes())
                 };
+                if method == "POST" {
+                    let delay = conn.post_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                }
                 let _ = sock.write_all(&out).await;
                 let _ = sock.shutdown().await;
             });
@@ -2608,6 +2617,10 @@ struct SseMock {
     requests: Arc<Mutex<Vec<HttpCaptured>>>,
     mode: SseMockMode,
     post_status: std::sync::atomic::AtomicU64,
+    /// Delay (ms) before writing the GET head + endpoint frame.
+    endpoint_delay_ms: std::sync::atomic::AtomicU64,
+    /// Delay (ms) before writing a POST response head.
+    post_delay_ms: std::sync::atomic::AtomicU64,
     extra_tool: Arc<AtomicBool>,
     get_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
     get_eof: Arc<AtomicBool>,
@@ -2626,6 +2639,12 @@ impl SseMock {
                 body: c.body.clone(),
             })
             .collect()
+    }
+
+    /// Drops the GET writer half (server-side stream close).
+    async fn close_get(&self) {
+        let writer = self.get_writer.lock().await.take();
+        drop(writer);
     }
 
     async fn push_frame(&self, frame: &str) {
@@ -2680,6 +2699,8 @@ async fn spawn_sse_mock(mode: SseMockMode) -> Arc<SseMock> {
         requests: Arc::new(Mutex::new(Vec::new())),
         mode,
         post_status: std::sync::atomic::AtomicU64::new(202),
+        endpoint_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        post_delay_ms: std::sync::atomic::AtomicU64::new(0),
         extra_tool: Arc::new(AtomicBool::new(false)),
         get_writer: Arc::new(tokio::sync::Mutex::new(None)),
         get_eof: Arc::new(AtomicBool::new(false)),
@@ -2749,6 +2770,25 @@ async fn spawn_sse_mock(mode: SseMockMode) -> Arc<SseMock> {
                 });
 
                 if method == "GET" {
+                    // Split + EOF watcher BEFORE the endpoint delay
+                    // so a client disconnect during the wait is
+                    // observable immediately.
+                    let (mut read_half, mut write_half) = sock.into_split();
+                    let eof = Arc::clone(&conn.get_eof);
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 1024];
+                        loop {
+                            match read_half.read(&mut b).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        eof.store(true, Ordering::SeqCst);
+                    });
+                    let delay = conn.endpoint_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
                     let first = match conn.mode {
                         SseMockMode::BadFirstEvent => {
                             "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\",\"params\":{}}\n\n"
@@ -2761,27 +2801,19 @@ async fn spawn_sse_mock(mode: SseMockMode) -> Arc<SseMock> {
                     let head_resp = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n{first}"
                     );
-                    if sock.write_all(head_resp.as_bytes()).await.is_err() {
+                    if write_half.write_all(head_resp.as_bytes()).await.is_err() {
                         return;
                     }
-                    let _ = sock.flush().await;
-                    let (mut read_half, write_half) = sock.into_split();
+                    let _ = write_half.flush().await;
                     *conn.get_writer.lock().await = Some(write_half);
-                    let eof = Arc::clone(&conn.get_eof);
-                    tokio::spawn(async move {
-                        let mut b = [0u8; 1024];
-                        loop {
-                            match read_half.read(&mut b).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                        }
-                        eof.store(true, Ordering::SeqCst);
-                    });
                     return;
                 }
 
                 // POST to the announced endpoint.
+                let delay = conn.post_delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
                 let status = conn.post_status.load(Ordering::SeqCst) as u16;
                 let resp_head = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -3126,5 +3158,292 @@ async fn mcp_sse_post_non202_fails_cleanly() {
         .filter(|c| c.body["method"] == "initialize")
         .count();
     assert!(inits <= 2, "no retry storm on POST 500: {inits} attempts");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+// --- Fix round 1 (cancellable SSE spawn, send cancel race, minors) ---
+
+#[tokio::test]
+async fn mcp_sse_teardown_during_endpoint_wait_cancels_get() {
+    let mock = spawn_sse_mock(SseMockMode::Normal).await;
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_http_handshake_timeout(Duration::from_secs(30));
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    // Server closes the stream: session fails, next call renews.
+    mock.close_get().await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while manager.state("remote") != Some(McpState::Failed) {
+        assert!(
+            Instant::now() < deadline,
+            "session never failed after stream close"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Renew connect now blocks in the endpoint wait (4s delay).
+    mock.endpoint_delay_ms.store(4000, Ordering::SeqCst);
+    mock.get_eof.store(false, Ordering::SeqCst);
+    let token = CancellationToken::new();
+    let call_manager = manager.clone();
+    let call_token = token.clone();
+    let call = tokio::spawn(async move {
+        call_manager
+            .call_tool("remote", "echo", &json!({"text": "x"}), &call_token)
+            .await
+    });
+    // Wait until the renew GET is recorded (connect in flight).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let gets = mock.captured().iter().filter(|c| c.method == "GET").count();
+        if gets >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "renew GET never opened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let posts_before = mock
+        .captured()
+        .iter()
+        .filter(|c| c.method == "POST")
+        .count();
+
+    // Disable during the endpoint wait: must cancel promptly.
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), manager.disable_single("remote"))
+        .await
+        .expect("disable_single must return promptly during endpoint wait");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "disable bounded: {:?}",
+        started.elapsed()
+    );
+
+    // GET stream closed at the mock promptly (not after the 4s delay).
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !mock.get_eof.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "GET stream not cancelled promptly after disable"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Disabled),
+        "no resurrection: {:?}",
+        manager.server_state("remote")
+    );
+
+    let call_result = tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("renew call settles promptly")
+        .expect("call task");
+    assert!(
+        call_result.is_err(),
+        "renew call must error after disable: {call_result:?}"
+    );
+    let posts_after = mock
+        .captured()
+        .iter()
+        .filter(|c| c.method == "POST")
+        .count();
+    assert_eq!(posts_before, posts_after, "no POST from the stale connect");
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Disabled),
+        "still Disabled after settle"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_sse_send_cancelled_by_teardown() {
+    let mock = spawn_sse_mock(SseMockMode::Normal).await;
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_http_handshake_timeout(Duration::from_secs(10));
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    // Gate every POST response head for 4s; the call's ping POST
+    // will be in flight when teardown lands.
+    mock.post_delay_ms.store(4000, Ordering::SeqCst);
+    let token = CancellationToken::new();
+    let call_manager = manager.clone();
+    let call_token = token.clone();
+    let call = tokio::spawn(async move {
+        call_manager
+            .call_tool("remote", "echo", &json!({"text": "gated"}), &call_token)
+            .await
+    });
+    // Wait until the ping POST is recorded (send in flight).
+    let _ = wait_sse_requests(
+        &mock,
+        |c| c.method == "POST" && c.body["method"] == "ping",
+        "gated ping POST",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = Instant::now();
+    manager.shutdown_all(Duration::from_secs(2)).await;
+    let call_result = tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("gated call must settle promptly after teardown")
+        .expect("call task");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "teardown+settle bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        call_result.is_err(),
+        "gated call must not complete after teardown: {call_result:?}"
+    );
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Closed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+}
+
+#[tokio::test]
+async fn mcp_http_send_cancelled_by_teardown() {
+    let mock = spawn_http_mock(200, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.set_http_handshake_timeout(Duration::from_secs(10));
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    mock.post_delay_ms.store(4000, Ordering::SeqCst);
+
+    // Gate POST response heads; call's ping is in flight at teardown.
+    let token = CancellationToken::new();
+    let call_manager = manager.clone();
+    let call_token = token.clone();
+    let call = tokio::spawn(async move {
+        call_manager
+            .call_tool("remote", "echo", &json!({"text": "gated"}), &call_token)
+            .await
+    });
+    let _ = wait_requests(
+        &mock,
+        |c| c.method == "POST" && c.body["method"] == "ping",
+        "gated ping POST",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = Instant::now();
+    manager.shutdown_all(Duration::from_secs(2)).await;
+    let call_result = tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("gated call must settle promptly after teardown")
+        .expect("call task");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "teardown+settle bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        call_result.is_err(),
+        "gated call must not complete after teardown: {call_result:?}"
+    );
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Closed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+}
+
+#[tokio::test]
+async fn mcp_sse_empty_url_precedes_header_error() {
+    // URL expands to empty; the bad header var would also fail.
+    // The empty-URL error must win (Go construction order).
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": "$CRUSH_MCP_SSE_EMPTY_URL_XYZ",
+                "headers": {"X-Bad": "${CRUSH_MCP_SSE_MISSING_HDR_XYZ:?need header set}"},
+                "timeout": 5,
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("mcp sse config requires a non-empty 'url' field"),
+        "empty-url error wins: {err_text}"
+    );
+    assert!(
+        !err_text.contains("need header set"),
+        "header error must not surface first: {err_text}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_empty_url_precedes_header_error() {
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "http",
+                "url": "$CRUSH_MCP_HTTP_EMPTY_URL_XYZ",
+                "headers": {"X-Bad": "${CRUSH_MCP_HTTP_MISSING_HDR_XYZ:?need header set}"},
+                "timeout": 5,
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("mcp http config requires a non-empty 'url' field"),
+        "empty-url error wins: {err_text}"
+    );
+    assert!(
+        !err_text.contains("need header set"),
+        "header error must not surface first: {err_text}"
+    );
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
