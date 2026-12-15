@@ -19,7 +19,26 @@ import (
 	"github.com/charmbracelet/x/etag"
 )
 
-// providerOnce initializes the syncers from the first config to ask.
+// providerInitMu guards providerInitKey and syncer (re)initialization.
+// The syncers are process-global, so the first caller's options must not
+// freeze later workspaces: when the key changes, syncers are re-inited.
+var providerInitMu sync.Mutex
+
+// providerInitKey captures the options that configure the syncers.
+type providerInitKey struct {
+	disableDefaults bool
+	disableAutoup   bool
+	hyperKey        string
+	hasRefresher    bool
+	catwalkURL      string
+	hyperURL        string
+	dataDir         string
+}
+
+var providerInit providerInitKey
+var providerInited bool
+
+// providerOnce kept for test reset compatibility (resetProviderState).
 var providerOnce sync.Once
 
 // file to cache provider data. It resolves through GlobalConfigData so the
@@ -139,20 +158,34 @@ func Providers(cfg *Config) ([]catwalk.Provider, error) {
 }
 
 // LoadProviders is Providers with a cold-start deadline and a Hyper token
-// refresher; the first call configures the syncers for the process.
+// refresher. Syncers are (re)configured whenever the caller's relevant
+// options differ from the last configuration, so a second workspace does
+// not inherit the first caller's disable/auto-update/key choices (#49).
 func LoadProviders(ctx context.Context, cfg *Config, refreshHyper HyperTokenRefresher) ([]catwalk.Provider, error) {
-	providerOnce.Do(func() {
-		if cfg.Options.DisableDefaultProviders {
-			return
+	providerInitMu.Lock()
+	key := providerInitKey{
+		disableDefaults: cfg.Options.DisableDefaultProviders,
+		disableAutoup:   cfg.Options.DisableProviderAutoUpdate,
+		hyperKey:        ResolveHyperAPIKey(cfg),
+		hasRefresher:    refreshHyper != nil,
+		catwalkURL:      catwalkURL(),
+		hyperURL:        hyper.BaseURL(),
+		dataDir:         filepath.Dir(cachePathFor("providers")),
+	}
+	changed := !providerInited || providerInit != key
+	if changed {
+		providerInit, providerInited = key, true
+		if !key.disableDefaults {
+			autoupdate := !key.disableAutoup
+			catwalkSyncer.Init(newCatwalkClient(key.catwalkURL).GetProviders, cachePathFor("providers"), autoupdate)
+			hyperSyncer.Init(realHyperClient{
+				baseURL:      key.hyperURL,
+				resolveKey:   func() string { return ResolveHyperAPIKey(cfg) },
+				refreshToken: refreshHyper,
+			}.Get, cachePathFor("hyper"), autoupdate)
 		}
-		autoupdate := !cfg.Options.DisableProviderAutoUpdate
-		catwalkSyncer.Init(newCatwalkClient(catwalkURL()).GetProviders, cachePathFor("providers"), autoupdate)
-		hyperSyncer.Init(realHyperClient{
-			baseURL:      hyper.BaseURL(),
-			resolveKey:   func() string { return ResolveHyperAPIKey(cfg) },
-			refreshToken: refreshHyper,
-		}.Get, cachePathFor("hyper"), autoupdate)
-	})
+	}
+	providerInitMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()

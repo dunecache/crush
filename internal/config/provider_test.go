@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -15,6 +16,10 @@ import (
 
 func resetProviderState() {
 	providerOnce = sync.Once{}
+	providerInitMu.Lock()
+	providerInited = false
+	providerInit = providerInitKey{}
+	providerInitMu.Unlock()
 	catwalkSyncer = newCatwalkSync()
 	hyperSyncer = newHyperSync()
 }
@@ -487,3 +492,42 @@ func TestCacheStore_ReplacesFileInsteadOfRewritingIt(t *testing.T) {
 	require.Len(t, entries, 1, "only the cache file should remain")
 	require.Equal(t, "providers.json", entries[0].Name())
 }
+
+// TestLoadProvidersReconfiguresOnOptionChange verifies a second workspace
+// with different provider options reconfigures the syncers instead of
+// inheriting the first caller's settings (#49).
+func TestLoadProvidersReconfiguresOnOptionChange(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	resetProviderState()
+	t.Cleanup(resetProviderState)
+
+	// First caller: defaults disabled, so syncers stay uninitialized.
+	first := &Config{Options: &Options{DisableDefaultProviders: true}}
+	_, _ = LoadProviders(context.Background(), first, nil)
+	require.False(t, catwalkSyncer.Initialized())
+	require.False(t, hyperSyncer.Initialized())
+
+	// Second workspace enables defaults: syncers must now initialize.
+	second := &Config{Options: &Options{}}
+	_, _ = LoadProviders(context.Background(), second, nil)
+	require.True(t, catwalkSyncer.Initialized(), "second workspace must reconfigure catwalk syncer")
+	require.True(t, hyperSyncer.Initialized(), "second workspace must reconfigure hyper syncer")
+}
+
+// TestPushPopCrushEnvRestoresUnset verifies vars that did not exist before
+// the push are removed on restore instead of leaking (#49).
+func TestPushPopCrushEnvRestoresUnset(t *testing.T) {
+	t.Setenv("CRUSH_LEAK_CHECK", "pushed")
+	// Ensure the bare key starts unset.
+	_ = os.Unsetenv("LEAK_CHECK")
+
+	restore := PushPopCrushEnv()
+	require.Equal(t, "pushed", os.Getenv("LEAK_CHECK"))
+	restore()
+	_, present := os.LookupEnv("LEAK_CHECK")
+	require.False(t, present, "previously-unset var must be removed on restore, not left empty")
+}
+
+// TestApplyEnvRestoresOnSecondLoad is covered at the PushPop level above;
+// applyEnv itself must not leave ConfigureEnv behind across loads. The
+// concrete regression is PushPopCrushEnv above plus LoadProviders.
