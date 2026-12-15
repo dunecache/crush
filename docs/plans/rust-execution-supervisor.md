@@ -203,7 +203,17 @@ Known limitations / follow-ons (honest status):
   timeout is plumbed into the integration; #126); the
   terminal-handover watcher and direct shell `gpg` interception
   are not ported (only the git `gpg.program` wrapper route works;
-  plain fallback uses the agent's external pinentry); the
+  plain fallback uses the agent's external pinentry); **D4**: the
+  zero-subscriber `ErrNoPrompter` gate counts live SSE subscribers
+  on the workspace broker, whereas Go counts fan-in subscribers
+  (the app subscription in `app.go`, present whenever the app is
+  alive regardless of connected SSE clients) — with no SSE client
+  attached Rust falls back (plain gpg / clean ssh abort) where Go
+  would still prompt; **D7**: the askpass driver-terminal secret
+  read keeps canonical-mode line editing (ECHO off, `read_line`)
+  whereas Go uses `term.ReadPassword` (byte-wise, own
+  backspace/EOF handling) — editing keys, Ctrl-C/EOF edges, and
+  pasted multi-line input can differ; the
   askpass driver-terminal (`/dev/tty`, sshpass) path is ported;
   Windows n/a (unix-serving supervisor; Go disables both
   integrations there). The

@@ -821,20 +821,49 @@ async fn spool_stdin(source: &StdinSource) -> Result<SpoolGuard, RunnerError> {
 /// operation's duration, so it must never be group/world-readable
 /// under the process umask.
 fn write_spool_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
+        // Open failure (collision, unwritable dir) means the file is
+        // not ours — propagate without touching anything. Once we
+        // created it, a mid-write failure (ENOSPC) must remove the
+        // partial plaintext payload, never orphan it in the shared
+        // temp dir (Go `spoolStdin` cleanup, `gpg.go:573-587`).
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        file.write_all(bytes)
+        write_spool_to(file, path, bytes)
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes)
+        match std::fs::write(path, bytes) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(path);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Writes `bytes` to an already-created spool file, removing the
+/// (partial) file at `path` on any write error (Go `cleanup()`
+/// parity). Split from [`write_spool_file`] so tests can inject a
+/// failing writer mid-write.
+fn write_spool_to<W: std::io::Write>(
+    mut writer: W,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    match writer.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            drop(writer);
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
     }
 }
 
@@ -1540,8 +1569,10 @@ impl PinentryIntegration {
         ]
     }
 
-    /// Stops accepting and aborts the accept task (Go cleanup closes
-    /// the listener and waits for serving to drain).
+    /// Stops accepting: cancels the shutdown token and aborts the
+    /// accept task (it does not join it). Per-connection tasks are
+    /// untracked; in-flight prompts end via their token, a child of
+    /// the shutdown token.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
         if let Some(task) = self
@@ -2120,6 +2151,68 @@ esac
             drop(guard);
             assert!(!path.exists(), "spool removed on drop");
         }
+    }
+
+    /// Mid-write failure (ENOSPC) must not orphan the partial
+    /// plaintext spool file (Go `spoolStdin` cleanup,
+    /// `gpg.go:573-587`): the writer seam fails after a partial
+    /// write, and the file must be gone with the error propagated.
+    #[cfg(unix)]
+    #[test]
+    fn pinentry_spool_write_failure_removes_partial_file() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        struct FailingWriter(std::fs::File);
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                // Partial write lands, then the disk "fills".
+                let n = self.0.write(&buf[..buf.len().min(2)])?;
+                let _ = n;
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = temp_root("spoolpartial");
+        let path = root.join("crush-gpg-stdin-partial");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create spool");
+        let result = super::write_spool_to(FailingWriter(file), &path, b"payload-bytes");
+        assert!(result.is_err(), "write error propagates");
+        assert_eq!(
+            result.expect_err("err").raw_os_error(),
+            Some(libc::ENOSPC),
+            "original error preserved"
+        );
+        assert!(!path.exists(), "partial spool file removed: {path:?}");
+
+        // Open-side failures are not ours to clean: a pre-existing
+        // file at the spool path survives a create_new collision
+        // untouched, and an unwritable parent leaves nothing behind.
+        let sentinel = root.join("crush-gpg-stdin-sentinel");
+        std::fs::write(&sentinel, b"keep me").expect("sentinel");
+        assert!(
+            super::write_spool_file(&sentinel, b"payload").is_err(),
+            "create_new collision errors"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).expect("read sentinel"),
+            b"keep me",
+            "pre-existing file untouched on open failure"
+        );
+        let missing = root.join("no-such-dir").join("crush-gpg-stdin-x");
+        assert!(
+            super::write_spool_file(&missing, b"payload").is_err(),
+            "unwritable parent errors"
+        );
+        assert!(!missing.exists(), "nothing created on open failure");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

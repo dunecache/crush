@@ -2013,6 +2013,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Both integrations enabled: all seven redirect vars are present
+    /// with live values (Go `withNonInteractiveEnv` unions both env
+    /// sets), replacing every stale inherited/caller value exactly
+    /// once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_injects_both_integrations_env_when_enabled() {
+        use std::time::Duration;
+
+        use crate::pinentry::PinentryIntegration;
+        use crate::sshaskpass::SshAskpassIntegration;
+
+        let pin = PinentryIntegration::start(
+            std::path::Path::new("/bin/crush"),
+            Duration::ZERO,
+            std::sync::Arc::new(Vec::new),
+            Duration::from_secs(10),
+        )
+        .expect("pinentry integration starts");
+        let ssh = SshAskpassIntegration::start(
+            std::path::Path::new("/bin/crush"),
+            std::sync::Arc::new(Vec::new),
+            Duration::from_secs(10),
+        )
+        .expect("ssh askpass integration starts");
+        let pin_wrapper = pin.wrapper_path().display().to_string();
+        let pin_socket = pin.socket_path().display().to_string();
+        let ssh_wrapper = ssh.wrapper_path().display().to_string();
+        let ssh_socket = ssh.socket_path().display().to_string();
+
+        const STALE_KEYS: [&str; 7] = [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "CRUSH_PINENTRY_SOCK",
+            "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+            "CRUSH_SSH_SOCK",
+        ];
+        // SAFETY: same rationale as the strip test above; restored below.
+        unsafe {
+            for key in STALE_KEYS {
+                std::env::set_var(key, "/stale-parent");
+            }
+        }
+
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("both-enabled");
+        let env: Vec<(String, String)> = STALE_KEYS
+            .iter()
+            .map(|k| ((*k).to_string(), "/stale-caller".to_string()))
+            .collect();
+        let shell = Shell {
+            pinentry: Some(pin.clone()),
+            sshaskpass: Some(ssh.clone()),
+        };
+        let outcome = shell
+            .exec_stream(&token, "printenv", &dir, &env, out.clone(), err.clone())
+            .await;
+
+        // SAFETY: see the set above; restore the original absence.
+        unsafe {
+            for key in STALE_KEYS {
+                std::env::remove_var(key);
+            }
+        }
+
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        let printed = out.string();
+        for want in [
+            "GIT_CONFIG_COUNT=1\n".to_string(),
+            "GIT_CONFIG_KEY_0=gpg.program\n".to_string(),
+            format!("GIT_CONFIG_VALUE_0={pin_wrapper}\n"),
+            format!("CRUSH_PINENTRY_SOCK={pin_socket}\n"),
+            format!("SSH_ASKPASS={ssh_wrapper}\n"),
+            "SSH_ASKPASS_REQUIRE=force\n".to_string(),
+            format!("CRUSH_SSH_SOCK={ssh_socket}\n"),
+        ] {
+            assert!(
+                printed.contains(&want),
+                "both-enabled env missing {want:?}: {printed}"
+            );
+            let key = want.split('=').next().expect("key");
+            assert_eq!(
+                printed
+                    .lines()
+                    .filter(|line| line.starts_with(&format!("{key}=")))
+                    .count(),
+                1,
+                "exactly one {key} (no stale dupes): {printed}"
+            );
+        }
+        assert!(
+            !printed.contains("/stale"),
+            "no stale value from either integration survives: {printed}"
+        );
+        drop(pin);
+        drop(ssh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_kills_grandchild_within_grace() {

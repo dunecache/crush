@@ -380,8 +380,10 @@ impl PromptService {
     /// registers prompts unconditionally (see the module docs), so
     /// this accessor is the gate a producer (T2 pinentry watcher, T3
     /// askpass) samples *before* calling `pinentry_prompt`/`ssh_prompt`
-    /// when it wants Go's fallback semantics: zero here means map to
-    /// [`PinentryAnswerOutcome::NoPrompter`] /
+    /// when it wants Go's fallback semantics: zero here (the Rust
+    /// condition — no live SSE subscriber on this workspace's broker,
+    /// where Go counts its app fan-in subscription instead; spec
+    /// residual D4) means map to [`PinentryAnswerOutcome::NoPrompter`] /
     /// [`SSHAnswerOutcome::NoPrompter`] without registering.
     pub fn subscriber_count(&self) -> usize {
         self.broker.subscriber_count(&self.workspace_id)

@@ -953,8 +953,10 @@ impl SshAskpassIntegration {
         ]
     }
 
-    /// Stops accepting and aborts the accept task (Go cleanup closes
-    /// the listener and waits for serving to drain).
+    /// Stops accepting: cancels the shutdown token and aborts the
+    /// accept task (it does not join it). Per-connection tasks are
+    /// untracked; in-flight prompts end via their token, a child of
+    /// the shutdown token.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
         if let Some(task) = self
