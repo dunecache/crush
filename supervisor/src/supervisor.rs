@@ -9658,6 +9658,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config,
                 ..Default::default()
             })
@@ -9690,6 +9691,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 permission_mode: permission_mode.to_string(),
                 config,
                 ..Default::default()
@@ -20601,6 +20603,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config,
                 prompts,
                 ..Default::default()
@@ -22245,6 +22248,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 permission_mode: permission_mode.to_string(),
                 config,
                 channels,

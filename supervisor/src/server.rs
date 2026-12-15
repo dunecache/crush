@@ -4048,6 +4048,7 @@ mod tests {
             .create(proto::Workspace {
                 path: aux.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(config),
                 ..Default::default()
             })

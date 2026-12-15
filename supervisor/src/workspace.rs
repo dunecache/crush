@@ -327,6 +327,35 @@ pub struct Workspace {
     /// tool port; the flag is recorded now so `crush run` attach
     /// matches the Go server contract.
     auto_approved_sessions: HashSet<String>,
+    /// Config file watcher (file-mode workspaces only): cancelled and
+    /// abort-joined in `shutdown` so no task leaks past teardown.
+    config_watch: Option<ConfigWatchHandle>,
+    /// Model choices made in this instance via `config_apply_model`,
+    /// re-applied over reloaded snapshots (Go `pinPreferredModelLocked`
+    /// parity in `ReloadFromDisk`).
+    pinned_models: HashMap<String, Value>,
+}
+
+/// Handle to one workspace's config-watch task.
+struct ConfigWatchHandle {
+    cancel: crate::supervisor::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+    /// Set when the task exits (test observability for leak checks).
+    #[cfg_attr(not(test), allow(dead_code))]
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Everything one workspace's config watcher needs to re-run the
+/// enriched load on each poll.
+struct ConfigWatchCtx {
+    working: PathBuf,
+    data_dir: PathBuf,
+    discovery: crate::config_file::DiscoveryEnv,
+    enrich: crate::config_enrich::EnrichEnv,
+    discovered_paths: Vec<PathBuf>,
+    /// Fingerprint seeded synchronously at create time, so an edit
+    /// landing before the task's first poll is still detected.
+    fingerprint: Vec<crate::config_file::FileFingerprint>,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -383,6 +412,10 @@ impl Workspace {
     /// registry; the last release for a data directory closes the
     /// shared connection and releases its lock.
     pub fn shutdown(&mut self) {
+        if let Some(watch) = self.config_watch.take() {
+            watch.cancel.cancel();
+            watch.handle.abort();
+        }
         let cancels: Vec<Box<dyn FnOnce() + Send>> = std::mem::take(&mut self.run_cancels);
         for cancel in cancels {
             cancel();
@@ -443,6 +476,9 @@ struct RegistryInner {
     idle_gen: u64,
     /// Whether an idle-shutdown timer task is currently armed.
     idle_armed: bool,
+    /// Config-watch poll interval (tests override; production default
+    /// is `config_file::CONFIG_WATCH_INTERVAL`, 2s).
+    config_watch_interval: Duration,
 }
 
 /// What scheduling the idle shutdown decided, to act on after the
@@ -548,6 +584,7 @@ impl Registry {
                 ),
                 idle_gen: 0,
                 idle_armed: false,
+                config_watch_interval: crate::config_file::CONFIG_WATCH_INTERVAL,
             })),
             data_dir,
             db_pool: Arc::new(DbPool::new()),
@@ -612,6 +649,11 @@ impl Registry {
     /// shut-down-immediately when the registry goes idle.
     pub fn set_idle_shutdown_delay(&self, delay: Duration) {
         self.lock().idle_shutdown_delay = delay;
+    }
+
+    /// Overrides the config-watch poll interval (tests).
+    pub fn set_config_watch_interval(&self, interval: Duration) {
+        self.lock().config_watch_interval = interval;
     }
 
     /// The creation-hold window.
@@ -936,10 +978,15 @@ impl Registry {
         // its own config; this guards direct proto entry.
         let mut effective_args = args.clone();
         let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
+        let mut watch_ctx: Option<ConfigWatchCtx> = None;
         let config = if file_mode {
-            let loaded = match crate::config_file::load_workspace_config(
+            let discovery = crate::config_file::DiscoveryEnv::from_process_env();
+            let enrich = crate::config_enrich::EnrichEnv::from_process(&args.env, &discovery);
+            let loaded = match crate::config_enrich::load_workspace_config_enriched(
                 Path::new(key),
                 Path::new(&args.data_dir),
+                &discovery,
+                &enrich,
             ) {
                 Ok(loaded) => loaded,
                 Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
@@ -947,7 +994,16 @@ impl Registry {
             for warning in &loaded.warnings {
                 eprintln!("Config warning: {warning}");
             }
+            watch_ctx = Some(ConfigWatchCtx {
+                working: PathBuf::from(key),
+                data_dir: PathBuf::from(&args.data_dir),
+                discovery,
+                enrich,
+                discovered_paths: loaded.discovered_paths.clone(),
+                fingerprint: crate::config_file::fingerprint_paths(&loaded.discovered_paths),
+            });
             effective_args.config = Some(loaded.value.clone());
+            effective_args.agents = loaded.agents.clone();
             ConfigSnapshot::from_value(loaded.value)
         } else {
             let config = ConfigSnapshot::new(args.config.clone());
@@ -989,6 +1045,8 @@ impl Registry {
             run_cancels: Vec::new(),
             claim_ended_hooks: Vec::new(),
             auto_approved_sessions: HashSet::new(),
+            config_watch: None,
+            pinned_models: HashMap::new(),
         };
 
         let mut inner = self.lock();
@@ -1027,12 +1085,133 @@ impl Registry {
             }
         }
         let grace = inner.create_grace;
+        let watch_interval = inner.config_watch_interval;
         let mut ws = ws;
         let arm = ws.register_client(client_id, grace);
         let out = ws.to_proto();
         inner.path_index.insert(key.to_string(), out.id.clone());
         inner.workspaces.insert(out.id.clone(), ws);
+        let workspace_id = out.id.clone();
+        drop(inner);
+        if let Some(ctx) = watch_ctx {
+            self.spawn_config_watcher(&workspace_id, ctx, watch_interval);
+        }
         (Ok(out), arm.into_iter().collect())
+    }
+
+    /// Starts the per-workspace config file watcher (file mode only):
+    /// polls the discovered config paths every `interval`, hot-applies
+    /// valid edits, and keeps the last-good config on invalid ones
+    /// (warning on stderr, Go `ReloadFromDisk` parity). The task is
+    /// cancelled+aborted by `Workspace::shutdown`; without a tokio
+    /// runtime no task is spawned (synchronous embedders).
+    fn spawn_config_watcher(&self, workspace_id: &str, ctx: ConfigWatchCtx, interval: Duration) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let token = crate::supervisor::CancellationToken::new();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct FinishGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let registry = self.clone();
+        let ws_id = workspace_id.to_string();
+        let token2 = token.clone();
+        let finished2 = finished.clone();
+        let join = handle.spawn(async move {
+            let _guard = FinishGuard(finished2);
+            let mut paths = ctx.discovered_paths.clone();
+            let mut fingerprint = ctx.fingerprint.clone();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = token2.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if token2.is_cancelled() {
+                    break;
+                }
+                let working = ctx.working.clone();
+                let data_dir = ctx.data_dir.clone();
+                let discovery = ctx.discovery.clone();
+                let enrich = ctx.enrich.clone();
+                let prev = fingerprint.clone();
+                let tick_paths = paths.clone();
+                let polled = tokio::task::spawn_blocking(move || {
+                    crate::config_file::config_watch_tick(
+                        &working,
+                        &data_dir,
+                        &discovery,
+                        &enrich,
+                        &prev,
+                        &tick_paths,
+                    )
+                })
+                .await;
+                let (tick, next) = match polled {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                fingerprint = next;
+                match tick {
+                    crate::config_file::ConfigWatchTick::Reloaded(loaded) => {
+                        paths = loaded.discovered_paths.clone();
+                        registry.apply_config_reload(&ws_id, *loaded);
+                    }
+                    crate::config_file::ConfigWatchTick::KeptLastGood(e) => {
+                        eprintln!("Config warning: reload failed, keeping previous config: {e}");
+                    }
+                    crate::config_file::ConfigWatchTick::Unchanged => {}
+                }
+            }
+        });
+        let mut inner = self.lock();
+        if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
+            ws.config_watch = Some(ConfigWatchHandle {
+                cancel: token,
+                handle: join,
+                finished,
+            });
+        }
+    }
+
+    /// Applies one watcher reload: swaps the snapshot and agents map,
+    /// re-applying model choices pinned in this instance (Go
+    /// `ReloadFromDisk` override overlay). A workspace that has
+    /// already been torn down ignores the reload.
+    pub fn apply_config_reload(
+        &self,
+        workspace_id: &str,
+        loaded: crate::config_file::LoadedConfig,
+    ) {
+        for warning in &loaded.warnings {
+            eprintln!("Config warning: {warning}");
+        }
+        let mut inner = self.lock();
+        if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
+            let mut config = ConfigSnapshot::from_value(loaded.value);
+            for (kind, model) in &ws.pinned_models {
+                config.set(&format!("models.{kind}"), model.clone());
+            }
+            ws.config = config;
+            ws.proto.agents = loaded.agents.clone();
+        }
+    }
+
+    /// Test observability: the watch task's finished flag, when a
+    /// watcher is running for `workspace_id`.
+    #[cfg(test)]
+    fn config_watch_finished_flag(
+        &self,
+        workspace_id: &str,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.lock()
+            .workspaces
+            .get(workspace_id)
+            .and_then(|ws| ws.config_watch.as_ref().map(|w| w.finished.clone()))
     }
 
     /// Returns the proto view of workspace `id`.
@@ -1847,6 +2026,8 @@ impl Registry {
             .workspaces
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
+        ws.pinned_models
+            .insert(model_type.to_string(), model.clone());
         ws.config.apply_model(model_type, model);
         Ok(())
     }
@@ -2426,6 +2607,7 @@ mod tests {
             "CRUSH_GLOBAL_CONFIG",
             "CRUSH_GLOBAL_DATA",
             "CRUSH_DATA_DIR",
+            "CRUSH_SUPERVISOR_CONFIG_FILE",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -2436,16 +2618,18 @@ mod tests {
         set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
         set("CRUSH_GLOBAL_DATA", &root.join("global-data"));
         unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
 
         let client_id = "550e8400-e29b-41d4-a716-446655440000";
         let registry = Registry::new(PathBuf::new());
 
-        // Default (switch off): carried snapshot wins, disk ignored.
+        // Explicit =0 restores snapshot mode: carried snapshot wins.
         let created = registry
             .create(proto::Workspace {
                 path: project.display().to_string(),
                 client_id: client_id.to_string(),
                 config: Some(serde_json::json!({"marker": "from-snapshot"})),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 ..Default::default()
             })
             .expect("snapshot-mode create");
@@ -2483,6 +2667,166 @@ mod tests {
             Some(project.join(".crush").display().to_string()).as_deref()
         );
 
+        registry
+            .delete(&created.id, client_id)
+            .expect("delete file-mode workspace");
+
+        // Step-1b cutover flip: no env entry at all now defaults to
+        // file mode (disk wins over the carried snapshot).
+        let created = registry
+            .create(proto::Workspace {
+                path: project.display().to_string(),
+                client_id: client_id.to_string(),
+                config: Some(serde_json::json!({"marker": "from-snapshot"})),
+                ..Default::default()
+            })
+            .expect("default file-mode create");
+        assert_eq!(
+            created.config.as_ref().and_then(|c| c.get("marker")),
+            Some(&serde_json::json!("from-disk")),
+            "default must be file mode after the flip: {:?}",
+            created.config
+        );
+        registry
+            .delete(&created.id, client_id)
+            .expect("delete default-mode workspace");
+
+        for (key, old) in saved {
+            match old {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops() {
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let unique = format!("crush-sup-cfgwatch-{}-{}", std::process::id(), new_uuid());
+        let root = std::env::temp_dir().join(&unique);
+        let project = root.join("project");
+        let home = root.join("home");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let cfg = project.join("crush.json");
+        std::fs::write(&cfg, r#"{"marker":"v1"}"#).expect("seed config");
+
+        let keys = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CRUSH_GLOBAL_CONFIG",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_DATA_DIR",
+            "CRUSH_SUPERVISOR_CONFIG_FILE",
+            "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let set = |k: &str, v: &Path| unsafe { std::env::set_var(k, v) };
+        set("HOME", &home);
+        set("XDG_CONFIG_HOME", &root.join("xdg-config"));
+        set("XDG_DATA_HOME", &root.join("xdg-data"));
+        set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
+        set("CRUSH_GLOBAL_DATA", &root.join("global-data"));
+        unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
+        // Offline-deterministic: embedded catalog, no sync fetch stall.
+        unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
+
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+        let registry = Registry::new(PathBuf::new());
+        registry.set_config_watch_interval(Duration::from_millis(10));
+        let created = registry
+            .create(proto::Workspace {
+                path: project.display().to_string(),
+                client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()],
+                ..Default::default()
+            })
+            .expect("file-mode create spawns watcher");
+        let ws_id = created.id.clone();
+        let finished = registry
+            .config_watch_finished_flag(&ws_id)
+            .expect("watch task running");
+
+        let marker_of = |id: &str| -> Option<String> {
+            registry
+                .get(id)
+                .ok()?
+                .config?
+                .get("marker")?
+                .as_str()
+                .map(str::to_string)
+        };
+        async fn wait_marker(registry: &Registry, ws_id: &str, want: &str) -> Option<String> {
+            for _ in 0..2000 {
+                if let Ok(ws) = registry.get(ws_id)
+                    && let Some(config) = &ws.config
+                    && config.get("marker").and_then(Value::as_str) == Some(want)
+                {
+                    return Some(want.to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            None
+        }
+        assert_eq!(marker_of(&ws_id).as_deref(), Some("v1"));
+
+        // Pin a model choice in this instance, then a valid edit must
+        // hot-apply without losing the pin (Go reload overlay parity).
+        registry
+            .config_apply_model(
+                &ws_id,
+                "large",
+                &serde_json::json!({"provider": "pinned", "model": "choice"}),
+            )
+            .expect("pin model");
+        std::fs::write(&cfg, r#"{"marker":"v2"}"#).expect("edit v2");
+        assert_eq!(
+            wait_marker(&registry, &ws_id, "v2").await.as_deref(),
+            Some("v2"),
+            "valid edit hot-reloads"
+        );
+        let after = registry.get(&ws_id).expect("get after reload");
+        assert_eq!(
+            after
+                .config
+                .as_ref()
+                .and_then(|c| c["models"]["large"]["model"].as_str()),
+            Some("choice"),
+            "pinned model survives reload: {:?}",
+            after.config
+        );
+
+        // Invalid edit keeps the last-good config.
+        std::fs::write(&cfg, "{broken").expect("break config");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            marker_of(&ws_id).as_deref(),
+            Some("v2"),
+            "invalid edit keeps last-good"
+        );
+
+        // Teardown cancels the watch task (no leaked tasks).
+        registry
+            .delete(&ws_id, client_id)
+            .expect("delete workspace");
+        let mut stopped = false;
+        for _ in 0..2000 {
+            if finished.load(std::sync::atomic::Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "watch task must finish after teardown");
+        // Let any in-flight blocking reload settle so the test runtime
+        // drops cleanly (abort does not kill blocking work).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
         for (key, old) in saved {
             match old {
                 Some(v) => unsafe { std::env::set_var(key, v) },
@@ -2506,7 +2850,10 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["SECRET=hunter2".to_string()],
+                env: vec![
+                    "SECRET=hunter2".to_string(),
+                    "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string(),
+                ],
                 ..Default::default()
             })
             .expect("create workspace");
@@ -2526,7 +2873,10 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["OTHER=1".to_string()],
+                env: vec![
+                    "OTHER=1".to_string(),
+                    "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string(),
+                ],
                 ..Default::default()
             })
             .expect("duplicate create joins");
@@ -2534,7 +2884,13 @@ mod tests {
         assert!(dup.env.is_empty());
         let inner = registry.lock();
         let ws = inner.workspaces.get(&created.id).expect("live workspace");
-        assert_eq!(ws.proto.env, vec!["SECRET=hunter2".to_string()]);
+        assert_eq!(
+            ws.proto.env,
+            vec![
+                "SECRET=hunter2".to_string(),
+                "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()
+            ]
+        );
         drop(inner);
         registry.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2562,6 +2918,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(bad_hooks),
                 ..Default::default()
             })
@@ -2575,6 +2932,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(serde_json::json!({
                     "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
                 })),
@@ -2630,6 +2988,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(serde_json::json!({
                     "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
                 })),
@@ -2643,6 +3002,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(serde_json::json!({
                     "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
                 })),
@@ -2670,6 +3030,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(serde_json::json!({
                     "hooks": {"PreToolUse": [{"command": "echo y", "matcher": "(?i)SHELL"}]}
                 })),
@@ -2728,6 +3089,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: LIFECYCLE_CLIENT.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 ..Default::default()
             })
             .expect("create lifecycle workspace")
@@ -2980,6 +3342,7 @@ mod tests {
             reg_b.create(proto::Workspace {
                 path: dir_b.display().to_string(),
                 client_id: CLIENT_B.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 ..Default::default()
             })
         });
@@ -3038,6 +3401,8 @@ mod tests {
                 run_cancels: Vec::new(),
                 claim_ended_hooks: Vec::new(),
                 auto_approved_sessions: HashSet::new(),
+                config_watch: None,
+                pinned_models: HashMap::new(),
             };
             inner.path_index.insert(key.clone(), x_id.clone());
             inner.workspaces.insert(x_id.clone(), ws);
@@ -3178,6 +3543,7 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440003".to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config: Some(serde_json::json!({
                     "mcp": {"remote": {"type": "http", "url": "http://127.0.0.1:9/mcp", "oauth": true}}
                 })),

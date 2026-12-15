@@ -224,6 +224,11 @@ pub struct LoadedConfig {
     /// Non-fatal diagnostics (ignored `crushrc`, deprecated
     /// `options.working_dir`, an ignored workspace merge, ...).
     pub warnings: Vec<String>,
+    /// Enriched agents map (`SetupAgents` wire shape), populated by
+    /// Task 3 enrichment in file mode; `None` in the pure loader and
+    /// whenever Go's `Load` returns before `SetupAgents` (no enabled
+    /// provider configured).
+    pub agents: Option<std::collections::BTreeMap<String, crate::proto::AgentDef>>,
 }
 
 impl std::fmt::Debug for LoadedConfig {
@@ -235,7 +240,105 @@ impl std::fmt::Debug for LoadedConfig {
             .field("loaded_paths", &self.loaded_paths)
             .field("discovered_paths", &self.discovered_paths)
             .field("warnings", &self.warnings)
+            .field(
+                "agents",
+                &self
+                    .agents
+                    .as_ref()
+                    .map(|agents| agents.keys().collect::<Vec<_>>()),
+            )
             .finish()
+    }
+}
+
+/// Poll interval of the per-workspace config file watcher (Task 3).
+/// Mirrors Go `WatchAgents`' 2s default poll (`agentwatch.go:24`).
+pub const CONFIG_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One tracked config path's stat fingerprint (Go
+/// `captureStalenessSnapshot` parity: existence + size + mtime).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub path: PathBuf,
+    /// `(len, mtime, sha256(content))` when the path exists as a
+    /// file; `None` when it does not (or cannot be stat'ed/read).
+    /// The content hash is a superset of Go's size+mtime fingerprint:
+    /// it also catches same-size edits landing within one mtime tick.
+    pub state: Option<(u64, std::time::SystemTime, [u8; 32])>,
+}
+
+/// Fingerprints `paths` in order (duplicate paths collapse to their
+/// first occurrence, as Go's staleness snapshot dedups).
+pub fn fingerprint_paths(paths: &[PathBuf]) -> Vec<FileFingerprint> {
+    let mut seen: Vec<&Path> = Vec::new();
+    let mut out = Vec::new();
+    for path in paths {
+        if seen.contains(&path.as_path()) {
+            continue;
+        }
+        seen.push(path.as_path());
+        let state = std::fs::metadata(path).ok().and_then(|md| {
+            if !md.is_file() {
+                return None;
+            }
+            let mtime = md.modified().ok()?;
+            let bytes = std::fs::read(path).ok()?;
+            use sha2::Digest;
+            let hash: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+            Some((md.len(), mtime, hash))
+        });
+        out.push(FileFingerprint {
+            path: path.clone(),
+            state,
+        });
+    }
+    out
+}
+
+/// Outcome of one watcher poll (see [`config_watch_tick`]).
+#[derive(Debug)]
+pub enum ConfigWatchTick {
+    /// No tracked file changed.
+    Unchanged,
+    /// A valid edit reloaded and enriched; carries the fresh config.
+    Reloaded(Box<LoadedConfig>),
+    /// An edit failed to load; the last-good config stays live. The
+    /// string is the loader error (Go parity: `ReloadFromDisk` error
+    /// logged by the watcher callback, store state rolled back).
+    KeptLastGood(String),
+}
+
+/// One watcher poll: fingerprint `paths`; when unchanged report
+/// [`ConfigWatchTick::Unchanged`]. When changed, adopt the new
+/// fingerprint **before** attempting the reload (Go `WatchAgents`:
+/// a broken file cannot hot-loop), re-run the enriched load, and
+/// report the outcome. Returns the fingerprint to compare against on
+/// the next poll (the reloaded config's discovered paths on success).
+pub fn config_watch_tick(
+    working_dir: &Path,
+    data_dir: &Path,
+    discovery: &DiscoveryEnv,
+    enrich: &crate::config_enrich::EnrichEnv,
+    previous: &[FileFingerprint],
+    paths: &[PathBuf],
+) -> (ConfigWatchTick, Vec<FileFingerprint>) {
+    let current = fingerprint_paths(paths);
+    if current == previous {
+        return (ConfigWatchTick::Unchanged, previous.to_vec());
+    }
+    // Adopt the new fingerprint before reloading (Go `WatchAgents`:
+    // a broken file must not hot-loop the reload on every tick).
+    match crate::config_enrich::load_workspace_config_enriched(
+        working_dir,
+        data_dir,
+        discovery,
+        enrich,
+    ) {
+        Ok(loaded) => {
+            let next = fingerprint_paths(&loaded.discovered_paths);
+            (ConfigWatchTick::Reloaded(Box::new(loaded)), next)
+        }
+        Err(e) => (ConfigWatchTick::KeptLastGood(e.to_string()), current),
     }
 }
 
@@ -480,6 +583,7 @@ pub fn load_workspace_config_with_env(
         loaded_paths,
         discovered_paths,
         warnings,
+        agents: None,
     })
 }
 
@@ -608,10 +712,16 @@ fn atomic_write_file_impl(
 }
 
 /// Whether a `CRUSH_SUPERVISOR_CONFIG_FILE` value enables Rust
-/// file loading. Mirrors Go `strconv.ParseBool` accepted values;
-/// unset, empty, or unparseable is off (the Task-2 default).
+/// file loading. Step-1b cutover (Task 3): the default is **on** —
+/// unset, empty, or unparseable enables file loading; only an
+/// explicit ParseBool false (`0`, `f`, `F`, `FALSE`, `false`,
+/// `False`) restores snapshot mode. Mirrors the Go gate in
+/// `internal/cmd/root.go`.
 pub fn config_file_mode_enabled_for_value(value: Option<&str>) -> bool {
-    matches!(value, Some("1" | "t" | "T" | "TRUE" | "true" | "True"))
+    match value {
+        None => true,
+        Some(v) => parse_go_bool(v).unwrap_or(true),
+    }
 }
 
 /// [`write_config_field`] with an injectable temp-file writer
@@ -2323,11 +2433,16 @@ mod tests {
     #[test]
     fn config_file_cutover_switch_values() {
         for (value, expected) in [
-            (None, false),
-            (Some(""), false),
+            // Step-1b cutover: default ON; only explicit false is off.
+            (None, true),
+            (Some(""), true),
             (Some("0"), false),
             (Some("false"), false),
-            (Some("bogus"), false),
+            (Some("False"), false),
+            (Some("FALSE"), false),
+            (Some("f"), false),
+            (Some("F"), false),
+            (Some("bogus"), true),
             (Some("1"), true),
             (Some("true"), true),
             (Some("True"), true),
