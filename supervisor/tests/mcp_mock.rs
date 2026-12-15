@@ -1666,6 +1666,7 @@ async fn forced_start_races_start_pass_without_orphan() {
 #[derive(Default)]
 struct HttpCaptured {
     method: String,
+    path: String,
     headers: Vec<(String, String)>,
     body: Value,
 }
@@ -1705,6 +1706,7 @@ impl HttpMock {
             .iter()
             .map(|c| HttpCaptured {
                 method: c.method.clone(),
+                path: c.path.clone(),
                 headers: c.headers.clone(),
                 body: c.body.clone(),
             })
@@ -1800,6 +1802,7 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                 };
                 let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
                 let mut method = String::new();
+                let mut path = String::new();
                 let mut headers: Vec<(String, String)> = Vec::new();
                 let mut content_length = 0usize;
                 for (i, line) in head.lines().enumerate() {
@@ -1807,6 +1810,11 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                         method = line
                             .split_whitespace()
                             .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        path = line
+                            .split_whitespace()
+                            .nth(1)
                             .unwrap_or_default()
                             .to_string();
                     } else if let Some((k, v)) = line.split_once(':') {
@@ -1828,6 +1836,7 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                 let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 conn.requests.lock().expect("captures").push(HttpCaptured {
                     method: method.clone(),
+                    path: path.clone(),
                     headers,
                     body: body.clone(),
                 });
@@ -2576,5 +2585,546 @@ async fn mcp_http_sse_empty_data_frame_skipped() {
         .expect("notification arrives")
         .expect("open");
     assert_eq!(note["method"], "notifications/logging/message");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+// --- Legacy SSE transport mock (Task 2) ---
+//
+// Loopback server speaking the 2024-11-05 SSE transport: GET opens
+// the stream and announces a relative endpoint
+// (`event: endpoint`, data `/messages?sessionid=abc123`); POSTs to
+// that endpoint get 202 and their JSON-RPC responses are pushed as
+// `event: message` frames on the GET stream.
+
+#[derive(Clone, Copy, PartialEq)]
+enum SseMockMode {
+    Normal,
+    BadFirstEvent,
+    BadEndpointUrl,
+}
+
+struct SseMock {
+    url: String,
+    requests: Arc<Mutex<Vec<HttpCaptured>>>,
+    mode: SseMockMode,
+    post_status: std::sync::atomic::AtomicU64,
+    extra_tool: Arc<AtomicBool>,
+    get_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+    get_eof: Arc<AtomicBool>,
+}
+
+impl SseMock {
+    fn captured(&self) -> Vec<HttpCaptured> {
+        self.requests
+            .lock()
+            .expect("captures")
+            .iter()
+            .map(|c| HttpCaptured {
+                method: c.method.clone(),
+                path: c.path.clone(),
+                headers: c.headers.clone(),
+                body: c.body.clone(),
+            })
+            .collect()
+    }
+
+    async fn push_frame(&self, frame: &str) {
+        let mut guard = self.get_writer.lock().await;
+        let writer = guard.as_mut().expect("GET stream open");
+        writer
+            .write_all(frame.as_bytes())
+            .await
+            .expect("push frame");
+        writer.flush().await.expect("flush frame");
+    }
+
+    async fn push_value(&self, value: &Value) {
+        self.push_frame(&format!("event: message\ndata: {value}\n\n"))
+            .await;
+    }
+
+    async fn wait_get_open(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.get_writer.lock().await.is_some() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "mock SSE GET never opened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+async fn wait_sse_requests(
+    mock: &SseMock,
+    pred: impl Fn(&HttpCaptured) -> bool,
+    what: &str,
+) -> HttpCaptured {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(found) = mock.captured().into_iter().find(|c| pred(c)) {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "sse mock never observed {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn spawn_sse_mock(mode: SseMockMode) -> Arc<SseMock> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sse mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let state = Arc::new(SseMock {
+        url: format!("http://{addr}/sse"),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        mode,
+        post_status: std::sync::atomic::AtomicU64::new(202),
+        extra_tool: Arc::new(AtomicBool::new(false)),
+        get_writer: Arc::new(tokio::sync::Mutex::new(None)),
+        get_eof: Arc::new(AtomicBool::new(false)),
+    });
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let conn = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = (0..buf.len().saturating_sub(3))
+                                .find(|&i| &buf[i..i + 4] == b"\r\n\r\n")
+                            {
+                                break pos + 4;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let mut method = String::new();
+                let mut path = String::new();
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut content_length = 0usize;
+                for (i, line) in head.lines().enumerate() {
+                    if i == 0 {
+                        method = line
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        path = line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                    } else if let Some((k, v)) = line.split_once(':') {
+                        let name = k.trim().to_ascii_lowercase();
+                        let value = v.trim().to_string();
+                        if name == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                while buf.len() < head_end + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body_bytes = &buf[head_end..(head_end + content_length).min(buf.len())];
+                let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                conn.requests.lock().expect("captures").push(HttpCaptured {
+                    method: method.clone(),
+                    path: path.clone(),
+                    headers,
+                    body: body.clone(),
+                });
+
+                if method == "GET" {
+                    let first = match conn.mode {
+                        SseMockMode::BadFirstEvent => {
+                            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\",\"params\":{}}\n\n"
+                        }
+                        SseMockMode::BadEndpointUrl => "event: endpoint\ndata: http://[::1\n\n",
+                        SseMockMode::Normal => {
+                            "event: endpoint\ndata: /messages?sessionid=abc123\n\n"
+                        }
+                    };
+                    let head_resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n{first}"
+                    );
+                    if sock.write_all(head_resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    let (mut read_half, write_half) = sock.into_split();
+                    *conn.get_writer.lock().await = Some(write_half);
+                    let eof = Arc::clone(&conn.get_eof);
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 1024];
+                        loop {
+                            match read_half.read(&mut b).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        eof.store(true, Ordering::SeqCst);
+                    });
+                    return;
+                }
+
+                // POST to the announced endpoint.
+                let status = conn.post_status.load(Ordering::SeqCst) as u16;
+                let resp_head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp_head.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                if status != 202 {
+                    return;
+                }
+                let m = body["method"].as_str().unwrap_or_default().to_string();
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                if m.is_empty() || id == Value::Null {
+                    return; // notification/response: no reply frame
+                }
+                let result: Value = match m.as_str() {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {
+                            "tools": {"listChanged": true},
+                            "prompts": {},
+                            "resources": {},
+                        },
+                        "serverInfo": {"name": "ssemock", "version": "1.0.0"},
+                    }),
+                    "tools/list" => json!({
+                        "tools": http_tools(conn.extra_tool.load(Ordering::SeqCst))
+                    }),
+                    "tools/call" => json!({
+                        "content": [{
+                            "type": "text",
+                            "text": body["params"]["arguments"]["text"].as_str().unwrap_or_default(),
+                        }],
+                        "isError": false,
+                    }),
+                    "ping" => json!({}),
+                    "prompts/list" => json!({"prompts": []}),
+                    "resources/list" => json!({"resources": []}),
+                    _ => json!({}),
+                };
+                conn.push_value(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                    .await;
+            });
+        }
+    });
+    state
+}
+
+fn sse_snapshot(mock: &SseMock, headers: &Value) -> ConfigSnapshot {
+    ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "sse",
+                "url": mock.url,
+                "headers": headers,
+                "timeout": 5,
+            }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn mcp_sse_endpoint_relative_and_echo_call() {
+    // SAFETY: unique var name for this test.
+    unsafe { std::env::set_var("CRUSH_MCP_SSE_TEST_TOKEN", "tok-sse") };
+    let mock = spawn_sse_mock(SseMockMode::Normal).await;
+    let snap = sse_snapshot(
+        &mock,
+        &json!({"Authorization": "Bearer ${CRUSH_MCP_SSE_TEST_TOKEN}"}),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    let token = CancellationToken::new();
+    let result = manager
+        .call_tool("remote", "echo", &json!({"text": "hello sse"}), &token)
+        .await
+        .expect("sse echo call");
+    assert_eq!(result.content, "hello sse");
+
+    // GET carried config headers + SSE accept.
+    let get = wait_sse_requests(&mock, |c| c.method == "GET", "GET stream").await;
+    assert_eq!(
+        get.header("authorization"),
+        Some("Bearer tok-sse"),
+        "GET headers: {:?}",
+        get.headers
+    );
+    assert_eq!(get.header("accept"), Some("text/event-stream"));
+
+    // POSTs went to the announced endpoint resolved against the
+    // configured URL, carrying config headers + JSON content type.
+    let init = wait_sse_requests(
+        &mock,
+        |c| c.body["method"] == "initialize",
+        "initialize POST",
+    )
+    .await;
+    assert_eq!(
+        init.path, "/messages?sessionid=abc123",
+        "POSTs go to the announced endpoint (relative resolved against configured URL)"
+    );
+    assert_eq!(
+        init.header("authorization"),
+        Some("Bearer tok-sse"),
+        "POST headers: {:?}",
+        init.headers
+    );
+    assert_eq!(init.header("content-type"), Some("application/json"));
+    let captured = mock.captured();
+    for post in captured.iter().filter(|c| c.method == "POST") {
+        assert_eq!(
+            post.header("authorization"),
+            Some("Bearer tok-sse"),
+            "POST headers: {:?}",
+            post.headers
+        );
+    }
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_sse_get_notification_list_changed_refreshes() {
+    let mock = spawn_sse_mock(SseMockMode::Normal).await;
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let names: Vec<String> = manager
+        .tools("remote")
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert_eq!(names, vec!["echo".to_string()]);
+
+    let watcher_manager = manager.clone();
+    let mut rx = manager
+        .subscribe_notifications("remote")
+        .expect("subscription");
+    let watcher = tokio::spawn(async move {
+        while let Ok(note) = rx.recv().await {
+            if note["method"] == "notifications/tools/list_changed" {
+                let token = CancellationToken::new();
+                let _ = watcher_manager.list_tools("remote", &token).await;
+            }
+        }
+    });
+
+    mock.wait_get_open().await;
+    mock.extra_tool.store(true, Ordering::SeqCst);
+    mock.push_value(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed",
+        "params": {},
+    }))
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let names: Vec<String> = manager
+            .tools("remote")
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        if names.iter().any(|n| n == "extra") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "defs never refreshed over SSE: {names:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Same session: exactly one GET stream, still Ready.
+    let gets = mock.captured().iter().filter(|c| c.method == "GET").count();
+    assert_eq!(gets, 1, "refresh reused the SSE stream");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    watcher.abort();
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_sse_teardown_cancels_get_stream() {
+    let mock = spawn_sse_mock(SseMockMode::Normal).await;
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    mock.wait_get_open().await;
+    let token = CancellationToken::new();
+    let result = manager
+        .call_tool("remote", "echo", &json!({"text": "bye"}), &token)
+        .await
+        .expect("echo");
+    assert_eq!(result.content, "bye");
+    let posts_before = mock
+        .captured()
+        .iter()
+        .filter(|c| c.method == "POST")
+        .count();
+
+    let started = Instant::now();
+    manager.shutdown_all(Duration::from_secs(2)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "teardown bounded: {:?}",
+        started.elapsed()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !mock.get_eof.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "GET stream was not cancelled on teardown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let posts_after = mock
+        .captured()
+        .iter()
+        .filter(|c| c.method == "POST")
+        .count();
+    assert_eq!(posts_before, posts_after, "no POSTs after teardown");
+    let deletes = mock
+        .captured()
+        .iter()
+        .filter(|c| c.method == "DELETE")
+        .count();
+    assert_eq!(deletes, 0, "legacy SSE has no DELETE");
+}
+
+#[tokio::test]
+async fn mcp_sse_malformed_first_event_fails_cleanly() {
+    let mock = spawn_sse_mock(SseMockMode::BadFirstEvent).await;
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    let started = Instant::now();
+    manager.start_all(&snap).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no hang on malformed first event"
+    );
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("missing endpoint"),
+        "endpoint error named: {err_text}"
+    );
+    // A follow-up call errors cleanly rather than hanging.
+    let token = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.call_tool("remote", "echo", &json!({}), &token),
+    )
+    .await
+    .expect("call must not hang")
+    .expect_err("malformed-endpoint server must not be callable");
+    assert!(!err.to_string().is_empty());
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_sse_bad_endpoint_url_fails_cleanly() {
+    let mock = spawn_sse_mock(SseMockMode::BadEndpointUrl).await;
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("missing endpoint"),
+        "endpoint error named: {err_text}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_sse_post_non202_fails_cleanly() {
+    let mock = spawn_sse_mock(SseMockMode::Normal).await;
+    mock.post_status.store(500, Ordering::SeqCst);
+    let snap = sse_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("failed to write"),
+        "POST failure named: {err_text}"
+    );
+    let token = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.call_tool("remote", "echo", &json!({}), &token),
+    )
+    .await
+    .expect("call must not hang")
+    .expect_err("500-POST server must not be callable");
+    assert!(!err.to_string().is_empty());
+    let inits = mock
+        .captured()
+        .iter()
+        .filter(|c| c.body["method"] == "initialize")
+        .count();
+    assert!(inits <= 2, "no retry storm on POST 500: {inits} attempts");
     manager.shutdown_all(Duration::from_secs(2)).await;
 }

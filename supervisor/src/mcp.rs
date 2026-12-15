@@ -37,8 +37,12 @@
 //!   responses feeding the shared incoming dispatch, a standalone
 //!   GET stream for server-initiated messages, and a best-effort
 //!   DELETE on teardown. The legacy SSE transport (`type:"sse"`,
-//!   Go `MCPSSE`) remains unsupported and lands in Failed with an
-//!   explicit unsupported-transport error.
+//!   Go `MCPSSE`) is implemented on the same trait: a hanging GET
+//!   whose first `endpoint` event names the POST target (relative
+//!   values resolve against the configured URL), `message` events
+//!   feed the shared incoming dispatch, POSTs expect 202, and
+//!   teardown cancels the GET stream (no DELETE — the legacy
+//!   protocol has none).
 //! - Tools/list filtering (enabled/disabled lists) and
 //!   `toolResultFromCall` media folding mirror Go (`tools.go`).
 //! - Channels (Go `channel.go`): a server that both declares the
@@ -309,7 +313,7 @@ impl std::fmt::Display for McpError {
             McpError::UnsupportedTransport { server, transport } => {
                 write!(
                     f,
-                    "unsupported mcp type: {transport} for server '{server}' (stdio and streamable http supported)"
+                    "unsupported mcp type: {transport} for server '{server}' (stdio, http and sse supported)"
                 )
             }
             McpError::InvalidConfig(msg) => write!(f, "{msg}"),
@@ -460,6 +464,11 @@ impl McpServerConfig {
     /// True when this config names a streamable HTTP server.
     pub fn is_http(&self) -> bool {
         self.effective_transport() == "http"
+    }
+
+    /// True when this config names a legacy SSE server.
+    pub fn is_sse(&self) -> bool {
+        self.effective_transport() == "sse"
     }
 
     /// Per-server timeout, mirroring Go `mcpTimeout`: configured
@@ -2268,7 +2277,7 @@ impl McpManager {
                 state == McpState::Ready
             } else if config.oauth {
                 state == McpState::NeedsAuth
-            } else if config.is_http() {
+            } else if config.is_http() || config.is_sse() {
                 state == McpState::Ready
             } else {
                 state == McpState::Failed
@@ -2347,7 +2356,7 @@ impl McpManager {
                 session.set_state(McpState::Disabled, None);
                 continue;
             }
-            if !config.is_stdio() && !config.is_http() {
+            if !config.is_stdio() && !config.is_http() && !config.is_sse() {
                 let transport = config.effective_transport().to_string();
                 let err = McpError::UnsupportedTransport {
                     server: name.clone(),
@@ -2365,11 +2374,11 @@ impl McpManager {
                     session.set_state(McpState::Failed, Some(err.to_string()));
                 }
                 eprintln!(
-                    "MCP server {name}: unsupported transport (stdio and streamable http are supported)"
+                    "MCP server {name}: unsupported transport (stdio, streamable http and legacy sse are supported)"
                 );
                 continue;
             }
-            if config.is_http() && config.oauth {
+            if (config.is_http() || config.is_sse()) && config.oauth {
                 // Go parks OAuth HTTP servers without a usable
                 // token in StateNeedsAuth; the OAuth flow rides
                 // on a later task, so Task 1 keeps the park (the
@@ -2387,11 +2396,15 @@ impl McpManager {
                 );
                 continue;
             }
-            if config.is_http() && config.url.trim().is_empty() {
-                session.set_state(
-                    McpState::Failed,
-                    Some("mcp http config requires a non-empty 'url' field".to_string()),
-                );
+            if (config.is_http() || config.is_sse()) && config.url.trim().is_empty() {
+                // Go `init.go` texts: http branch mirrors the stdio
+                // command wording; sse is Go's exact MCPSSE error.
+                let msg = if config.is_sse() {
+                    "mcp sse config requires a non-empty 'url' field"
+                } else {
+                    "mcp http config requires a non-empty 'url' field"
+                };
+                session.set_state(McpState::Failed, Some(msg.to_string()));
                 continue;
             }
 
@@ -2551,8 +2564,8 @@ impl McpManager {
         if session.is_dead() {
             return Err(McpError::NotAvailable(name.to_string()));
         }
-        let connectable =
-            session.config.is_stdio() || (session.config.is_http() && !session.config.oauth);
+        let connectable = session.config.is_stdio()
+            || ((session.config.is_http() || session.config.is_sse()) && !session.config.oauth);
         if !connectable || session.config.disabled {
             let (state, error) = session.state_info();
             return Err(McpError::NotReady {
@@ -2923,7 +2936,7 @@ impl McpManager {
             self.inner.http_handshake_timeout_ms.clone(),
         ));
         lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
-        if !forced.is_stdio() && !forced.is_http() {
+        if !forced.is_stdio() && !forced.is_http() && !forced.is_sse() {
             let err = McpError::UnsupportedTransport {
                 server: name.to_string(),
                 transport: forced.effective_transport().to_string(),
@@ -2935,7 +2948,7 @@ impl McpManager {
             session.set_state(McpState::Failed, Some(err.to_string()));
             return Err(err);
         }
-        if forced.is_http() && forced.oauth {
+        if (forced.is_http() || forced.is_sse()) && forced.oauth {
             // OAuth flow deferred (Task 3): park like the start
             // pass and report Ok (Go's no-token path).
             session.set_state(
@@ -2944,10 +2957,13 @@ impl McpManager {
             );
             return Ok(());
         }
-        if forced.is_http() && forced.url.trim().is_empty() {
-            let err = McpError::InvalidConfig(
-                "mcp http config requires a non-empty 'url' field".to_string(),
-            );
+        if (forced.is_http() || forced.is_sse()) && forced.url.trim().is_empty() {
+            let msg = if forced.is_sse() {
+                "mcp sse config requires a non-empty 'url' field"
+            } else {
+                "mcp http config requires a non-empty 'url' field"
+            };
+            let err = McpError::InvalidConfig(msg.to_string());
             session.set_state(McpState::Failed, Some(err.to_string()));
             return Err(err);
         }
@@ -3829,7 +3845,22 @@ struct SseParser {
 }
 
 impl SseParser {
+    /// Message payloads only (streamable HTTP paths): unnamed or
+    /// `message` events with non-empty joined data. Empty-data
+    /// events (priming frames) dispatch nothing — Go skips them
+    /// (`streamable.go` processStream); feeding "" would fail decode.
     fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.feed_events(chunk)
+            .into_iter()
+            .filter(|(name, data)| (name.is_empty() || name == "message") && !data.is_empty())
+            .map(|(_, data)| data)
+            .collect()
+    }
+
+    /// All dispatched `(event-name, data)` pairs, including empty
+    /// data and non-message names (legacy SSE needs the leading
+    /// `endpoint` event verbatim).
+    fn feed_events(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
         self.buffer.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
@@ -3842,14 +3873,8 @@ impl SseParser {
             }
             let line = String::from_utf8_lossy(&line).into_owned();
             if line.is_empty() {
-                if self.event.is_empty() || self.event == "message" {
-                    let joined = self.data_lines.join("\n");
-                    // Empty-data events (priming frames) dispatch
-                    // nothing — Go skips them (`streamable.go`
-                    // processStream); feeding "" would fail decode.
-                    if !joined.is_empty() {
-                        out.push(joined);
-                    }
+                if !self.data_lines.is_empty() {
+                    out.push((self.event.clone(), self.data_lines.join("\n")));
                 }
                 self.data_lines.clear();
                 self.event.clear();
@@ -3878,19 +3903,328 @@ impl SseParser {
 /// `ReresolvedHeaders` parity); headers whose expansion is empty
 /// are omitted (Go `config.MCPConfig` parity). Expansion or parse
 /// failure fails the connect cleanly with no transport installed.
-async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
+/// Legacy SSE transport (2024-11-05; Go `SSEClientTransport`,
+/// `sse.go:407-565`): a hanging GET streams server→client
+/// `message` events, its first event must be `endpoint` naming
+/// the POST target, and client→server messages POST there
+/// expecting 202. Differences from streamable HTTP, per the Go
+/// oracle: no session-id/protocol-version headers (config headers
+/// ride every request via Go's `headerRoundTripper`), no DELETE
+/// on close (teardown cancels the GET body close, `sse.go:556-565`),
+/// and any 2xx POST status is success (`sse.go:550-552`).
+/// Endpoint values resolve against the configured URL with
+/// `Url::join` (Go `parsedURL.Parse`, `sse.go:452`) — relative
+/// values like `?sessionid=…` or `/messages?…` work. Stream EOF
+/// or a decode failure fails the session (Go's stream goroutine
+/// closes the connection, `sse.go:468-481`); empty-data frames are
+/// skipped (T1 priming parity). No reconnect (Go client has none).
+struct SseTransport {
+    client: reqwest::Client,
+    /// Announced POST endpoint (set once the endpoint event lands,
+    /// before the transport is installed).
+    endpoint: Mutex<reqwest::Url>,
+    headers: Vec<(String, String)>,
+    incoming_tx: mpsc::Sender<Value>,
+    cancel: CancellationToken,
+    session: std::sync::Weak<ServerSession>,
+    generation: u64,
+    handshake_timeout: Duration,
+}
+
+impl SseTransport {
+    fn fail_session(&self, reason: String) {
+        if let Some(session) = self.session.upgrade() {
+            mark_exited(&session, self.generation, reason);
+        }
+    }
+
+    /// Config headers (reserved names filtered) plus optional
+    /// Accept, applied to an async request builder.
+    fn apply_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        accept: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = req;
+        let mut pairs: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| !is_reserved_http_header(name))
+            .cloned()
+            .collect();
+        if let Some(accept) = accept {
+            pairs.push(("accept".to_string(), accept.to_string()));
+        }
+        for (name, value) in pairs {
+            match (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&value),
+            ) {
+                (Ok(n), Ok(v)) => req = req.header(n, v),
+                _ => eprintln!("MCP sse: skipping invalid config header {name:?}"),
+            }
+        }
+        req
+    }
+
+    async fn feed_incoming(&self, value: Value) -> Result<(), mpsc::error::SendError<Value>> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(mpsc::error::SendError(Value::Null)),
+            sent = self.incoming_tx.send(value) => sent,
+        }
+    }
+
+    /// Routes one dispatched SSE event; false stops the read loop.
+    async fn handle_event(&self, name: &str, data: &str) -> bool {
+        if !(name.is_empty() || name == "message") {
+            return true; // later endpoint/custom events: ignore
+        }
+        if data.is_empty() {
+            return true; // priming frame: skip (T1 parity)
+        }
+        match serde_json::from_str::<Value>(data) {
+            Ok(value) => self.feed_incoming(value).await.is_ok(),
+            Err(e) => {
+                self.fail_session(format!("failed to decode sse event: {e}"));
+                false
+            }
+        }
+    }
+
+    fn spawn_run_loop(
+        self: &Arc<Self>,
+        resp: reqwest::Response,
+        parser: SseParser,
+        queued: Vec<(String, String)>,
+    ) {
+        let transport = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut resp = resp;
+            let mut parser = parser;
+            for (name, data) in &queued {
+                if !transport.handle_event(name, data).await {
+                    return;
+                }
+            }
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    _ = transport.cancel.cancelled() => return,
+                    next = resp.chunk() => next,
+                };
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        for (name, data) in parser.feed_events(&bytes) {
+                            if !transport.handle_event(&name, &data).await {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if !transport.cancel.is_cancelled() {
+                            transport.fail_session(
+                                "sse stream ended: connection closed (EOF)".to_string(),
+                            );
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        if !transport.cancel.is_cancelled() {
+                            transport.fail_session(format!("sse stream read failed: {e}"));
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl McpTransport for SseTransport {
+    fn send_jsonrpc<'a>(&'a self, bytes: Vec<u8>) -> TransportFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            // Same T1 scoping: header bound for initialize/ping only.
+            let handshake_bounded = matches!(
+                parsed.get("method").and_then(Value::as_str),
+                Some("initialize" | "ping")
+            );
+            let endpoint = lock(&self.endpoint).clone();
+            let mut req = self.client.post(endpoint).body(bytes);
+            req = self.apply_headers(req, None);
+            req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+            let sent = if handshake_bounded {
+                match tokio::time::timeout(self.handshake_timeout, req.send()).await {
+                    Ok(sent) => sent,
+                    Err(_) => {
+                        return Err(McpError::Transport(format!(
+                            "http post timed out after {}",
+                            format_go_duration(self.handshake_timeout)
+                        )));
+                    }
+                }
+            } else {
+                req.send().await
+            };
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(McpError::Transport(format!(
+                        "failed to send mcp request: {e}"
+                    )));
+                }
+            };
+            let status = resp.status();
+            if status.is_success() {
+                Ok(())
+            } else {
+                // Go `Write`: "failed to write: {resp.Status}"
+                // (`sse.go:550-552`); the session core closes the
+                // session on this Transport error.
+                Err(McpError::Transport(format!("failed to write: {status}")))
+            }
+        })
+    }
+
+    fn teardown<'a>(
+        &'a self,
+        _session: &'a ServerSession,
+        _timeout: Duration,
+        _immediate_kill: bool,
+    ) -> TransportFuture<'a, ()> {
+        Box::pin(async move {
+            // Legacy protocol has no DELETE: cancelling the token
+            // drops the hanging GET (Go `Close` closes the body).
+            self.cancel.cancel();
+        })
+    }
+
+    fn teardown_sync(&self, _session: &ServerSession, _timeout: Duration) {
+        self.cancel.cancel();
+    }
+}
+
+/// Connects the hanging GET, waits (bounded by the handshake
+/// bound) for the leading `endpoint` event, resolves the POST
+/// endpoint, installs the transport, and starts the read loop.
+/// Any failure returns before install: no dispatcher, no session
+/// state change beyond the caller's Failed recording.
+async fn spawn_sse_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
     let config = &session.config;
+    let (url, headers) = resolve_url_and_headers(config)?;
+    if url.is_empty() {
+        return Err(McpError::InvalidConfig(
+            "mcp sse config requires a non-empty 'url' field".to_string(),
+        ));
+    }
+    let base_url = reqwest::Url::parse(&url)
+        .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let handshake_timeout =
+        Duration::from_millis(session.http_handshake_timeout_ms.load(Ordering::SeqCst));
+    let generation = {
+        let mut inner = lock(&session.inner);
+        inner.generation += 1;
+        inner.exited = false;
+        inner.shutdown = false;
+        inner.pid = None;
+        inner.generation
+    };
+    let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
+    let transport = Arc::new(SseTransport {
+        client: client.clone(),
+        endpoint: Mutex::new(base_url.clone()),
+        headers,
+        incoming_tx,
+        cancel: CancellationToken::new(),
+        session: Arc::downgrade(session),
+        generation,
+        handshake_timeout,
+    });
+
+    // GET + first-event acquisition (Go `Connect`, `sse.go:408-484`).
+    let connect = async {
+        let mut req = client.get(base_url.as_str());
+        req = transport.apply_headers(req, Some("text/event-stream"));
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| McpError::Transport(format!("failed to connect: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(McpError::Transport(format!("failed to connect: {status}")));
+        }
+        let mut parser = SseParser::default();
+        let mut first: Option<(String, String)> = None;
+        let mut queued: Vec<(String, String)> = Vec::new();
+        while first.is_none() {
+            let chunk = resp
+                .chunk()
+                .await
+                .map_err(|e| McpError::Transport(format!("missing endpoint: {e}")))?;
+            let Some(bytes) = chunk else {
+                return Err(McpError::Transport(
+                    "missing endpoint: stream ended before endpoint event".to_string(),
+                ));
+            };
+            for event in parser.feed_events(&bytes) {
+                if first.is_none() {
+                    first = Some(event);
+                } else {
+                    queued.push(event);
+                }
+            }
+        }
+        let (name, data) = first.expect("loop exits only with a first event");
+        if name != "endpoint" {
+            return Err(McpError::Transport(format!(
+                "missing endpoint: first event is {name:?}, want \"endpoint\""
+            )));
+        }
+        let endpoint = base_url
+            .join(&data)
+            .map_err(|e| McpError::Transport(format!("missing endpoint: {e}")))?;
+        Ok::<_, McpError>((endpoint, resp, parser, queued))
+    };
+    let (endpoint, resp, parser, queued) =
+        match tokio::time::timeout(handshake_timeout, connect).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(McpError::Transport(format!(
+                    "missing endpoint: timed out waiting for endpoint event after {}",
+                    format_go_duration(handshake_timeout)
+                )));
+            }
+        };
+    *lock(&transport.endpoint) = endpoint;
+    let concrete = Arc::clone(&transport);
+    let dyn_transport: Arc<dyn McpTransport> = transport;
+    install_transport(session, dyn_transport, incoming_rx, generation).await;
+    concrete.spawn_run_loop(resp, parser, queued);
+    Ok(())
+}
+
+/// Env-expands an HTTP/SSE config URL and headers (shared by the
+/// streamable HTTP and legacy SSE spawns; Go `ResolvedURL`/
+/// `ResolvedHeaders` parity — see `spawn_http_transport`).
+/// Returns the trimmed expanded URL (emptiness is the caller's
+/// check: the error wording differs per transport) and the
+/// expanded, non-empty header pairs.
+fn resolve_url_and_headers(
+    config: &McpServerConfig,
+) -> Result<(String, Vec<(String, String)>), McpError> {
     let url = expand_value(&config.url)
         .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url: {e}")))?
         .trim()
         .to_string();
-    if url.is_empty() {
-        return Err(McpError::InvalidConfig(
-            "mcp http config requires a non-empty 'url' field".to_string(),
-        ));
+    if !url.is_empty() {
+        reqwest::Url::parse(&url)
+            .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
     }
-    reqwest::Url::parse(&url)
-        .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
     let mut headers: Vec<(String, String)> = Vec::new();
     for (key, value) in &config.headers {
         let expanded = expand_value(value)
@@ -3898,6 +4232,17 @@ async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpErr
         if !expanded.is_empty() {
             headers.push((key.clone(), expanded));
         }
+    }
+    Ok((url, headers))
+}
+
+async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
+    let config = &session.config;
+    let (url, headers) = resolve_url_and_headers(config)?;
+    if url.is_empty() {
+        return Err(McpError::InvalidConfig(
+            "mcp http config requires a non-empty 'url' field".to_string(),
+        ));
     }
     let client = reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
@@ -3943,6 +4288,7 @@ async fn spawn_transport(
     match session.config.effective_transport() {
         "stdio" => spawn_stdio_transport(session, workspace_dir).await,
         "http" => spawn_http_transport(session).await,
+        "sse" => spawn_sse_transport(session).await,
         other => Err(McpError::UnsupportedTransport {
             server: session.name.clone(),
             transport: other.to_string(),
