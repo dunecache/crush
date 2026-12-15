@@ -615,11 +615,19 @@ func setupClientServerWorkspace(cmd *cobra.Command) (workspace.Workspace, func()
 // should load crush.json itself instead of consuming the config
 // snapshot this client sends at workspace create. It reads
 // CRUSH_SUPERVISOR_CONFIG_FILE with strconv.ParseBool semantics,
-// mirroring the Rust side's parsing: unset, empty, or unparseable
-// is off (the step-1a default; snapshot mode).
+// mirroring the Rust side's parsing. Step-1b cutover (Task 3): the
+// default is on — unset, empty, or unparseable enables file mode;
+// only an explicit false (0/false/...) restores snapshot mode.
 func supervisorConfigFileMode() bool {
-	on, err := strconv.ParseBool(os.Getenv("CRUSH_SUPERVISOR_CONFIG_FILE"))
-	return err == nil && on
+	raw, ok := os.LookupEnv("CRUSH_SUPERVISOR_CONFIG_FILE")
+	if !ok {
+		return true
+	}
+	on, err := strconv.ParseBool(raw)
+	if err != nil {
+		return true
+	}
+	return on
 }
 
 // connectToServer ensures the server is running, creates a client and
@@ -656,11 +664,11 @@ func connectToServer(cmd *cobra.Command) (*client.Client, *proto.Workspace, func
 	// as its config source. Best effort: a load failure leaves the
 	// request snapshot-free and the Go server path is unaffected.
 	//
-	// Step 1a cutover: with CRUSH_SUPERVISOR_CONFIG_FILE=1 the Rust
-	// supervisor loads crush.json itself, so the snapshot (and the
-	// local load feeding it) is skipped entirely; the switch
-	// defaults off and Task 3 flips it once Rust-side enrichment
-	// reaches Go Load parity.
+	// Step-1b cutover (Task 3): Rust-side enrichment reached Go Load
+	// parity, so the default is now file mode — the Rust supervisor
+	// loads crush.json itself and the snapshot (and the local load
+	// feeding it) is skipped entirely. CRUSH_SUPERVISOR_CONFIG_FILE=0
+	// restores the snapshot path.
 	var cfgSnapshot *config.Config
 	var agentsSnapshot map[string]config.Agent
 	if supervisorConfigFileMode() {
