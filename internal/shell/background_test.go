@@ -441,3 +441,33 @@ func TestBackgroundShellManager_PruneDropsOldestFinished(t *testing.T) {
 
 	require.NoError(t, manager.Kill(t.Context(), bgShell.ID))
 }
+
+// TestBackgroundShellManager_OwnerScopedAccess verifies Get/Kill with a
+// foreign owner cannot read or kill another owner's shell (#56).
+func TestBackgroundShellManager_OwnerScopedAccess(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	manager := newBackgroundShellManager()
+
+	shellA, err := manager.Start(t.Context(), "owner-a", workingDir, nil, CoreutilsTurtle, "sleep 10", "", testMaxJobs)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = manager.Kill(t.Context(), shellA.ID) })
+
+	// Foreign owner cannot fetch it.
+	got, ok := manager.GetOwned(shellA.ID, "owner-b")
+	require.False(t, ok)
+	require.Nil(t, got)
+
+	// Foreign owner cannot kill it.
+	err = manager.KillOwnedOne(t.Context(), shellA.ID, "owner-b")
+	require.Error(t, err)
+	require.False(t, shellA.IsDone(), "foreign kill must not terminate the shell")
+
+	// Owner can fetch and kill.
+	got, ok = manager.GetOwned(shellA.ID, "owner-a")
+	require.True(t, ok)
+	require.Equal(t, shellA.ID, got.ID)
+	require.NoError(t, manager.KillOwnedOne(t.Context(), shellA.ID, "owner-a"))
+	require.True(t, shellA.IsDone())
+}

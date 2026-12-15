@@ -3,10 +3,13 @@ package shell
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,7 +85,15 @@ func (m *BackgroundShellManager) Start(ctx context.Context, owner any, workingDi
 		return nil, fmt.Errorf("maximum number of running background jobs (%d) reached. Please terminate or wait for some jobs to complete", maxJobs)
 	}
 
-	id := fmt.Sprintf("%03X", idCounter.Add(1))
+	// Unguessable IDs (#56): sequential %03X ids let any in-process
+	// session guess another's shell ID. 64 bits of randomness keep the
+	// short human-scannable shape.
+	var idBytes [8]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return nil, fmt.Errorf("generate background shell id: %w", err)
+	}
+	_ = idCounter.Add(1) // retained for monotonic diagnostics
+	id := strings.ToUpper(hex.EncodeToString(idBytes[:]))
 
 	shell := NewShell(&Options{
 		WorkingDir: workingDir,
@@ -166,6 +177,31 @@ func (m *BackgroundShellManager) Get(id string) (*BackgroundShell, bool) {
 	defer m.mu.Unlock()
 	shell, ok := m.shells[id]
 	return shell, ok
+}
+
+// GetOwned retrieves a background shell only if owner matches the
+// shell's owner (#56). Cross-owner access returns not-found.
+func (m *BackgroundShellManager) GetOwned(id string, owner any) (*BackgroundShell, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	shell, ok := m.shells[id]
+	if !ok || shell.owner != owner {
+		return nil, false
+	}
+	return shell, true
+}
+
+// KillOwnedOne terminates one background shell only if owner matches
+// (#56). Foreign-owner kills are rejected without touching the shell.
+func (m *BackgroundShellManager) KillOwnedOne(ctx context.Context, id string, owner any) error {
+	m.mu.Lock()
+	shell, ok := m.shells[id]
+	if !ok || shell.owner != owner {
+		m.mu.Unlock()
+		return fmt.Errorf("background shell not found: %s", id)
+	}
+	m.mu.Unlock()
+	return m.Kill(ctx, id)
 }
 
 // Remove stops tracking a background shell without terminating it.
