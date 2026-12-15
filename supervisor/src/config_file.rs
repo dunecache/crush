@@ -414,27 +414,33 @@ pub fn load_workspace_config_with_env(
             Ok(()) => {
                 // Preserve the resolved data directory across
                 // the re-default (Go passes the saved value).
-                // A typed-field failure in the workspace file
-                // keeps the pre-workspace config, mirroring
-                // Go's ignored `loadFromBytes` error on this
-                // path (load.go:274-282).
-                match apply_pure_defaults(
+                // Trial-run defaults + the post-merge validators
+                // on the candidate: a TypeMismatch keeps the
+                // pre-workspace config, mirroring Go's ignored
+                // `loadFromBytes` unmarshal error on this path
+                // (load.go:274-282). Semantic Validation errors
+                // (bad regex, unknown prompt, ...) gate the
+                // whole load, in Go and here alike.
+                let trial = apply_pure_defaults(
                     &mut candidate,
                     &working,
                     &resolved_data_dir.display().to_string(),
                     env,
                     &boundary,
-                ) {
+                )
+                .and_then(|()| run_validators(&mut candidate));
+                match trial {
                     Ok(()) => {
                         merged = candidate;
                         loaded_paths.push(workspace_path.clone());
                     }
-                    Err(e) => {
+                    Err(e @ ConfigError::TypeMismatch { .. }) => {
                         warnings.push(format!(
                             "ignoring workspace config {}: {e}",
                             workspace_path.display()
                         ));
                     }
+                    Err(e) => return Err(e),
                 }
             }
             Err(e) => {
@@ -447,10 +453,7 @@ pub fn load_workspace_config_with_env(
     }
 
     // Load-gating validators, in Go's order (load.go:287-301).
-    validate_hooks(&mut merged)?;
-    validate_prompts(&merged)?;
-    validate_coreutils(&merged)?;
-    validate_keybindings(&merged)?;
+    run_validators(&mut merged)?;
 
     // Non-git walk limits and Apple Terminal transparency: the
     // pure-local tail of Go `Load` (load.go:312-323).
@@ -1007,6 +1010,12 @@ fn string_list(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, Confi
         Some(Value::Array(list)) => {
             let mut out = Vec::with_capacity(list.len());
             for (index, entry) in list.iter().enumerate() {
+                // Go encoding/json unmarshals a null element into
+                // a string slice as the zero value "" (no error).
+                if entry.is_null() {
+                    out.push(String::new());
+                    continue;
+                }
                 match entry.as_str() {
                     Some(s) => out.push(s.to_string()),
                     None => {
@@ -1147,6 +1156,10 @@ fn apply_pure_defaults(
     if let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) {
         for (name, entry) in mcp.iter() {
             match entry {
+                // Go unmarshals null into a zero MCPConfig with
+                // no error; the retain below keeps it (no
+                // oauth_token, so not an orphan).
+                Value::Null => {}
                 Value::Object(fields) => {
                     for field in ["type", "command", "url"] {
                         if let Some(v) = fields.get(field)
@@ -1535,6 +1548,16 @@ fn fold_event(name: &str) -> String {
 
 fn validation(message: String) -> ConfigError {
     ConfigError::Validation(message)
+}
+
+/// The four load-gating validators in Go's order
+/// (load.go:287-301). Factored out so the workspace-file trial
+/// merge runs the exact post-merge gate set on its candidate.
+fn run_validators(value: &mut Value) -> Result<(), ConfigError> {
+    validate_hooks(value)?;
+    validate_prompts(value)?;
+    validate_coreutils(value)?;
+    validate_keybindings(value)
 }
 
 fn validate_hooks(value: &mut Value) -> Result<(), ConfigError> {
@@ -2431,7 +2454,7 @@ mod tests {
             ),
             (
                 "global_context_paths entry non-string",
-                r#"{"options":{"global_context_paths":[null]}}"#,
+                r#"{"options":{"global_context_paths":[5]}}"#,
                 "options.global_context_paths[0]: expected string",
             ),
             (
@@ -2547,6 +2570,90 @@ mod tests {
             std::fs::read_to_string(&path).expect("read dest"),
             r#"{"orig":1}"#,
             "destination must stay intact"
+        );
+    }
+
+    #[test]
+    fn config_file_null_entries_load_as_go_zero_values() {
+        // Fix round 2 Gap A: Go encoding/json unmarshals null
+        // into a string/struct element as the zero value with no
+        // error, so null array entries and null MCP entries load.
+        let fx = fixture("null-context-entry");
+        fx.write(
+            &fx.working.join("crush.json"),
+            r#"{"options":{"context_paths":[null]}}"#,
+        );
+        let loaded = fx.load().expect("null context entry must load");
+        let ctx = loaded.value["options"]["context_paths"]
+            .as_array()
+            .expect("context_paths array");
+        assert!(
+            ctx.iter().any(|v| v == &json!("")),
+            "null entry must become empty string: {ctx:?}"
+        );
+
+        let fx = fixture("null-mcp-entry");
+        fx.write(&fx.working.join("crush.json"), r#"{"mcp":{"x":null}}"#);
+        let loaded = fx.load().expect("null mcp entry must load");
+        assert!(
+            loaded.value["mcp"].get("x").is_some_and(Value::is_null),
+            "zero MCP entry retained as null: {}",
+            loaded.value["mcp"]
+        );
+    }
+
+    #[test]
+    fn config_file_workspace_type_error_keeps_prior_validation_gates() {
+        // Fix round 2 Gap B, case 1: a TypeMismatch introduced by
+        // the workspace file (validator-gated field, coreutils)
+        // keeps the pre-workspace config with a warning, as Go's
+        // ignored loadFromBytes unmarshal error does.
+        let fx = fixture("ws-type-keep-prior");
+        fx.write(&fx.working.join("crush.json"), r#"{"marker":"project"}"#);
+        fx.write(
+            &fx.working.join(".crush").join("crush.json"),
+            r#"{"marker":"workspace","options":{"coreutils":123}}"#,
+        );
+        let loaded = fx.load().expect("workspace type error must keep prior");
+        assert_eq!(marker(&loaded).as_deref(), Some("project"));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("ignoring workspace config")),
+            "{:?}",
+            loaded.warnings
+        );
+
+        // Case 2: a semantic Validation error in the workspace
+        // file still gates the whole load.
+        let fx = fixture("ws-semantic-gates");
+        fx.write(&fx.working.join("crush.json"), r#"{"marker":"project"}"#);
+        fx.write(
+            &fx.working.join(".crush").join("crush.json"),
+            r#"{"options":{"prompts":{"bogus":"x.md"}}}"#,
+        );
+        let err = fx.load().expect_err("workspace semantic error must gate");
+        assert!(
+            matches!(err, ConfigError::Validation(_)),
+            "expected Validation, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("invalid prompt configuration"),
+            "{err}"
+        );
+
+        // Case 3: the same type error in a main (non-workspace)
+        // file still hard-fails with TypeMismatch.
+        let fx = fixture("main-type-gates");
+        fx.write(
+            &fx.working.join("crush.json"),
+            r#"{"options":{"coreutils":123}}"#,
+        );
+        let err = fx.load().expect_err("main-file type error must gate");
+        assert!(
+            matches!(err, ConfigError::TypeMismatch { .. }),
+            "expected TypeMismatch, got {err:?}"
         );
     }
 }
