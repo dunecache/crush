@@ -2504,9 +2504,10 @@ async fn anthropic_web_search_error_block_preserves_error_code() {
 #[tokio::test]
 async fn anthropic_web_search_replay_reconstructs_server_pair() {
     // Stored provider-executed parts replay inside the assistant
-    // message as a `server_tool_use` block plus a reconstructed
-    // `web_search_tool_result` block (content rebuilt from the
-    // result metadata); never as a user-turn tool_result.
+    // message, in stored order, as a `server_tool_use` block plus
+    // a reconstructed `web_search_tool_result` block (content
+    // rebuilt from the result metadata) before the following
+    // text; never as a user-turn tool_result.
     let body = concat!(
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
@@ -2567,7 +2568,6 @@ async fn anthropic_web_search_replay_reconstructs_server_pair() {
         serde_json::json!([
             {"role": "user", "content": "news?"},
             {"role": "assistant", "content": [
-                {"type": "text", "text": "found it"},
                 {
                     "type": "server_tool_use",
                     "id": "srvtoolu_1",
@@ -2587,6 +2587,7 @@ async fn anthropic_web_search_replay_reconstructs_server_pair() {
                         },
                     ],
                 },
+                {"type": "text", "text": "found it"},
             ]},
         ]),
         "reconstructed server-tool pair replay: {}",

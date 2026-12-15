@@ -560,15 +560,23 @@ fn web_search_result_metadata(content: &Value) -> String {
 }
 
 /// Builds the wire `messages`: transcript text turns (plain
-/// string content), assistant `tool_use` blocks (the call input
-/// parsed from its JSON string, `{}` when unparsable), and tool
-/// results as `tool_result` blocks in a user turn (from
-/// `ToolResult` parts on `tool` messages or embedded in an
-/// assistant turn; consecutive results group into one user
-/// turn), followed by the current prompt as a final user turn
-/// when non-empty (see the OpenAI builder for the step shape).
-/// Provider-executed pairs (web_search) instead reconstruct
-/// inside the assistant turn as a `server_tool_use` block plus a
+/// string content), assistant blocks, and tool results as
+/// `tool_result` blocks in a user turn (from `ToolResult` parts
+/// on `tool` messages or embedded in an assistant turn;
+/// consecutive results group into one user turn), followed by
+/// the current prompt as a final user turn when non-empty (see
+/// the OpenAI builder for the step shape).
+///
+/// Assistant parts replay in stored order (Go fantasy /
+/// liteprovider conversion walks the stored parts sequentially):
+/// text, reasoning, `tool_use`, and provider-executed blocks
+/// emit where they were stored, merging only adjacent text
+/// parts. A local `tool_result` embedded in an assistant turn
+/// ends the current assistant segment; the result rides the
+/// next user turn before any following assistant segment, so
+/// stored order is preserved across the pair. Provider-executed
+/// pairs (web_search) instead reconstruct inside the assistant
+/// turn as a `server_tool_use` block plus a
 /// `web_search_tool_result` block rebuilt from the result
 /// metadata (Go fantasy `buildWebSearchToolResultBlock`); an
 /// unpaired provider-executed call reconstructs nothing.
@@ -576,50 +584,39 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_results: Vec<Value> = Vec::new();
     for message in transcript {
-        let mut text = String::new();
-        let mut calls: Vec<&crate::proto::ToolCall> = Vec::new();
-        let mut result_parts: Vec<&crate::proto::ToolResult> = Vec::new();
-        let mut reports: Vec<String> = Vec::new();
-        let mut reasoning_blocks: Vec<Value> = Vec::new();
-        for part in &message.parts {
-            match part {
-                ContentPart::Text(text_part) => text.push_str(&text_part.text),
-                ContentPart::ToolCall(call) => calls.push(call),
-                // Thinking blocks replay verbatim (signature string
-                // as persisted; omitted when empty, matching Go's
-                // metadata-driven conversion).
-                ContentPart::Reasoning(reasoning) => {
-                    let mut block = json!({
-                        "type": "thinking",
-                        "thinking": reasoning.thinking,
-                    });
-                    if !reasoning.signature.is_empty() {
-                        block["signature"] = json!(reasoning.signature);
-                    }
-                    reasoning_blocks.push(block);
-                }
-                ContentPart::ToolResult(result) => result_parts.push(result),
-                // Go `ToAIMessage` (User): reports render into the
-                // text as tagged blocks after the message text.
-                ContentPart::SubAgentReport(report) => reports.push(report.prompt_text()),
-                _ => {}
-            }
-        }
-        if message.role == "user" {
-            for report_text in reports {
-                if text.is_empty() {
-                    text = report_text;
-                } else {
-                    text.push_str("\n\n");
-                    text.push_str(&report_text);
-                }
-            }
-        }
         match message.role.as_str() {
             "tool" => {
-                pending_results.extend(result_parts.iter().map(|r| generic_tool_result_block(r)));
+                for part in &message.parts {
+                    if let ContentPart::ToolResult(result) = part {
+                        pending_results.push(generic_tool_result_block(result));
+                    }
+                }
             }
             "user" => {
+                let mut text = String::new();
+                let mut result_parts: Vec<&crate::proto::ToolResult> = Vec::new();
+                let mut reports: Vec<String> = Vec::new();
+                for part in &message.parts {
+                    match part {
+                        ContentPart::Text(text_part) => text.push_str(&text_part.text),
+                        ContentPart::ToolResult(result) => result_parts.push(result),
+                        // Go `ToAIMessage` (User): reports render into
+                        // the text as tagged blocks after the message
+                        // text.
+                        ContentPart::SubAgentReport(report) => {
+                            reports.push(report.prompt_text());
+                        }
+                        _ => {}
+                    }
+                }
+                for report_text in reports {
+                    if text.is_empty() {
+                        text = report_text;
+                    } else {
+                        text.push_str("\n\n");
+                        text.push_str(&report_text);
+                    }
+                }
                 flush_tool_results(&mut messages, &mut pending_results);
                 if !result_parts.is_empty() {
                     pending_results
@@ -630,55 +627,115 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
             }
             "assistant" => {
                 flush_tool_results(&mut messages, &mut pending_results);
-                // Provider-executed (web_search) replay: the call
-                // reconstructs as a `server_tool_use` block and its
-                // paired result (same message, matched tool_call_id)
-                // as a `web_search_tool_result` block right after it
-                // (Go fantasy assistant conversion). An unpaired
+                // Provider-executed (web_search) replay: a paired
+                // call (same message, matched tool_call_id)
+                // reconstructs as a `server_tool_use` block plus a
+                // `web_search_tool_result` block right after it (Go
+                // fantasy assistant conversion), and its result part
+                // emits nothing at its own position. An unpaired
                 // provider call (cancel between the call and result
                 // parts) reconstructs nothing — never a dangling
                 // server block or an orphan tool_result.
-                let mut call_blocks: Vec<Value> = Vec::new();
-                let mut consumed: Vec<&str> = Vec::new();
-                for call in &calls {
-                    if call.provider_executed {
-                        let Some(result) = result_parts.iter().find(|r| r.tool_call_id == call.id)
-                        else {
-                            continue;
-                        };
-                        consumed.push(call.id.as_str());
-                        call_blocks.push(json!({
-                            "type": "server_tool_use",
-                            "id": call.id,
-                            "name": call.name,
-                            "input": server_tool_use_input(&call.input),
-                        }));
-                        call_blocks.push(web_search_tool_result_block(&call.id, &result.metadata));
-                        continue;
+                let mut paired_results: HashMap<&str, &crate::proto::ToolResult> = HashMap::new();
+                for part in &message.parts {
+                    if let ContentPart::ToolCall(call) = part
+                        && call.provider_executed
+                        && let Some(result) = message.parts.iter().find_map(|candidate| {
+                            if let ContentPart::ToolResult(result) = candidate
+                                && result.tool_call_id == call.id
+                            {
+                                Some(result)
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        paired_results.entry(call.id.as_str()).or_insert(result);
                     }
-                    call_blocks.push(json!({
-                        "type": "tool_use",
-                        "id": call.id,
-                        "name": call.name,
-                        "input": tool_use_input(&call.input),
-                    }));
                 }
-                if !call_blocks.is_empty() || !reasoning_blocks.is_empty() {
-                    let mut blocks: Vec<Value> = reasoning_blocks;
-                    if !text.is_empty() {
-                        blocks.push(json!({"type": "text", "text": text}));
+                // The sequential walk: `blocks`/`text_buf` are the
+                // current assistant segment (adjacent text parts
+                // merge into `text_buf`); `local_results` holds
+                // embedded local results until the next emitting
+                // part (or the message end) so consecutive results
+                // still group into one user turn.
+                let mut blocks: Vec<Value> = Vec::new();
+                let mut text_buf = String::new();
+                let mut local_results: Vec<Value> = Vec::new();
+                for part in &message.parts {
+                    match part {
+                        ContentPart::Text(text_part) => {
+                            if !local_results.is_empty() {
+                                flush_text_block(&mut blocks, &mut text_buf);
+                                push_assistant_segment(&mut messages, &mut blocks);
+                                flush_tool_results(&mut messages, &mut local_results);
+                            }
+                            text_buf.push_str(&text_part.text);
+                        }
+                        // Thinking blocks replay verbatim (signature
+                        // string as persisted; omitted when empty,
+                        // matching Go's metadata-driven conversion).
+                        ContentPart::Reasoning(reasoning) => {
+                            if !local_results.is_empty() {
+                                flush_text_block(&mut blocks, &mut text_buf);
+                                push_assistant_segment(&mut messages, &mut blocks);
+                                flush_tool_results(&mut messages, &mut local_results);
+                            }
+                            flush_text_block(&mut blocks, &mut text_buf);
+                            let mut block = json!({
+                                "type": "thinking",
+                                "thinking": reasoning.thinking,
+                            });
+                            if !reasoning.signature.is_empty() {
+                                block["signature"] = json!(reasoning.signature);
+                            }
+                            blocks.push(block);
+                        }
+                        ContentPart::ToolCall(call) => {
+                            if !local_results.is_empty() {
+                                flush_text_block(&mut blocks, &mut text_buf);
+                                push_assistant_segment(&mut messages, &mut blocks);
+                                flush_tool_results(&mut messages, &mut local_results);
+                            }
+                            flush_text_block(&mut blocks, &mut text_buf);
+                            if call.provider_executed {
+                                if let Some(result) = paired_results.get(call.id.as_str()) {
+                                    blocks.push(json!({
+                                        "type": "server_tool_use",
+                                        "id": call.id,
+                                        "name": call.name,
+                                        "input": server_tool_use_input(&call.input),
+                                    }));
+                                    blocks.push(web_search_tool_result_block(
+                                        &call.id,
+                                        &result.metadata,
+                                    ));
+                                }
+                            } else {
+                                blocks.push(json!({
+                                    "type": "tool_use",
+                                    "id": call.id,
+                                    "name": call.name,
+                                    "input": tool_use_input(&call.input),
+                                }));
+                            }
+                        }
+                        ContentPart::ToolResult(result) => {
+                            flush_text_block(&mut blocks, &mut text_buf);
+                            if paired_results.contains_key(result.tool_call_id.as_str()) {
+                                // Already emitted as the
+                                // `web_search_tool_result` half of
+                                // the pair at its call.
+                                continue;
+                            }
+                            local_results.push(generic_tool_result_block(result));
+                        }
+                        _ => {}
                     }
-                    blocks.extend(call_blocks);
-                    messages.push(json!({"role": "assistant", "content": blocks}));
-                } else if !text.is_empty() {
-                    messages.push(json!({"role": "assistant", "content": text}));
                 }
-                pending_results.extend(
-                    result_parts
-                        .iter()
-                        .filter(|r| !consumed.contains(&r.tool_call_id.as_str()))
-                        .map(|r| generic_tool_result_block(r)),
-                );
+                flush_text_block(&mut blocks, &mut text_buf);
+                push_assistant_segment(&mut messages, &mut blocks);
+                pending_results.extend(local_results);
             }
             _ => {}
         }
@@ -688,6 +745,29 @@ pub(crate) fn build_messages(transcript: &[Message], prompt: &str) -> Vec<Value>
         messages.push(json!({"role": "user", "content": prompt}));
     }
     messages
+}
+
+/// Flushes buffered adjacent text as one text block (nothing
+/// when the buffer is empty).
+fn flush_text_block(blocks: &mut Vec<Value>, text_buf: &mut String) {
+    if !text_buf.is_empty() {
+        blocks.push(json!({"type": "text", "text": std::mem::take(text_buf)}));
+    }
+}
+
+/// Emits one accumulated assistant segment: array content, or
+/// the plain-string form when the segment is a single text
+/// block (the text-only assistant shape, unchanged).
+fn push_assistant_segment(messages: &mut Vec<Value>, blocks: &mut Vec<Value>) {
+    let blocks = std::mem::take(blocks);
+    if blocks.len() == 1
+        && blocks[0].get("type").and_then(Value::as_str) == Some("text")
+        && let Some(text) = blocks[0].get("text").and_then(Value::as_str)
+    {
+        messages.push(json!({"role": "assistant", "content": text}));
+    } else if !blocks.is_empty() {
+        messages.push(json!({"role": "assistant", "content": blocks}));
+    }
 }
 
 /// Emits accumulated tool results as one user turn, in order.
@@ -1239,6 +1319,189 @@ mod tests {
             build_messages(&transcript, ""),
             vec![json!({"role": "assistant", "content": [
                 {"type": "thinking", "thinking": "t"},
+            ]})]
+        );
+    }
+
+    #[test]
+    fn build_messages_preserves_server_tool_pair_before_text() {
+        // Stored order (provider call, provider result, text)
+        // replays in that exact order with the exact block shapes.
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::ToolCall(crate::proto::ToolCall {
+                    id: "srvtoolu_1".to_string(),
+                    name: "web_search".to_string(),
+                    input: "{\"query\": \"rust 1.90\"}".to_string(),
+                    provider_executed: true,
+                    ..Default::default()
+                }),
+                ContentPart::ToolResult(crate::proto::ToolResult {
+                    tool_call_id: "srvtoolu_1".to_string(),
+                    name: "web_search".to_string(),
+                    metadata: json!({
+                        "results": [
+                            {
+                                "url": "https://example.com/a",
+                                "title": "Rust A",
+                                "encrypted_content": "enc-a",
+                                "page_age": "3 days ago",
+                            },
+                        ],
+                    })
+                    .to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "found it".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": {"query": "rust 1.90"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "url": "https://example.com/a",
+                            "title": "Rust A",
+                            "encrypted_content": "enc-a",
+                            "page_age": "3 days ago",
+                        },
+                    ],
+                },
+                {"type": "text", "text": "found it"},
+            ]})]
+        );
+    }
+
+    #[test]
+    fn build_messages_preserves_local_tool_pair_order() {
+        // Stored [text, tool_use, tool_result, text] replays in
+        // that order: the texts stay split across the tool pair
+        // (never merged), and the result rides its user turn
+        // between the two assistant segments.
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::Text(TextContent {
+                    text: "before".to_string(),
+                    hidden: false,
+                }),
+                ContentPart::ToolCall(crate::proto::ToolCall {
+                    id: "t1".to_string(),
+                    name: "shell".to_string(),
+                    input: "{}".to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::ToolResult(crate::proto::ToolResult {
+                    tool_call_id: "t1".to_string(),
+                    name: "shell".to_string(),
+                    content: "done".to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::Text(TextContent {
+                    text: "after".to_string(),
+                    hidden: false,
+                }),
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![
+                json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "tool_use", "id": "t1", "name": "shell", "input": {}},
+                ]}),
+                json!({"role": "user", "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": "done",
+                        "is_error": false,
+                    },
+                ]}),
+                json!({"role": "assistant", "content": "after"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_messages_preserves_reasoning_interleaved_order() {
+        // Stored [text, reasoning, tool_use] replays in that
+        // order with the signed thinking block intact.
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::Text(TextContent {
+                    text: "hi".to_string(),
+                    hidden: false,
+                }),
+                ContentPart::Reasoning(crate::proto::ReasoningContent {
+                    thinking: "plan".to_string(),
+                    signature: "sig-abc".to_string(),
+                    ..Default::default()
+                }),
+                ContentPart::ToolCall(crate::proto::ToolCall {
+                    id: "t1".to_string(),
+                    name: "shell".to_string(),
+                    input: "{}".to_string(),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "thinking", "thinking": "plan", "signature": "sig-abc"},
+                {"type": "tool_use", "id": "t1", "name": "shell", "input": {}},
+            ]})]
+        );
+    }
+
+    #[test]
+    fn build_messages_merges_adjacent_text_parts_only() {
+        // Adjacent text deltas still merge into one block.
+        let transcript = vec![Message {
+            role: "assistant".to_string(),
+            parts: vec![
+                ContentPart::Text(TextContent {
+                    text: "a".to_string(),
+                    hidden: false,
+                }),
+                ContentPart::Text(TextContent {
+                    text: "b".to_string(),
+                    hidden: false,
+                }),
+                ContentPart::ToolCall(crate::proto::ToolCall {
+                    id: "t1".to_string(),
+                    name: "shell".to_string(),
+                    input: "{}".to_string(),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_messages(&transcript, ""),
+            vec![json!({"role": "assistant", "content": [
+                {"type": "text", "text": "ab"},
+                {"type": "tool_use", "id": "t1", "name": "shell", "input": {}},
             ]})]
         );
     }
