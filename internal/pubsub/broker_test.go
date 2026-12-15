@@ -495,3 +495,39 @@ func isClosed(ch <-chan struct{}) bool {
 		return false
 	}
 }
+
+// TestPublishMustDeliverDoesNotBlockSubscribe verifies a slow
+// must-deliver publish does not starve Subscribe/Shutdown behind the
+// broker lock (#34).
+func TestPublishMustDeliverDoesNotBlockSubscribe(t *testing.T) {
+	t.Parallel()
+
+	b := NewBrokerWithOptions[snap](2)
+	b.SetMustDeliverTimeout(2 * time.Second)
+	t.Cleanup(b.Shutdown)
+	sub, _ := subscribeStalled(t, b)
+
+	// Fill beyond capacity: pump stalls on the unread blocker item, so
+	// the queue stays full and must-deliver blocks on buffer space.
+	// (Buffer is set via channelBufferSize on this broker below.)
+	for range 10 {
+		b.Publish(CreatedEvent, snap{ID: "fill"})
+	}
+	require.Eventually(t, func() bool { return len(sub.queue) == 2 }, time.Second, time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.PublishMustDeliver(t.Context(), UpdatedEvent, snap{ID: "slow"})
+	}()
+
+	// Let the publisher reach its blocking send (holding the read lock
+	// pre-fix), then Subscribe must still complete promptly.
+	time.Sleep(150 * time.Millisecond)
+
+	// Subscribe must complete promptly, not after the timeout.
+	start := time.Now()
+	_, _ = subscribeStalled(t, b)
+	require.Less(t, time.Since(start), 500*time.Millisecond,
+		"Subscribe blocked behind PublishMustDeliver")
+	<-done
+}
