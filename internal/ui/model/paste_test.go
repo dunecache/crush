@@ -24,14 +24,14 @@ func TestPasteLabelThreshold(t *testing.T) {
 
 	label, ok := pasteLabel("one\ntwo\nthree")
 	require.True(t, ok)
-	require.Equal(t, "[Pasted ~3 lines]", label)
+	require.Equal(t, "[Pasted ~3 lines: one]", label)
 
 	_, ok = pasteLabel(strings.Repeat("a", pasteUnitThreshold))
 	require.False(t, ok, "150 UTF-16 units is still inline")
 
 	label, ok = pasteLabel(strings.Repeat("a", pasteUnitThreshold+1))
 	require.True(t, ok)
-	require.Equal(t, "[Pasted ~1 lines]", label)
+	require.Contains(t, label, "[Pasted ~1 lines: aaaaaaaaaaaaaaaaaaaaaaaa…]", "single-line collapses carry a preview (#43)")
 
 	_, ok = pasteLabel("   ")
 	require.False(t, ok, "whitespace should not collapse")
@@ -44,7 +44,7 @@ func TestHandlePasteCollapsesLargeText(t *testing.T) {
 	text := "first\nsecond\nthird"
 	_ = u.handlePasteMsg(tea.PasteMsg{Content: text})
 
-	require.Equal(t, "[Pasted ~3 lines] ", u.textarea.Value())
+	require.Equal(t, "[Pasted ~3 lines: first] ", u.textarea.Value())
 	require.Len(t, u.pastes.blocks, 1)
 	require.Equal(t, text, strings.TrimSpace(u.expandPastedText(u.textarea.Value())))
 }
@@ -94,4 +94,25 @@ func TestCopySelectionExpandsPastedText(t *testing.T) {
 	u.textarea.SelectAll()
 
 	require.Equal(t, text, strings.TrimSpace(u.selectedPasteText()))
+}
+
+// TestPasteUnfocusedWarns verifies pasting while the transcript is
+// focused warns instead of silently dropping the paste (#43).
+func TestPasteUnfocusedWarns(t *testing.T) {
+	t.Parallel()
+
+	u := newPasteTestUI()
+	u.focus = uiFocusMain
+	cmd := u.handlePasteMsg(tea.PasteMsg{Content: "hello paste"})
+	require.NotNil(t, cmd, "unfocused paste must warn, not vanish")
+}
+
+// TestPasteLabelIncludesPreview verifies collapsed paste labels carry a
+// short preview of the content (#43).
+func TestPasteLabelIncludesPreview(t *testing.T) {
+	t.Parallel()
+
+	label, ok := pasteLabel("first line here\nsecond line\nthird line\n")
+	require.True(t, ok)
+	require.Contains(t, label, "first line here", "label must preview content, not just count lines")
 }

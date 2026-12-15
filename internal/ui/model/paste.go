@@ -131,7 +131,9 @@ func (p *pasteStore) expandRange(text string, selStart, selEnd int) string {
 }
 
 // pasteLabel returns the collapsed label for text when it is large enough to
-// fold, and whether it should be collapsed at all.
+// fold, and whether it should be collapsed at all. The label carries a
+// short preview of the first line so it is inspectable in the composer
+// (#43).
 func pasteLabel(text string) (string, bool) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -141,7 +143,19 @@ func pasteLabel(text string) (string, bool) {
 	if lines < pasteLineThreshold && utf16Length(trimmed) <= pasteUnitThreshold {
 		return "", false
 	}
-	return fmt.Sprintf("[Pasted ~%d lines]", lines), true
+	first := trimmed
+	if i := strings.IndexByte(first, '\n'); i >= 0 {
+		first = first[:i]
+	}
+	first = strings.TrimSpace(first)
+	const maxPreviewRunes = 24
+	if runes := []rune(first); len(runes) > maxPreviewRunes {
+		first = string(runes[:maxPreviewRunes]) + "…"
+	}
+	if first == "" {
+		return fmt.Sprintf("[Pasted ~%d lines]", lines), true
+	}
+	return fmt.Sprintf("[Pasted ~%d lines: %s]", lines, first), true
 }
 
 // utf16Length counts UTF-16 code units, matching OpenCode's paste threshold.
