@@ -3081,6 +3081,19 @@ impl Supervisor {
         self.inner.prompt_service.subscriber_count()
     }
 
+    /// Integrated pinentry enablement and credential-cache TTL from
+    /// this workspace's synced config snapshot (Go
+    /// `GetPinentryIntegrated` / `GetPinentryCacheTimeout`):
+    /// `(enabled, cache_timeout)` — enabled by default, cache
+    /// disabled unless `pinentry_cache_timeout` is positive.
+    pub fn pinentry_options(&self) -> (bool, std::time::Duration) {
+        let snapshot = ConfigSnapshot::from_value(self.config_snapshot_value());
+        (
+            snapshot.pinentry_integrated(),
+            snapshot.pinentry_cache_timeout(),
+        )
+    }
+
     /// The currently enforced permission mode.
     pub fn permission_mode(&self) -> PermissionMode {
         self.inner.permission_broker.mode()

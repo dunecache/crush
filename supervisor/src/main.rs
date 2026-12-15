@@ -6,6 +6,29 @@ use std::process::ExitCode;
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+
+    // Hidden gpg-wrapper relay (Go `__pinentry-gpg`,
+    // `internal/cmd/pinentry_gpg.go`): git execs the wrapper script as
+    // its gpg.program; every argument belongs to gpg, and the exit
+    // status must mirror what plain gpg would have produced.
+    if argv.first().map(String::as_str) == Some("__pinentry-gpg") {
+        let token = crush_supervisor::supervisor::CancellationToken::new();
+        let socket = std::env::var_os("CRUSH_PINENTRY_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let code = crush_supervisor::pinentry::run_pinentry_gpg(
+            argv[1..].to_vec(),
+            socket,
+            env,
+            crush_supervisor::pinentry::StdinSource::Inherit,
+            crush_supervisor::pinentry::OutputSink::Stdout,
+            crush_supervisor::pinentry::OutputSink::Stderr,
+            &token,
+        )
+        .await;
+        return ExitCode::from((code & 0xff) as u8);
+    }
     let args = match cli::parse_args(&argv) {
         Ok(cli::ParseOutcome::Help) => {
             print!("{}", cli::USAGE);
@@ -78,3 +101,6 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+// The binary-level `__pinentry-gpg` dispatch test lives in
+// `tests/pinentry_dispatch.rs` (CARGO_BIN_EXE is only set there).

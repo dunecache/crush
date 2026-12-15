@@ -151,10 +151,12 @@ fn is_herdr_key(key: &str) -> bool {
 /// pair is ever replaced; `GIT_CONFIG_KEY_1`/`GIT_CONFIG_VALUE_1` and
 /// other higher indexes are untouched there and survive here too
 /// (inert without `GIT_CONFIG_COUNT`, which is stripped). The Rust
-/// supervisor has no wrapper injection yet, so these keys are deleted
-/// from inherited and caller env rather than blanked — blanking would
-/// leave empty redirects (`SSH_ASKPASS=`, `GIT_CONFIG_KEY_0=`) that git
-/// and ssh would still attempt to honour.
+/// supervisor strips these keys outright; when the integrated
+/// pinentry is enabled, its four vars are then re-set from the live
+/// integration (see `apply_child_env`). Deleting rather than
+/// blanking matters for the still-disabled ssh keys — blanking would
+/// leave empty redirects (`SSH_ASKPASS=`) that ssh would still
+/// attempt to honour.
 #[cfg(unix)]
 const PINENTRY_ASKPASS_ENV_KEYS: [&str; 7] = [
     "GIT_CONFIG_COUNT",
@@ -200,14 +202,35 @@ pub struct ShellOutcome {
     pub exit_code: i32,
 }
 
-/// Shell executor. Stateless; each execution is independent.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Shell;
+/// Shell executor. Stateless apart from the optional integrated
+/// pinentry (Go's process-global `integrationCfg`): when set, the
+/// git-wrapper vars replace stale inherited values; when unset, the
+/// strip-only behavior applies exactly.
+#[derive(Debug, Default, Clone)]
+pub struct Shell {
+    pinentry: Option<std::sync::Arc<crate::pinentry::PinentryIntegration>>,
+}
 
 impl Shell {
-    /// Creates a new shell executor.
+    /// Creates a new shell executor (no pinentry injection).
     pub fn new() -> Self {
-        Shell
+        Shell { pinentry: None }
+    }
+
+    /// Creates an executor injecting `pinentry`'s git-wrapper env
+    /// (Go `withNonInteractiveEnv` replacement when enabled).
+    pub fn with_pinentry(
+        pinentry: Option<std::sync::Arc<crate::pinentry::PinentryIntegration>>,
+    ) -> Self {
+        Shell { pinentry }
+    }
+
+    /// Production executor: adopts the process-global integration
+    /// when the server started one (strip-only otherwise).
+    pub fn production() -> Self {
+        Shell {
+            pinentry: crate::pinentry::global_integration(),
+        }
     }
 }
 
@@ -309,7 +332,12 @@ impl Shell {
                 }
             });
         }
-        apply_child_env(&mut cmd, env, effective_path.as_deref());
+        apply_child_env(
+            &mut cmd,
+            env,
+            effective_path.as_deref(),
+            self.pinentry.as_deref(),
+        );
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -461,9 +489,10 @@ impl Shell {
 /// and pinentry/askpass redirect keys, then caller entries (also minus
 /// both), then the forced Crush markers and noninteractive vars (which
 /// always win). Go parity: `withoutHerdrEnv` + `CrushEnvMarkers`
-/// (`shell.go`) and `withNonInteractiveEnv` (`run.go`), whose
-/// pinentry/askpass override keys are stripped here and whose wrapper
-/// values are not yet injected.
+/// (`shell.go`) and `withNonInteractiveEnv` (`run.go`). When the
+/// integrated pinentry is enabled, its git-wrapper vars are forced
+/// last (replacing the stripped stale values, exactly like Go's
+/// override set); the ssh askpass keys stay stripped until T3.
 ///
 /// `PATH` is applied separately from `effective_path` (computed once
 /// by the caller via [`effective_path_env`], the same value shell
@@ -472,7 +501,12 @@ impl Shell {
 /// disagree. When `effective_path` is `None` (PATH unset in both
 /// inherited and caller env) the child inherits that absence.
 #[cfg(unix)]
-fn apply_child_env(cmd: &mut Command, env: &[(String, String)], effective_path: Option<&str>) {
+fn apply_child_env(
+    cmd: &mut Command,
+    env: &[(String, String)],
+    effective_path: Option<&str>,
+    pinentry: Option<&crate::pinentry::PinentryIntegration>,
+) {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("HERDR_") {
             cmd.env_remove(&key);
@@ -495,6 +529,14 @@ fn apply_child_env(cmd: &mut Command, env: &[(String, String)], effective_path: 
     }
     for (key, value) in CRUSH_ENV_MARKERS.iter().chain(NONINTERACTIVE_ENV.iter()) {
         cmd.env(key, value);
+    }
+    // Enabled integration replaces (never appends to) the stripped
+    // stale redirects — Go `withNonInteractiveEnv` override keys.
+    // Disabled/absent leaves the strip-only result exactly unchanged.
+    if let Some(integration) = pinentry {
+        for (key, value) in integration.git_wrapper_env() {
+            cmd.env(key, value);
+        }
     }
 }
 
@@ -1784,6 +1826,86 @@ mod tests {
             printed.contains("GIT_EDITOR=false\n"),
             "forced noninteractive vars must still win: {printed}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Enabled integration: the four git-wrapper vars replace any
+    /// inherited/caller stale values (Go `withNonInteractiveEnv`
+    /// override semantics), while the ssh askpass keys stay stripped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_stream_injects_pinentry_env_when_enabled() {
+        use std::time::Duration;
+
+        use crate::pinentry::PinentryIntegration;
+
+        let integ = PinentryIntegration::start(
+            std::path::Path::new("/bin/crush"),
+            Duration::ZERO,
+            std::sync::Arc::new(Vec::new),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let wrapper = integ.wrapper_path().display().to_string();
+        let socket = integ.socket_path().display().to_string();
+
+        // SAFETY: same rationale as the strip test above; restored below.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_COUNT", "9");
+            std::env::set_var("CRUSH_PINENTRY_SOCK", "/stale/parent.sock");
+            std::env::set_var("SSH_ASKPASS", "/stale/askpass");
+        }
+
+        let (out, err) = buffers();
+        let token = CancellationToken::new();
+        let dir = temp_dir("pinentry-enabled");
+        let env: Vec<(String, String)> = vec![
+            ("GIT_CONFIG_COUNT".to_string(), "7".to_string()),
+            (
+                "GIT_CONFIG_VALUE_0".to_string(),
+                "/stale/wrapper".to_string(),
+            ),
+            ("CRUSH_PINENTRY_SOCK".to_string(), "/stale.sock".to_string()),
+            ("SSH_ASKPASS".to_string(), "/stale-askpass".to_string()),
+        ];
+        let outcome = Shell::with_pinentry(Some(integ.clone()))
+            .exec_stream(&token, "printenv", &dir, &env, out.clone(), err.clone())
+            .await;
+
+        // SAFETY: see the set above; restore the original absence.
+        unsafe {
+            std::env::remove_var("GIT_CONFIG_COUNT");
+            std::env::remove_var("CRUSH_PINENTRY_SOCK");
+            std::env::remove_var("SSH_ASKPASS");
+        }
+
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        let printed = out.string();
+        assert!(
+            printed.contains("GIT_CONFIG_COUNT=1\n"),
+            "wrapper count replaces stale: {printed}"
+        );
+        assert!(
+            printed.contains("GIT_CONFIG_KEY_0=gpg.program\n"),
+            "gpg.program key injected: {printed}"
+        );
+        assert!(
+            printed.contains(&format!("GIT_CONFIG_VALUE_0={wrapper}\n")),
+            "wrapper value injected: {printed}"
+        );
+        assert!(
+            printed.contains(&format!("CRUSH_PINENTRY_SOCK={socket}\n")),
+            "socket injected: {printed}"
+        );
+        assert!(
+            !printed.contains("/stale"),
+            "no stale redirect survives: {printed}"
+        );
+        assert!(
+            !printed.lines().any(|l| l.starts_with("SSH_ASKPASS=")),
+            "ssh askpass still stripped (T3): {printed}"
+        );
+        drop(integ);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

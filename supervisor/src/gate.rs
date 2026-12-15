@@ -1458,7 +1458,7 @@ async fn run_one(
     let child_token = token.child();
     let stdout = Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT));
     let stderr = Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT));
-    let shell = Shell::new();
+    let shell = Shell::production();
     let exec = shell.exec_stream_with_stdin(
         &child_token,
         &hook.command,

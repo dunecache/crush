@@ -29,6 +29,7 @@ use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
 use crush_supervisor::gate::PermissionMode;
 use crush_supervisor::mcp::{McpError, McpState};
+use crush_supervisor::pinentry::{DEFAULT_PROMPT_TIMEOUT, PinentryIntegration, ServicesProvider};
 use crush_supervisor::prompt_service::PromptService;
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
@@ -103,6 +104,10 @@ pub struct AppState {
 struct AppStateInner {
     closing: AtomicBool,
     shutdown_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// Process-global integrated pinentry (Go's refcounted
+    /// `StartIntegration`): started once per server process by the
+    /// first enabled workspace, torn down at serve exit.
+    pinentry: std::sync::Mutex<Option<Arc<PinentryIntegration>>>,
 }
 
 /// The one graceful-shutdown signal, shared by the control
@@ -174,6 +179,7 @@ impl AppState {
             inner: Arc::new(AppStateInner {
                 closing: AtomicBool::new(false),
                 shutdown_tx: std::sync::Mutex::new(None),
+                pinentry: std::sync::Mutex::new(None),
             }),
             network: network.to_string(),
             addr: addr.to_string(),
@@ -292,6 +298,11 @@ impl AppState {
         // already-installed winner, whose token stays live; the
         // loser is retired inside the helper).
         let inserted = self.insert_supervisor_candidate(workspace_id, supervisor);
+        // Go starts the integrated pinentry per workspace app
+        // (refcounted, process-global under the hood,
+        // `app.go:204-215`); Rust starts it once per server process
+        // under the first enabled workspace's config.
+        self.ensure_pinentry_integration(&inserted);
         // Register the teardown hook for the winning entry.
         let hook_supervisor = inserted.clone();
         let _ = self
@@ -329,6 +340,79 @@ impl AppState {
         };
         services.extend(others.iter().map(|s| s.prompt_service()));
         services
+    }
+
+    /// Starts the process-global integrated pinentry on first use
+    /// (Go `pinentry.StartIntegration`, `server.go:46-69`, refcounted
+    /// across workspace apps): reads this workspace's snapshot
+    /// options (`pinentry_integrated` default true,
+    /// `pinentry_cache_timeout` seconds default 0), serves prompt
+    /// connections routed over every installed supervisor's prompt
+    /// service (workspace-id order), and publishes the integration
+    /// globally for shell env injection. Start failure logs a
+    /// warning and continues strip-only (Go `app.go:205-208`).
+    /// Idempotent; a disabled workspace does not block a later
+    /// enabled one from starting it.
+    fn ensure_pinentry_integration(&self, supervisor: &Supervisor) {
+        if self
+            .inner
+            .pinentry
+            .lock()
+            .expect("pinentry mutex")
+            .is_some()
+        {
+            return;
+        }
+        let (enabled, cache_timeout) = supervisor.pinentry_options();
+        if !enabled {
+            return;
+        }
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("Integrated pinentry unavailable: {e}");
+                return;
+            }
+        };
+        let supervisors = self.supervisors.clone();
+        let provider: ServicesProvider = Arc::new(move || {
+            let map = supervisors.lock().expect("supervisors mutex");
+            let mut ids: Vec<&String> = map.keys().collect();
+            ids.sort();
+            ids.into_iter()
+                .filter_map(|id| map.get(id))
+                .map(|s| s.prompt_service())
+                .collect()
+        });
+        match PinentryIntegration::start(
+            &executable,
+            cache_timeout,
+            provider,
+            DEFAULT_PROMPT_TIMEOUT,
+        ) {
+            Ok(integration) => {
+                let mut slot = self.inner.pinentry.lock().expect("pinentry mutex");
+                if slot.is_none() {
+                    *slot = Some(integration.clone());
+                    drop(slot);
+                    crush_supervisor::pinentry::set_global_integration(Some(integration));
+                }
+                // Lost a start race: the duplicate drops here and
+                // its Drop removes its own wrapper/socket dirs; the
+                // winner stays published.
+            }
+            Err(e) => eprintln!("Integrated pinentry unavailable: {e}"),
+        }
+    }
+
+    /// Tears down the integrated pinentry at serve exit (Go cleanup
+    /// stops the socket, removes the wrapper, disables integration).
+    fn clear_pinentry_integration(&self) {
+        let integration = self.inner.pinentry.lock().expect("pinentry mutex").take();
+        if let Some(integration) = integration {
+            integration.shutdown();
+        }
+        crush_supervisor::pinentry::set_global_integration(None);
     }
 
     /// Answers a pinentry prompt through [`Self::prompt_services_for`];
@@ -3502,7 +3586,7 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
         .registry
         .set_idle_shutdown_callback(state.idle_shutdown_callback());
 
-    match host {
+    let serve_result = match host {
         Host::Unix(path) => {
             ensure_parent_dir(&path)?;
             let bound = bind_unix_locked(&path).await?;
@@ -3542,7 +3626,9 @@ pub async fn serve(host: Host, state: AppState) -> io::Result<()> {
                 })
                 .await
         }
-    }
+    };
+    state.clear_pinentry_integration();
+    serve_result
 }
 
 fn ensure_parent_dir(path: &Path) -> io::Result<()> {

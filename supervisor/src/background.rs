@@ -321,7 +321,7 @@ impl BackgroundShellManager {
             let _completion = JobCompletionGuard {
                 shell: runner.clone(),
             };
-            let outcome = Shell::new()
+            let outcome = Shell::production()
                 .exec_stream(
                     &runner.run_token,
                     &runner.command,

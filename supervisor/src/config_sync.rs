@@ -252,6 +252,44 @@ impl ConfigSnapshot {
         self.disable_auto_summarize()
     }
 
+    /// Whether the integrated pinentry is enabled, mirroring Go's
+    /// `GetPinentryIntegrated` (`config.go:654-659`): enabled by
+    /// default, so a missing or non-bool `pinentry_integrated`
+    /// yields true.
+    pub fn pinentry_integrated(&self) -> bool {
+        match self.lookup("pinentry_integrated") {
+            Some(v) => v.as_bool().unwrap_or(true),
+            None => true,
+        }
+    }
+
+    /// Go `Options.GetPinentryIntegrated` equivalent; see
+    /// [`ConfigSnapshot::pinentry_integrated`].
+    pub fn get_pinentry_integrated(&self) -> bool {
+        self.pinentry_integrated()
+    }
+
+    /// How long an entered GPG passphrase may stay in memory,
+    /// mirroring Go's `GetPinentryCacheTimeout` (`config.go:663-671`):
+    /// integer seconds from `pinentry_cache_timeout`; missing,
+    /// non-integer, zero, or negative disables the cache
+    /// (`Duration::ZERO`), as does Go's default of 0.
+    pub fn pinentry_cache_timeout(&self) -> Duration {
+        match self.lookup("pinentry_cache_timeout") {
+            Some(v) => match as_go_int(&v) {
+                Some(secs) if secs > 0 => Duration::from_secs(secs as u64),
+                _ => Duration::ZERO,
+            },
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Go `Options.GetPinentryCacheTimeout` equivalent; see
+    /// [`ConfigSnapshot::pinentry_cache_timeout`].
+    pub fn get_pinentry_cache_timeout(&self) -> Duration {
+        self.pinentry_cache_timeout()
+    }
+
     /// The selected large model's context window from the snapshot's
     /// provider catalogs, mirroring Go's `Config.GetModel`
     /// (`internal/config/config.go`): the `models.large` selection's

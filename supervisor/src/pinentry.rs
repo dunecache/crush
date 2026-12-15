@@ -1,0 +1,2564 @@
+//! Integrated pinentry: loopback GPG runner, host prompt socket server,
+//! and the `__pinentry-gpg` wrapper relay.
+//!
+//! Ports Go's `internal/pinentry` integrated path (`gpg.go` Runner,
+//! `server.go` socket host, `integration.go` wrapper/env, `prompt.go`
+//! cache). Go has no Assuan server: gpg runs with
+//! `--pinentry-mode loopback --passphrase-fd 3`, and the credential is
+//! collected over a JSON unix-socket round trip between the wrapper
+//! subprocess and the host process.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::prompt_service::{PinentryAnswerOutcome, PromptService};
+use crate::proto::{
+    PINENTRY_KIND_PASSPHRASE, PINENTRY_KIND_PIN, PinentryKey, PinentryPromptRequest,
+};
+use crate::supervisor::CancellationToken;
+use crate::workspace::new_uuid;
+
+/// Go `ErrCancelled` message (`prompt.go:82`).
+pub const ERR_CANCELLED_MESSAGE: &str = "pinentry prompt cancelled by user";
+/// Go `ErrNoPrompter` message (`prompt.go:86`); the socket server puts
+/// this in the response `error` field and the wrapper client maps it
+/// back to [`PromptError::NoPrompter`].
+pub const ERR_NO_PROMPTER_MESSAGE: &str = "no pinentry prompt listener available";
+/// Go `context.Canceled` string, carried in the socket response
+/// `error` field when the prompt wait dies (disconnect/timeout).
+const CONTEXT_CANCELLED_MESSAGE: &str = "context canceled";
+/// Go `maxPassphraseAttempts` (`gpg.go:20`).
+pub const MAX_PASSPHRASE_ATTEMPTS: usize = 3;
+/// Go socket host prompt bound (`server.go:165`, 10 minutes).
+pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Go `statusCaptureLimit` (`gpg.go:350`).
+const STATUS_CAPTURE_LIMIT: usize = 8192;
+
+/// How collecting a credential failed, mirroring Go's prompt returns:
+/// `(secret, nil)`, `ErrCancelled`, `ErrNoPrompter`, or any other
+/// error (context death, socket failure). The `Message` variant
+/// carries the Go error string the socket protocol puts in its
+/// `error` field; it never carries a secret.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PromptError {
+    /// The user dismissed the prompt (Go `ErrCancelled`).
+    Cancelled,
+    /// No listener could answer (Go `ErrNoPrompter`): the caller
+    /// falls back to plain GPG execution.
+    NoPrompter,
+    /// Any other failure (Go's remaining `error` returns).
+    Message(String),
+}
+
+impl std::fmt::Debug for PromptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PromptError::Cancelled => f.write_str("Cancelled"),
+            PromptError::NoPrompter => f.write_str("NoPrompter"),
+            PromptError::Message(m) => write!(f, "Message({m:?})"),
+        }
+    }
+}
+
+impl std::fmt::Display for PromptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PromptError::Cancelled => f.write_str(ERR_CANCELLED_MESSAGE),
+            PromptError::NoPrompter => f.write_str(ERR_NO_PROMPTER_MESSAGE),
+            PromptError::Message(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for PromptError {}
+
+/// Supplies every installed workspace's prompt service for one socket
+/// connection (server layer builds it from the supervisor map).
+pub type ServicesProvider = Arc<dyn Fn() -> Vec<Arc<PromptService>> + Send + Sync>;
+
+/// Boxed prompt future returned by a [`PrompterFn`].
+pub type Pinball<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Collects one credential (Go `pinentry.Prompter`, `gpg.go:65`).
+pub type PrompterFn = Arc<
+    dyn Fn(
+            PinentryPromptRequest,
+            CancellationToken,
+        ) -> Pinball<'static, Result<String, PromptError>>
+        + Send
+        + Sync,
+>;
+
+/// Asks the installed workspace services for one credential,
+/// mirroring Go's process-global singleton (`prompt.go`): the
+/// zero-subscriber gate is sampled *before* registering — when no
+/// service has an SSE subscriber the prompt is not registered at all
+/// and [`PromptError::NoPrompter`] fires (Go `ErrNoPrompter`,
+/// `prompt.go:153-155`). Registration routes to the first subscribed
+/// service (map order is the caller's); with no subscriber anywhere
+/// the gate fails before any routing decision matters.
+pub async fn prompt_via_services(
+    services: &[Arc<PromptService>],
+    req: PinentryPromptRequest,
+    token: &CancellationToken,
+) -> Result<String, PromptError> {
+    let Some(chosen) = services
+        .iter()
+        .find(|svc| svc.has_subscribers())
+        .or_else(|| services.first())
+    else {
+        return Err(PromptError::NoPrompter);
+    };
+    if !chosen.has_subscribers() {
+        return Err(PromptError::NoPrompter);
+    }
+    match chosen.pinentry_prompt(req, token).await {
+        PinentryAnswerOutcome::Secret(secret) => Ok(secret),
+        PinentryAnswerOutcome::Cancelled => Err(PromptError::Cancelled),
+        PinentryAnswerOutcome::ContextCancelled => {
+            Err(PromptError::Message(CONTEXT_CANCELLED_MESSAGE.to_string()))
+        }
+        PinentryAnswerOutcome::NoPrompter => Err(PromptError::NoPrompter),
+    }
+}
+
+/// JSON the wrapper subprocess sends the host socket
+/// (`server.go:19-21`): one `{"request": {...}}` per connection.
+#[derive(Serialize)]
+struct SocketRequest<'a> {
+    request: &'a PinentryPromptRequest,
+}
+
+/// Server-side decode of [`SocketRequest`].
+#[derive(Deserialize)]
+struct SocketRequestWire {
+    request: PinentryPromptRequest,
+}
+
+/// JSON the host sends back (`server.go:24-28`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct SocketResponse {
+    #[serde(default, skip_serializing_if = "str_is_empty_wire")]
+    secret: String,
+    #[serde(default, skip_serializing_if = "is_false_wire")]
+    cancelled: bool,
+    #[serde(default, skip_serializing_if = "str_is_empty_wire")]
+    error: String,
+}
+
+fn str_is_empty_wire(s: &str) -> bool {
+    s.is_empty()
+}
+
+fn is_false_wire(b: &bool) -> bool {
+    !*b
+}
+
+/// Asks the host process at `socket_path` for one credential
+/// (Go `AskCredentialOverSocket`, `server.go:203-246`). An empty
+/// request id is stamped with a fresh uuid before sending. The
+/// response `error` equal to Go's `ErrNoPrompter` message maps back
+/// to [`PromptError::NoPrompter`] — Go loses that sentinel over the
+/// socket (`errors.New`, `server.go:241`), so its wrapper exits 1
+/// where the documented plain-GPG fallback (`gpg.go:156-158`,
+/// `cmd/pinentry_gpg.go:44-46`) was intended; the port restores the
+/// sentinel so the fallback fires.
+#[cfg(unix)]
+pub async fn ask_credential_over_socket(
+    socket_path: &Path,
+    mut req: PinentryPromptRequest,
+    token: &CancellationToken,
+) -> Result<String, PromptError> {
+    if req.id.is_empty() {
+        req.id = new_uuid();
+    }
+    let mut stream = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            return Err(PromptError::Message(CONTEXT_CANCELLED_MESSAGE.to_string()));
+        }
+        conn = UnixStream::connect(socket_path) => conn
+            .map_err(|e| PromptError::Message(format!("pinentry: connect to host socket: {e}")))?,
+    };
+    let mut line =
+        serde_json::to_string(&SocketRequest { request: &req }).expect("prompt serializes");
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| PromptError::Message(format!("pinentry: write request: {e}")))?;
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut buf: Vec<u8> = Vec::new();
+    let read = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            return Err(PromptError::Message(CONTEXT_CANCELLED_MESSAGE.to_string()));
+        }
+        r = reader.read_until(b'\n', &mut buf) => r,
+    };
+    let n = read.map_err(|e| PromptError::Message(format!("pinentry: read response: {e}")))?;
+    if n == 0 {
+        return Err(PromptError::Message(
+            "pinentry: read response: EOF".to_string(),
+        ));
+    }
+    let resp: SocketResponse = serde_json::from_slice(&buf)
+        .map_err(|e| PromptError::Message(format!("pinentry: read response: {e}")))?;
+    if resp.cancelled {
+        Err(PromptError::Cancelled)
+    } else if resp.error == ERR_NO_PROMPTER_MESSAGE {
+        Err(PromptError::NoPrompter)
+    } else if !resp.error.is_empty() {
+        Err(PromptError::Message(resp.error))
+    } else {
+        Ok(resp.secret)
+    }
+}
+
+/// Non-Unix stub: integrated pinentry needs a unix socket.
+#[cfg(not(unix))]
+pub async fn ask_credential_over_socket(
+    _socket_path: &Path,
+    _req: PinentryPromptRequest,
+    _token: &CancellationToken,
+) -> Result<String, PromptError> {
+    Err(PromptError::Message(
+        "pinentry: unavailable on this platform".to_string(),
+    ))
+}
+
+/// Builds a [`PrompterFn`] that forwards prompts to the host socket
+/// at `socket_path` (Go `SocketPrompter`, `server.go:195-199`).
+#[cfg(unix)]
+pub fn socket_prompter(socket_path: PathBuf) -> PrompterFn {
+    Arc::new(move |req, token| {
+        let socket_path = socket_path.clone();
+        Box::pin(async move { ask_credential_over_socket(&socket_path, req, &token).await })
+    })
+}
+
+/// Optional in-memory credential cache (Go `passphraseCache`,
+/// `prompt.go:244-318`), enabled when the TTL is positive. Entries
+/// are zeroed on replace, forget, expiry, and clear; an empty key is
+/// never stored (Go `set`).
+pub struct PassphraseCache {
+    ttl: Duration,
+    entries: Mutex<HashMap<String, CacheEntry>>,
+}
+
+struct CacheEntry {
+    secret: Vec<u8>,
+    expires: Instant,
+}
+
+impl PassphraseCache {
+    /// Creates a cache with `ttl` (zero disables it, per Go:
+    /// `Runner.cache` stays nil unless `CacheTimeout > 0`).
+    pub fn new(ttl: Duration) -> Self {
+        PassphraseCache {
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CacheEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cached credential for `key`, if present and unexpired (Go
+    /// `get`): expired entries are zeroed and dropped.
+    pub fn get(&self, key: &str) -> Option<String> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let mut entries = self.lock();
+        let entry = entries.get_mut(key)?;
+        if Instant::now() > entry.expires {
+            entry.secret.fill(0);
+            entries.remove(key);
+            return None;
+        }
+        Some(String::from_utf8_lossy(&entry.secret).into_owned())
+    }
+
+    /// Stores `secret` under `key`, zeroing any replaced entry (Go
+    /// `set`). Empty keys and a zero TTL are no-ops.
+    pub fn set(&self, key: &str, secret: &str) {
+        if self.ttl.is_zero() || key.is_empty() {
+            return;
+        }
+        let mut entries = self.lock();
+        if let Some(old) = entries.get_mut(key) {
+            old.secret.fill(0);
+        }
+        let expires = Instant::now() + self.ttl;
+        entries.insert(
+            key.to_string(),
+            CacheEntry {
+                secret: secret.as_bytes().to_vec(),
+                expires,
+            },
+        );
+    }
+
+    /// Zeroes and drops `key`'s entry, if any (Go `forget`): a secret
+    /// GPG rejected is never replayed from the cache.
+    pub fn forget(&self, key: &str) {
+        let mut entries = self.lock();
+        if let Some(mut entry) = entries.remove(key) {
+            entry.secret.fill(0);
+        }
+    }
+
+    /// Zeroes and drops every entry (Go `clear`, the integration
+    /// shutdown hook).
+    pub fn clear(&self) {
+        let mut entries = self.lock();
+        for entry in entries.values_mut() {
+            entry.secret.fill(0);
+        }
+        entries.clear();
+    }
+}
+
+/// How a [`Runner::run`] obtains the command's stdin. Every variant
+/// is spooled to a rewritable temp file first (Go `spoolStdin`,
+/// `gpg.go:568-589`) so retry attempts can re-read it.
+pub enum StdinSource {
+    /// Empty stdin.
+    Null,
+    /// In-memory bytes (tests, captured payloads).
+    Bytes(Vec<u8>),
+    /// This process's stdin, read to EOF during spooling.
+    Inherit,
+}
+
+/// Where a finished attempt's captured output is replayed (Go
+/// `attemptIO.replay`, deferred to the end of `Run`).
+pub enum OutputSink {
+    /// Append to an in-memory buffer (tests).
+    Memory(Arc<Mutex<Vec<u8>>>),
+    /// This process's stdout.
+    Stdout,
+    /// This process's stderr.
+    Stderr,
+}
+
+impl OutputSink {
+    fn write_all(&self, bytes: &[u8]) {
+        use std::io::Write as _;
+        match self {
+            OutputSink::Memory(buf) => {
+                buf.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(bytes);
+            }
+            OutputSink::Stdout => {
+                let _ = std::io::stdout().lock().write_all(bytes);
+            }
+            OutputSink::Stderr => {
+                let _ = std::io::stderr().lock().write_all(bytes);
+            }
+        }
+    }
+}
+
+/// Everything one GPG invocation needs (Go `RunOptions`, `gpg.go:47-62`).
+pub struct RunOptions {
+    /// Full argv including the gpg executable as argv[0].
+    pub args: Vec<String>,
+    /// Environment for the gpg process (full replacement, not overlay).
+    pub env: Vec<(String, String)>,
+    /// Working directory.
+    pub dir: PathBuf,
+    /// Command stdin (spooled for retries).
+    pub stdin: StdinSource,
+    /// Final-attempt stdout destination.
+    pub stdout: OutputSink,
+    /// Final-attempt stderr destination.
+    pub stderr: OutputSink,
+}
+
+/// How a [`Runner::run`] failed (Go's `ErrCancelled`, `*ExitError`,
+/// and remaining errors).
+#[derive(Clone, PartialEq, Eq)]
+pub enum RunnerError {
+    /// The user cancelled the prompt (Go `ErrCancelled`).
+    Cancelled,
+    /// GPG exited non-zero (Go `ExitError`): process exit code plus
+    /// the trimmed stderr/status excerpt. A signal death carries
+    /// code -1, matching Go's `ExitError.ExitCode()`.
+    Exit { code: i32, stderr: String },
+    /// Any other failure (spawn, spool, socket, context).
+    Message(String),
+}
+
+impl RunnerError {
+    /// Process exit status for the wrapper subcommand (Go
+    /// `exitWithStatus`, `cmd/pinentry_gpg.go:76-91`): cancelled → 2,
+    /// gpg exit → its code, anything else → 1 (after printing).
+    pub fn wrapper_exit_code(&self) -> i32 {
+        match self {
+            RunnerError::Cancelled => 2,
+            RunnerError::Exit { code, .. } => *code,
+            RunnerError::Message(_) => 1,
+        }
+    }
+}
+
+impl std::fmt::Debug for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunnerError::Cancelled => f.write_str("Cancelled"),
+            RunnerError::Exit { code, stderr } => f
+                .debug_struct("Exit")
+                .field("code", code)
+                .field("stderr", stderr)
+                .finish(),
+            RunnerError::Message(m) => write!(f, "Message({m:?})"),
+        }
+    }
+}
+
+impl std::fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunnerError::Cancelled => f.write_str(ERR_CANCELLED_MESSAGE),
+            RunnerError::Exit { code, stderr } => {
+                if stderr.is_empty() {
+                    write!(f, "gpg exited with status {code}")
+                } else {
+                    write!(f, "gpg exited with status {code}: {stderr}")
+                }
+            }
+            RunnerError::Message(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for RunnerError {}
+
+/// Outcome of one gpg process execution.
+struct AttemptOutcome {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// stderr + status-fd lines, capped like Go's status recorder.
+    status_raw: String,
+    spawn_error: Option<String>,
+}
+
+impl AttemptOutcome {
+    fn spawn_error(message: String) -> Self {
+        AttemptOutcome {
+            exit_code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            status_raw: String::new(),
+            spawn_error: Some(message),
+        }
+    }
+
+    fn succeeded(&self) -> bool {
+        self.spawn_error.is_none() && self.exit_code == Some(0)
+    }
+
+    /// Go `*ExitError` for a failed attempt (stderr excerpt trimmed).
+    fn exit_error(&self) -> RunnerError {
+        if let Some(message) = &self.spawn_error {
+            return RunnerError::Message(message.clone());
+        }
+        RunnerError::Exit {
+            code: self.exit_code.unwrap_or(-1),
+            stderr: self.status_raw.trim().to_string(),
+        }
+    }
+}
+
+/// Loopback wiring for one attempt (Go `Runner.exec`, `gpg.go:222-267`).
+#[cfg(unix)]
+struct LoopbackSpec {
+    passphrase: String,
+    want_status_fd: bool,
+}
+
+/// Drives GPG invocations through loopback pinentry (Go `Runner`,
+/// `gpg.go:67-179`): probe with an empty passphrase, prompt and retry
+/// on a bad credential (at most [`MAX_PASSPHRASE_ATTEMPTS`]), and
+/// fall back to plain GPG when loopback is unsupported or no prompter
+/// can answer. Only the final attempt's output reaches the caller.
+pub struct Runner {
+    /// Collects credentials; `None` means they cannot be collected
+    /// in-process, so a needed credential falls back to plain GPG.
+    pub prompter: Option<PrompterFn>,
+    /// Enables the in-memory cache when positive.
+    pub cache_timeout: Duration,
+    /// Resolved gpg binary; overrides PATH lookup when set.
+    pub gpg_path: Option<String>,
+    cache: Arc<PassphraseCache>,
+}
+
+impl Runner {
+    /// Creates a runner prompting via `prompter` with the cache TTL
+    /// `cache_timeout` (zero disables the cache).
+    pub fn new(
+        prompter: Option<PrompterFn>,
+        cache_timeout: Duration,
+        gpg_path: Option<String>,
+    ) -> Self {
+        Runner {
+            prompter,
+            cache_timeout,
+            gpg_path,
+            cache: Arc::new(PassphraseCache::new(cache_timeout)),
+        }
+    }
+
+    /// Creates a runner with PATH-resolved gpg (see [`Runner::new`]).
+    pub fn with_prompter(prompter: Option<PrompterFn>, cache_timeout: Duration) -> Self {
+        Runner::new(prompter, cache_timeout, None)
+    }
+
+    /// Zeroes and drops any cached credentials (Go `ClearCache`).
+    pub fn clear_cache(&self) {
+        self.cache.clear();
+    }
+
+    /// Executes one GPG command per Go `Runner.Run`.
+    #[cfg(unix)]
+    pub async fn run(
+        &self,
+        token: &CancellationToken,
+        opts: RunOptions,
+    ) -> Result<(), RunnerError> {
+        if opts.args.is_empty() {
+            return Err(RunnerError::Message("pinentry: empty gpg argv".to_string()));
+        }
+        let bin = match &self.gpg_path {
+            Some(path) => PathBuf::from(path),
+            None => look_path(&opts.args[0], &env_path(&opts.env)).ok_or_else(|| {
+                RunnerError::Message(format!(
+                    "exec: {:?}: executable file not found in $PATH",
+                    opts.args[0]
+                ))
+            })?,
+        };
+        let spool = spool_stdin(&opts.stdin).await?;
+        let mut io = AttemptIo {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let result = self
+            .run_attempts(token, &opts, &bin, &spool.0, &mut io)
+            .await;
+        // Go `defer aio.replay(...)`: only the final attempt's output
+        // reaches the caller, on success and failure alike.
+        opts.stdout.write_all(&io.stdout);
+        opts.stderr.write_all(&io.stderr);
+        result
+    }
+
+    /// Non-Unix stub: loopback execution needs unix fd plumbing.
+    #[cfg(not(unix))]
+    pub async fn run(
+        &self,
+        _token: &CancellationToken,
+        _opts: RunOptions,
+    ) -> Result<(), RunnerError> {
+        Err(RunnerError::Message(
+            "pinentry: unavailable on this platform".to_string(),
+        ))
+    }
+
+    #[cfg(unix)]
+    async fn run_attempts(
+        &self,
+        token: &CancellationToken,
+        opts: &RunOptions,
+        bin: &Path,
+        spool_path: &Path,
+        io: &mut AttemptIo,
+    ) -> Result<(), RunnerError> {
+        let want_status = !has_status_fd(&opts.args);
+        // Probe: empty passphrase succeeds at once when the agent has
+        // the credential cached or the key is unprotected.
+        let probe = exec_attempt(
+            bin,
+            &opts.args[1..],
+            &opts.env,
+            &opts.dir,
+            spool_path,
+            Some(LoopbackSpec {
+                passphrase: String::new(),
+                want_status_fd: want_status,
+            }),
+            token,
+        )
+        .await;
+        io.record(&probe);
+        if probe.succeeded() {
+            return Ok(());
+        }
+        if !credential_required(&probe.status_raw) {
+            if unsupported(&probe.status_raw) {
+                return self.plain(token, opts, bin, spool_path, io).await;
+            }
+            return Err(probe.exit_error());
+        }
+
+        // The probe error is deliberately not carried into the first
+        // prompt (it reflects the empty-passphrase probe, not a user
+        // attempt); only genuine retries surface an error.
+        let mut last_err: Option<RunnerError> = None;
+        // Status of the most recent attempt: attempt 1's prompt reads
+        // the probe's status; later prompts read the status of the
+        // attempt that just failed (Go threads its `st` the same way).
+        let mut last_status = probe.status_raw.clone();
+        for attempt in 1..=MAX_PASSPHRASE_ATTEMPTS {
+            let secret = match self
+                .collect_credential(&last_status, attempt, last_err.as_ref(), &opts.args, token)
+                .await
+            {
+                Ok(secret) => secret,
+                Err(PromptError::NoPrompter) => {
+                    return self.plain(token, opts, bin, spool_path, io).await;
+                }
+                Err(PromptError::Cancelled) => return Err(RunnerError::Cancelled),
+                Err(PromptError::Message(m)) => return Err(RunnerError::Message(m)),
+            };
+            let outcome = exec_attempt(
+                bin,
+                &opts.args[1..],
+                &opts.env,
+                &opts.dir,
+                spool_path,
+                Some(LoopbackSpec {
+                    passphrase: secret.clone(),
+                    want_status_fd: want_status,
+                }),
+                token,
+            )
+            .await;
+            io.record(&outcome);
+            if outcome.succeeded() {
+                self.cache
+                    .set(&cache_key(&status_key(&outcome.status_raw)), &secret);
+                return Ok(());
+            }
+            last_status = outcome.status_raw.clone();
+            if unsupported(&outcome.status_raw) && !credential_required(&outcome.status_raw) {
+                return self.plain(token, opts, bin, spool_path, io).await;
+            }
+            if !credential_required(&outcome.status_raw) {
+                return Err(outcome.exit_error());
+            }
+            // Never replay a rejected secret from the cache: a stale
+            // security key PIN would burn the card's retry counter.
+            self.cache
+                .forget(&cache_key(&status_key(&outcome.status_raw)));
+            last_err = Some(outcome.exit_error());
+        }
+        Err(last_err.expect("at least one attempt ran"))
+    }
+
+    /// Plain execution (Go `attemptIO.plain`): gpg exactly as invoked,
+    /// so the agent's own pinentry collects the credential.
+    #[cfg(unix)]
+    async fn plain(
+        &self,
+        token: &CancellationToken,
+        opts: &RunOptions,
+        bin: &Path,
+        spool_path: &Path,
+        io: &mut AttemptIo,
+    ) -> Result<(), RunnerError> {
+        let outcome = exec_attempt(
+            bin,
+            &opts.args[1..],
+            &opts.env,
+            &opts.dir,
+            spool_path,
+            None,
+            token,
+        )
+        .await;
+        io.record(&outcome);
+        if outcome.succeeded() {
+            Ok(())
+        } else {
+            Err(outcome.exit_error())
+        }
+    }
+
+    /// One credential for `attempt`, preferring the cache on the
+    /// first attempt (Go `collectCredential`, `gpg.go:183-209`).
+    #[cfg(unix)]
+    async fn collect_credential(
+        &self,
+        status_raw: &str,
+        attempt: usize,
+        last_err: Option<&RunnerError>,
+        args: &[String],
+        token: &CancellationToken,
+    ) -> Result<String, PromptError> {
+        let key = status_key(status_raw);
+        if attempt == 1 {
+            let cached_key = cache_key(&key);
+            if !cached_key.is_empty()
+                && let Some(secret) = self.cache.get(&cached_key)
+            {
+                return Ok(secret);
+            }
+        }
+        let kind = classify_kind(status_raw);
+        let mut req_key = key;
+        // Security keys report no key ID in the status output, so
+        // fall back to the key the caller asked to sign with.
+        if req_key.key_id.is_empty() && req_key.fingerprint.is_empty() {
+            req_key.key_id = local_user(args);
+        }
+        let req = PinentryPromptRequest {
+            id: String::new(),
+            prompt: prompt_message(kind).to_string(),
+            key: req_key,
+            kind: kind.to_string(),
+            retry_count: (attempt - 1) as i64,
+            error: last_err.map(|e| e.to_string()).unwrap_or_default(),
+        };
+        match &self.prompter {
+            None => Err(PromptError::NoPrompter),
+            Some(prompter) => prompter(req, token.clone()).await,
+        }
+    }
+}
+
+/// Latest attempt's captured output (Go `attemptIO` buffers).
+#[cfg(unix)]
+#[derive(Default)]
+struct AttemptIo {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl AttemptIo {
+    fn record(&mut self, outcome: &AttemptOutcome) {
+        self.stdout = outcome.stdout.clone();
+        self.stderr = outcome.stderr.clone();
+    }
+}
+
+/// Spooled stdin file; removed on drop (Go `spoolStdin` cleanup).
+struct SpoolGuard(PathBuf);
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Copies the command stdin into a temp file positioned for re-reads
+/// (Go `spoolStdin`, `gpg.go:568-589`).
+async fn spool_stdin(source: &StdinSource) -> Result<SpoolGuard, RunnerError> {
+    let path = std::env::temp_dir().join(format!("crush-gpg-stdin-{}", new_uuid()));
+    let bytes: Vec<u8> = match source {
+        StdinSource::Null => Vec::new(),
+        StdinSource::Bytes(bytes) => bytes.clone(),
+        StdinSource::Inherit => tokio::task::spawn_blocking(|| {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .lock()
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            Ok::<Vec<u8>, String>(buf)
+        })
+        .await
+        .map_err(|e| RunnerError::Message(format!("pinentry: spool stdin: {e}")))?
+        .map_err(|e| RunnerError::Message(format!("pinentry: spool stdin: {e}")))?,
+    };
+    std::fs::write(&path, &bytes)
+        .map_err(|e| RunnerError::Message(format!("pinentry: spool stdin: {e}")))?;
+    Ok(SpoolGuard(path))
+}
+
+/// The `PATH` an exec should search: the child's last `PATH` entry,
+/// else the inherited one.
+fn env_path(env: &[(String, String)]) -> String {
+    env.iter()
+        .rfind(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Go `exec.LookPath` equivalent for our spawn sites: a name
+/// containing `/` is used directly; otherwise PATH entries are
+/// searched (empty/relative entries resolve against the cwd).
+fn look_path(name: &str, path_env: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let path = PathBuf::from(name);
+        return is_executable_file(&path).then_some(path);
+    }
+    for entry in path_env.split(':') {
+        let candidate = if entry.is_empty() || entry == "." {
+            std::env::current_dir().ok()?.join(name)
+        } else {
+            let dir = Path::new(entry);
+            if dir.is_absolute() {
+                dir.join(name)
+            } else {
+                std::env::current_dir().ok()?.join(dir).join(name)
+            }
+        };
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Whether a gpg argv already routes status lines somewhere (Go
+/// `hasStatusFD`, `gpg.go:271-279`).
+fn has_status_fd(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--status-fd"
+            || a == "--status-file"
+            || a.starts_with("--status-fd=")
+            || a.starts_with("--status-file=")
+    })
+}
+
+/// Parses the key details GPG reported (Go `status.key`,
+/// `gpg.go:403-439`): USERID_HINT, NEED_PASSPHRASE, KEY_CONSIDERED /
+/// DECRYPTION_KEY, CARDCTRL.
+fn status_key(raw: &str) -> PinentryKey {
+    let mut key = PinentryKey::default();
+    for line in raw.trim().lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        match fields[1] {
+            "USERID_HINT" => {
+                if key.key_id.is_empty() {
+                    key.key_id = fields[2].to_string();
+                }
+                if fields.len() > 3 {
+                    key.holder = fields[3..].join(" ");
+                }
+            }
+            "NEED_PASSPHRASE" => {
+                if key.key_id.is_empty() {
+                    key.key_id = fields[2].to_string();
+                }
+            }
+            "ENC_TO" => {
+                if key.key_id.is_empty() {
+                    key.key_id = fields[2].to_string();
+                }
+            }
+            "KEY_CONSIDERED" | "DECRYPTION_KEY" => {
+                if key.fingerprint.is_empty() || fields[1] == "KEY_CONSIDERED" {
+                    key.fingerprint = fields[2].to_string();
+                }
+            }
+            "CARDCTRL" if fields.len() > 3 => {
+                key.card_number = fields[3].to_string();
+            }
+            _ => {}
+        }
+    }
+    key
+}
+
+/// Stable cache identity (Go `status.cacheKey`, `gpg.go:394-397`):
+/// fingerprint first, then key ID, then holder.
+fn cache_key(key: &PinentryKey) -> String {
+    if !key.fingerprint.is_empty() {
+        key.fingerprint.clone()
+    } else if !key.key_id.is_empty() {
+        key.key_id.clone()
+    } else {
+        key.holder.clone()
+    }
+}
+
+/// Whether the attempt failed for a missing/bad credential (Go
+/// `credentialRequired`, `gpg.go:465-482`).
+fn credential_required(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    [
+        "[gnupg:] need_passphrase",
+        "[gnupg:] missing_passphrase",
+        "[gnupg:] bad_passphrase",
+        "bad passphrase",
+        "bad pin",
+        "invalid pin",
+        "no passphrase given",
+        "no passphrase was given",
+    ]
+    .iter()
+    .any(|m| low.contains(m))
+}
+
+/// Whether the agent cannot do loopback pinentry (Go `unsupported`,
+/// `gpg.go:486-500`), so plain execution must take over.
+fn unsupported(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    [
+        "inappropriate ioctl",
+        "no pinentry",
+        "not allowed",
+        "unknown option",
+        "not supported",
+    ]
+    .iter()
+    .any(|m| low.contains(m))
+}
+
+/// `pin` when the output mentions a PIN but not a passphrase,
+/// otherwise `passphrase` (Go `classifyKind`, `gpg.go:504-510`).
+fn classify_kind(raw: &str) -> &'static str {
+    let lower = raw.to_lowercase();
+    if lower.contains("pin") && !lower.contains("passphrase") {
+        PINENTRY_KIND_PIN
+    } else {
+        PINENTRY_KIND_PASSPHRASE
+    }
+}
+
+/// Human prompt text per kind (Go `promptMessage`, `message.go:5-10`).
+fn prompt_message(kind: &str) -> &'static str {
+    if kind == PINENTRY_KIND_PIN {
+        "Please enter the PIN for your security key:"
+    } else {
+        "Please enter the passphrase for your GPG key:"
+    }
+}
+
+/// The key named by `-u`/`--local-user`/`--default-key` in a gpg argv,
+/// including bundled short flags ending in `u` (Go `localUser`,
+/// `gpg.go:443-461`).
+fn local_user(args: &[String]) -> String {
+    for (i, arg) in args.iter().enumerate() {
+        match arg.as_str() {
+            "--local-user" | "--default-key" => {
+                if let Some(next) = args.get(i + 1) {
+                    return next.clone();
+                }
+            }
+            _ => {
+                if let Some(v) = arg.strip_prefix("--local-user=") {
+                    return v.to_string();
+                }
+                if let Some(v) = arg.strip_prefix("--default-key=") {
+                    return v.to_string();
+                }
+                if arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.ends_with('u')
+                    && arg.len() > 1
+                    && let Some(next) = args.get(i + 1)
+                {
+                    return next.clone();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Runs one gpg attempt off the async runtime (blocking pipe I/O).
+#[cfg(unix)]
+async fn exec_attempt(
+    bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    dir: &Path,
+    spool_path: &Path,
+    loopback: Option<LoopbackSpec>,
+    token: &CancellationToken,
+) -> AttemptOutcome {
+    let bin = bin.to_path_buf();
+    let args: Vec<String> = match &loopback {
+        Some(spec) => {
+            let mut full: Vec<String> = vec![
+                "--batch".to_string(),
+                "--pinentry-mode".to_string(),
+                "loopback".to_string(),
+                "--passphrase-fd".to_string(),
+                "3".to_string(),
+            ];
+            if spec.want_status_fd {
+                full.push("--status-fd".to_string());
+                full.push("4".to_string());
+            }
+            full.extend(args.iter().cloned());
+            full
+        }
+        None => args.to_vec(),
+    };
+    let env: Vec<(String, String)> = env.to_vec();
+    let dir = dir.to_path_buf();
+    let spool_path = spool_path.to_path_buf();
+    let token = token.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_attempt_blocking(&bin, &args, &env, &dir, &spool_path, loopback, &token)
+    })
+    .await
+    .unwrap_or_else(|_| AttemptOutcome::spawn_error("pinentry: attempt task panicked".to_string()))
+}
+
+/// Blocking attempt execution: own session/process group (Go
+/// `prepareProcess` Setsid), passphrase pipe on fd 3, status pipe on
+/// fd 4, token cancel kills the group (Go `watchCancel`).
+#[cfg(unix)]
+fn exec_attempt_blocking(
+    bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    dir: &Path,
+    spool_path: &Path,
+    loopback: Option<LoopbackSpec>,
+    token: &CancellationToken,
+) -> AttemptOutcome {
+    use std::io::Read as _;
+    use std::os::unix::io::FromRawFd as _;
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::process::{Command, Stdio};
+
+    // Pipes: passphrase in on fd 3, status out on fd 4.
+    let mut pw_read: i32 = -1;
+    let mut pw_write: i32 = -1;
+    let mut st_read: i32 = -1;
+    let mut st_write: i32 = -1;
+    if loopback.is_some() {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid out-array for pipe2.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return AttemptOutcome::spawn_error(format!(
+                "pinentry: passphrase pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        pw_read = fds[0];
+        pw_write = fds[1];
+    }
+    let want_status = loopback.as_ref().is_some_and(|s| s.want_status_fd);
+    if want_status {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid out-array for pipe2.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            close_fd(pw_read);
+            close_fd(pw_write);
+            return AttemptOutcome::spawn_error(format!(
+                "pinentry: status pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        st_read = fds[0];
+        st_write = fds[1];
+    }
+
+    let stdin_file = match std::fs::File::open(spool_path) {
+        Ok(file) => file,
+        Err(e) => {
+            close_fd(pw_read);
+            close_fd(pw_write);
+            close_fd(st_read);
+            close_fd(st_write);
+            return AttemptOutcome::spawn_error(format!("pinentry: open spooled stdin: {e}"));
+        }
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(stdin_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    // SAFETY: `pre_exec` runs in the child after fork, before exec.
+    // `setsid` and `dup2` with the captured small-integer fds touch
+    // no memory and are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Clear CLOEXEC before dup2: when pipe2 hands back fd 3
+            // (or 4) itself, dup2 is a no-op that leaves CLOEXEC set,
+            // and exec would close the very fd gpg must read.
+            if pw_read >= 0 {
+                libc::fcntl(pw_read, libc::F_SETFD, 0);
+                if libc::dup2(pw_read, 3) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if st_write >= 0 {
+                libc::fcntl(st_write, libc::F_SETFD, 0);
+                if libc::dup2(st_write, 4) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            close_fd(pw_read);
+            close_fd(pw_write);
+            close_fd(st_read);
+            close_fd(st_write);
+            return AttemptOutcome::spawn_error(e.to_string());
+        }
+    };
+    // Parent copies of the child ends are no longer needed.
+    close_fd(pw_read);
+    close_fd(st_write);
+
+    // Passphrase writer (best-effort, Go `Runner.exec` goroutine).
+    let pw_writer = match (&loopback, pw_write) {
+        (Some(spec), fd) if fd >= 0 => {
+            let passphrase = spec.passphrase.clone();
+            Some(std::thread::spawn(move || {
+                let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+                use std::io::Write as _;
+                let _ = file.write_all(format!("{passphrase}\n").as_bytes());
+            }))
+        }
+        _ => None,
+    };
+
+    // Status-fd reader: drain fully, keep the first
+    // STATUS_CAPTURE_LIMIT bytes like Go's recorder.
+    let status_reader = (st_read >= 0).then(|| {
+        std::thread::spawn(move || {
+            let mut file = unsafe { std::fs::File::from_raw_fd(st_read) };
+            let mut kept: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if kept.len() < STATUS_CAPTURE_LIMIT {
+                            let room = STATUS_CAPTURE_LIMIT - kept.len();
+                            kept.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+            kept
+        })
+    });
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    // Token watcher: SIGKILL the child's process group (Go
+    // `watchCancel`; the child leads its own group via setsid).
+    let pid = child.id() as i32;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let done = done.clone();
+        let token = token.clone();
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                if token.is_cancelled() {
+                    // SAFETY: negative pid targets the group; the
+                    // pid was just spawned by this thread's parent.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+
+    let wait = child.wait();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = watcher.join();
+    if let Some(writer) = pw_writer {
+        let _ = writer.join();
+    }
+    let stdout = out_task.join().unwrap_or_default();
+    let stderr = err_task.join().unwrap_or_default();
+    let status_bytes: Vec<u8> = match status_reader {
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let (exit_code, signal) = match &wait {
+        Ok(status) => (status.code(), status.signal()),
+        Err(_) => (None, None),
+    };
+    let mut raw = stderr.clone();
+    raw.extend_from_slice(&status_bytes);
+    raw.truncate(STATUS_CAPTURE_LIMIT);
+    AttemptOutcome {
+        exit_code,
+        signal,
+        stdout,
+        stderr,
+        status_raw: String::from_utf8_lossy(&raw).into_owned(),
+        spawn_error: wait.err().map(|e| e.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn close_fd(fd: i32) {
+    if fd >= 0 {
+        // SAFETY: `fd` is an open pipe end owned by this call.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+/// Single-quotes `s` for POSIX sh, escaping embedded quotes
+/// (Go `shellQuote`, `integration.go:120-122`).
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Creates a `0700` temp directory `temp_dir()/<prefix><uuid>`
+/// (Go `os.MkdirTemp` creates `0700` dirs).
+#[cfg(unix)]
+fn make_temp_dir_0700(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let path = std::env::temp_dir().join(format!("{prefix}{}", new_uuid()));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("loop ran"))
+}
+
+/// Writes the POSIX sh gpg wrapper invoking the hidden
+/// `__pinentry-gpg` subcommand of `executable` (Go `WriteGPGWrapper`,
+/// `integration.go:101-117`): `0700` temp dir, `0755` script
+/// `#![sh] exec '<exe>' __pinentry-gpg "$@"`. Returns
+/// `(wrapper_path, wrapper_dir)`; the caller owns cleanup.
+#[cfg(unix)]
+pub fn write_gpg_wrapper(executable: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    let dir = make_temp_dir_0700("crush-pinentry-")?;
+    let path = dir.join("gpg-wrapper");
+    let script = format!(
+        "#!/bin/sh\nexec {} __pinentry-gpg \"$@\"\n",
+        shell_quote(&executable.to_string_lossy())
+    );
+    match std::fs::write(&path, script) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok((path, dir))
+}
+
+/// Non-Unix stub: no POSIX shell wrapper (Go disables on Windows).
+#[cfg(not(unix))]
+pub fn write_gpg_wrapper(_executable: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "integrated pinentry requires a POSIX shell",
+    ))
+}
+
+/// Process-global integrated pinentry (Go `integrationCfg`,
+/// `integration.go:28-32`): wrapper script + prompt socket owned by
+/// the server process, started once (not per workspace).
+pub struct PinentryIntegration {
+    wrapper_dir: PathBuf,
+    socket_dir: PathBuf,
+    socket_path: PathBuf,
+    wrapper_path: PathBuf,
+    cache_timeout: Duration,
+    shutdown: CancellationToken,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for PinentryIntegration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinentryIntegration")
+            .field("socket_path", &self.socket_path)
+            .field("wrapper_path", &self.wrapper_path)
+            .field("cache_timeout", &self.cache_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+static GLOBAL_INTEGRATION: Mutex<Option<Arc<PinentryIntegration>>> = Mutex::new(None);
+
+/// The process-global integration, if started (Go
+/// `IntegrationEnabled`/`GitWrapperEnv` source).
+pub fn global_integration() -> Option<Arc<PinentryIntegration>> {
+    GLOBAL_INTEGRATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Installs/clears the process-global integration (server startup
+/// and shutdown).
+pub fn set_global_integration(integration: Option<Arc<PinentryIntegration>>) {
+    *GLOBAL_INTEGRATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = integration;
+}
+
+impl PinentryIntegration {
+    /// Starts the integration (Go `StartIntegration` /
+    /// `startIntegration`, `server.go:46-139`): writes the wrapper,
+    /// binds `pinentry.sock` (`0600`) in a `0700` temp dir, and
+    /// serves prompt connections until [`Self::shutdown`] or drop.
+    /// `provider` supplies the installed workspaces' prompt services
+    /// per connection; `prompt_timeout` bounds one wait (Go: 10m).
+    #[cfg(unix)]
+    pub fn start(
+        executable: &Path,
+        cache_timeout: Duration,
+        provider: ServicesProvider,
+        prompt_timeout: Duration,
+    ) -> std::io::Result<Arc<Self>> {
+        let (wrapper_path, wrapper_dir) = write_gpg_wrapper(executable)?;
+        let socket_dir = match make_temp_dir_0700("crush-pinentry-sock-") {
+            Ok(dir) => dir,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&wrapper_dir);
+                return Err(e);
+            }
+        };
+        let socket_path = socket_dir.join("pinentry.sock");
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(listener) => listener,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&socket_dir);
+                let _ = std::fs::remove_dir_all(&wrapper_dir);
+                return Err(e);
+            }
+        };
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(e) =
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_dir_all(&socket_dir);
+                let _ = std::fs::remove_dir_all(&wrapper_dir);
+                return Err(e);
+            }
+        }
+        let shutdown = CancellationToken::new();
+        let accept_task = {
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        accepted = listener.accept() => match accepted {
+                            Ok((stream, _)) => {
+                                let provider = provider.clone();
+                                let conn_shutdown = shutdown.clone();
+                                tokio::spawn(async move {
+                                    handle_connection(stream, provider, prompt_timeout, conn_shutdown).await;
+                                });
+                            }
+                            Err(_) => break,
+                        },
+                    }
+                }
+            })
+        };
+        Ok(Arc::new(PinentryIntegration {
+            wrapper_dir,
+            socket_dir,
+            socket_path,
+            wrapper_path,
+            cache_timeout,
+            shutdown,
+            accept_task: Mutex::new(Some(accept_task)),
+        }))
+    }
+
+    /// Non-Unix stub: integrated pinentry is unix-only.
+    #[cfg(not(unix))]
+    pub fn start(
+        _executable: &Path,
+        _cache_timeout: Duration,
+        _provider: ServicesProvider,
+        _prompt_timeout: Duration,
+    ) -> std::io::Result<Arc<Self>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "integrated pinentry requires unix",
+        ))
+    }
+
+    /// Prompt socket path (`CRUSH_PINENTRY_SOCK` value).
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Wrapper script path (`gpg.program` value).
+    pub fn wrapper_path(&self) -> &Path {
+        &self.wrapper_path
+    }
+
+    /// Configured credential-cache TTL (snapshot
+    /// `pinentry_cache_timeout`; zero disables).
+    pub fn cache_timeout(&self) -> Duration {
+        self.cache_timeout
+    }
+
+    /// Environment redirecting git's gpg program to the wrapper for
+    /// spawned processes (Go `GitWrapperEnv`, `integration.go:80-92`).
+    pub fn git_wrapper_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            ("GIT_CONFIG_KEY_0".to_string(), "gpg.program".to_string()),
+            (
+                "GIT_CONFIG_VALUE_0".to_string(),
+                self.wrapper_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "CRUSH_PINENTRY_SOCK".to_string(),
+                self.socket_path.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
+
+    /// Stops accepting and aborts the accept task (Go cleanup closes
+    /// the listener and waits for serving to drain).
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+        if let Some(task) = self
+            .accept_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for PinentryIntegration {
+    fn drop(&mut self) {
+        self.shutdown();
+        let _ = std::fs::remove_dir_all(&self.socket_dir);
+        let _ = std::fs::remove_dir_all(&self.wrapper_dir);
+    }
+}
+
+/// Serves one wrapper connection (Go `handleConnection`,
+/// `server.go:156-189`): decode one JSON request, prompt until
+/// answered/cancelled/timed out, answer with one JSON response.
+/// The wrapper sends nothing after its request, so the read side
+/// only returns at hangup — that cancels the prompt (Go's watcher
+/// goroutine), never resolving it with a fabricated answer.
+#[cfg(unix)]
+async fn handle_connection(
+    stream: UnixStream,
+    provider: ServicesProvider,
+    prompt_timeout: Duration,
+    shutdown: CancellationToken,
+) {
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let mut line: Vec<u8> = Vec::new();
+    match reader.read_until(b'\n', &mut line).await {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+    let wire: SocketRequestWire = match serde_json::from_slice(&line) {
+        Ok(wire) => wire,
+        Err(_) => return,
+    };
+
+    // Child of server shutdown: cancelling the server token cancels
+    // every in-flight prompt, exactly like Go's ctx tree.
+    let token = shutdown.child();
+    {
+        let timer = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(prompt_timeout).await;
+            timer.cancel();
+        });
+    }
+    {
+        let watcher_token = token.clone();
+        let mut rest = reader.into_inner();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1];
+            loop {
+                match rest.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        watcher_token.cancel();
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
+
+    let services = provider();
+    let resp = match prompt_via_services(&services, wire.request, &token).await {
+        Ok(secret) => SocketResponse {
+            secret,
+            cancelled: false,
+            error: String::new(),
+        },
+        Err(PromptError::Cancelled) => SocketResponse {
+            secret: String::new(),
+            cancelled: true,
+            error: String::new(),
+        },
+        Err(PromptError::NoPrompter) => SocketResponse {
+            secret: String::new(),
+            cancelled: false,
+            error: ERR_NO_PROMPTER_MESSAGE.to_string(),
+        },
+        Err(PromptError::Message(m)) => SocketResponse {
+            secret: String::new(),
+            cancelled: false,
+            error: m,
+        },
+    };
+    let mut out = serde_json::to_string(&resp).expect("socket response serializes");
+    out.push('\n');
+    let _ = write_half.write_all(out.as_bytes()).await;
+    let _ = write_half.shutdown().await;
+}
+
+/// Runs the hidden `__pinentry-gpg` wrapper body (Go
+/// `runPinentryGpg`, `cmd/pinentry_gpg.go:35-58`): with no socket
+/// env it execs plain `gpg`; otherwise it drives the real gpg
+/// through loopback pinentry, collecting the passphrase over the
+/// host socket. Returns the process exit code (Go `exitWithStatus`:
+/// cancelled → 2, gpg exit → its code, other → message + 1).
+pub async fn run_pinentry_gpg(
+    args: Vec<String>,
+    socket: Option<PathBuf>,
+    env: Vec<(String, String)>,
+    stdin: StdinSource,
+    stdout: OutputSink,
+    stderr: OutputSink,
+    token: &CancellationToken,
+) -> i32 {
+    let mut gpg_args = vec!["gpg".to_string()];
+    gpg_args.extend(args);
+    let Some(socket_path) = socket.filter(|p| !p.as_os_str().is_empty()) else {
+        return plain_gpg(&gpg_args, &env, &stdin, &stdout, &stderr, token).await;
+    };
+    #[cfg(unix)]
+    {
+        let runner = Runner::with_prompter(Some(socket_prompter(socket_path)), Duration::ZERO);
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match runner
+            .run(
+                token,
+                RunOptions {
+                    args: gpg_args,
+                    env,
+                    dir,
+                    stdin,
+                    stdout,
+                    stderr,
+                },
+            )
+            .await
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                let code = e.wrapper_exit_code();
+                if matches!(e, RunnerError::Message(_)) {
+                    eprintln!("{e}");
+                }
+                code
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (env, stdin, stdout, stderr);
+        plain_gpg(&gpg_args, &env, &StdinSource::Null, &stdout, &stderr, token).await
+    }
+}
+
+/// Plain gpg exactly as invoked (Go `runPlainGpg`,
+/// `cmd/pinentry_gpg.go:62-72`), preserving stdio and exit status.
+/// With inherited stdio it spawns directly; with captured sinks it
+/// spools stdin and captures output like a Runner attempt.
+async fn plain_gpg(
+    args: &[String],
+    env: &[(String, String)],
+    stdin: &StdinSource,
+    stdout: &OutputSink,
+    stderr: &OutputSink,
+    token: &CancellationToken,
+) -> i32 {
+    let Some(bin) = look_path(&args[0], &env_path(env)) else {
+        eprintln!("exec: {:?}: executable file not found in $PATH", args[0]);
+        return 1;
+    };
+    #[cfg(unix)]
+    let inherit_stdio = matches!(stdin, StdinSource::Inherit)
+        && matches!(stdout, OutputSink::Stdout)
+        && matches!(stderr, OutputSink::Stderr);
+    #[cfg(unix)]
+    if inherit_stdio {
+        return plain_gpg_inherited(&bin, &args[1..], env, token);
+    }
+    #[cfg(unix)]
+    {
+        let spool = match spool_stdin(stdin).await {
+            Ok(spool) => spool,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let outcome = exec_attempt(
+            &bin,
+            &args[1..],
+            env,
+            &std::env::current_dir().unwrap_or_default(),
+            &spool.0,
+            None,
+            token,
+        )
+        .await;
+        stdout.write_all(&outcome.stdout);
+        stderr.write_all(&outcome.stderr);
+        if let Some(message) = &outcome.spawn_error {
+            eprintln!("{message}");
+            return 1;
+        }
+        outcome
+            .exit_code
+            .unwrap_or_else(|| outcome.signal.map(|s| 128 + s).unwrap_or(1))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stdin, stdout, stderr, token);
+        1
+    }
+}
+
+/// Inherited-stdio plain spawn: token cancel kills the group.
+#[cfg(unix)]
+fn plain_gpg_inherited(
+    bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    token: &CancellationToken,
+) -> i32 {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    // SAFETY: setsid is async-signal-safe (see exec_attempt_blocking).
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let pid = child.id() as i32;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let done = done.clone();
+        let token = token.clone();
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                if token.is_cancelled() {
+                    // SAFETY: pid just spawned above; negative = group.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let status = child.wait();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = watcher.join();
+    match status {
+        Ok(s) => s.code().unwrap_or_else(|| match s.signal() {
+            Some(sig) => 128 + sig,
+            None => 1,
+        }),
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::UnixStream;
+
+    use crate::broker::Broker;
+    use crate::prompt_service::PromptService;
+    use crate::proto::{PinentryKey, PinentryPromptRequest};
+    use crate::supervisor::CancellationToken;
+
+    use super::{
+        OutputSink, PassphraseCache, PinentryIntegration, PromptError, PrompterFn, Runner,
+        RunnerError, StdinSource, ask_credential_over_socket, prompt_via_services,
+        run_pinentry_gpg, shell_quote, write_gpg_wrapper,
+    };
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crush-pinentry-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn service(ws: &str) -> (Arc<PromptService>, Broker) {
+        let broker = Broker::new();
+        (Arc::new(PromptService::new(ws, broker.clone())), broker)
+    }
+
+    fn provider(
+        services: Vec<Arc<PromptService>>,
+    ) -> Arc<dyn Fn() -> Vec<Arc<PromptService>> + Send + Sync> {
+        Arc::new(move || services.clone())
+    }
+
+    fn prompt_req(id: &str) -> PinentryPromptRequest {
+        PinentryPromptRequest {
+            id: id.to_string(),
+            prompt: "Please enter the passphrase for your GPG key:".to_string(),
+            key: PinentryKey {
+                fingerprint: "FPR123".to_string(),
+                ..Default::default()
+            },
+            kind: "passphrase".to_string(),
+            retry_count: 0,
+            error: String::new(),
+        }
+    }
+
+    /// Prompter answering/tests recording every request it sees.
+    fn recording_prompter(
+        answers: Vec<Result<String, PromptError>>,
+        calls: Arc<Mutex<Vec<PinentryPromptRequest>>>,
+    ) -> PrompterFn {
+        let answers = Arc::new(Mutex::new(answers.into_iter()));
+        Arc::new(move |req, _token| {
+            let calls = calls.clone();
+            let answers = answers.clone();
+            Box::pin(async move {
+                calls.lock().expect("calls").push(req);
+                answers
+                    .lock()
+                    .expect("answers")
+                    .next()
+                    .expect("scripted answer left")
+            })
+        })
+    }
+
+    const FAKE_GPG: &str = r#"#!/bin/sh
+mode=${FAKE_GPG_MODE:-need}
+expect=${FAKE_GPG_EXPECT:-good}
+log=${FAKE_GPG_LOG:-/dev/null}
+{
+  printf 'INVOCATION'
+  for a in "$@"; do printf ' <%s>' "$a"; done
+  printf '\n'
+} >> "$log"
+loopback=0
+pwfd=""
+sfd=""
+prev=""
+for a in "$@"; do
+  case "$prev" in
+    --passphrase-fd) pwfd=$a ;;
+    --status-fd) sfd=$a ;;
+  esac
+  case "$a" in --pinentry-mode) loopback=1 ;; esac
+  prev=$a
+done
+case "$pwfd" in ''|*[!0-9]*) pwfd="" ;; esac
+case "$sfd" in ''|*[!0-9]*) sfd="" ;; esac
+pw=""
+if [ -n "$pwfd" ]; then
+  eval "IFS= read -r pw <&$pwfd" || pw=""
+fi
+printf 'PW:<%s>\n' "$pw" >> "$log"
+if [ -n "$sfd" ]; then
+  eval "printf '[GNUPG:] KEY_CONSIDERED %s 0\\n' \"${FAKE_GPG_FPR:-FPR123}\" >&$sfd"
+  eval "printf '[GNUPG:] USERID_HINT KEYID123 Holder Name\\n' >&$sfd"
+fi
+case "$mode" in
+  unprotected)
+    printf 'signed-output\n'
+    exit 0
+    ;;
+  unsupported)
+    if [ "$loopback" = "1" ]; then
+      printf 'gpg: unknown option --pinentry-mode\n' >&2
+      exit 2
+    fi
+    printf 'signed-output\n'
+    exit 0
+    ;;
+  failhard)
+    printf 'gpg: signing failed\n' >&2
+    exit 7
+    ;;
+  hang)
+    sleep 30
+    printf 'signed-output\n'
+    exit 0
+    ;;
+  need|*)
+    if [ "$pw" = "$expect" ]; then
+      printf 'signed-output\n'
+      exit 0
+    fi
+    if [ -z "$pw" ]; then
+      printf '[GNUPG:] NEED_PASSPHRASE KEYID123\n' >&2
+    else
+      printf 'gpg: BAD_PASSPHRASE (try again)\n' >&2
+      printf '[GNUPG:] BAD_PASSPHRASE KEYID123\n' >&2
+    fi
+    exit 2
+    ;;
+esac
+"#;
+
+    struct FakeGpg {
+        dir: PathBuf,
+        log: PathBuf,
+    }
+
+    fn write_fake_gpg(root: &Path) -> FakeGpg {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let script = bin.join("gpg");
+        std::fs::write(&script, FAKE_GPG).expect("fake gpg");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake");
+        }
+        FakeGpg {
+            log: root.join("fake-gpg.log"),
+            dir: bin,
+        }
+    }
+
+    fn fake_env(fake: &FakeGpg, mode: &str) -> Vec<(String, String)> {
+        let path = format!(
+            "{}:{}",
+            fake.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        vec![
+            ("PATH".to_string(), path),
+            ("FAKE_GPG_MODE".to_string(), mode.to_string()),
+            ("FAKE_GPG_EXPECT".to_string(), "good".to_string()),
+            ("FAKE_GPG_LOG".to_string(), fake.log.display().to_string()),
+            ("FAKE_GPG_FPR".to_string(), "FPR123".to_string()),
+        ]
+    }
+
+    fn mem_sink() -> (OutputSink, Arc<Mutex<Vec<u8>>>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        (OutputSink::Memory(buf.clone()), buf)
+    }
+
+    fn run_opts(
+        fake: &FakeGpg,
+        mode: &str,
+        stdout: OutputSink,
+        stderr: OutputSink,
+    ) -> super::RunOptions {
+        super::RunOptions {
+            args: vec![
+                "gpg".to_string(),
+                "--detach-sign".to_string(),
+                "--local-user".to_string(),
+                "KEYID123".to_string(),
+            ],
+            env: fake_env(fake, mode),
+            dir: fake.log.parent().expect("root").to_path_buf(),
+            stdin: StdinSource::Bytes(b"payload".to_vec()),
+            stdout,
+            stderr,
+        }
+    }
+
+    fn log_text(fake: &FakeGpg) -> String {
+        std::fs::read_to_string(&fake.log).unwrap_or_default()
+    }
+
+    #[test]
+    fn pinentry_shell_quote_and_wrapper_script() {
+        assert_eq!(shell_quote("/plain/path/crush"), "'/plain/path/crush'");
+        assert_eq!(shell_quote("/with space/crush"), "'/with space/crush'");
+        assert_eq!(shell_quote("/it's/crush"), r"'/it'\''s/crush'");
+
+        let root = temp_root("wrapper");
+        let (path, dir) =
+            write_gpg_wrapper(Path::new("/opt/crush bin/crush")).expect("wrapper writes");
+        let content = std::fs::read_to_string(&path).expect("read wrapper");
+        assert_eq!(
+            content,
+            "#!/bin/sh\nexec '/opt/crush bin/crush' __pinentry-gpg \"$@\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&path)
+                .expect("stat wrapper")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o755, "wrapper file mode");
+            let dir_mode = std::fs::metadata(&dir)
+                .expect("stat wrapper dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "wrapper dir mode");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinentry_passphrase_cache_expiry_forget_clear() {
+        let cache = PassphraseCache::new(Duration::from_millis(30));
+        cache.set("k1", "secret-one");
+        assert_eq!(cache.get("k1"), Some("secret-one".to_string()));
+        cache.set("k1", "secret-two");
+        assert_eq!(cache.get("k1"), Some("secret-two".to_string()));
+        cache.forget("k1");
+        assert_eq!(cache.get("k1"), None);
+        cache.set("k2", "secret-three");
+        cache.clear();
+        assert_eq!(cache.get("k2"), None);
+        cache.set("k3", "secret-four");
+        std::thread::sleep(Duration::from_millis(45));
+        assert_eq!(cache.get("k3"), None, "expired entry misses");
+        let empty = PassphraseCache::new(Duration::ZERO);
+        empty.set("", "ignored");
+        assert_eq!(empty.get(""), None, "empty key never stored (Go set)");
+    }
+
+    #[tokio::test]
+    async fn pinentry_socket_server_secret_and_cancel_roundtrip() {
+        let root = temp_root("sockround");
+        let (svc, broker) = service("ws1");
+        let _sub = broker.subscribe("ws1");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::ZERO,
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let sock = integ.socket_path().to_path_buf();
+        let token = CancellationToken::new();
+
+        // Secret round trip.
+        let task_svc = svc.clone();
+        let answerer = tokio::spawn(async move {
+            // Wait until the prompt registers, then answer it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while task_svc.pending_pinentry().is_none() {
+                assert!(std::time::Instant::now() < deadline, "prompt registered");
+                tokio::task::yield_now().await;
+            }
+            let req = task_svc.pending_pinentry().expect("pending");
+            assert!(task_svc.answer_pinentry(&req.id, "s3cret-val"));
+        });
+        let secret = ask_credential_over_socket(&sock, prompt_req("req-1"), &token)
+            .await
+            .expect("secret over socket");
+        assert_eq!(secret, "s3cret-val");
+        answerer.await.expect("answerer");
+
+        // Cancel round trip.
+        let task_svc = svc.clone();
+        let canceller = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while task_svc.pending_pinentry().is_none() {
+                assert!(std::time::Instant::now() < deadline, "prompt registered");
+                tokio::task::yield_now().await;
+            }
+            let req = task_svc.pending_pinentry().expect("pending");
+            assert!(task_svc.cancel_pinentry(&req.id));
+        });
+        let cancelled = ask_credential_over_socket(&sock, prompt_req("req-2"), &token).await;
+        assert_eq!(cancelled, Err(PromptError::Cancelled));
+        canceller.await.expect("canceller");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_socket_server_no_subscriber_no_prompter() {
+        let root = temp_root("nosub");
+        let (svc, _broker) = service("ws1");
+        // No subscription kept alive: Go ErrNoPrompter gate.
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::ZERO,
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let token = CancellationToken::new();
+        let outcome =
+            ask_credential_over_socket(integ.socket_path(), prompt_req("req-x"), &token).await;
+        assert_eq!(outcome, Err(PromptError::NoPrompter));
+        assert!(
+            svc.pending_pinentry().is_none(),
+            "no-subscriber gate must not register a prompt"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_prompt_via_services_routes_to_subscribed() {
+        let (svc1, _b1) = service("ws1");
+        let (svc2, broker2) = service("ws2");
+        let _sub2 = broker2.subscribe("ws2");
+        let token = CancellationToken::new();
+        let task_svc = svc2.clone();
+        let answerer = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while task_svc.pending_pinentry().is_none() {
+                assert!(std::time::Instant::now() < deadline, "prompt registered");
+                tokio::task::yield_now().await;
+            }
+            let req = task_svc.pending_pinentry().expect("pending");
+            assert!(task_svc.answer_pinentry(&req.id, "routed-secret"));
+        });
+        let out = prompt_via_services(
+            &[svc1, svc2],
+            PinentryPromptRequest {
+                id: "route-1".to_string(),
+                prompt: "unlock".to_string(),
+                ..Default::default()
+            },
+            &token,
+        )
+        .await;
+        assert_eq!(out, Ok("routed-secret".to_string()));
+        answerer.await.expect("answerer");
+    }
+
+    #[tokio::test]
+    async fn pinentry_socket_server_disconnect_cancels_pending() {
+        let root = temp_root("disconnect");
+        let (svc, broker) = service("ws1");
+        let mut sub = broker.subscribe("ws1");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::ZERO,
+            provider(vec![svc.clone()]),
+            Duration::from_secs(30),
+        )
+        .expect("integration starts");
+
+        let mut stream = UnixStream::connect(integ.socket_path())
+            .await
+            .expect("connect");
+        let wire = serde_json::json!({ "request": prompt_req("disc-1") }).to_string() + "\n";
+        stream.write_all(wire.as_bytes()).await.expect("write req");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while svc.pending_pinentry().is_none() {
+            assert!(std::time::Instant::now() < deadline, "prompt registered");
+            tokio::task::yield_now().await;
+        }
+        // Client hangs up: server cancels the pending prompt token.
+        drop(stream);
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("event")
+            .expect("request event");
+        assert_eq!(ev.payload["payload"]["id"], "disc-1");
+        let notif = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("notification")
+            .expect("notification event");
+        assert_eq!(
+            notif.payload["payload"],
+            serde_json::json!({ "request_id": "disc-1" }),
+            "disconnect publishes the resolution notification"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while svc.pending_pinentry().is_some() {
+            assert!(std::time::Instant::now() < deadline, "pending cleared");
+            tokio::task::yield_now().await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_probe_success_needs_no_prompt() {
+        let root = temp_root("probe");
+        let fake = write_fake_gpg(&root);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(
+            Some(recording_prompter(vec![], calls.clone())),
+            Duration::ZERO,
+        );
+        let (so, so_buf) = mem_sink();
+        let (se, _se_buf) = mem_sink();
+        let token = CancellationToken::new();
+        runner
+            .run(&token, run_opts(&fake, "unprotected", so, se))
+            .await
+            .expect("probe succeeds");
+        assert!(calls.lock().expect("calls").is_empty(), "no prompt");
+        let log = log_text(&fake);
+        assert_eq!(log.matches("INVOCATION").count(), 1, "one exec: {log}");
+        assert!(log.contains("<--pinentry-mode>"), "loopback probe: {log}");
+        assert!(log.contains("PW:<>"), "empty probe passphrase: {log}");
+        let out = String::from_utf8(so_buf.lock().expect("out").clone()).expect("utf8");
+        assert!(
+            out.contains("signed-output"),
+            "final output replayed: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_retries_then_caches() {
+        let root = temp_root("retry");
+        let fake = write_fake_gpg(&root);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(
+            Some(recording_prompter(
+                vec![
+                    Ok("bad-one".to_string()),
+                    Ok("bad-two".to_string()),
+                    Ok("good".to_string()),
+                ],
+                calls.clone(),
+            )),
+            Duration::from_secs(60),
+        );
+        let token = CancellationToken::new();
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        runner
+            .run(&token, run_opts(&fake, "need", so, se))
+            .await
+            .expect("third attempt succeeds");
+        {
+            let calls = calls.lock().expect("calls");
+            assert_eq!(calls.len(), 3, "three prompts");
+            assert_eq!(calls[0].retry_count, 0);
+            assert_eq!(calls[1].retry_count, 1);
+            assert_eq!(calls[2].retry_count, 2);
+            assert!(calls[0].error.is_empty(), "probe error not carried");
+            assert!(!calls[1].error.is_empty(), "retry carries last error");
+            assert!(!calls[2].error.is_empty());
+            assert_eq!(calls[0].key.fingerprint, "FPR123");
+            assert_eq!(
+                calls[0].prompt,
+                "Please enter the passphrase for your GPG key:"
+            );
+        }
+        // Cache hit: a fresh Run prompts zero times (attempt-1 collect).
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        runner
+            .run(&token, run_opts(&fake, "need", so, se))
+            .await
+            .expect("cached credential succeeds");
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            3,
+            "cache hit: no prompt"
+        );
+        let log = log_text(&fake);
+        assert!(log.contains("PW:<good>"), "good pw reached gpg: {log}");
+        assert!(log.contains("PW:<bad-one>"), "bad pw reached gpg: {log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_forgets_rejected_cached_secret() {
+        let root = temp_root("forget");
+        let fake = write_fake_gpg(&root);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(
+            Some(recording_prompter(
+                vec![Ok("good".to_string())],
+                calls.clone(),
+            )),
+            Duration::from_secs(60),
+        );
+        runner.cache.set("FPR123", "stale-secret");
+        let token = CancellationToken::new();
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        runner
+            .run(&token, run_opts(&fake, "need", so, se))
+            .await
+            .expect("re-prompt after rejecting stale succeeds");
+        let calls = calls.lock().expect("calls");
+        assert_eq!(calls.len(), 1, "exactly one fresh prompt");
+        assert_eq!(
+            calls[0].retry_count, 1,
+            "rejected cache counts as attempt 1"
+        );
+        drop(calls);
+        assert_eq!(
+            runner.cache.get("FPR123"),
+            Some("good".to_string()),
+            "cache holds the accepted secret, never the rejected one"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_no_prompter_falls_back_plain() {
+        let root = temp_root("noprompt");
+        let fake = write_fake_gpg(&root);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(
+            Some(recording_prompter(
+                vec![Err(super::PromptError::NoPrompter)],
+                calls,
+            )),
+            Duration::ZERO,
+        );
+        let token = CancellationToken::new();
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let err = runner
+            .run(&token, run_opts(&fake, "need", so, se))
+            .await
+            .expect_err("plain gpg still needs the credential");
+        assert!(matches!(err, RunnerError::Exit { code: 2, .. }), "{err:?}");
+        let log = log_text(&fake);
+        let invocations: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("INVOCATION"))
+            .collect();
+        assert_eq!(invocations.len(), 2, "probe + plain: {log}");
+        assert!(
+            !invocations[1].contains("--pinentry-mode"),
+            "second invocation is plain gpg: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_unsupported_falls_back_plain() {
+        let root = temp_root("unsupported");
+        let fake = write_fake_gpg(&root);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(Some(recording_prompter(vec![], calls)), Duration::ZERO);
+        let token = CancellationToken::new();
+        let (so, so_buf) = mem_sink();
+        let (se, _) = mem_sink();
+        runner
+            .run(&token, run_opts(&fake, "unsupported", so, se))
+            .await
+            .expect("plain fallback succeeds");
+        let out = String::from_utf8(so_buf.lock().expect("out").clone()).expect("utf8");
+        assert!(
+            out.contains("signed-output"),
+            "plain output replayed: {out}"
+        );
+        let log = log_text(&fake);
+        assert_eq!(
+            log.matches("INVOCATION").count(),
+            2,
+            "loopback + plain: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_exit_error_and_cancel_mapping() {
+        let root = temp_root("exitmap");
+        let fake = write_fake_gpg(&root);
+        let token = CancellationToken::new();
+
+        let runner = Runner::with_prompter(None, Duration::ZERO);
+        let (so, _) = mem_sink();
+        let (se, se_buf) = mem_sink();
+        let err = runner
+            .run(&token, run_opts(&fake, "failhard", so, se))
+            .await
+            .expect_err("hard failure");
+        match &err {
+            RunnerError::Exit { code, stderr } => {
+                assert_eq!(*code, 7);
+                assert!(stderr.contains("signing failed"), "{stderr}");
+            }
+            other => panic!("expected Exit, got {other:?}"),
+        }
+        // Final attempt stderr still replays to the caller (Go replay).
+        let replayed = String::from_utf8(se_buf.lock().expect("err").clone()).expect("utf8");
+        assert!(replayed.contains("signing failed"), "{replayed}");
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(
+            Some(recording_prompter(
+                vec![Err(super::PromptError::Cancelled)],
+                calls,
+            )),
+            Duration::ZERO,
+        );
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let err = runner
+            .run(&token, run_opts(&fake, "need", so, se))
+            .await
+            .expect_err("cancelled prompt");
+        assert_eq!(err, RunnerError::Cancelled);
+        assert_eq!(RunnerError::wrapper_exit_code(&err), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_runner_token_cancel_kills_attempt() {
+        let root = temp_root("hang");
+        let fake = write_fake_gpg(&root);
+        let runner = Runner::with_prompter(None, Duration::ZERO);
+        let token = CancellationToken::new();
+        let canceller = {
+            let token = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                token.cancel();
+            })
+        };
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            runner.run(&token, run_opts(&fake, "hang", so, se)),
+        )
+        .await
+        .expect("attempt must end promptly after cancel");
+        canceller.await.expect("canceller");
+        assert!(outcome.is_err(), "killed attempt errors: {outcome:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_wrapper_relay_end_to_end() {
+        let root = temp_root("relay");
+        let fake = write_fake_gpg(&root);
+        let (svc, broker) = service("ws1");
+        let _sub = broker.subscribe("ws1");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::ZERO,
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+
+        let task_svc = svc.clone();
+        let answerer = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while task_svc.pending_pinentry().is_none() {
+                assert!(std::time::Instant::now() < deadline, "prompt registered");
+                tokio::task::yield_now().await;
+            }
+            let req = task_svc.pending_pinentry().expect("pending");
+            assert!(task_svc.answer_pinentry(&req.id, "good"));
+        });
+
+        let (so, so_buf) = mem_sink();
+        let (se, _) = mem_sink();
+        let token = CancellationToken::new();
+        let code = run_pinentry_gpg(
+            vec![
+                "--detach-sign".to_string(),
+                "--local-user".to_string(),
+                "KEYID123".to_string(),
+            ],
+            Some(integ.socket_path().to_path_buf()),
+            fake_env(&fake, "need"),
+            StdinSource::Bytes(b"payload".to_vec()),
+            so,
+            se,
+            &token,
+        )
+        .await;
+        answerer.await.expect("answerer");
+        assert_eq!(code, 0, "wrapper exit");
+        let out = String::from_utf8(so_buf.lock().expect("out").clone()).expect("utf8");
+        assert!(out.contains("signed-output"), "signed output: {out}");
+        let log = log_text(&fake);
+        assert!(log.contains("PW:<good>"), "secret relayed to gpg: {log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_wrapper_plain_without_socket() {
+        let root = temp_root("plainwrap");
+        let fake = write_fake_gpg(&root);
+        let (so, so_buf) = mem_sink();
+        let (se, _) = mem_sink();
+        let token = CancellationToken::new();
+        let code = run_pinentry_gpg(
+            vec!["--detach-sign".to_string()],
+            None,
+            fake_env(&fake, "unsupported"),
+            StdinSource::Null,
+            so,
+            se,
+            &token,
+        )
+        .await;
+        assert_eq!(code, 0, "plain gpg exit");
+        let out = String::from_utf8(so_buf.lock().expect("out").clone()).expect("utf8");
+        assert!(out.contains("signed-output"), "{out}");
+        let log = log_text(&fake);
+        assert!(
+            !log.contains("--pinentry-mode"),
+            "no loopback flags on plain path: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinentry_integration_env_modes_and_cleanup() {
+        let root = temp_root("integ");
+        let (_svc, _broker) = service("ws1");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::from_secs(300),
+            provider(vec![]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let env: HashMap<String, String> = integ.git_wrapper_env().into_iter().collect();
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("gpg.program")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some(integ.wrapper_path().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("CRUSH_PINENTRY_SOCK").map(String::as_str),
+            Some(integ.socket_path().to_string_lossy().as_ref())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let sock_mode = std::fs::metadata(integ.socket_path())
+                .expect("stat socket")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sock_mode, 0o600, "socket mode");
+        }
+        let wrapper_path = integ.wrapper_path().to_path_buf();
+        let socket_path = integ.socket_path().to_path_buf();
+        drop(integ);
+        assert!(!wrapper_path.exists(), "wrapper removed on drop");
+        assert!(!socket_path.exists(), "socket removed on drop");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
