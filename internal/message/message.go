@@ -39,11 +39,10 @@ type CreateMessageParams struct {
 // the message, add or finish a tool call, or end a reasoning section —
 // flush synchronously before [Service.Update] returns.
 //
-// Callers that need stronger ordering (e.g. tests, shutdown,
-// session-switch reads) must use [Service.Flush] or [Service.FlushAll]
-// before reading via [Service.Get] / [Service.List]. Without an
-// explicit flush, a read can race the debounce timer and miss the
-// most recent in-memory state.
+// Reads via [Service.Get] / [Service.List] and friends flush
+// debounced state first (#33), so they never miss the most recent
+// in-memory state. [Service.Flush] / [Service.FlushAll] remain for
+// shutdown and session-switch ordering.
 type Service interface {
 	pubsub.Subscriber[Message]
 	Create(ctx context.Context, sessionID string, params CreateMessageParams) (Message, error)
@@ -135,8 +134,9 @@ type service struct {
 	q        db.Querier
 	debounce time.Duration
 
-	mu      sync.Mutex
-	pending map[string]*pendingState
+	mu        sync.Mutex
+	pending   map[string]*pendingState
+	baselines map[string]flushBaseline
 }
 
 // ServiceOption configures a [Service] at construction.
@@ -162,10 +162,11 @@ func CoalesceKey(ev pubsub.Event[Message]) string {
 
 func NewService(q db.Querier, opts ...ServiceOption) Service {
 	s := &service{
-		Broker:   pubsub.NewCoalescingBroker(CoalesceKey),
-		q:        q,
-		debounce: defaultUpdateDebounce,
-		pending:  make(map[string]*pendingState),
+		Broker:    pubsub.NewCoalescingBroker(CoalesceKey),
+		q:         q,
+		debounce:  defaultUpdateDebounce,
+		pending:   make(map[string]*pendingState),
+		baselines: make(map[string]flushBaseline),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -191,6 +192,7 @@ func (s *service) Delete(ctx context.Context, id string) error {
 		}
 		delete(s.pending, id)
 	}
+	delete(s.baselines, id)
 	s.mu.Unlock()
 	// Clone the message before publishing to avoid race conditions with
 	// concurrent modifications to the Parts slice.
@@ -240,12 +242,28 @@ func (s *service) DeleteSessionMessages(ctx context.Context, sessionID string) e
 	if err != nil {
 		return err
 	}
+	// Drop pending state (timers included) for these messages first,
+	// then one bulk delete instead of a Get+delete per message (#33).
+	s.mu.Lock()
+	for _, message := range messages {
+		if message.SessionID != sessionID {
+			continue
+		}
+		if p, ok := s.pending[message.ID]; ok {
+			if p.timer != nil {
+				p.timer.Stop()
+			}
+			delete(s.pending, message.ID)
+		}
+		delete(s.baselines, message.ID)
+	}
+	s.mu.Unlock()
+	if err := s.q.DeleteSessionMessages(ctx, sessionID); err != nil {
+		return err
+	}
 	for _, message := range messages {
 		if message.SessionID == sessionID {
-			err = s.Delete(ctx, message.ID)
-			if err != nil {
-				return err
-			}
+			s.Publish(pubsub.DeletedEvent, message.Clone())
 		}
 	}
 	return nil
@@ -331,6 +349,23 @@ func (s *service) FlushAll(ctx context.Context) error {
 		}
 	}
 	s.mu.Unlock()
+	var firstErr error
+	for _, id := range ids {
+		if err := s.flushOne(ctx, id, true); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// flushSession flushes every pending message belonging to sessionID
+// before a read (#33). Pending state stores no session ID, so membership
+// is resolved through the caller's known IDs where available; the
+// fallback (unknown IDs) flushes all pending work.
+func (s *service) flushSession(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return s.FlushAll(ctx)
+	}
 	var firstErr error
 	for _, id := range ids {
 		if err := s.flushOne(ctx, id, true); err != nil && firstErr == nil {
@@ -514,6 +549,10 @@ func shouldFlushNow(prev *flushBaseline, next *Message) bool {
 }
 
 func (s *service) Get(ctx context.Context, id string) (Message, error) {
+	// Flush-first (#33): a read must not miss debounced state.
+	if err := s.flushOne(ctx, id, true); err != nil {
+		return Message{}, err
+	}
 	dbMessage, err := s.q.GetMessage(ctx, id)
 	if err != nil {
 		return Message{}, err
@@ -522,6 +561,11 @@ func (s *service) Get(ctx context.Context, id string) (Message, error) {
 }
 
 func (s *service) List(ctx context.Context, sessionID string) ([]Message, error) {
+	// Flush-first (#33). Pending state carries no session index, so
+	// this drains all dirty work (clean entries are evicted/no-op).
+	if err := s.FlushAll(ctx); err != nil {
+		return nil, err
+	}
 	dbMessages, err := s.q.ListMessagesBySession(ctx, sessionID)
 	if err != nil {
 		return nil, err

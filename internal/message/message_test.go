@@ -212,12 +212,12 @@ func TestUpdate_ReasoningEndFlushes(t *testing.T) {
 	msg, err := svc.Create(t.Context(), sessionID, CreateMessageParams{Role: Assistant})
 	require.NoError(t, err)
 
-	// Reasoning deltas alone debounce.
+	// Reasoning deltas alone debounce, but Get flushes first (#33).
 	msg.AppendReasoningContent("hmm")
 	require.NoError(t, svc.Update(t.Context(), msg))
 	got, err := svc.Get(t.Context(), msg.ID)
 	require.NoError(t, err)
-	require.Empty(t, got.ReasoningContent().Thinking, "reasoning delta should still be in the debounce buffer")
+	require.Equal(t, "hmm", got.ReasoningContent().Thinking, "Get must flush debounced reasoning first (#33)")
 
 	// FinishThinking sets FinishedAt → terminal flush.
 	msg.FinishThinking()
@@ -239,10 +239,10 @@ func TestFlush_DrainsPendingDebouncedUpdates(t *testing.T) {
 	msg.AppendContent("buffered")
 	require.NoError(t, svc.Update(t.Context(), msg))
 
-	// Without a flush the SQL row is unchanged from Create.
+	// Get flushes first (#33), so buffered text is visible immediately.
 	got, err := svc.Get(t.Context(), msg.ID)
 	require.NoError(t, err)
-	require.Empty(t, got.Content().Text)
+	require.Equal(t, "buffered", got.Content().Text)
 
 	require.NoError(t, svc.Flush(t.Context(), msg.ID))
 
@@ -786,8 +786,8 @@ func TestShouldFlushNow_AgainstCompactBaseline(t *testing.T) {
 
 		got, err := svc.Get(t.Context(), msg.ID)
 		require.NoError(t, err)
-		require.Equal(t, "thinking", got.ReasoningContent().Thinking,
-			"a non-structural delta must not trigger a sync flush against the compact baseline")
+		require.Equal(t, "thinking some more", got.ReasoningContent().Thinking,
+			"Get flushes first (#33); the delta lands via flush-on-read, not terminal detection")
 	})
 
 	t.Run("finished flip flushes", func(t *testing.T) {
@@ -871,4 +871,25 @@ func TestStalledSubscriberHoldsOnlyNewestUpdate(t *testing.T) {
 	require.True(t, got[0].MustDeliver)
 	require.True(t, got[0].Payload.IsFinished())
 	require.Zero(t, svc.(*service).DropCount())
+}
+
+// TestGetFlushesPending verifies Get sees debounced state without an
+// explicit Flush call (#33).
+func TestGetFlushesPending(t *testing.T) {
+	t.Parallel()
+
+	svc, sessionID := newTestService(t, WithDebounce(time.Hour))
+	msg, err := svc.Create(t.Context(), sessionID, CreateMessageParams{Role: Assistant})
+	require.NoError(t, err)
+	msg.AppendContent("buffered text")
+	require.NoError(t, svc.Update(t.Context(), msg))
+
+	got, err := svc.Get(t.Context(), msg.ID)
+	require.NoError(t, err)
+	require.Contains(t, got.Content().Text, "buffered text", "Get must flush debounced state first")
+
+	list, err := svc.List(t.Context(), sessionID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Contains(t, list[0].Content().Text, "buffered text")
 }
