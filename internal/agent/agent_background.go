@@ -60,7 +60,10 @@ func (c *coordinator) runSubAgentMaybeBackground(
 
 	if params.Background && ctx.Err() == nil {
 		label := c.names.name(backgroundLabel(toolName, params.ToolCallID))
-		childSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+		childSessionID := params.ResumeSessionID
+		if childSessionID == "" {
+			childSessionID = c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+		}
 		entry := newDispatchedAgent(label, access, childSessionID, params.SessionID, params.Agent)
 		params.SkipCostRollup = true
 		key := dispatchKey(params.SessionID, label)
@@ -77,7 +80,10 @@ func (c *coordinator) runSubAgentMaybeBackground(
 	}
 
 	label := c.names.name(backgroundLabel(toolName, params.ToolCallID))
-	childSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+	childSessionID := params.ResumeSessionID
+	if childSessionID == "" {
+		childSessionID = c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+	}
 	entry := newDispatchedAgent(label, access, childSessionID, params.SessionID, params.Agent)
 
 	// The background goroutine rolls the child's cost up itself, as a

@@ -146,3 +146,62 @@ func TestRunSubAgentMaybeBackground_Background(t *testing.T) {
 
 // dispatchHistory promotes a backgrounded blocking call to a first-class
 // subagent, and a later report closes it, just as for a dispatch.
+
+// TestRunSubAgentResumeSession verifies sessionID resumes the existing
+// child session (same ID, continued history) and rejects foreign or
+// nonexistent session IDs problems (#24).
+func TestRunSubAgentResumeSession(t *testing.T) {
+	t.Parallel()
+
+	const providerID = "test-provider"
+	env := testEnv(t)
+	coord := newTestCoordinator(t, env, providerID, config.ProviderConfig{ID: providerID})
+
+	parent, err := env.sessions.Create(t.Context(), "Parent")
+	require.NoError(t, err)
+	otherParent, err := env.sessions.Create(t.Context(), "Other")
+	require.NoError(t, err)
+
+	var runSessions []string
+	agent := newMockAgent(providerID, 4096, func(_ context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
+		runSessions = append(runSessions, call.SessionID)
+		return agentResultWithText("done"), nil
+	})
+
+	// First run creates the child.
+	resp, err := coord.runSubAgent(t.Context(), subAgentParams{
+		Agent: agent, SessionID: parent.ID, AgentMessageID: "m1", ToolCallID: "c1",
+		Prompt: "first", SessionTitle: "Sub",
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError)
+	childID := runSessions[0]
+	require.NotEmpty(t, childID)
+	require.NotEqual(t, parent.ID, childID)
+
+	// Resume: same child session ID must be reused.
+	resp, err = coord.runSubAgent(t.Context(), subAgentParams{
+		Agent: agent, SessionID: parent.ID, AgentMessageID: "m2", ToolCallID: "c2",
+		Prompt: "continue", SessionTitle: "Sub", ResumeSessionID: childID,
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError)
+	require.Equal(t, childID, runSessions[1], "resume must continue the existing child session")
+
+	// Foreign session (belongs to another parent) must be rejected.
+	resp, err = coord.runSubAgent(t.Context(), subAgentParams{
+		Agent: agent, SessionID: otherParent.ID, AgentMessageID: "m3", ToolCallID: "c3",
+		Prompt: "hijack", SessionTitle: "Sub", ResumeSessionID: childID,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.IsError, "resuming another parent's child must fail")
+	require.Contains(t, resp.Content, "does not belong")
+
+	// Nonexistent session must be rejected, not silently recreated.
+	resp, err = coord.runSubAgent(t.Context(), subAgentParams{
+		Agent: agent, SessionID: parent.ID, AgentMessageID: "m4", ToolCallID: "c4",
+		Prompt: "ghost", SessionTitle: "Sub", ResumeSessionID: "no-such-session",
+	})
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+}
