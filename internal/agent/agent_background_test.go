@@ -146,3 +146,58 @@ func TestRunSubAgentMaybeBackground_Background(t *testing.T) {
 
 // dispatchHistory promotes a backgrounded blocking call to a first-class
 // subagent, and a later report closes it, just as for a dispatch.
+
+// A subagent that ignores its context (blocked in an uninterruptible
+// tool) must not hang the parent cancel forever: after a bounded grace
+// the parent returns ctx.Err() (#22).
+func TestRunSubAgentMaybeBackground_CancelIgnoresCtxSubagent(t *testing.T) {
+	t.Parallel()
+
+	const providerID = "test-provider"
+	env := testEnv(t)
+	coord := newTestCoordinator(t, env, providerID, config.ProviderConfig{ID: providerID})
+	coord.interactive = true
+	coord.dispatched = csync.NewMap[string, *dispatchedAgent]()
+	coord.backgroundAfter = time.Hour // never auto-background; cancel path only
+	coord.cancelGrace = 50 * time.Millisecond
+
+	parent, err := env.sessions.Create(t.Context(), "Parent")
+	require.NoError(t, err)
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+		<-release // ignores ctx entirely
+		return agentResultWithText("late"), nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	type outcome struct {
+		resp fantasy.ToolResponse
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		resp, err := coord.runSubAgentMaybeBackground(ctx, SubagentToolName, accessRead, subAgentParams{
+			Agent:          agent,
+			SessionID:      parent.ID,
+			AgentMessageID: "msg-1",
+			ToolCallID:     "call-hang",
+			Prompt:         "hang",
+			SessionTitle:   "Test",
+		})
+		done <- outcome{resp, err}
+	}()
+
+	select {
+	case out := <-done:
+		require.ErrorIs(t, out.err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent cancel hung on ctx-ignoring subagent")
+	}
+}
