@@ -496,6 +496,161 @@ pub struct QuestionNotification {
     pub session_id: String,
 }
 
+/// Pinentry prompt kinds on the wire. Mirrors Go's
+/// `pinentry.KindPassphrase` / `KindPIN` values.
+pub const PINENTRY_KIND_PASSPHRASE: &str = "passphrase";
+pub const PINENTRY_KIND_PIN: &str = "pin";
+
+/// SSH askpass prompt kinds on the wire. Mirrors Go's
+/// `sshaskpass.KindPassword` / `KindConfirm` / `KindTouch` values.
+pub const SSH_KIND_PASSWORD: &str = "password";
+pub const SSH_KIND_CONFIRM: &str = "confirm";
+pub const SSH_KIND_TOUCH: &str = "touch";
+
+/// The key a pinentry prompt concerns, as far as GPG reported it.
+/// Mirrors Go `proto.PinentryKey`; every field is omitempty there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryKey {
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub card_number: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub holder: String,
+}
+
+/// SSE wire format for an integrated pinentry credential prompt (a GPG
+/// passphrase or security key PIN). The resolved secret is never
+/// carried on this type. Mirrors Go `proto.PinentryPromptRequest`:
+/// `key` is `omitempty` on a struct value there, which Go never omits,
+/// so an empty key still serializes as `{}` here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryPromptRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub key: PinentryKey,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub retry_count: i64,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub error: String,
+}
+
+/// Client → server pinentry answer via REST. Mirrors Go
+/// `proto.PinentryAnswer`; both fields are always emitted there. The
+/// secret is redacted from `Debug` output (never log answers).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryAnswer {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub secret: String,
+}
+
+impl std::fmt::Debug for PinentryAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinentryAnswer")
+            .field("request_id", &self.request_id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Client → server pinentry dismiss via REST. Mirrors Go
+/// `proto.PinentryCancel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryCancel {
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// Server response to pinentry answer and cancel calls. Mirrors Go
+/// `proto.PinentryResponse` (`resolved` false is not an error: the id
+/// is unknown, wrong, or already resolved).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryResponse {
+    pub resolved: bool,
+}
+
+/// Published when a pinentry prompt is resolved (or abandoned by its
+/// GPG command) so non-answering clients can dismiss their dialogs.
+/// Mirrors Go `proto.PinentryNotification`; carries the request id
+/// only, never the secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryResolvedNotification {
+    pub request_id: String,
+}
+
+/// SSE wire format for an integrated SSH askpass prompt: an
+/// authentication password or key passphrase, or a confirmation
+/// question (security key touch, host key acceptance). The resolved
+/// secret is never carried on this type. Mirrors Go
+/// `proto.SSHPromptRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SSHPromptRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub key_info: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub message: String,
+}
+
+/// Client → server SSH answer via REST. Mirrors Go `proto.SSHAnswer`;
+/// both fields are always emitted there. The secret is redacted from
+/// `Debug` output (never log answers).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SSHAnswer {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub secret: String,
+}
+
+impl std::fmt::Debug for SSHAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SSHAnswer")
+            .field("request_id", &self.request_id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Client → server SSH dismiss via REST. Mirrors Go `proto.SSHCancel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SSHCancel {
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// Server response to SSH answer and cancel calls. Mirrors Go
+/// `proto.SSHResponse` (`resolved` false is not an error: the id is
+/// unknown, wrong, or already resolved).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SSHResponse {
+    pub resolved: bool,
+}
+
+/// Published when an SSH prompt is resolved so non-answering clients
+/// can dismiss their dialogs. Mirrors Go `proto.SSHNotification`;
+/// carries the request id only, never the secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SSHResolvedNotification {
+    pub request_id: String,
+}
+
 /// Authoritative end-of-run signal, emitted exactly once per top-level
 /// turn. Mirrors Go `proto.RunComplete`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

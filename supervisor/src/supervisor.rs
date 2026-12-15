@@ -39,6 +39,7 @@ use crate::gate::{
     GateDecision, HookOutcome, HookRunner, PermissionBroker, PermissionMode, PreToolUseOutcome,
     QuestionBroker,
 };
+use crate::prompt_service::PromptService;
 use crate::proto;
 use crate::provider::{
     Provider, ProviderCtx, ProviderError, ProviderPart, ProviderRequest, ToolCall, ToolCtx,
@@ -400,6 +401,11 @@ struct SupervisorInner {
     /// the question tool asks and the answer/cancel endpoints
     /// resolve. Shared by every clone of this supervisor.
     question_broker: Arc<QuestionBroker>,
+    /// The workspace's pinentry/ssh prompt service: the pending
+    /// credential prompt the answer/cancel endpoints resolve (one
+    /// slot per kind, queued turns). Shared by every clone of this
+    /// supervisor.
+    prompt_service: Arc<PromptService>,
     /// The MCP channel-push receiver awaiting spawn (taken once
     /// by `ensure_channel_router`; held here because
     /// `Supervisor::new` may run outside a tokio runtime, where
@@ -1486,6 +1492,7 @@ impl Supervisor {
         );
         let background = BackgroundShellManager::global();
         let question_broker = Arc::new(QuestionBroker::new(workspace_id.clone(), broker.clone()));
+        let prompt_service = Arc::new(PromptService::new(workspace_id.clone(), broker.clone()));
         let subagent = Arc::new(crate::subagent::SubagentRuntime::new());
         // Production tool dispatch: the tools registry (shell tool)
         // with its fail-closed permission check. Tests and embeddings
@@ -1510,6 +1517,7 @@ impl Supervisor {
             background,
             permission_broker,
             question_broker,
+            prompt_service,
             channel_rx: Mutex::new(mcp.subscribe_channel_pushes()),
             channel_inject_lock: tokio::sync::Mutex::new(()),
             custom_agents: Mutex::new(None),
@@ -3055,6 +3063,14 @@ impl Supervisor {
     /// endpoints reach it through here.
     pub fn question_broker(&self) -> Arc<QuestionBroker> {
         self.inner.question_broker.clone()
+    }
+
+    /// The workspace's prompt service (pending pinentry/ssh
+    /// credential prompts), shared by every clone of this
+    /// supervisor. The pinentry/ssh answer/cancel endpoints reach
+    /// it through here.
+    pub fn prompt_service(&self) -> Arc<PromptService> {
+        self.inner.prompt_service.clone()
     }
 
     /// The currently enforced permission mode.

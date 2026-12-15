@@ -29,6 +29,7 @@ use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
 use crush_supervisor::gate::PermissionMode;
 use crush_supervisor::mcp::{McpError, McpState};
+use crush_supervisor::prompt_service::PromptService;
 use crush_supervisor::proto::{self, VersionInfo};
 use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
@@ -307,6 +308,59 @@ impl AppState {
         inserted
     }
 
+    /// Prompt services an answer/cancel arriving on `primary_id`'s
+    /// route may resolve: the route workspace's service first, then
+    /// every other installed supervisor's. Mirrors Go's backend,
+    /// which gates only on the route workspace existing
+    /// (`internal/backend/pinentry.go:12-17`) and then resolves
+    /// against the process-global prompt singleton — resolution is
+    /// not workspace-scoped in Go, so a prompt pending under one
+    /// workspace resolves through another workspace's route too.
+    /// Registration and SSE publish stay scoped to the owning
+    /// workspace (see `prompt_service` module docs).
+    fn prompt_services_for(&self, primary_id: &str) -> Vec<Arc<PromptService>> {
+        let mut services = vec![self.supervisor_for(primary_id).prompt_service()];
+        let others: Vec<Supervisor> = {
+            let map = self.supervisors.lock().expect("supervisors mutex");
+            map.iter()
+                .filter(|(id, _)| id.as_str() != primary_id)
+                .map(|(_, supervisor)| supervisor.clone())
+                .collect()
+        };
+        services.extend(others.iter().map(|s| s.prompt_service()));
+        services
+    }
+
+    /// Answers a pinentry prompt through [`Self::prompt_services_for`];
+    /// the first service holding the id wins (duplicate answers find
+    /// no slot anywhere and report false).
+    fn answer_pinentry(&self, primary_id: &str, req: &proto::PinentryAnswer) -> bool {
+        self.prompt_services_for(primary_id)
+            .iter()
+            .any(|svc| svc.answer_pinentry(&req.request_id, &req.secret))
+    }
+
+    /// Cancels a pinentry prompt through [`Self::prompt_services_for`].
+    fn cancel_pinentry(&self, primary_id: &str, req: &proto::PinentryCancel) -> bool {
+        self.prompt_services_for(primary_id)
+            .iter()
+            .any(|svc| svc.cancel_pinentry(&req.request_id))
+    }
+
+    /// Answers an SSH prompt through [`Self::prompt_services_for`].
+    fn answer_ssh(&self, primary_id: &str, req: &proto::SSHAnswer) -> bool {
+        self.prompt_services_for(primary_id)
+            .iter()
+            .any(|svc| svc.answer_ssh(&req.request_id, &req.secret))
+    }
+
+    /// Cancels an SSH prompt through [`Self::prompt_services_for`].
+    fn cancel_ssh(&self, primary_id: &str, req: &proto::SSHCancel) -> bool {
+        self.prompt_services_for(primary_id)
+            .iter()
+            .any(|svc| svc.cancel_ssh(&req.request_id))
+    }
+
     /// Returns the supervisor for `workspace_id` only when one was
     /// already created (agent init must precede main-agent reads).
     fn peek_supervisor(&self, workspace_id: &str) -> Option<Supervisor> {
@@ -516,6 +570,16 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}/questions/cancel",
             post(post_questions_cancel),
         )
+        .route(
+            "/v1/workspaces/{id}/pinentry/answer",
+            post(post_pinentry_answer),
+        )
+        .route(
+            "/v1/workspaces/{id}/pinentry/cancel",
+            post(post_pinentry_cancel),
+        )
+        .route("/v1/workspaces/{id}/ssh/answer", post(post_ssh_answer))
+        .route("/v1/workspaces/{id}/ssh/cancel", post(post_ssh_cancel))
         .route(
             "/v1/workspaces/{id}/sessions/{session_id}/history",
             get(list_session_history),
@@ -2334,6 +2398,89 @@ async fn post_questions_cancel(
         .question_broker()
         .cancel(&body.batch_request_id);
     json_response(StatusCode::OK, &proto::QuestionAnswerResponse { resolved })
+}
+
+/// `POST /v1/workspaces/{id}/pinentry/answer`: resolves the pending
+/// integrated pinentry prompt with the user's secret, mirroring Go's
+/// `handlePostWorkspacePinentryAnswer`. Resolving an unknown, wrong,
+/// or already-resolved id answers `{"resolved": false}` (200, not an
+/// error); an unknown workspace is a 404 and a malformed body a 400.
+/// Resolution reaches every workspace's prompt service (Go's global
+/// singleton), gated only on this workspace existing.
+async fn post_pinentry_answer(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::PinentryAnswer = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let resolved = state.answer_pinentry(&id, &body);
+    json_response(StatusCode::OK, &proto::PinentryResponse { resolved })
+}
+
+/// `POST /v1/workspaces/{id}/pinentry/cancel`: dismisses the pending
+/// integrated pinentry prompt, mirroring Go's
+/// `handlePostWorkspacePinentryCancel` (`{"resolved": bool}`; false
+/// when nothing matched, never an error).
+async fn post_pinentry_cancel(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::PinentryCancel = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let resolved = state.cancel_pinentry(&id, &body);
+    json_response(StatusCode::OK, &proto::PinentryResponse { resolved })
+}
+
+/// `POST /v1/workspaces/{id}/ssh/answer`: resolves the pending
+/// integrated SSH prompt with the user's secret, mirroring Go's
+/// `handlePostWorkspaceSSHAnswer` (`{"resolved": bool}`; false when
+/// nothing matched, never an error).
+async fn post_ssh_answer(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::SSHAnswer = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let resolved = state.answer_ssh(&id, &body);
+    json_response(StatusCode::OK, &proto::SSHResponse { resolved })
+}
+
+/// `POST /v1/workspaces/{id}/ssh/cancel`: dismisses the pending
+/// integrated SSH prompt, mirroring Go's
+/// `handlePostWorkspaceSSHCancel` (`{"resolved": bool}`; false when
+/// nothing matched, never an error).
+async fn post_ssh_cancel(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::SSHCancel = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let resolved = state.cancel_ssh(&id, &body);
+    json_response(StatusCode::OK, &proto::SSHResponse { resolved })
 }
 
 /// `POST .../agent/sessions/{sid}/cancel`: cancels the session's

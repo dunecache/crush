@@ -15,6 +15,10 @@ pub mod payload_type {
     pub const PERMISSION_MODE_CHANGED: &str = "permission_mode_changed";
     pub const QUESTION_REQUEST: &str = "question_batch_request";
     pub const QUESTION_NOTIFICATION: &str = "question_batch_notification";
+    pub const PINENTRY_PROMPT_REQUEST: &str = "pinentry_prompt_request";
+    pub const PINENTRY_PROMPT_NOTIFICATION: &str = "pinentry_prompt_notification";
+    pub const SSH_PROMPT_REQUEST: &str = "ssh_prompt_request";
+    pub const SSH_PROMPT_NOTIFICATION: &str = "ssh_prompt_notification";
     pub const TOOL_PROGRESS: &str = "tool_progress";
     pub const MESSAGE: &str = "message";
     pub const SESSION: &str = "session";

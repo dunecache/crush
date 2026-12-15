@@ -4533,6 +4533,75 @@ fn permissions_grant_endpoint_resolves_and_validates() {
 }
 
 #[test]
+fn pinentry_ssh_answer_cancel_endpoints() {
+    // Mirrors Go's handlePostWorkspacePinentryAnswer/Cancel and
+    // handlePostWorkspaceSSHAnswer/Cancel contract: an unknown id
+    // resolves false (200, not an error), an unknown workspace is a
+    // 404, and a malformed body is a 400. (The live prompt ->
+    // answer -> secret flow needs a registered prompt, which only
+    // the in-process prompt_service tests drive until the pinentry /
+    // askpass producers land.)
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    for (route, body) in [
+        ("pinentry/answer", r#"{"request_id":"nope","secret":"x"}"#),
+        ("pinentry/cancel", r#"{"request_id":"nope"}"#),
+        ("ssh/answer", r#"{"request_id":"nope","secret":"x"}"#),
+        ("ssh/cancel", r#"{"request_id":"nope"}"#),
+    ] {
+        let (status, resp) = http(
+            &server,
+            "POST",
+            &format!("/v1/workspaces/{ws_id}/{route}"),
+            Some(body),
+        )
+        .expect("prompt answer/cancel unknown id");
+        assert_eq!(status, 200, "{route} unknown id answers 200: {resp}");
+        assert_eq!(
+            json(&resp),
+            serde_json::json!({ "resolved": false }),
+            "{route} unknown id resolves false: {resp}"
+        );
+    }
+
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/pinentry/answer"),
+        Some("{not json"),
+    )
+    .expect("malformed pinentry answer");
+    assert_eq!(status, 400, "malformed body must answer 400: {resp}");
+
+    for route in [
+        "pinentry/answer",
+        "pinentry/cancel",
+        "ssh/answer",
+        "ssh/cancel",
+    ] {
+        let body = if route.ends_with("answer") {
+            r#"{"request_id":"nope","secret":"x"}"#
+        } else {
+            r#"{"request_id":"nope"}"#
+        };
+        let (status, _) = http(
+            &server,
+            "POST",
+            &format!("/v1/workspaces/nope/{route}"),
+            Some(body),
+        )
+        .expect("prompt endpoint on missing workspace");
+        assert_eq!(status, 404, "{route} on unknown workspace must answer 404");
+    }
+
+    server.shutdown_and_wait();
+}
+
+#[test]
 fn permission_mode_changed_event_over_sse() {
     let mut server = Server::spawn();
     let path = server.data_dir.display().to_string();

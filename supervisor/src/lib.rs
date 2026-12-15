@@ -13,6 +13,7 @@ pub mod google_provider;
 pub mod mcp;
 pub mod oauth_exchange;
 pub mod openai_provider;
+pub mod prompt_service;
 pub mod proto;
 pub mod provider;
 pub mod responses_provider;
