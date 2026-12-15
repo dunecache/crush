@@ -4,7 +4,12 @@
 #![cfg(unix)]
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use crush_supervisor::config_sync::ConfigSnapshot;
 use crush_supervisor::mcp::{
@@ -347,13 +352,24 @@ async fn disabled_unknown_and_unsupported_servers_error_cleanly() {
     assert_eq!(manager.state("remote"), Some(McpState::Failed));
     assert_eq!(manager.state("weird"), Some(McpState::Failed));
     assert_eq!(manager.state("nocmd"), Some(McpState::Failed));
+    // http is supported now: the dead loopback endpoint fails the
+    // connect itself (connection refused) rather than the old
+    // unsupported-transport stub; the unknown type still gets it.
+    let remote_err = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
     assert!(
-        manager
-            .server_state("remote")
-            .and_then(|s| s.error)
-            .is_some_and(|e| e.contains("unsupported mcp type")),
-        "remote error: {:?}",
-        manager.server_state("remote")
+        !remote_err.is_empty() && !remote_err.contains("unsupported mcp type"),
+        "remote http error is a connect failure: {remote_err:?}"
+    );
+    let weird_err = manager
+        .server_state("weird")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(
+        weird_err.contains("unsupported mcp type"),
+        "weird error: {weird_err:?}"
     );
 
     let err = manager
@@ -1637,4 +1653,655 @@ async fn forced_start_races_start_pass_without_orphan() {
             "spawned pid {pid} survived shutdown (orphan)"
         );
     }
+}
+
+// --- Streamable HTTP transport mock (Task 1) ---
+//
+// Hand-rolled loopback HTTP server (provider_http.rs TcpListener
+// pattern): records every request (method, headers, JSON body),
+// answers initialize/tools/call with JSON or SSE per flags, holds
+// the standalone GET stream open so tests can push server-initiated
+// messages, and records DELETE teardowns.
+
+#[derive(Default)]
+struct HttpCaptured {
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+impl HttpCaptured {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+struct HttpMock {
+    url: String,
+    requests: Arc<Mutex<Vec<HttpCaptured>>>,
+    init_status: u16,
+    sse_echo: bool,
+    extra_tool: Arc<AtomicBool>,
+    get_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+    get_eof: Arc<AtomicBool>,
+}
+
+impl HttpMock {
+    fn captured(&self) -> Vec<HttpCaptured> {
+        self.requests
+            .lock()
+            .expect("captures")
+            .iter()
+            .map(|c| HttpCaptured {
+                method: c.method.clone(),
+                headers: c.headers.clone(),
+                body: c.body.clone(),
+            })
+            .collect()
+    }
+
+    fn find(&self, method: &str) -> Option<HttpCaptured> {
+        self.captured()
+            .into_iter()
+            .find(|c| c.body["method"] == method)
+    }
+
+    async fn push_get(&self, value: &Value) {
+        let frame = format!("event: message\ndata: {value}\n\n");
+        let mut guard = self.get_writer.lock().await;
+        let writer = guard.as_mut().expect("GET stream open");
+        writer
+            .write_all(frame.as_bytes())
+            .await
+            .expect("push GET frame");
+        writer.flush().await.expect("flush GET frame");
+    }
+
+    async fn wait_get_open(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.get_writer.lock().await.is_some() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "mock GET stream never opened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn http_tools(extra: bool) -> Value {
+    let mut tools = vec![json!({
+        "name": "echo",
+        "description": "Echo text back",
+        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+    })];
+    if extra {
+        tools.push(json!({
+            "name": "extra",
+            "description": "Appears after list_changed",
+            "inputSchema": {"type": "object", "properties": {}},
+        }));
+    }
+    json!(tools)
+}
+
+async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let state = Arc::new(HttpMock {
+        url: format!("http://{addr}/mcp"),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        init_status,
+        sse_echo,
+        extra_tool: Arc::new(AtomicBool::new(false)),
+        get_writer: Arc::new(tokio::sync::Mutex::new(None)),
+        get_eof: Arc::new(AtomicBool::new(false)),
+    });
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let conn = Arc::clone(&shared);
+            tokio::spawn(async move {
+                // Read request head, then content-length body.
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = (0..buf.len().saturating_sub(3))
+                                .find(|&i| &buf[i..i + 4] == b"\r\n\r\n")
+                            {
+                                break pos + 4;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let mut method = String::new();
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut content_length = 0usize;
+                for (i, line) in head.lines().enumerate() {
+                    if i == 0 {
+                        method = line
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                    } else if let Some((k, v)) = line.split_once(':') {
+                        let name = k.trim().to_ascii_lowercase();
+                        let value = v.trim().to_string();
+                        if name == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                while buf.len() < head_end + content_length {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body_bytes = &buf[head_end..(head_end + content_length).min(buf.len())];
+                let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                conn.requests.lock().expect("captures").push(HttpCaptured {
+                    method: method.clone(),
+                    headers,
+                    body: body.clone(),
+                });
+
+                let respond = |status: u16, ct: &str, extra: &[(&str, &str)], payload: &[u8]| {
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n",
+                        payload.len()
+                    );
+                    for (k, v) in extra {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let mut out = resp.into_bytes();
+                    out.extend_from_slice(payload);
+                    out
+                };
+
+                if method == "DELETE" {
+                    let _ = sock.write_all(&respond(204, "text/plain", &[], b"")).await;
+                    return;
+                }
+                if method == "GET" {
+                    let head_resp = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n: ok\n\n";
+                    if sock.write_all(head_resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    let (mut read_half, write_half) = sock.into_split();
+                    *conn.get_writer.lock().await = Some(write_half);
+                    let eof = Arc::clone(&conn.get_eof);
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 1024];
+                        loop {
+                            match read_half.read(&mut b).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        eof.store(true, Ordering::SeqCst);
+                    });
+                    return;
+                }
+                // POST.
+                let m = body["method"].as_str().unwrap_or_default().to_string();
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let session_hdr = [("mcp-session-id", "test-session-1")];
+                let json_result = |result: Value| {
+                    let payload = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                    respond(200, "application/json", &session_hdr, payload.as_bytes())
+                };
+                let out: Vec<u8> = if m == "initialize" {
+                    if conn.init_status != 200 {
+                        respond(
+                            conn.init_status,
+                            "text/plain",
+                            &[],
+                            b"mock refuses initialize",
+                        )
+                    } else {
+                        json_result(json!({
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {
+                                "tools": {"listChanged": true},
+                                "prompts": {},
+                                "resources": {},
+                            },
+                            "serverInfo": {"name": "httpmock", "version": "1.0.0"},
+                        }))
+                    }
+                } else if m.is_empty() {
+                    // Notification or response: 202 like the Go SDK server.
+                    respond(202, "text/plain", &session_hdr, b"")
+                } else if m == "ping" && id == Value::Null {
+                    respond(202, "text/plain", &session_hdr, b"")
+                } else if m == "ping" {
+                    json_result(json!({}))
+                } else if m == "tools/list" {
+                    json_result(
+                        json!({"tools": http_tools(conn.extra_tool.load(Ordering::SeqCst))}),
+                    )
+                } else if m == "tools/call" {
+                    let text = body["params"]["arguments"]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let result = json!({
+                        "content": [{"type": "text", "text": text}],
+                        "isError": false,
+                    });
+                    if conn.sse_echo {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/logging/message",
+                            "params": {"level": "info", "data": "working"},
+                        });
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        let payload = format!(
+                            "event: message\ndata: {note}\n\nevent: message\ndata: {resp}\n\n"
+                        );
+                        respond(200, "text/event-stream", &session_hdr, payload.as_bytes())
+                    } else {
+                        json_result(result)
+                    }
+                } else if m == "prompts/list" {
+                    json_result(json!({"prompts": []}))
+                } else if m == "resources/list" {
+                    json_result(json!({"resources": []}))
+                } else {
+                    let payload = json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": format!("Method not found: {m}")},
+                    })
+                    .to_string();
+                    respond(200, "application/json", &session_hdr, payload.as_bytes())
+                };
+                let _ = sock.write_all(&out).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    state
+}
+
+fn http_snapshot(mock: &HttpMock, headers: &Value) -> ConfigSnapshot {
+    ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "http",
+                "url": mock.url,
+                "headers": headers,
+                "timeout": 5,
+            }
+        }
+    }))
+}
+
+async fn wait_requests(
+    mock: &HttpMock,
+    pred: impl Fn(&HttpCaptured) -> bool,
+    what: &str,
+) -> HttpCaptured {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(found) = mock.captured().into_iter().find(|c| pred(c)) {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "mock never observed {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn mcp_http_initialize_json_and_echo_headers() {
+    // SAFETY: unique var name for this test.
+    unsafe { std::env::set_var("CRUSH_MCP_HTTP_TEST_TOKEN", "tok-42") };
+    let mock = spawn_http_mock(200, false).await;
+    let snap = http_snapshot(
+        &mock,
+        &json!({
+            "Authorization": "Bearer ${CRUSH_MCP_HTTP_TEST_TOKEN}",
+            "X-Empty": "$CRUSH_MCP_HTTP_TEST_MISSING_XYZ",
+        }),
+    );
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    let token = CancellationToken::new();
+    let result = manager
+        .call_tool("remote", "echo", &json!({"text": "hello http"}), &token)
+        .await
+        .expect("http echo call");
+    assert_eq!(result.content, "hello http");
+
+    // initialize carried neither session id nor protocol version;
+    // config headers expanded (Authorization) on every request.
+    let init = mock.find("initialize").expect("initialize POST");
+    assert!(
+        init.header("mcp-session-id").is_none(),
+        "init headers: {:?}",
+        init.headers
+    );
+    assert!(
+        init.header("mcp-protocol-version").is_none(),
+        "init headers: {:?}",
+        init.headers
+    );
+    assert_eq!(init.header("authorization"), Some("Bearer tok-42"));
+    assert!(
+        init.header("x-empty").is_none(),
+        "empty header omitted: {:?}",
+        init.headers
+    );
+    assert_eq!(
+        init.header("accept"),
+        Some("application/json, text/event-stream")
+    );
+    assert_eq!(init.header("content-type"), Some("application/json"));
+
+    // 2nd+ requests echo session id + negotiated protocol version.
+    let tools_list = wait_requests(&mock, |c| c.body["method"] == "tools/list", "tools/list").await;
+    assert_eq!(
+        tools_list.header("mcp-session-id"),
+        Some("test-session-1"),
+        "tools/list headers: {:?}",
+        tools_list.headers
+    );
+    assert_eq!(
+        tools_list.header("mcp-protocol-version"),
+        Some("2025-11-25"),
+        "tools/list headers: {:?}",
+        tools_list.headers
+    );
+    let get = wait_requests(&mock, |c| c.method == "GET", "standalone GET").await;
+    assert_eq!(get.header("mcp-session-id"), Some("test-session-1"));
+    assert_eq!(get.header("mcp-protocol-version"), Some("2025-11-25"));
+    assert_eq!(get.header("accept"), Some("text/event-stream"));
+
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_sse_post_response_interleaved_notification() {
+    let mock = spawn_http_mock(200, true).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let mut rx = manager
+        .subscribe_notifications("remote")
+        .expect("subscription");
+
+    let token = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.call_tool("remote", "echo", &json!({"text": "sse hello"}), &token),
+    )
+    .await
+    .expect("sse call must not hang")
+    .expect("sse echo call");
+    assert_eq!(result.content, "sse hello");
+
+    let note = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("interleaved notification arrives")
+        .expect("open");
+    assert_eq!(
+        note["method"], "notifications/logging/message",
+        "note: {note}"
+    );
+    assert_eq!(note["params"]["data"], "working");
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_get_stream_list_changed_refreshes_tools() {
+    let mock = spawn_http_mock(200, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let names: Vec<String> = manager
+        .tools("remote")
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert_eq!(names, vec!["echo".to_string()]);
+
+    // Supervisor-style watcher: list_changed -> list_tools refresh.
+    let watcher_manager = manager.clone();
+    let mut rx = manager
+        .subscribe_notifications("remote")
+        .expect("subscription");
+    let watcher = tokio::spawn(async move {
+        while let Ok(note) = rx.recv().await {
+            if note["method"] == "notifications/tools/list_changed" {
+                let token = CancellationToken::new();
+                let _ = watcher_manager.list_tools("remote", &token).await;
+            }
+        }
+    });
+
+    mock.wait_get_open().await;
+    mock.extra_tool.store(true, Ordering::SeqCst);
+    mock.push_get(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed",
+        "params": {},
+    }))
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let names: Vec<String> = manager
+            .tools("remote")
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        if names.iter().any(|n| n == "extra") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "defs never refreshed via GET stream: {names:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Same session: exactly one initialize, still Ready.
+    let inits = mock
+        .captured()
+        .iter()
+        .filter(|c| c.body["method"] == "initialize")
+        .count();
+    assert_eq!(inits, 1, "refresh reused the session");
+    assert_eq!(manager.state("remote"), Some(McpState::Ready));
+    watcher.abort();
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_get_stream_server_ping_answered_by_post() {
+    let mock = spawn_http_mock(200, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+
+    mock.wait_get_open().await;
+    mock.push_get(&json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "ping",
+        "params": {},
+    }))
+    .await;
+
+    // The reply arrives as a POSTed JSON-RPC response (id 77, result).
+    let reply = wait_requests(
+        &mock,
+        |c| {
+            c.method == "POST"
+                && c.body.get("id") == Some(&json!(77))
+                && c.body.get("result").is_some()
+        },
+        "ping reply POST",
+    )
+    .await;
+    assert!(
+        reply.body.get("method").is_none(),
+        "reply is a response: {}",
+        reply.body
+    );
+    assert_eq!(reply.header("mcp-session-id"), Some("test-session-1"));
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_teardown_sends_delete_and_cancels_get() {
+    let mock = spawn_http_mock(200, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Ready),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    mock.wait_get_open().await;
+
+    manager.shutdown_all(Duration::from_secs(2)).await;
+
+    let delete = wait_requests(&mock, |c| c.method == "DELETE", "DELETE teardown").await;
+    assert_eq!(
+        delete.header("mcp-session-id"),
+        Some("test-session-1"),
+        "DELETE headers: {:?}",
+        delete.headers
+    );
+    assert_eq!(delete.header("mcp-protocol-version"), Some("2025-11-25"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !mock.get_eof.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "GET stream was not cancelled on teardown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn mcp_http_initialize_500_fails_cleanly() {
+    let mock = spawn_http_mock(500, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(err_text.contains("500"), "500 named in failure: {err_text}");
+
+    let token = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.call_tool("remote", "echo", &json!({}), &token),
+    )
+    .await
+    .expect("call must not hang")
+    .expect_err("500 server must not be callable");
+    assert!(!err.to_string().is_empty());
+    let inits = mock
+        .captured()
+        .iter()
+        .filter(|c| c.body["method"] == "initialize")
+        .count();
+    assert!(
+        inits <= 2,
+        "no retry storm on 500 initialize: {inits} attempts"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_initialize_401_fails_cleanly() {
+    let mock = spawn_http_mock(401, false).await;
+    let snap = http_snapshot(&mock, &json!({}));
+    let manager = McpManager::new(std::env::temp_dir());
+    manager.start_all(&snap).await;
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    let err_text = manager
+        .server_state("remote")
+        .and_then(|s| s.error)
+        .unwrap_or_default();
+    assert!(err_text.contains("401"), "401 named in failure: {err_text}");
+
+    let token = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.call_tool("remote", "echo", &json!({}), &token),
+    )
+    .await
+    .expect("call must not hang")
+    .expect_err("401 server must not be callable");
+    assert!(!err.to_string().is_empty());
+    let inits = mock
+        .captured()
+        .iter()
+        .filter(|c| c.body["method"] == "initialize")
+        .count();
+    assert!(
+        inits <= 2,
+        "no retry storm on 401 initialize: {inits} attempts"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
 }

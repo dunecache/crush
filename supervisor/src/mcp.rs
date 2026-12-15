@@ -31,10 +31,15 @@
 //!   Failed (error), Disabled. Init waits are bounded by
 //!   [`INIT_WAIT_BUDGET`] (Go `InitWaitBudget`, 10s), anchored at
 //!   arming time so sequential waiters share one deadline.
-//! - HTTP/SSE transports and OAuth (Go `MCPHttp`/`MCPSSE`) are not
-//!   spawned here: those configs land in the Failed state with an
-//!   explicit unsupported-transport error instead of failing
-//!   silently. Tools/list filtering (enabled/disabled lists) and
+//! - The streamable HTTP transport (Go `MCPHttp`) is implemented
+//!   over the same session core (see [`McpTransport`]): POSTs with
+//!   session-id capture/echo, protocol-version header, JSON or SSE
+//!   responses feeding the shared incoming dispatch, a standalone
+//!   GET stream for server-initiated messages, and a best-effort
+//!   DELETE on teardown. The legacy SSE transport (`type:"sse"`,
+//!   Go `MCPSSE`) remains unsupported and lands in Failed with an
+//!   explicit unsupported-transport error.
+//! - Tools/list filtering (enabled/disabled lists) and
 //!   `toolResultFromCall` media folding mirror Go (`tools.go`).
 //! - Channels (Go `channel.go`): a server that both declares the
 //!   `claude/channel` experimental capability and is opted in
@@ -49,16 +54,15 @@
 //!   reader). Only the supervisor's server-side
 //!   injection path can turn a push into a session turn; nothing
 //!   on the client wire can.
-//! - OAuth deferred (recorded decision, Task 4): Go's flow
-//!   (`internal/oauth/mcp`, ~800 lines of discovery, dynamic
-//!   registration, browser/callback handling, and token
-//!   persistence, plus the streamable-HTTP transport it rides on)
-//!   has no bounded subset here because the HTTP transport itself
-//!   is also unported. OAuth HTTP configs therefore park in the
+//! - OAuth deferred (port is a later task on top of Task 1's
+//!   streamable HTTP transport): Go's flow (`internal/oauth/mcp`,
+//!   ~800 lines of discovery, dynamic registration,
+//!   browser/callback handling, and token persistence) is not yet
+//!   ported. OAuth HTTP configs therefore still park in the
 //!   `NeedsAuth` state, surface in `pending_auth`, and error
 //!   cleanly on calls (`NotReady`) and at the management endpoints
-//!   (`501` auth, empty auth-url) — never silently. Porting the
-//!   HTTP transport is the prerequisite.
+//!   (`501` auth, empty auth-url) — never silently. Non-OAuth HTTP
+//!   configs authenticate only via config `headers` (Task 1).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -84,6 +88,30 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 /// transport down (see `request`), so framing is never left
 /// half-written into a live pipe.
 pub const WRITER_QUEUE_CAPACITY: usize = 64;
+
+/// Bounded queue between transports (stdio reader, HTTP POST/GET
+/// tasks) and the session-core dispatcher (Go SDK `incoming`
+/// channel, buffered 10; this queue is deeper so a burst of SSE
+/// frames cannot stall a POST stream behind one server-request
+/// reply).
+pub const INCOMING_QUEUE_CAPACITY: usize = 64;
+
+/// Bounds one HTTP POST's wait for response headers (Go's default
+/// HTTP client has no total timeout; the session layer's own
+/// per-request timeouts bound handshake/ping traffic, and tool
+/// calls are bounded by the caller token). A slow tool whose
+/// server delays response headers beyond this fails the call —
+/// tune here if that bites in practice.
+pub const HTTP_POST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TCP connect timeout for HTTP transports (`oauth_exchange`
+/// builder pattern: explicit client timeouts).
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds the best-effort session-termination DELETE on teardown
+/// (Go SDK `closeDeleteTimeout`, 5s): a peer that accepts the
+/// connection but never answers must not hold teardown open.
+pub const HTTP_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Protocol version sent in `initialize`: the Go SDK (v1.8.0)
 /// legacy-fallback version, used after its 2026-07-28
@@ -173,10 +201,10 @@ pub enum McpState {
     /// Spawn/handshake/transport failure (Go `StateError`).
     Failed,
     /// OAuth HTTP server awaiting user authentication (Go
-    /// `StateNeedsAuth`). The HTTP transport and OAuth flow are
-    /// deferred (Task 4); oauth servers land here instead of
-    /// Failed so the pending-auth management surface can list
-    /// them, with the unsupported transport named in the error.
+    /// `StateNeedsAuth`). The OAuth flow is deferred (Task 3 on
+    /// top of the streamable HTTP transport); oauth servers land
+    /// here instead of Failed so the pending-auth management
+    /// surface can list them, with the reason named in the error.
     NeedsAuth,
     /// Manager shut this session down.
     Closed,
@@ -268,7 +296,7 @@ impl std::fmt::Display for McpError {
             McpError::UnsupportedTransport { server, transport } => {
                 write!(
                     f,
-                    "unsupported mcp type: {transport} for server '{server}' (stdio only)"
+                    "unsupported mcp type: {transport} for server '{server}' (stdio and streamable http supported)"
                 )
             }
             McpError::InvalidConfig(msg) => write!(f, "{msg}"),
@@ -327,8 +355,9 @@ pub struct McpServerConfig {
     pub enabled_tools: Vec<String>,
     /// `timeout`: timeout in seconds; 0 means the default.
     pub timeout: i64,
-    /// `sessionless`: accepted for parity; only affects the
-    /// deferred HTTP transports.
+    /// `sessionless`: accepted for parity; HTTP sessions are
+    /// sessionless by construction when the server never issues
+    /// an `Mcp-Session-Id` (no echo, no DELETE — Go SDK parity).
     pub sessionless: Option<bool>,
     /// `oauth`: enables OAuth for HTTP transports (deferred — see
     /// module docs; the server parks in `NeedsAuth`).
@@ -413,6 +442,11 @@ impl McpServerConfig {
     pub fn is_stdio(&self) -> bool {
         let t = self.effective_transport();
         t == "stdio"
+    }
+
+    /// True when this config names a streamable HTTP server.
+    pub fn is_http(&self) -> bool {
+        self.effective_transport() == "http"
     }
 
     /// Per-server timeout, mirroring Go `mcpTimeout`: configured
@@ -907,6 +941,77 @@ pub fn resource_contents_wire(contents: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Boxed future returned by [`McpTransport`] methods (dyn-compatible
+/// without an async-trait dependency).
+type TransportFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Byte transport under the transport-independent session core.
+///
+/// The core owns request/response correlation (pending map), the
+/// incoming dispatch loop (server requests, channel gate,
+/// notifications), ping/renew, and watcher subscriptions. A
+/// transport only moves bytes:
+///
+/// - outgoing: [`McpTransport::send_jsonrpc`] takes one serialized
+///   JSON-RPC message (no framing — stdio appends the newline
+///   framing itself, HTTP POSTs it as the request body) and
+///   returns once the message is queued (stdio) or its POST
+///   response headers are processed and any response stream is
+///   spawned (HTTP). Response bodies feed the incoming channel;
+///   the dispatcher correlates by id, so a caller-cancelled
+///   request's late response is discarded by pending-map miss.
+/// - incoming: transports feed parsed JSON-RPC values into an
+///   `mpsc` channel whose receiver the dispatcher owns.
+/// - teardown: [`McpTransport::teardown`] (async paths: stdio
+///   process-group kill, HTTP DELETE + GET-stream cancel) and
+///   [`McpTransport::teardown_sync`] (plain-thread paths).
+///
+/// Advanced Go SDK streamable features intentionally skipped in
+/// Task 1 (documented divergence): SSE resumability via
+/// `Last-Event-ID` replay, GET-stream reconnect with backoff
+/// (`MaxRetries`), and SEP-2575 per-request metadata. The Go
+/// client defaults that ARE ported: session-id capture/echo,
+/// protocol-version header after initialize, JSON-or-SSE POST
+/// responses, standalone GET stream (405/4xx = POST-only mode),
+/// and DELETE on close.
+trait McpTransport: Send + Sync {
+    /// Sends one serialized JSON-RPC message.
+    fn send_jsonrpc<'a>(&'a self, bytes: Vec<u8>) -> TransportFuture<'a, Result<(), McpError>>;
+    /// Tears the transport down within `timeout` (stdio:
+    /// stdin close then SIGTERM -> SIGKILL escalation, or
+    /// immediate SIGKILL; HTTP: best-effort DELETE, then cancel
+    /// the GET stream).
+    fn teardown<'a>(
+        &'a self,
+        session: &'a ServerSession,
+        timeout: Duration,
+        immediate_kill: bool,
+    ) -> TransportFuture<'a, ()>;
+    /// Synchronous twin of [`McpTransport::teardown`] for
+    /// plain-thread teardown (no runtime): stdio signals the
+    /// process group with waitpid polling; HTTP cancels its
+    /// streams (the async DELETE is skipped — logged divergence).
+    fn teardown_sync(&self, session: &ServerSession, timeout: Duration);
+    /// Records the negotiated protocol version (HTTP sends it as
+    /// `Mcp-Protocol-Version` on subsequent requests).
+    fn set_protocol_version(&self, _version: String) {}
+    /// Fired once the initialize result is recorded (HTTP opens
+    /// the standalone GET stream here, Go `sessionUpdated`).
+    fn on_initialized(&self) {}
+    /// True while a send is mid-frame (stdio writer inside
+    /// write_all/flush); a caller cancel in that window tears
+    /// the transport down so framing is never left corrupt.
+    fn send_busy(&self) -> bool {
+        false
+    }
+    /// True when cancelling a send mid-flight must tear the
+    /// transport down (stdio: the frame may be partly written;
+    /// HTTP: each POST is independent, nothing to corrupt).
+    fn cancel_tears_down(&self) -> bool {
+        false
+    }
+}
+
 struct SessionInner {
     state: McpState,
     error: Option<String>,
@@ -973,11 +1078,13 @@ struct ServerSession {
     name: String,
     config: McpServerConfig,
     inner: Mutex<SessionInner>,
-    /// Queue to the writer task that owns the child's stdin.
-    writer: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
-    /// True while the writer task is inside write_all/flush for a
-    /// message; a cancel in that window tears the transport down.
-    writer_busy: AtomicBool,
+    /// Live transport for this session generation (stdio child
+    /// pipes or streamable HTTP), taken by teardown paths. The
+    /// session core above the transport — pending-map correlation,
+    /// incoming dispatch (server requests, channel gate,
+    /// notifications), ping/renew, watcher subscriptions — is
+    /// transport-independent; see [`McpTransport`].
+    transport: AsyncMutex<Option<Arc<dyn McpTransport>>>,
     /// Set only by `fail_session_after_refresh`: this session was
     /// closed out by a failed refresh and must not lazily renew
     /// (Go removes it from the sessions registry). Distinct from
@@ -985,8 +1092,6 @@ struct ServerSession {
     /// leave set — those sessions renew on the next call. Cleared
     /// when a new connect episode starts (`connect`).
     refresh_killed: AtomicBool,
-    #[cfg(unix)]
-    child: AsyncMutex<Option<Arc<AsyncMutex<Child>>>>,
     renew_lock: AsyncMutex<()>,
     exit_notify: Notify,
     notifications: broadcast::Sender<Value>,
@@ -1018,11 +1123,8 @@ impl ServerSession {
             name,
             config,
             inner: Mutex::new(SessionInner::new()),
-            writer: AsyncMutex::new(None),
-            writer_busy: AtomicBool::new(false),
+            transport: AsyncMutex::new(None),
             refresh_killed: AtomicBool::new(false),
-            #[cfg(unix)]
-            child: AsyncMutex::new(None),
             renew_lock: AsyncMutex::new(()),
             exit_notify: Notify::new(),
             notifications: broadcast::channel(64).0,
@@ -1084,6 +1186,11 @@ impl ServerSession {
     fn state_info(&self) -> (McpState, Option<String>) {
         let inner = lock(&self.inner);
         (inner.state, inner.error.clone())
+    }
+
+    /// Clone of the live transport handle, if one is installed.
+    async fn transport_arc(&self) -> Option<Arc<dyn McpTransport>> {
+        self.transport.lock().await.clone()
     }
 
     /// True for a session closed after a failed refresh (Go
@@ -1425,18 +1532,17 @@ fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-async fn child_arc(session: &ServerSession) -> Option<Arc<AsyncMutex<Child>>> {
-    session.child.lock().await.clone()
-}
-
-#[cfg(unix)]
-async fn wait_child_exit(session: &ServerSession, timeout: Duration) -> bool {
+async fn wait_child_exit(
+    session: &ServerSession,
+    child: &Option<Arc<AsyncMutex<Child>>>,
+    timeout: Duration,
+) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         // Reap before trusting the exited flag: the reader sets it
         // at EOF while the child may still be an unreaped zombie,
         // and kill(pid, 0) still succeeds on a zombie.
-        if let Some(child) = child_arc(session).await {
+        if let Some(child) = child {
             let mut guard = child.lock().await;
             match guard.try_wait() {
                 Ok(Some(_)) => {
@@ -1459,77 +1565,34 @@ async fn wait_child_exit(session: &ServerSession, timeout: Duration) -> bool {
     }
 }
 
-/// Terminates a session's transport: fails pending requests, closes
-/// stdin, then (graceful) SIGTERM -> SIGKILL the process group, or
-/// (immediate, Go context-cancel parity) SIGKILL the group at
-/// once. Bounded by `timeout` plus a short reap allowance.
-#[cfg(unix)]
+/// Terminates a session's transport: fails pending requests, then
+/// delegates the transport-specific teardown (stdio: stdin close
+/// then SIGTERM -> SIGKILL the process group, or immediate
+/// SIGKILL; HTTP: best-effort DELETE bounded, then GET-stream
+/// cancel). Bounded by `timeout` plus a short reap allowance.
 async fn terminate_transport(
     session: &Arc<ServerSession>,
     timeout: Duration,
     immediate_kill: bool,
     reason: &str,
 ) {
-    let (pid, pending): (Option<u32>, Vec<oneshot::Sender<Result<Value, McpError>>>) = {
-        let mut inner = lock(&session.inner);
-        inner.shutdown = true;
-        (inner.pid, inner.pending.drain().map(|(_, tx)| tx).collect())
-    };
-    for tx in pending {
-        let _ = tx.send(Err(McpError::Transport(reason.to_string())));
-    }
-    // Closing stdin gives well-behaved servers their EOF exit.
-    let writer = session.writer.lock().await.take();
-    drop(writer);
-
-    if immediate_kill {
-        if let Some(pid) = pid {
-            let _ = signal_group(pid, libc::SIGKILL);
-        }
-        wait_child_exit(session, timeout.max(Duration::from_secs(1))).await;
-    } else {
-        let phase = if timeout.is_zero() {
-            Duration::ZERO
-        } else {
-            (timeout / 3).max(Duration::from_millis(10))
-        };
-        if !wait_child_exit(session, phase).await {
-            if let Some(pid) = pid {
-                let _ = signal_group(pid, libc::SIGTERM);
-            }
-            if !wait_child_exit(session, phase).await {
-                if let Some(pid) = pid {
-                    let _ = signal_group(pid, libc::SIGKILL);
-                }
-                wait_child_exit(session, phase + Duration::from_secs(1)).await;
-            }
-        }
-    }
-    // Retire reader/waiter tasks from this generation.
-    {
-        let mut inner = lock(&session.inner);
-        inner.generation += 1;
-        inner.exited = true;
-    }
-    session.exit_notify.notify_waiters();
-}
-
-#[cfg(not(unix))]
-async fn terminate_transport(
-    session: &Arc<ServerSession>,
-    _timeout: Duration,
-    _immediate_kill: bool,
-    reason: &str,
-) {
     let pending: Vec<oneshot::Sender<Result<Value, McpError>>> = {
         let mut inner = lock(&session.inner);
         inner.shutdown = true;
-        inner.generation += 1;
-        inner.exited = true;
         inner.pending.drain().map(|(_, tx)| tx).collect()
     };
     for tx in pending {
         let _ = tx.send(Err(McpError::Transport(reason.to_string())));
+    }
+    let transport = session.transport.lock().await.take();
+    if let Some(transport) = transport {
+        transport.teardown(session, timeout, immediate_kill).await;
+    }
+    // Retire reader/waiter/dispatcher tasks from this generation.
+    {
+        let mut inner = lock(&session.inner);
+        inner.generation += 1;
+        inner.exited = true;
     }
     session.exit_notify.notify_waiters();
 }
@@ -1542,7 +1605,7 @@ async fn terminate_transport(
 /// stand down; an externally reaped child surfaces there as a
 /// waiter error, which that path already treats as exited.
 fn terminate_session_sync(session: &Arc<ServerSession>, timeout: Duration) {
-    let (pid, pending): (Option<u32>, Vec<oneshot::Sender<Result<Value, McpError>>>) = {
+    let pending: Vec<oneshot::Sender<Result<Value, McpError>>> = {
         let mut inner = lock(&session.inner);
         inner.shutdown = true;
         inner.state = McpState::Closed;
@@ -1550,33 +1613,24 @@ fn terminate_session_sync(session: &Arc<ServerSession>, timeout: Duration) {
         // episode bump fences in-flight connects instead (their
         // commits discard, their error paths reap transports).
         inner.episode += 1;
-        (inner.pid, inner.pending.drain().map(|(_, tx)| tx).collect())
+        inner.pending.drain().map(|(_, tx)| tx).collect()
     };
     for tx in pending {
         let _ = tx.send(Err(McpError::Transport("server terminated".to_string())));
     }
-    // Best-effort stdin close so well-behaved servers see EOF;
-    // the tokio mutex try-works without a runtime when uncontended.
-    if let Ok(mut writer) = session.writer.try_lock() {
-        *writer = None;
+    // Transport-specific sync teardown (stdio: stdin close +
+    // process-group signals with waitpid polling; HTTP: stream
+    // cancel). The tokio mutex try-works without a runtime when
+    // uncontended; a contended transport is left to its async
+    // tasks, which observe the bumped generation below.
+    let transport = session
+        .transport
+        .try_lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(transport) = transport {
+        transport.teardown_sync(session, timeout);
     }
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        let phase = if timeout.is_zero() {
-            Duration::ZERO
-        } else {
-            (timeout / 3).max(Duration::from_millis(10))
-        };
-        if !pid_gone_sync(pid, phase) {
-            let _ = signal_group(pid, libc::SIGTERM);
-            if !pid_gone_sync(pid, phase) {
-                let _ = signal_group(pid, libc::SIGKILL);
-                pid_gone_sync(pid, phase + Duration::from_secs(1));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
     {
         let mut inner = lock(&session.inner);
         inner.generation += 1;
@@ -1627,34 +1681,27 @@ fn pid_gone_sync(pid: u32, timeout: Duration) -> bool {
     }
 }
 
-/// Queues one framed message for the writer task, racing queue
-/// acquisition/send against the caller token (biased: cancellation
-/// wins ties). A cancelled queueing returns [`McpError::Cancelled`]
-/// and the caller (`request`) tears the transport down, since the
-/// frame may be queued or partly written by the writer task and
-/// framing must never be left corrupt in a live pipe.
+/// Sends one message through the live transport, racing the send
+/// against the caller token (biased: cancellation wins ties). A
+/// cancelled send returns [`McpError::Cancelled`]; the caller
+/// (`request`) tears the transport down only when the transport
+/// says a mid-flight cancel can corrupt framing (stdio). For HTTP
+/// each POST is independent — the token drops the pending waiter
+/// and a late response is discarded by pending-map miss.
 async fn write_line(
     session: &ServerSession,
     value: &Value,
     token: Option<&CancellationToken>,
 ) -> Result<(), McpError> {
-    let mut line = serde_json::to_string(value)
+    let bytes = serde_json::to_vec(value)
         .map_err(|e| McpError::Protocol(format!("failed to serialize message: {e}")))?;
-    line.push('\n');
-    let bytes = line.into_bytes();
-    let name = session.name.clone();
-    let send = async move {
-        let sender = session.writer.lock().await.clone();
-        match sender {
-            Some(sender) => sender
-                .send(bytes)
-                .await
-                .map_err(|_| McpError::Transport(format!("mcp server '{name}' stdin is closed"))),
-            None => Err(McpError::Transport(format!(
-                "mcp server '{name}' stdin is closed"
-            ))),
-        }
+    let Some(transport) = session.transport_arc().await else {
+        return Err(McpError::Transport(format!(
+            "mcp server '{}' transport is closed",
+            session.name
+        )));
     };
+    let send = transport.send_jsonrpc(bytes);
     tokio::select! {
         biased;
         _ = async {
@@ -1705,12 +1752,27 @@ async fn request(
     if let Err(err) = write_line(session, &message, token).await {
         lock(&session.inner).pending.remove(&id);
         if matches!(err, McpError::Cancelled) {
-            // The frame may be queued or partly written: kill the
-            // transport rather than leave corrupt framing live.
-            session.set_failed_unless_terminal(
-                "call cancelled mid-write; transport torn down".to_string(),
-            );
-            terminate_transport(session, Duration::from_secs(1), true, "write cancelled").await;
+            // Stdio: the frame may be queued or partly written:
+            // kill the transport rather than leave corrupt framing
+            // live. HTTP: the POST is independent; nothing tears.
+            let tears = session
+                .transport_arc()
+                .await
+                .is_some_and(|t| t.cancel_tears_down());
+            if tears {
+                session.set_failed_unless_terminal(
+                    "call cancelled mid-write; transport torn down".to_string(),
+                );
+                terminate_transport(session, Duration::from_secs(1), true, "write cancelled").await;
+            }
+        } else if matches!(err, McpError::Transport(_)) {
+            // A transport-level send failure (stdio stdin closed,
+            // HTTP POST error) closes the session like a stdio
+            // exit: pending waiters fail and state lands Failed.
+            // (HTTP JSON-RPC error bodies surface as `Rpc` per-call
+            // rejections above and do not reach this branch.)
+            let generation = lock(&session.inner).generation;
+            mark_exited(session, generation, err.to_string());
         }
         return Err(err);
     }
@@ -1723,7 +1785,11 @@ async fn request(
             }
         } => {
             lock(&session.inner).pending.remove(&id);
-            if session.writer_busy.load(Ordering::SeqCst) {
+            let writer_busy = session
+                .transport_arc()
+                .await
+                .is_some_and(|t| t.send_busy());
+            if writer_busy {
                 // Writer is mid-frame (e.g. blocked on a full pipe
                 // to a server that stopped reading): tear the
                 // transport down instead of leaving a partial
@@ -2115,8 +2181,9 @@ impl McpManager {
     // --- Lifecycle ---
 
     /// Starts every server in the snapshot's `mcp` map: disabled
-    /// servers are recorded Disabled, non-stdio servers Failed
-    /// (unsupported transport), and stdio servers are spawned and
+    /// servers are recorded Disabled, unsupported transports
+    /// (e.g. legacy SSE) Failed, OAuth HTTP servers parked in
+    /// NeedsAuth, and stdio/HTTP servers connected and
     /// handshaked concurrently. Per-server failures land in the
     /// server's Failed state and do not stop the others (Go
     /// `Initialize` semantics). Servers removed from the snapshot
@@ -2160,6 +2227,8 @@ impl McpManager {
                 state == McpState::Ready
             } else if config.oauth {
                 state == McpState::NeedsAuth
+            } else if config.is_http() {
+                state == McpState::Ready
             } else {
                 state == McpState::Failed
             };
@@ -2236,7 +2305,7 @@ impl McpManager {
                 session.set_state(McpState::Disabled, None);
                 continue;
             }
-            if !config.is_stdio() {
+            if !config.is_stdio() && !config.is_http() {
                 let transport = config.effective_transport().to_string();
                 let err = McpError::UnsupportedTransport {
                     server: name.clone(),
@@ -2253,13 +2322,33 @@ impl McpManager {
                 } else {
                     session.set_state(McpState::Failed, Some(err.to_string()));
                 }
-                eprintln!("MCP server {name}: unsupported transport (stdio only in this build)");
+                eprintln!(
+                    "MCP server {name}: unsupported transport (stdio and streamable http are supported)"
+                );
                 continue;
             }
-            if config.command.trim().is_empty() {
+            if config.is_http() && config.oauth {
+                // Go parks OAuth HTTP servers without a usable
+                // token in StateNeedsAuth; the OAuth flow rides
+                // on a later task, so Task 1 keeps the park (the
+                // error text records why, never a silent stub).
+                session.set_state(
+                    McpState::NeedsAuth,
+                    Some("oauth flow not yet supported for http server".to_string()),
+                );
+                continue;
+            }
+            if config.is_stdio() && config.command.trim().is_empty() {
                 session.set_state(
                     McpState::Failed,
                     Some("mcp stdio config requires a non-empty 'command' field".to_string()),
+                );
+                continue;
+            }
+            if config.is_http() && config.url.trim().is_empty() {
+                session.set_state(
+                    McpState::Failed,
+                    Some("mcp http config requires a non-empty 'url' field".to_string()),
                 );
                 continue;
             }
@@ -2420,7 +2509,9 @@ impl McpManager {
         if session.is_dead() {
             return Err(McpError::NotAvailable(name.to_string()));
         }
-        if !session.config.is_stdio() || session.config.disabled {
+        let connectable =
+            session.config.is_stdio() || (session.config.is_http() && !session.config.oauth);
+        if !connectable || session.config.disabled {
             let (state, error) = session.state_info();
             return Err(McpError::NotReady {
                 server: name.to_string(),
@@ -2789,7 +2880,7 @@ impl McpManager {
             self.inner.channel_dropped.clone(),
         ));
         lock(&self.inner.sessions).insert(name.to_string(), Arc::clone(&session));
-        if !forced.is_stdio() {
+        if !forced.is_stdio() && !forced.is_http() {
             let err = McpError::UnsupportedTransport {
                 server: name.to_string(),
                 transport: forced.effective_transport().to_string(),
@@ -2801,7 +2892,23 @@ impl McpManager {
             session.set_state(McpState::Failed, Some(err.to_string()));
             return Err(err);
         }
-        if forced.command.trim().is_empty() {
+        if forced.is_http() && forced.oauth {
+            // OAuth flow deferred (Task 3): park like the start
+            // pass and report Ok (Go's no-token path).
+            session.set_state(
+                McpState::NeedsAuth,
+                Some("oauth flow not yet supported for http server".to_string()),
+            );
+            return Ok(());
+        }
+        if forced.is_http() && forced.url.trim().is_empty() {
+            let err = McpError::InvalidConfig(
+                "mcp http config requires a non-empty 'url' field".to_string(),
+            );
+            session.set_state(McpState::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+        if forced.is_stdio() && forced.command.trim().is_empty() {
             let err = McpError::InvalidConfig(
                 "mcp stdio config requires a non-empty 'command' field".to_string(),
             );
@@ -3214,8 +3321,756 @@ fn strict_var_error(template: &str, name: &str, msg: &str) -> McpError {
     McpError::InvalidConfig(format!("resolving {template:?}: {detail}"))
 }
 
+/// Installs a transport on the session and starts its incoming
+/// dispatcher (session-core routing loop).
+async fn install_transport(
+    session: &Arc<ServerSession>,
+    transport: Arc<dyn McpTransport>,
+    incoming_rx: mpsc::Receiver<Value>,
+    generation: u64,
+) {
+    *session.transport.lock().await = Some(transport);
+    spawn_dispatcher(Arc::clone(session), generation, incoming_rx);
+}
+
+/// Stdio transport: adapts the pre-refactor spawn/writer/reader
+/// machinery (bounded writer queue to the child's stdin, NDJSON
+/// reader feeding the incoming channel, process-group kill on
+/// teardown) without behavior change.
 #[cfg(unix)]
+struct StdioTransport {
+    name: String,
+    writer: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
+    writer_busy: Arc<AtomicBool>,
+    child: Option<Arc<AsyncMutex<Child>>>,
+    pid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl McpTransport for StdioTransport {
+    fn send_jsonrpc<'a>(&'a self, mut bytes: Vec<u8>) -> TransportFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            bytes.push(b'\n');
+            let sender = self.writer.lock().await.clone();
+            match sender {
+                Some(sender) => sender.send(bytes).await.map_err(|_| {
+                    McpError::Transport(format!("mcp server '{}' stdin is closed", self.name))
+                }),
+                None => Err(McpError::Transport(format!(
+                    "mcp server '{}' stdin is closed",
+                    self.name
+                ))),
+            }
+        })
+    }
+
+    fn teardown<'a>(
+        &'a self,
+        session: &'a ServerSession,
+        timeout: Duration,
+        immediate_kill: bool,
+    ) -> TransportFuture<'a, ()> {
+        Box::pin(async move {
+            // Closing stdin gives well-behaved servers their EOF exit.
+            let writer = self.writer.lock().await.take();
+            drop(writer);
+            if immediate_kill {
+                if let Some(pid) = self.pid {
+                    let _ = signal_group(pid, libc::SIGKILL);
+                }
+                wait_child_exit(session, &self.child, timeout.max(Duration::from_secs(1))).await;
+            } else {
+                let phase = if timeout.is_zero() {
+                    Duration::ZERO
+                } else {
+                    (timeout / 3).max(Duration::from_millis(10))
+                };
+                if !wait_child_exit(session, &self.child, phase).await {
+                    if let Some(pid) = self.pid {
+                        let _ = signal_group(pid, libc::SIGTERM);
+                    }
+                    if !wait_child_exit(session, &self.child, phase).await {
+                        if let Some(pid) = self.pid {
+                            let _ = signal_group(pid, libc::SIGKILL);
+                        }
+                        wait_child_exit(session, &self.child, phase + Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        })
+    }
+
+    fn teardown_sync(&self, _session: &ServerSession, timeout: Duration) {
+        // Best-effort stdin close so well-behaved servers see EOF;
+        // the tokio mutex try-works without a runtime when uncontended.
+        if let Ok(mut writer) = self.writer.try_lock() {
+            *writer = None;
+        }
+        if let Some(pid) = self.pid {
+            let phase = if timeout.is_zero() {
+                Duration::ZERO
+            } else {
+                (timeout / 3).max(Duration::from_millis(10))
+            };
+            if !pid_gone_sync(pid, phase) {
+                let _ = signal_group(pid, libc::SIGTERM);
+                if !pid_gone_sync(pid, phase) {
+                    let _ = signal_group(pid, libc::SIGKILL);
+                    pid_gone_sync(pid, phase + Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    fn send_busy(&self) -> bool {
+        self.writer_busy.load(Ordering::SeqCst)
+    }
+
+    fn cancel_tears_down(&self) -> bool {
+        true
+    }
+}
+
+/// Streamable HTTP transport (Go SDK `StreamableClientTransport`
+/// subset — see the [`McpTransport`] doc for skipped features).
+///
+/// - Session id: captured from the first `Mcp-Session-Id` POST
+///   response header (Go captures on any POST response, first
+///   wins, mismatch is an error); echoed on all subsequent POSTs,
+///   the GET stream, and the teardown DELETE. Stateless servers
+///   that never send one simply run headerless (no DELETE).
+/// - Protocol version: `Mcp-Protocol-Version` sent only after
+///   initialize records the negotiated version (Go
+///   `setMCPHeaders` via `initializedResult`).
+/// - POST responses: JSON bodies feed the incoming channel
+///   directly; SSE bodies parse `data:` frames until the
+///   originating call's response id arrives (interleaved
+///   notifications feed the same channel). Non-call POSTs expect
+///   202/204 with no body read (Go parity).
+/// - Errors: HTTP error responses carrying a JSON-RPC error body
+///   surface as per-call `Rpc` rejections (session survives,
+///   Go `checkResponse` default); other HTTP errors are
+///   transport failures that close the session (Failed parity
+///   with stdio exit). A 404 for a known session marks it gone
+///   server-side and skips the DELETE (Go `ErrSessionMissing`).
+/// - GET stream: opened at initialize (Go `sessionUpdated`).
+///   405/404/401/other 4xx or a non-SSE content type means
+///   POST-only mode (Go non-strict tolerance); 5xx closes the
+///   session. No reconnect/resumability (documented skip).
+/// - Auth: config `headers` only (Task 1); OAuth is Task 3.
+struct HttpTransport {
+    client: reqwest::Client,
+    url: String,
+    /// Config headers after env expansion (empty-resolved values
+    /// omitted, Go parity); reserved MCP headers filtered out at
+    /// apply time so they are never sent twice.
+    headers: Vec<(String, String)>,
+    session_id: Mutex<Option<String>>,
+    session_missing: AtomicBool,
+    protocol_version: Mutex<Option<String>>,
+    incoming_tx: mpsc::Sender<Value>,
+    cancel: CancellationToken,
+    session: std::sync::Weak<ServerSession>,
+    generation: u64,
+    get_started: AtomicBool,
+    /// Weak self-reference set at spawn (the installed
+    /// `Arc<dyn McpTransport>` is the strong owner) so
+    /// `on_initialized` can spawn the GET stream task.
+    self_weak: Mutex<Option<std::sync::Weak<HttpTransport>>>,
+}
+
+const HTTP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const HTTP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+
+/// Header names the transport owns; config values under these
+/// names are not applied (they would duplicate the transport's).
+fn is_reserved_http_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "content-type"
+            | "accept"
+            | HTTP_SESSION_ID_HEADER
+            | HTTP_PROTOCOL_VERSION_HEADER
+            | "authorization-x-mcp-managed"
+    ) || lower == "host"
+}
+
+impl HttpTransport {
+    fn session_id(&self) -> Option<String> {
+        lock(&self.session_id).clone()
+    }
+
+    fn fail_session(&self, reason: String) {
+        if let Some(session) = self.session.upgrade() {
+            mark_exited(&session, self.generation, reason);
+        }
+    }
+
+    /// Applies config + MCP headers to a request builder. Invalid
+    /// header names/values (from expansion) are skipped with a log.
+    fn apply_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        accept: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = req;
+        for (name, value) in &self.headers {
+            if is_reserved_http_header(name) {
+                continue;
+            }
+            match (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                (Ok(n), Ok(v)) => req = req.header(n, v),
+                _ => eprintln!("MCP http: skipping invalid config header {name:?}"),
+            }
+        }
+        if let Some(accept) = accept
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(accept)
+        {
+            req = req.header(reqwest::header::ACCEPT, v);
+        }
+        if let Some(sid) = self.session_id()
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(&sid)
+        {
+            req = req.header(HTTP_SESSION_ID_HEADER, v);
+        }
+        if let Some(pv) = lock(&self.protocol_version).clone()
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(&pv)
+        {
+            req = req.header(HTTP_PROTOCOL_VERSION_HEADER, v);
+        }
+        req
+    }
+
+    fn spawn_get_stream(self: &Arc<Self>) {
+        let transport = Arc::clone(self);
+        tokio::spawn(async move {
+            transport.run_get_stream().await;
+        });
+    }
+
+    async fn run_get_stream(&self) {
+        let mut req = self.client.get(&self.url);
+        req = self.apply_headers(req, Some("text/event-stream"));
+        let resp = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return,
+            sent = req.send() => sent,
+        };
+        let mut resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+                self.fail_session(format!("standalone SSE request failed: {e}"));
+                return;
+            }
+        };
+        let status = resp.status();
+        // Go non-strict tolerance: 405 (spec), 404, 401, and other
+        // 4xx — plus a non-SSE content type — mean the server
+        // offers no standalone stream: run POST-only.
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let base_ct = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || (status.is_client_error())
+            || base_ct != "text/event-stream"
+        {
+            eprintln!(
+                "MCP http: standalone SSE stream unavailable (status {status}, content-type {content_type:?}); running POST-only"
+            );
+            return;
+        }
+        if !status.is_success() {
+            self.fail_session(format!("standalone SSE stream failed: http {status}"));
+            return;
+        }
+        let mut parser = SseParser::default();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                next = resp.chunk() => next,
+            };
+            match chunk {
+                Ok(Some(bytes)) => {
+                    for data in parser.feed(&bytes) {
+                        match serde_json::from_str::<Value>(&data) {
+                            Ok(value) => {
+                                if self.feed_incoming(value).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                self.fail_session(format!("standalone SSE decode failed: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Stream ended. Go reconnects (5 tries, then
+                    // fails the session); Task 1 documents the
+                    // skip: POST-only continues and the next POST
+                    // surfaces any real outage.
+                    eprintln!(
+                        "MCP http: standalone SSE stream ended; continuing POST-only (no resumability in this build)"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    if self.cancel.is_cancelled() {
+                        return;
+                    }
+                    eprintln!("MCP http: standalone SSE stream read error: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn feed_incoming(&self, value: Value) -> Result<(), mpsc::error::SendError<Value>> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(mpsc::error::SendError(Value::Null)),
+            sent = self.incoming_tx.send(value) => sent,
+        }
+    }
+
+    /// Strong self-reference (the installed `Arc<dyn _>` is the
+    /// owner); `None` only before spawn completes/after teardown.
+    fn self_arc(&self) -> Option<Arc<Self>> {
+        lock(&self.self_weak).as_ref().and_then(|w| w.upgrade())
+    }
+
+    /// JSON POST response: read the whole body, decode one
+    /// message, feed it to the dispatcher (Go `handleJSON`). A
+    /// decode failure is terminal for the session.
+    fn spawn_json_response_task(self: &Arc<Self>, resp: reqwest::Response, _call_id: Option<u64>) {
+        let transport = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut resp = resp;
+            let mut body: Vec<u8> = Vec::new();
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    _ = transport.cancel.cancelled() => return,
+                    next = resp.chunk() => next,
+                };
+                match chunk {
+                    Ok(Some(bytes)) => body.extend_from_slice(&bytes),
+                    Ok(None) => break,
+                    Err(e) => {
+                        if transport.cancel.is_cancelled() {
+                            return;
+                        }
+                        transport.fail_session(format!("failed to read mcp POST response: {e}"));
+                        return;
+                    }
+                }
+            }
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(value) => {
+                    let _ = transport.feed_incoming(value).await;
+                }
+                Err(e) => {
+                    transport.fail_session(format!("failed to decode mcp POST response: {e}"));
+                }
+            }
+        });
+    }
+
+    /// SSE POST response: parse `data:` frames, feeding each
+    /// decoded message to the dispatcher until the originating
+    /// call's response id arrives (Go `processStream`). EOF
+    /// before that response synthesizes Go's "request terminated
+    /// without response" error so the pending waiter resolves
+    /// instead of hanging.
+    fn spawn_sse_response_task(self: &Arc<Self>, resp: reqwest::Response, call_id: Option<u64>) {
+        let transport = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut resp = resp;
+            let mut parser = SseParser::default();
+            let mut responded = false;
+            'outer: loop {
+                let chunk = tokio::select! {
+                    biased;
+                    _ = transport.cancel.cancelled() => return,
+                    next = resp.chunk() => next,
+                };
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        for data in parser.feed(&bytes) {
+                            let value: Value = match serde_json::from_str(&data) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    transport.fail_session(format!(
+                                        "failed to decode mcp SSE event: {e}"
+                                    ));
+                                    return;
+                                }
+                            };
+                            let is_response = call_id.is_some()
+                                && value.get("method").is_none()
+                                && value.get("id").and_then(Value::as_u64) == call_id;
+                            if transport.feed_incoming(value).await.is_err() {
+                                return;
+                            }
+                            if is_response {
+                                responded = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        if transport.cancel.is_cancelled() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !responded
+                && !transport.cancel.is_cancelled()
+                && let Some(id) = call_id
+            {
+                let synthetic = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": "request terminated without response",
+                    },
+                });
+                let _ = transport.feed_incoming(synthetic).await;
+            }
+        });
+    }
+}
+
+/// Incremental SSE frame parser (one POST/GET response stream).
+/// Buffers bytes across chunks (a frame may split anywhere),
+/// dispatches on blank lines, joins multi-line `data:` fields,
+/// and ignores comments, `id:`/`retry:` fields (resumability is a
+/// documented skip), unknown fields, and non-`message` events.
+/// Empty-data priming events dispatch nothing.
+#[derive(Default)]
+struct SseParser {
+    buffer: Vec<u8>,
+    data_lines: Vec<String>,
+    event: String,
+}
+
+impl SseParser {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = self.buffer.drain(..=pos).collect();
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let line = String::from_utf8_lossy(&line).into_owned();
+            if line.is_empty() {
+                if !self.data_lines.is_empty() && (self.event.is_empty() || self.event == "message")
+                {
+                    out.push(self.data_lines.join("\n"));
+                }
+                self.data_lines.clear();
+                self.event.clear();
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                self.data_lines
+                    .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                self.event = rest.trim().to_string();
+            }
+            // id:/retry:/unknown fields ignored (documented skip).
+        }
+        out
+    }
+}
+
+/// Creates the streamable HTTP transport for a session and starts
+/// its dispatcher. Config headers are env-expanded here (the
+/// existing `expand_value` subset; `$(...)` stays literal — the
+/// pinned divergence documented on `expand_value`); headers whose
+/// expansion is empty are omitted (Go `config.MCPConfig` parity).
+async fn spawn_http_transport(session: &Arc<ServerSession>) -> Result<(), McpError> {
+    let config = &session.config;
+    let url = config.url.trim().to_string();
+    if url.is_empty() {
+        return Err(McpError::InvalidConfig(
+            "mcp http config requires a non-empty 'url' field".to_string(),
+        ));
+    }
+    reqwest::Url::parse(&url)
+        .map_err(|e| McpError::InvalidConfig(format!("invalid mcp url {url:?}: {e}")))?;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (key, value) in &config.headers {
+        let expanded = expand_value(value)
+            .map_err(|e| McpError::InvalidConfig(format!("header {key}: {e}")))?;
+        if !expanded.is_empty() {
+            headers.push((key.clone(), expanded));
+        }
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let generation = {
+        let mut inner = lock(&session.inner);
+        inner.generation += 1;
+        inner.exited = false;
+        inner.shutdown = false;
+        inner.pid = None;
+        inner.generation
+    };
+    let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
+    let transport = Arc::new(HttpTransport {
+        client,
+        url,
+        headers,
+        session_id: Mutex::new(None),
+        session_missing: AtomicBool::new(false),
+        protocol_version: Mutex::new(None),
+        incoming_tx,
+        cancel: CancellationToken::new(),
+        session: Arc::downgrade(session),
+        generation,
+        get_started: AtomicBool::new(false),
+        self_weak: Mutex::new(None),
+    });
+    *lock(&transport.self_weak) = Some(Arc::downgrade(&transport));
+    let dyn_transport: Arc<dyn McpTransport> = transport;
+    install_transport(session, dyn_transport, incoming_rx, generation).await;
+    Ok(())
+}
+
+/// Dispatches transport creation by config type.
 async fn spawn_transport(
+    session: &Arc<ServerSession>,
+    workspace_dir: &Path,
+) -> Result<(), McpError> {
+    match session.config.effective_transport() {
+        "stdio" => spawn_stdio_transport(session, workspace_dir).await,
+        "http" => spawn_http_transport(session).await,
+        other => Err(McpError::UnsupportedTransport {
+            server: session.name.clone(),
+            transport: other.to_string(),
+        }),
+    }
+}
+
+impl McpTransport for HttpTransport {
+    fn send_jsonrpc<'a>(&'a self, bytes: Vec<u8>) -> TransportFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let is_call = parsed.get("method").is_some() && parsed.get("id").is_some();
+            let call_id = parsed.get("id").and_then(Value::as_u64);
+
+            let mut req = self.client.post(&self.url).body(bytes);
+            req = self.apply_headers(req, Some("application/json, text/event-stream"));
+            req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+            let resp = match tokio::time::timeout(HTTP_POST_TIMEOUT, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Err(McpError::Transport(format!(
+                        "failed to send mcp request: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(McpError::Transport(format!(
+                        "http post timed out after {}",
+                        format_go_duration(HTTP_POST_TIMEOUT)
+                    )));
+                }
+            };
+            let status = resp.status();
+            let resp_session_id = resp
+                .headers()
+                .get(HTTP_SESSION_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+
+            if status == reqwest::StatusCode::NOT_FOUND && self.session_id().is_some() {
+                // Go ErrSessionMissing: session already gone
+                // server-side; teardown skips the DELETE.
+                self.session_missing.store(true, Ordering::SeqCst);
+                return Err(McpError::Transport(format!(
+                    "mcp session not found (http 404, session id: {})",
+                    self.session_id().unwrap_or_default()
+                )));
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if let Ok(value) = serde_json::from_str::<Value>(&body)
+                    && let Some(error) = value.get("error")
+                {
+                    // Go checkResponse default: surface the
+                    // JSON-RPC error as a per-call rejection; the
+                    // session itself survives.
+                    return Err(McpError::Rpc {
+                        code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                        message: error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        data: error.get("data").cloned(),
+                    });
+                }
+                let snippet: String = body.chars().take(200).collect();
+                return Err(McpError::Transport(format!(
+                    "http {status} from mcp server: {snippet}"
+                )));
+            }
+
+            // Capture session id (first wins; mismatch errors).
+            if let Some(new_id) = resp_session_id {
+                let mut guard = lock(&self.session_id);
+                match &*guard {
+                    None => *guard = Some(new_id),
+                    Some(existing) if *existing == new_id => {}
+                    Some(existing) => {
+                        return Err(McpError::Transport(format!(
+                            "mismatching session IDs {existing:?} and {new_id:?}"
+                        )));
+                    }
+                }
+            }
+
+            if !is_call {
+                // Notification/response POST: 202/204 expected, no
+                // response body to read (Go parity; a stray 200
+                // body is drained and ignored).
+                let mut resp = resp;
+                let _ = resp.chunk().await;
+                return Ok(());
+            }
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let base_ct = content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match base_ct.as_str() {
+                "application/json" => match self.self_arc() {
+                    Some(transport) => {
+                        transport.spawn_json_response_task(resp, call_id);
+                        Ok(())
+                    }
+                    None => Err(McpError::Transport("http transport closed".to_string())),
+                },
+                "text/event-stream" => match self.self_arc() {
+                    Some(transport) => {
+                        transport.spawn_sse_response_task(resp, call_id);
+                        Ok(())
+                    }
+                    None => Err(McpError::Transport("http transport closed".to_string())),
+                },
+                other => Err(McpError::Transport(format!(
+                    "unsupported content type {other:?} in mcp POST response"
+                ))),
+            }
+        })
+    }
+
+    fn teardown<'a>(
+        &'a self,
+        _session: &'a ServerSession,
+        timeout: Duration,
+        _immediate_kill: bool,
+    ) -> TransportFuture<'a, ()> {
+        Box::pin(async move {
+            // Best-effort DELETE first (Go Close order), bounded;
+            // errors are logged and ignored.
+            if !self.session_missing.load(Ordering::SeqCst) && self.session_id().is_some() {
+                let bound = timeout
+                    .min(HTTP_DELETE_TIMEOUT)
+                    .max(Duration::from_millis(500));
+                let mut req = self.client.delete(&self.url);
+                req = self.apply_headers(req, None);
+                match tokio::time::timeout(bound, req.send()).await {
+                    Ok(Ok(resp)) => {
+                        if !resp.status().is_success() {
+                            eprintln!("MCP http: session DELETE answered http {}", resp.status());
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("MCP http: session DELETE failed (ignored): {e}");
+                    }
+                    Err(_) => {
+                        eprintln!("MCP http: session DELETE timed out (ignored)");
+                    }
+                }
+            }
+            // Cancel the GET stream (and any POST body reads).
+            self.cancel.cancel();
+        })
+    }
+
+    fn teardown_sync(&self, _session: &ServerSession, _timeout: Duration) {
+        // Plain-thread teardown has no runtime to drive the
+        // bounded async DELETE: cancel streams only (documented
+        // divergence; the server-side session expires on its own
+        // timeout). Async teardown paths send the DELETE.
+        self.cancel.cancel();
+    }
+
+    fn set_protocol_version(&self, version: String) {
+        *lock(&self.protocol_version) = Some(version);
+    }
+
+    fn on_initialized(&self) {
+        if self.get_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // The installed Arc<dyn McpTransport> is the strong owner;
+        // upgrade the weak self-reference (set at spawn) to run
+        // the GET stream. After teardown takes the transport the
+        // upgrade fails and nothing starts — correct by design.
+        let weak = lock(&self.self_weak).clone();
+        if let Some(weak) = weak
+            && let Some(transport) = weak.upgrade()
+        {
+            transport.spawn_get_stream();
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_stdio_transport(
     session: &Arc<ServerSession>,
     workspace_dir: &Path,
 ) -> Result<(), McpError> {
@@ -3291,12 +4146,20 @@ async fn spawn_transport(
         inner.generation
     };
     let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-    *session.writer.lock().await = Some(writer_tx);
-    *session.child.lock().await = Some(Arc::clone(&child_arc));
+    let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
+    let busy = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn McpTransport> = Arc::new(StdioTransport {
+        name: session.name.clone(),
+        writer: AsyncMutex::new(Some(writer_tx)),
+        writer_busy: Arc::clone(&busy),
+        child: Some(Arc::clone(&child_arc)),
+        pid,
+    });
+    install_transport(session, transport, incoming_rx, generation).await;
 
-    spawn_writer(Arc::clone(session), generation, stdin, writer_rx);
+    spawn_writer(Arc::clone(session), generation, stdin, writer_rx, busy);
     spawn_stderr_pump(Arc::clone(session), stderr);
-    spawn_reader(Arc::clone(session), generation, stdout);
+    spawn_reader(session.name.clone(), incoming_tx, stdout);
     spawn_waiter(Arc::clone(session), generation, child_arc);
     Ok(())
 }
@@ -3311,16 +4174,17 @@ fn spawn_writer(
     generation: u64,
     mut stdin: ChildStdin,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    busy: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
-            session.writer_busy.store(true, Ordering::SeqCst);
+            busy.store(true, Ordering::SeqCst);
             let result = stdin.write_all(&bytes).await;
             let result = match result {
                 Ok(()) => stdin.flush().await,
                 Err(e) => Err(e),
             };
-            session.writer_busy.store(false, Ordering::SeqCst);
+            busy.store(false, Ordering::SeqCst);
             if let Err(e) = result {
                 mark_exited(
                     &session,
@@ -3330,12 +4194,12 @@ fn spawn_writer(
                 break;
             }
         }
-        session.writer_busy.store(false, Ordering::SeqCst);
+        busy.store(false, Ordering::SeqCst);
     });
 }
 
 #[cfg(not(unix))]
-async fn spawn_transport(
+async fn spawn_stdio_transport(
     _session: &Arc<ServerSession>,
     _workspace_dir: &Path,
 ) -> Result<(), McpError> {
@@ -3398,8 +4262,15 @@ fn publish_channel_push(session: &ServerSession, params: &Value) {
     }
 }
 
+/// Stdio reader bridge: parses NDJSON lines off the child's
+/// stdout and feeds values into the session-core incoming
+/// channel. Routing (server requests, channel gate, pending
+/// correlation) lives in the dispatcher — the reader no longer
+/// blocks on server-request replies, and FIFO ordering through
+/// the single dispatcher preserves the previous wire semantics.
+/// EOF drops the sender; the dispatcher marks the session exited.
 #[cfg(unix)]
-fn spawn_reader(session: Arc<ServerSession>, generation: u64, stdout: ChildStdout) {
+fn spawn_reader(name: String, incoming_tx: mpsc::Sender<Value>, stdout: ChildStdout) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -3409,52 +4280,27 @@ fn spawn_reader(session: Arc<ServerSession>, generation: u64, stdout: ChildStdou
             let value: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("MCP server {} sent invalid JSON: {e}: {line}", session.name);
+                    eprintln!("MCP server {name} sent invalid JSON: {e}: {line}");
                     continue;
                 }
             };
-            if let Some(method) = value.get("method").and_then(Value::as_str) {
-                let method = method.to_string();
-                if let Some(id) = value.get("id").cloned() {
-                    // Server -> client request. Crush installs no
-                    // sampling/elicitation handlers: answer ping,
-                    // refuse the rest as method-not-found.
-                    let response = if method == "ping" {
-                        json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": CODE_METHOD_NOT_FOUND,
-                                "message": format!("Method not found: {method}"),
-                            }
-                        })
-                    };
-                    let _ = write_line(&session, &response, None).await;
-                } else if method == CHANNEL_NOTIFICATION_METHOD {
-                    // Channel push: intercepted at the transport
-                    // (Go `channelConn.Read`), never forwarded to
-                    // the generic notification stream. The gate
-                    // decides publish/buffer/drop; publication is
-                    // validate + render + queue.
-                    let params = value.get("params").cloned().unwrap_or(Value::Null);
-                    if let Some(params) = session.gate_accept(&params) {
-                        publish_channel_push(&session, &params);
-                    }
-                } else {
-                    // Server notification: forward to subscribers
-                    // (list-changed, logging).
-                    let _ = session.notifications.send(value);
-                }
-                continue;
+            if incoming_tx.send(value).await.is_err() {
+                break;
             }
-            if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                let sender = lock(&session.inner).pending.remove(&id);
-                if let Some(sender) = sender {
-                    let _ = sender.send(Ok(value));
-                }
-            }
+        }
+    });
+}
+
+/// Session-core dispatch loop: consumes the transport incoming
+/// channel and routes each message (server requests answered via
+/// the send path, channel pushes gated/published, notifications
+/// broadcast, responses correlated into the pending map — a miss
+/// discards late responses for cancelled calls). Channel close
+/// marks the session exited for this generation.
+fn spawn_dispatcher(session: Arc<ServerSession>, generation: u64, mut rx: mpsc::Receiver<Value>) {
+    tokio::spawn(async move {
+        while let Some(value) = rx.recv().await {
+            route_incoming(&session, value).await;
         }
         mark_exited(
             &session,
@@ -3462,6 +4308,53 @@ fn spawn_reader(session: Arc<ServerSession>, generation: u64, stdout: ChildStdou
             "server exited: connection closed (EOF)".to_string(),
         );
     });
+}
+
+async fn route_incoming(session: &ServerSession, value: Value) {
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
+        let method = method.to_string();
+        if let Some(id) = value.get("id").cloned() {
+            // Server -> client request. Crush installs no
+            // sampling/elicitation handlers: answer ping,
+            // refuse the rest as method-not-found.
+            let response = if method == "ping" {
+                json!({"jsonrpc": "2.0", "id": id, "result": {}})
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": CODE_METHOD_NOT_FOUND,
+                        "message": format!("Method not found: {method}"),
+                    }
+                })
+            };
+            let _ = write_line(session, &response, None).await;
+        } else if method == CHANNEL_NOTIFICATION_METHOD {
+            // Channel push: intercepted at the session core
+            // (Go `channelConn.Read`), never forwarded to the
+            // generic notification stream. The gate decides
+            // publish/buffer/drop; publication is validate +
+            // render + queue.
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            if let Some(params) = session.gate_accept(&params) {
+                publish_channel_push(session, &params);
+            }
+        } else {
+            // Server notification: forward to subscribers
+            // (list-changed, logging).
+            let _ = session.notifications.send(value);
+        }
+        return;
+    }
+    if let Some(id) = value.get("id").and_then(Value::as_u64) {
+        let sender = lock(&session.inner).pending.remove(&id);
+        if let Some(sender) = sender {
+            let _ = sender.send(Ok(value));
+        }
+        // Pending miss: late response for a cancelled call (or a
+        // duplicate) — discard, session unaffected.
+    }
 }
 
 #[cfg(unix)]
@@ -3623,9 +4516,17 @@ async fn connect_inner(
     }
     {
         let mut inner = lock(&session.inner);
-        inner.protocol_version = Some(protocol_version);
+        inner.protocol_version = Some(protocol_version.clone());
         inner.server_info = init.get("serverInfo").cloned().unwrap_or(Value::Null);
         inner.capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
+    }
+    // Transport hook (Go `sessionUpdated`): record the negotiated
+    // version for the protocol-version header and, for HTTP, open
+    // the standalone GET stream before `notifications/initialized`
+    // so the header/stream exist from the first post-init POST.
+    if let Some(transport) = session.transport_arc().await {
+        transport.set_protocol_version(protocol_version);
+        transport.on_initialized();
     }
 
     write_line(
