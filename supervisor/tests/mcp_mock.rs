@@ -1689,6 +1689,7 @@ struct HttpMock {
     /// tools/call / DELETE (headers delayed while the request is
     /// already recorded).
     init_delay_ms: std::sync::atomic::AtomicU64,
+    list_delay_ms: std::sync::atomic::AtomicU64,
     echo_delay_ms: std::sync::atomic::AtomicU64,
     delete_delay_ms: std::sync::atomic::AtomicU64,
     /// Delay (ms) before writing a POST response head.
@@ -1771,6 +1772,7 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
         init_status,
         sse_echo,
         init_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        list_delay_ms: std::sync::atomic::AtomicU64::new(0),
         echo_delay_ms: std::sync::atomic::AtomicU64::new(0),
         delete_delay_ms: std::sync::atomic::AtomicU64::new(0),
         post_delay_ms: std::sync::atomic::AtomicU64::new(0),
@@ -1903,6 +1905,12 @@ async fn spawn_http_mock(init_status: u16, sse_echo: bool) -> Arc<HttpMock> {
                 }
                 if m == "tools/call" {
                     let delay = conn.echo_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                }
+                if m == "tools/list" {
+                    let delay = conn.list_delay_ms.load(Ordering::SeqCst);
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
@@ -2488,6 +2496,50 @@ async fn mcp_http_slow_initialize_fails_within_handshake_bound() {
     assert!(
         err_text.contains("http post timed out"),
         "handshake bound named: {err_text}"
+    );
+    manager.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn mcp_http_stalled_tools_list_fails_connect_within_init_budget() {
+    // Connect-phase list calls carry the session timeout on the
+    // WRITE phase too: a server stalling tools/list headers
+    // past the init budget fails the connect inside the bound
+    // (start_lock freed — disable completes promptly after).
+    let mock = spawn_http_mock(200, false).await;
+    mock.list_delay_ms.store(4000, Ordering::SeqCst);
+    // Per-config request timeout (1s) drives the connect-phase
+    // list call timeout; the write phase races it.
+    let snap = ConfigSnapshot::from_value(json!({
+        "mcp": {
+            "remote": {
+                "type": "http",
+                "url": mock.url,
+                "headers": {},
+                "timeout": 1,
+            }
+        }
+    }));
+    let manager = McpManager::new(std::env::temp_dir());
+    let started = Instant::now();
+    manager.start_all(&snap).await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        manager.state("remote"),
+        Some(McpState::Failed),
+        "state: {:?}",
+        manager.server_state("remote")
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "stalled tools/list bounded by init budget: {elapsed:?}"
+    );
+    let disable_started = Instant::now();
+    manager.disable_single("remote").await;
+    assert!(
+        disable_started.elapsed() < Duration::from_millis(2500),
+        "disable after stalled connect is prompt (start_lock freed): {:?}",
+        disable_started.elapsed()
     );
     manager.shutdown_all(Duration::from_secs(2)).await;
 }
