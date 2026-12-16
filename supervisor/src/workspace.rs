@@ -2775,6 +2775,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The ENV_LOCK guard must span the whole test (including every
+    // await) so concurrent tests cannot race its env mutations;
+    // that is the intent clippy's lint cannot see.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops() {
         use std::sync::Mutex;
@@ -2911,6 +2915,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The ENV_LOCK guard must span the whole test (including every
+    // await) so concurrent tests cannot race its env mutations;
+    // that is the intent clippy's lint cannot see.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn config_enrich_config_set_pin_survives_reload_ghost_falls_back() {
         use std::sync::Mutex;

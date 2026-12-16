@@ -2467,9 +2467,6 @@ mod tests {
     }
 
     impl Fx {
-        fn user(&self) -> PathBuf {
-            self.root.join("user").join("crush.json")
-        }
         fn data(&self) -> PathBuf {
             self.root.join("data").join("crush.json")
         }

@@ -2646,10 +2646,7 @@ mod tests {
         let path = dir.join("crush.json");
         std::fs::write(&path, r#"{"orig":1}"#).expect("seed");
         let result = write_config_field_with_writer(&path, "orig", &json!(2), &|_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "injected write failure",
-            ))
+            Err(std::io::Error::other("injected write failure"))
         });
         assert!(result.is_err(), "injected failure must surface");
         assert_eq!(
