@@ -2554,7 +2554,15 @@ mod tests {
     }
 
     impl MockServer {
+        fn serve_delayed(status: u16, body: String, delay: Duration) -> Self {
+            Self::serve_inner(status, body, delay)
+        }
+
         fn serve(status: u16, body: String) -> Self {
+            Self::serve_inner(status, body, Duration::ZERO)
+        }
+
+        fn serve_inner(status: u16, body: String, delay: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
             listener.set_nonblocking(true).expect("nonblocking");
             let base = format!("http://{}", listener.local_addr().expect("addr"));
@@ -2566,6 +2574,9 @@ mod tests {
                         Ok((mut stream, _)) => {
                             let mut buf = [0u8; 8192];
                             let _ = stream.read(&mut buf);
+                            if delay > Duration::ZERO {
+                                std::thread::sleep(delay);
+                            }
                             let reason = if status == 200 { "OK" } else { "ERR" };
                             let resp = format!(
                                 "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -3322,6 +3333,125 @@ mod tests {
         assert!(
             msg.contains("resolving provider local header \"Authorization\""),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn config_enrich_watch_tick_mid_load_write_not_lost() {
+        // I1 regression (watcher × login seam): a login-shaped write
+        // landing DURING a slow enriched reload (900ms discovery
+        // probe) must be picked up by the next tick — the returned
+        // fingerprint must be the pre-load one when drift is
+        // detected, not the post-load one that absorbs the write.
+        use crate::config_file::{
+            ConfigWatchTick, config_watch_tick, fingerprint_paths, write_config_field,
+        };
+        let fx = fixture("watch-drift");
+        let server = MockServer::serve_delayed(
+            200,
+            r#"{"data":[{"id":"m1"}]}"#.to_string(),
+            Duration::from_millis(900),
+        );
+        let cfg_path = fx.working.join("crush.json");
+        fx.write(&cfg_path, r#"{"marker":"v1"}"#);
+        let mut enrich = fx.enrich_env(&[], true);
+        enrich.catalog_url = Some("http://127.0.0.1:1".to_string());
+        enrich.hyper_url = Some("http://127.0.0.1:1".to_string());
+        enrich.discovery_timeout = Duration::from_secs(5);
+        let loaded = load_workspace_config_enriched(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &enrich,
+            &HashMap::new(),
+            false,
+        )
+        .expect("initial load");
+        let paths = loaded.discovered_paths.clone();
+        let fingerprint = fingerprint_paths(&paths);
+
+        // Edit triggering the slow reload: custom provider whose
+        // models come from the delayed loopback probe (cache miss).
+        fx.write(
+            &cfg_path,
+            &format!(
+                r#"{{"marker":"v2","providers":{{"local":{{"type":"completions","base_url":"{}/v1","api_key":"k"}}}}}}"#,
+                server.base
+            ),
+        );
+        let tick_thread = {
+            let working = fx.working.clone();
+            let discovery = fx.discovery.clone();
+            let enrich = enrich.clone();
+            let prev = fingerprint.clone();
+            let tick_paths = paths.clone();
+            std::thread::spawn(move || {
+                config_watch_tick(
+                    &working,
+                    Path::new(""),
+                    &discovery,
+                    &enrich,
+                    &HashMap::new(),
+                    &prev,
+                    &tick_paths,
+                )
+            })
+        };
+        // While the probe sleeps, a login-shaped write lands.
+        std::thread::sleep(Duration::from_millis(250));
+        write_config_field(
+            &cfg_path,
+            "providers.local.api_key",
+            &serde_json::json!("login-token"),
+        )
+        .expect("login-shaped write");
+        let (tick1, fp1) = tick_thread.join().expect("tick thread");
+        let loaded1 = match tick1 {
+            ConfigWatchTick::Reloaded(loaded) => loaded,
+            other => panic!("expected first reload, got {other:?}"),
+        };
+        assert_eq!(loaded1.value["marker"], json!("v2"));
+        assert_eq!(
+            loaded1.value["providers"]["local"]["api_key"],
+            json!("k"),
+            "first reload read pre-login state"
+        );
+
+        // The drifted write must NOT be absorbed: next tick reloads
+        // and the snapshot reflects BOTH edits.
+        let (tick2, fp2) = config_watch_tick(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &enrich,
+            &HashMap::new(),
+            &fp1,
+            &loaded1.discovered_paths,
+        );
+        let loaded2 = match tick2 {
+            ConfigWatchTick::Reloaded(loaded) => loaded,
+            other => panic!("mid-load write lost: expected drift reload, got {other:?}"),
+        };
+        assert_eq!(loaded2.value["marker"], json!("v2"));
+        assert_eq!(
+            loaded2.value["providers"]["local"]["api_key"],
+            json!("login-token"),
+            "second reload picks up the mid-load login write"
+        );
+
+        // Settled: no hot loop.
+        let (tick3, _) = config_watch_tick(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &enrich,
+            &HashMap::new(),
+            &fp2,
+            &loaded2.discovered_paths,
+        );
+        assert!(
+            matches!(tick3, ConfigWatchTick::Unchanged),
+            "settled watcher must not hot-loop: {tick3:?}"
         );
     }
 }

@@ -12,14 +12,21 @@
 //! `internal/config/atomicwrite.go` atomic writes (0o600 for config
 //! field writes, mirroring `ConfigStore.atomicWrite`).
 //!
-//! Deliberately NOT here (Task 3 enrichment): provider catalog
-//! fetch/cache, `configureProviders` (shell-var resolution,
-//! credential filtering, custom-provider warn-and-drop,
-//! discovery), model-selection resolution, `SetupAgents`,
-//! provider tool-alias sanitization (warn-only in Go), the
-//! `crushrc` evaluator, and the file watcher. `migrateDisableNotifications`
-//! file rewrites are also excluded: this loader never writes
-//! during load (the catwalk migration is in-memory only here).
+//! Enrichment (provider catalog, `configureProviders`, model
+//! selection, `SetupAgents`) lives in `config_enrich.rs`; the file
+//! watcher helpers are at the bottom of this module. The `crushrc`
+//! evaluator is deliberately not ported: the Rust loader reads
+//! `crush.json` only. `migrateDisableNotifications` file rewrites
+//! are also excluded: this loader never writes during load (the
+//! catwalk migration is in-memory only here).
+//!
+//! Concurrency note: config writes use atomic temp-file-plus-rename
+//! (never torn files) but take **no cross-process lock** — Go's
+//! store layer additionally holds an flock (`lockConfig`,
+//! `store.go:315-337`) around its read-modify-write cycle. The
+//! lost-update window is therefore mixed-mode only (a Go process
+//! and the Rust supervisor writing the same file concurrently);
+//! single-writer use is unaffected.
 
 use std::path::{Path, PathBuf};
 
@@ -341,8 +348,20 @@ pub fn config_watch_tick(
         false,
     ) {
         Ok(loaded) => {
-            let next = fingerprint_paths(&loaded.discovered_paths);
-            (ConfigWatchTick::Reloaded(Box::new(loaded)), next)
+            // Post-load drift check (login seam): a file written
+            // WHILE the slow enriched load ran (catalog fetch,
+            // discovery probes) must not be absorbed into the
+            // returned fingerprint — returning the pre-load
+            // fingerprint forces the next tick to reload and pick
+            // it up, instead of losing the write indefinitely
+            // behind an already-advanced fingerprint.
+            let post = fingerprint_paths(&loaded.discovered_paths);
+            let drifted = fingerprint_paths(paths) != current;
+            if drifted {
+                (ConfigWatchTick::Reloaded(Box::new(loaded)), current)
+            } else {
+                (ConfigWatchTick::Reloaded(Box::new(loaded)), post)
+            }
         }
         Err(e) => (ConfigWatchTick::KeptLastGood(e.to_string()), current),
     }
