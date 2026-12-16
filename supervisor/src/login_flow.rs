@@ -834,6 +834,19 @@ impl LoginFlows {
         transitioned
     }
 
+    /// The entry's stored outcome iff it is already terminal
+    /// (fix round 3): persist-path rechecks treat a settled
+    /// entry exactly like a cancelled one — abort remaining
+    /// writes and return the stored outcome.
+    async fn settled_outcome(&self, entry: &Arc<FlowEntry>) -> Option<CompleteOutcome> {
+        match &*entry.state.lock().await {
+            FlowState::Complete => Some(CompleteOutcome::Complete),
+            FlowState::Failed(msg) => Some(CompleteOutcome::Failed(msg.clone())),
+            FlowState::Cancelled => Some(CompleteOutcome::Cancelled),
+            FlowState::Pending | FlowState::Completing => None,
+        }
+    }
+
     /// Test seam: when `CRUSH_LOGIN_PERSIST_GATE_PATH` names a
     /// path, the claiming finisher waits until that file exists
     /// before the persist gates/writes (tests hold a completion
@@ -974,14 +987,17 @@ impl LoginFlows {
         let persist: Result<(), String> = async {
             let lock = self.registry.refresh_lock_for(persisted);
             let _guard = lock.lock().await;
-            if entry.is_cancelled() {
+            // Fix round 3: a loser bound-expiry may have settled
+            // the entry while this claimer waited on the lock —
+            // terminal state aborts exactly like the cancel flag.
+            if entry.is_cancelled() || self.settled_outcome(entry).await.is_some() {
                 return Err(CANCELLED_MARKER.to_string());
             }
             let global = DiscoveryEnv::from_process_env().global_data;
             if persisted == "openai" {
                 write_config_field(&global, &format!("providers.{persisted}.oauth"), &token)
                     .map_err(|e| e.to_string())?;
-                if entry.is_cancelled() {
+                if entry.is_cancelled() || self.settled_outcome(entry).await.is_some() {
                     return Err(CANCELLED_MARKER.to_string());
                 }
                 // Either OAuth or an API key, never both (Go
@@ -1040,9 +1056,15 @@ impl LoginFlows {
                 CompleteOutcome::Complete
             }
             Err(e) if e == CANCELLED_MARKER => {
+                // Cancel flag settles Cancelled here; a terminal
+                // state settled by a loser bound-expiry stands
+                // (set_terminal refuses) and its stored outcome
+                // is what the caller observes.
                 self.set_terminal(entry, FlowState::Cancelled, false).await;
                 claim_guard.disarm();
-                CompleteOutcome::Cancelled
+                self.settled_outcome(entry)
+                    .await
+                    .unwrap_or(CompleteOutcome::Cancelled)
             }
             Err(e) => {
                 let msg = format!("failed to save token: {e}");
@@ -2380,6 +2402,184 @@ mod tests {
             .expect("re-initiate after drop-settle");
         assert_eq!(again.status, "pending");
         let _ = flows.cancel(&ws.id, "grok").await;
+        restore(&saved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fix round 3: a loser bound-expiry settling the entry
+    /// while the claimer waits on the refresh lock must abort
+    /// the claimer's writes (terminal recheck inside the lock) —
+    /// the claimer returns the stored Failed outcome and the
+    /// config file stays byte-identical.
+    #[tokio::test]
+    async fn login_expiry_settle_during_lock_wait_aborts_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = LOGIN_DROP_ENV_LOCK.lock().await;
+        let env_vars = [
+            "HOME",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_XAI_TOKEN_URL",
+            "CRUSH_XAI_AUTHORIZE_URL",
+            "CRUSH_LOGIN_PERSIST_GATE_PATH",
+            "CRUSH_LOGIN_POLL_INTERVAL_MS",
+            "CRUSH_LOGIN_FLOW_TIMEOUT_MS",
+        ];
+        let saved: Vec<(String, Option<String>)> = env_vars
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        let restore = |saved: &Vec<(String, Option<String>)>| {
+            for (k, v) in saved {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        };
+
+        // Token mock: count exchanges, answer a token JSON.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let counter = exchanges.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                let body = r#"{"access_token":"paste-access","refresh_token":"paste-refresh","id_token":"","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crush-login-lockwait-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("globaldata")).unwrap();
+        let sentinel = r#"{"providers":{}}"#;
+        std::fs::write(root.join("globaldata/crush.json"), sentinel).unwrap();
+        let set = |k: &str, v: &str| unsafe { std::env::set_var(k, v) };
+        set("HOME", root.join("home").to_str().unwrap());
+        set(
+            "CRUSH_GLOBAL_DATA",
+            root.join("globaldata").to_str().unwrap(),
+        );
+        set(
+            "CRUSH_XAI_TOKEN_URL",
+            &format!("http://{addr}/oauth2/token"),
+        );
+        set(
+            "CRUSH_XAI_AUTHORIZE_URL",
+            &format!("http://{addr}/oauth2/authorize"),
+        );
+        set("CRUSH_LOGIN_POLL_INTERVAL_MS", "10");
+        set("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "20000");
+
+        let registry = Registry::new(root.clone());
+        let flows = LoginFlows::new(registry.clone(), Broker::new());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: work.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
+                config: Some(serde_json::json!({"providers":{}})),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let initiated = flows
+            .initiate(&ws.id, "grok", false)
+            .await
+            .expect("grok browser initiate");
+        assert_eq!(initiated.status, "pending");
+        let entry = flows.lookup(&ws.id, "xai").expect("flow entry");
+
+        // Hold the per-provider refresh lock so the paste
+        // claimer blocks inside persist, after its claim.
+        let lock = registry.refresh_lock_for("xai");
+        let lock_guard = lock.lock().await;
+
+        let mut fut = Box::pin(flows.complete_with_code(&ws.id, "grok", "pasted-code"));
+        // Exchange lands and the claimer parks on the lock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let claimed = entry
+                .state
+                .try_lock()
+                .is_ok_and(|s| matches!(&*s, FlowState::Completing));
+            if claimed && exchanges.load(AtomicOrdering::SeqCst) >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "claimer never reached the lock wait"
+            );
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(25), &mut fut).await {
+                panic!("paste finished before lock wait: {result:?}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Loser bound-expiry settles the entry while the claimer
+        // is still queued on the lock (no cancel flag set).
+        flows
+            .set_terminal(
+                &entry,
+                FlowState::Failed("authorization timed out".to_string()),
+                false,
+            )
+            .await;
+        drop(lock_guard);
+
+        let result = tokio::time::timeout(Duration::from_secs(10), &mut fut)
+            .await
+            .expect("claimer never returned after lock release")
+            .expect("paste outcome");
+        assert_eq!(
+            result.status, "failed",
+            "claimer sees stored outcome: {result:?}"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "stored timeout text: {result:?}"
+        );
+        let on_disk = std::fs::read_to_string(root.join("globaldata/crush.json")).unwrap();
+        assert_eq!(on_disk, sentinel, "claimer wrote nothing after settle");
         restore(&saved);
         let _ = std::fs::remove_dir_all(&root);
     }
