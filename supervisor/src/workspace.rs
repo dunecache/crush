@@ -333,7 +333,7 @@ pub struct Workspace {
     /// Model choices made in this instance via `config_apply_model`,
     /// re-applied over reloaded snapshots (Go `pinPreferredModelLocked`
     /// parity in `ReloadFromDisk`).
-    pinned_models: HashMap<String, Value>,
+    pinned_models: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 /// Handle to one workspace's config-watch task.
@@ -353,6 +353,9 @@ struct ConfigWatchCtx {
     discovery: crate::config_file::DiscoveryEnv,
     enrich: crate::config_enrich::EnrichEnv,
     discovered_paths: Vec<PathBuf>,
+    /// Shared pinned-model map (same Arc as the Workspace's); each
+    /// tick snapshots it so resolution validates current pins.
+    pinned_models: Arc<Mutex<HashMap<String, Value>>>,
     /// Fingerprint seeded synchronously at create time, so an edit
     /// landing before the task's first poll is still detected.
     fingerprint: Vec<crate::config_file::FileFingerprint>,
@@ -979,6 +982,8 @@ impl Registry {
         let mut effective_args = args.clone();
         let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
         let mut watch_ctx: Option<ConfigWatchCtx> = None;
+        let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let config = if file_mode {
             let discovery = crate::config_file::DiscoveryEnv::from_process_env();
             let enrich = crate::config_enrich::EnrichEnv::from_process(&args.env, &discovery);
@@ -987,6 +992,8 @@ impl Registry {
                 Path::new(&args.data_dir),
                 &discovery,
                 &enrich,
+                &HashMap::new(),
+                true,
             ) {
                 Ok(loaded) => loaded,
                 Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
@@ -1001,7 +1008,9 @@ impl Registry {
                 enrich,
                 discovered_paths: loaded.discovered_paths.clone(),
                 fingerprint: crate::config_file::fingerprint_paths(&loaded.discovered_paths),
+                pinned_models: pinned_models.clone(),
             });
+            // (pinned_models Arc shared with the Workspace below)
             effective_args.config = Some(loaded.value.clone());
             effective_args.agents = loaded.agents.clone();
             ConfigSnapshot::from_value(loaded.value)
@@ -1046,7 +1055,7 @@ impl Registry {
             claim_ended_hooks: Vec::new(),
             auto_approved_sessions: HashSet::new(),
             config_watch: None,
-            pinned_models: HashMap::new(),
+            pinned_models: pinned_models.clone(),
         };
 
         let mut inner = self.lock();
@@ -1138,6 +1147,12 @@ impl Registry {
                 let data_dir = ctx.data_dir.clone();
                 let discovery = ctx.discovery.clone();
                 let enrich = ctx.enrich.clone();
+                let pins = ctx
+                    .pinned_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let pins_used = pins.clone();
                 let prev = fingerprint.clone();
                 let tick_paths = paths.clone();
                 let polled = tokio::task::spawn_blocking(move || {
@@ -1146,6 +1161,7 @@ impl Registry {
                         &data_dir,
                         &discovery,
                         &enrich,
+                        &pins,
                         &prev,
                         &tick_paths,
                     )
@@ -1165,6 +1181,19 @@ impl Registry {
                         eprintln!("Config warning: reload failed, keeping previous config: {e}");
                     }
                     crate::config_file::ConfigWatchTick::Unchanged => {}
+                }
+                // Pin drift during the load (a model choice landed
+                // after our snapshot): force one more tick so the
+                // fresh pins re-resolve instead of waiting for the
+                // next file edit. Go serializes this via writeMu;
+                // the drift check is the supervisor equivalent.
+                let current_pins = ctx
+                    .pinned_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if current_pins != pins_used {
+                    fingerprint = Vec::new();
                 }
             }
         });
@@ -1192,11 +1221,10 @@ impl Registry {
         }
         let mut inner = self.lock();
         if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
-            let mut config = ConfigSnapshot::from_value(loaded.value);
-            for (kind, model) in &ws.pinned_models {
-                config.set(&format!("models.{kind}"), model.clone());
-            }
-            ws.config = config;
+            // Pins were already applied pre-resolution during the
+            // reload's enrichment (Go `maps.Copy` before
+            // `resolveSelectedModels`); no post-hoc overlay here.
+            ws.config = ConfigSnapshot::from_value(loaded.value);
             ws.proto.agents = loaded.agents.clone();
         }
     }
@@ -1572,11 +1600,33 @@ impl Registry {
             .workspaces
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
+        let pin: Vec<(String, Value)> = match key {
+            "models.large" | "models.small" if value.is_object() => {
+                vec![(key["models.".len()..].to_string(), value.clone())]
+            }
+            "models" => ["large", "small"]
+                .into_iter()
+                .filter_map(|kind| {
+                    let v = value.get(kind).filter(|v| v.is_object())?;
+                    Some((kind.to_string(), v.clone()))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let previous = ws.config.clone();
         ws.config.apply_set(key, value);
         if let Err(msg) = crate::gate::validate_hook_matchers(ws.config.as_value()) {
             ws.config = previous;
             return Err(RegistryError::InvalidConfig(msg));
+        }
+        // A model choice made in this instance pins like Go's
+        // `pinPreferredModelLocked` (store.go:511/576) so the next
+        // reload re-validates it instead of clobbering the choice.
+        if !pin.is_empty() {
+            let mut pins = ws.pinned_models.lock().unwrap_or_else(|e| e.into_inner());
+            for (kind, model) in pin {
+                pins.insert(kind, model);
+            }
         }
         Ok(())
     }
@@ -2027,6 +2077,8 @@ impl Registry {
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
         ws.pinned_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(model_type.to_string(), model.clone());
         ws.config.apply_model(model_type, model);
         Ok(())
@@ -2836,6 +2888,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_enrich_config_set_pin_survives_reload_ghost_falls_back() {
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let unique = format!("crush-sup-cfgpin-{}-{}", std::process::id(), new_uuid());
+        let root = std::env::temp_dir().join(&unique);
+        let project = root.join("project");
+        let home = root.join("home");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let cfg = project.join("crush.json");
+        std::fs::write(&cfg, r#"{"marker":"v1"}"#).expect("seed config");
+        // Catalog cache fixture in the global-data dir.
+        let global_data = root.join("global-data");
+        std::fs::create_dir_all(&global_data).expect("global data dir");
+        std::fs::write(
+            global_data.join("providers.json"),
+            r#"[{"name":"Test AI","id":"testai","api_key":"$TESTAI_API_KEY","api_endpoint":"https://api.testai.example/v1","type":"responses","default_large_model_id":"test-large","default_small_model_id":"test-small","models":[{"id":"test-large","name":"Test Large","context_window":200000,"default_max_tokens":4096,"reasoning":{"thinking":"never"},"capabilities":{"vision":false,"audio":false}},{"id":"test-small","name":"Test Small","context_window":100000,"default_max_tokens":2048,"reasoning":{"thinking":"never"},"capabilities":{"vision":false,"audio":false}}]}]"#,
+        )
+        .expect("catalog cache fixture");
+
+        let keys = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CRUSH_GLOBAL_CONFIG",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_DATA_DIR",
+            "CRUSH_SUPERVISOR_CONFIG_FILE",
+            "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
+            "TESTAI_API_KEY",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let set = |k: &str, v: &Path| unsafe { std::env::set_var(k, v) };
+        set("HOME", &home);
+        set("XDG_CONFIG_HOME", &root.join("xdg-config"));
+        set("XDG_DATA_HOME", &root.join("xdg-data"));
+        set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
+        set("CRUSH_GLOBAL_DATA", &global_data);
+        unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
+        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
+        unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
+        unsafe { std::env::set_var("TESTAI_API_KEY", "sekrit") };
+
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+        let registry = Registry::new(PathBuf::new());
+        registry.set_config_watch_interval(Duration::from_millis(10));
+        let created = registry
+            .create(proto::Workspace {
+                path: project.display().to_string(),
+                client_id: client_id.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()],
+                ..Default::default()
+            })
+            .expect("file-mode create");
+        let ws_id = created.id.clone();
+
+        async fn wait_for<F: Fn(&Value) -> bool>(registry: &Registry, ws_id: &str, pred: F) {
+            for _ in 0..2000 {
+                if let Ok(ws) = registry.get(ws_id)
+                    && let Some(config) = &ws.config
+                    && pred(config)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("condition not met within budget");
+        }
+        let large_model = |registry: &Registry| -> Option<String> {
+            registry
+                .get(&ws_id)
+                .ok()?
+                .config?
+                .get("models")?
+                .get("large")?
+                .get("model")?
+                .as_str()
+                .map(str::to_string)
+        };
+
+        // config/set choice pins like config_apply_model (Go
+        // pinPreferredModelLocked): a reload must not clobber it.
+        registry
+            .config_apply_set(
+                &ws_id,
+                "models.large",
+                serde_json::json!({"provider": "testai", "model": "test-small"}),
+            )
+            .expect("config/set pin");
+        std::fs::write(&cfg, r#"{"marker":"v2"}"#).expect("edit v2");
+        wait_for(&registry, &ws_id, |c| {
+            c.get("marker").and_then(Value::as_str) == Some("v2")
+        })
+        .await;
+        assert_eq!(
+            large_model(&registry).as_deref(),
+            Some("test-small"),
+            "config/set pin survives reload"
+        );
+
+        // A pinned model that no longer resolves falls back to the
+        // resolved default — no ghost survives (Go copies overrides
+        // into cfg.Models BEFORE resolveSelectedModels).
+        registry
+            .config_apply_set(
+                &ws_id,
+                "models.large",
+                serde_json::json!({"provider": "testai", "model": "ghost"}),
+            )
+            .expect("config/set ghost pin");
+        std::fs::write(&cfg, r#"{"marker":"v3"}"#).expect("edit v3");
+        wait_for(&registry, &ws_id, |c| {
+            c.get("marker").and_then(Value::as_str) == Some("v3")
+        })
+        .await;
+        assert_eq!(
+            large_model(&registry).as_deref(),
+            Some("test-large"),
+            "ghost pin falls back to resolved default"
+        );
+
+        registry
+            .delete(&ws_id, client_id)
+            .expect("delete workspace");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (key, old) in saved {
+            match old {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn to_proto_strips_creator_env_but_keeps_internal_copy() {
         let dir = std::env::temp_dir().join(format!(
@@ -3402,7 +3590,7 @@ mod tests {
                 claim_ended_hooks: Vec::new(),
                 auto_approved_sessions: HashSet::new(),
                 config_watch: None,
-                pinned_models: HashMap::new(),
+                pinned_models: Arc::new(Mutex::new(HashMap::new())),
             };
             inner.path_index.insert(key.clone(), x_id.clone());
             inner.workspaces.insert(x_id.clone(), ws);

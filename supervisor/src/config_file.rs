@@ -319,6 +319,7 @@ pub fn config_watch_tick(
     data_dir: &Path,
     discovery: &DiscoveryEnv,
     enrich: &crate::config_enrich::EnrichEnv,
+    pinned_models: &std::collections::HashMap<String, Value>,
     previous: &[FileFingerprint],
     paths: &[PathBuf],
 ) -> (ConfigWatchTick, Vec<FileFingerprint>) {
@@ -328,11 +329,16 @@ pub fn config_watch_tick(
     }
     // Adopt the new fingerprint before reloading (Go `WatchAgents`:
     // a broken file must not hot-loop the reload on every tick).
+    // Reloads never persist fallback corrections (Go: only `Load`
+    // persists, `ReloadFromDisk` does not) — pins ride along so model
+    // resolution validates them pre-resolution, as in Go.
     match crate::config_enrich::load_workspace_config_enriched(
         working_dir,
         data_dir,
         discovery,
         enrich,
+        pinned_models,
+        false,
     ) {
         Ok(loaded) => {
             let next = fingerprint_paths(&loaded.discovered_paths);
@@ -524,6 +530,12 @@ pub fn load_workspace_config_with_env(
                 // (load.go:274-282). Semantic Validation errors
                 // (bad regex, unknown prompt, ...) gate the
                 // whole load, in Go and here alike.
+                // Error-class mapping (Go order): deep typed gates are
+                // the `loadFromBytes` unmarshal class (load.go:1181) —
+                // TypeMismatch keeps the pre-workspace config;
+                // semantic Validation (validators here, header gates
+                // and model resolution in later enrichment stages)
+                // gates the whole load, as in Go (:287-301, :355).
                 let trial = apply_pure_defaults(
                     &mut candidate,
                     &working,
@@ -531,6 +543,7 @@ pub fn load_workspace_config_with_env(
                     env,
                     &boundary,
                 )
+                .and_then(|()| crate::config_enrich::deep_typed_gates(&candidate))
                 .and_then(|()| run_validators(&mut candidate));
                 match trial {
                     Ok(()) => {

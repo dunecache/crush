@@ -111,10 +111,18 @@ pub fn load_workspace_config_enriched(
     data_dir: &Path,
     discovery: &DiscoveryEnv,
     enrich: &EnrichEnv,
+    pinned_models: &HashMap<String, Value>,
+    persist_fallbacks: bool,
 ) -> Result<LoadedConfig, ConfigError> {
     let mut loaded =
         crate::config_file::load_workspace_config_with_env(working_dir, data_dir, discovery)?;
-    enrich_loaded_config(&mut loaded, discovery, enrich)?;
+    enrich_loaded_config(
+        &mut loaded,
+        discovery,
+        enrich,
+        pinned_models,
+        persist_fallbacks,
+    )?;
     Ok(loaded)
 }
 
@@ -126,12 +134,14 @@ pub fn enrich_loaded_config(
     loaded: &mut LoadedConfig,
     discovery: &DiscoveryEnv,
     enrich: &EnrichEnv,
+    pinned_models: &HashMap<String, Value>,
+    persist_fallbacks: bool,
 ) -> Result<(), ConfigError> {
     let _ = discovery;
     // Deep typed gates for every field enrichment reads (Go gates these
     // at `json.Unmarshal`, `load.go:1181`). Null entries/fields load as
     // Go zero values.
-    typed_gates(&loaded.value)?;
+    deep_typed_gates(&loaded.value)?;
     // Warn-and-drop alias sanitization (Go `Load:306`), before catalog.
     sanitize_tool_aliases(&mut loaded.value, &mut loaded.warnings);
 
@@ -158,11 +168,35 @@ pub fn enrich_loaded_config(
         &mut loaded.warnings,
     )?;
 
+    // Pinned model choices enter resolution exactly like Go's
+    // `maps.Copy(cfg.Models, overrides.Models)` before
+    // `resolveSelectedModels` (store.go:1519): overlaid onto the
+    // configured selections so applySelection validates them against
+    // the catalog and falls back to defaults when a pin no longer
+    // resolves (no ghost survives post-hoc overlay). When nothing is
+    // configured the pins remain in the snapshot verbatim, matching
+    // Go's unconditional copy.
+    for (kind, model) in pinned_models {
+        if (kind == "large" || kind == "small") && model.is_object() {
+            crate::config_sync::apply_set(
+                &mut loaded.value,
+                &format!("models.{kind}"),
+                model.clone(),
+            );
+        }
+    }
+
     if !is_configured(&loaded.value) {
         loaded.agents = None;
         return Ok(());
     }
-    resolve_selected_models(&mut loaded.value, &catalog, enrich, &mut loaded.warnings)?;
+    resolve_selected_models(
+        &mut loaded.value,
+        &catalog,
+        enrich,
+        &mut loaded.warnings,
+        persist_fallbacks,
+    )?;
     setup_agents(loaded);
     Ok(())
 }
@@ -386,7 +420,7 @@ fn gate_selection(map: &Map<String, Value>, path: &str) -> Result<(), ConfigErro
     Ok(())
 }
 
-fn typed_gates(value: &Value) -> Result<(), ConfigError> {
+pub(crate) fn deep_typed_gates(value: &Value) -> Result<(), ConfigError> {
     let Some(root) = value.as_object() else {
         return Ok(());
     };
@@ -902,6 +936,11 @@ fn push_pop_crush_env(vars: &mut HashMap<String, String>) {
 
 // --- Catalog ---------------------------------------------------------------------
 
+// Vendored embedded catalogs: generated from the Go oracle
+// (`embedded.GetAll()` at catwalk v3.4.6 per go.mod, and
+// `hyper.Embedded()` from internal/agent/hyper/provider.json) by
+// marshaling them to JSON. Regenerate by re-running that marshal
+// snippet when the catwalk/hyper pins move; see task-3-report.md.
 fn embedded_providers() -> Vec<Value> {
     static CACHE: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     CACHE
@@ -911,6 +950,7 @@ fn embedded_providers() -> Vec<Value> {
         .clone()
 }
 
+// See `embedded_providers` for provenance/regeneration.
 fn embedded_hyper(enrich: &EnrichEnv) -> Value {
     static CACHE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     let mut value = CACHE
@@ -2098,6 +2138,7 @@ fn resolve_selected_models(
     catalog: &[Value],
     enrich: &EnrichEnv,
     warnings: &mut Vec<String>,
+    persist_fallbacks: bool,
 ) -> Result<(), ConfigError> {
     let providers = providers_obj(value).cloned().unwrap_or_default();
     let (default_large, default_small) = default_selection(catalog, &providers).map_err(|e| {
@@ -2148,12 +2189,16 @@ fn resolve_selected_models(
         mmap.insert("small".to_string(), sel_json(&small));
     }
 
-    if large_fallback {
+    // Go persists fallback corrections only in `Load`
+    // (load.go:375-388), never in `ReloadFromDisk`
+    // (store.go:1547-1554): watcher reloads pass false and converge
+    // in memory without rewriting the stored fallback.
+    if persist_fallbacks && large_fallback {
         persist_preferred_model(value, enrich, "large", &large).map_err(|e| {
             ConfigError::Validation(format!("failed to update preferred large model: {e}"))
         })?;
     }
-    if small_fallback {
+    if persist_fallbacks && small_fallback {
         persist_preferred_model(value, enrich, "small", &small).map_err(|e| {
             ConfigError::Validation(format!("failed to update preferred small model: {e}"))
         })?;
@@ -2454,11 +2499,21 @@ mod tests {
             }
         }
         fn load(&self, vars: &[(&str, &str)]) -> Result<LoadedConfig, ConfigError> {
+            self.load_pins(vars, &HashMap::new(), true)
+        }
+        fn load_pins(
+            &self,
+            vars: &[(&str, &str)],
+            pins: &HashMap<String, Value>,
+            persist: bool,
+        ) -> Result<LoadedConfig, ConfigError> {
             load_workspace_config_enriched(
                 &self.working,
                 Path::new(""),
                 &self.discovery,
                 &self.enrich_env(vars, false),
+                pins,
+                persist,
             )
         }
     }
@@ -2612,9 +2667,15 @@ mod tests {
         env.catalog_url = Some(server.base.clone());
         // Hyper fetch must not escape to the real network in tests.
         env.hyper_url = Some("http://127.0.0.1:1".to_string());
-        let loaded =
-            load_workspace_config_enriched(&fx.working, Path::new(""), &fx.discovery, &env)
-                .expect("fetch load");
+        let loaded = load_workspace_config_enriched(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &env,
+            &HashMap::new(),
+            true,
+        )
+        .expect("fetch load");
         assert_eq!(
             provider(&loaded, "testai")["base_url"],
             json!("https://api.testai.example/v1")
@@ -2759,9 +2820,15 @@ mod tests {
             ),
         );
         let net_env = fx.enrich_env(&[], true);
-        let loaded =
-            load_workspace_config_enriched(&fx.working, Path::new(""), &fx.discovery, &net_env)
-                .expect("discovery load");
+        let loaded = load_workspace_config_enriched(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &net_env,
+            &HashMap::new(),
+            true,
+        )
+        .expect("discovery load");
         let models = provider(&loaded, "local")["models"]
             .as_array()
             .expect("discovered models");
@@ -3058,9 +3125,15 @@ mod tests {
             r#"{"marker":"v1","providers":{"testai":{"api_key":"k"}}}"#,
         );
         let enrich = fx.enrich_env(&[("TESTAI_API_KEY", "k")], false);
-        let loaded =
-            load_workspace_config_enriched(&fx.working, Path::new(""), &fx.discovery, &enrich)
-                .expect("initial load");
+        let loaded = load_workspace_config_enriched(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &enrich,
+            &HashMap::new(),
+            true,
+        )
+        .expect("initial load");
         let paths = loaded.discovered_paths.clone();
         let mut fingerprint = fingerprint_paths(&paths);
         let (tick, next) = config_watch_tick(
@@ -3068,6 +3141,7 @@ mod tests {
             Path::new(""),
             &fx.discovery,
             &enrich,
+            &HashMap::new(),
             &fingerprint,
             &paths,
         );
@@ -3085,6 +3159,7 @@ mod tests {
             Path::new(""),
             &fx.discovery,
             &enrich,
+            &HashMap::new(),
             &fingerprint,
             &paths,
         );
@@ -3104,6 +3179,7 @@ mod tests {
             Path::new(""),
             &fx.discovery,
             &enrich,
+            &HashMap::new(),
             &fingerprint,
             &paths,
         );
@@ -3118,12 +3194,137 @@ mod tests {
             Path::new(""),
             &fx.discovery,
             &enrich,
+            &HashMap::new(),
             &next,
             &paths,
         );
         assert!(
             matches!(tick2, ConfigWatchTick::Unchanged),
             "broken file must not hot-loop: {tick2:?}"
+        );
+    }
+
+    #[test]
+    fn config_enrich_workspace_deep_type_error_keeps_prior() {
+        // I1: a deep TypeMismatch confined to the workspace file
+        // (`<data_dir>/crush.json`) keeps the pre-workspace config with
+        // a warning (Go load.go:274-282 ignores the failed
+        // loadFromBytes), instead of gating the whole enriched load.
+        let fx = fixture("ws-deep-gate");
+        fx.write(&fx.cache("providers.json"), TESTAI_CATALOG);
+        fx.write(
+            &fx.working.join("crush.json"),
+            r#"{"marker":"project","providers":{"testai":{"api_key":"k"}}}"#,
+        );
+        fx.write(
+            &fx.working.join(".crush").join("crush.json"),
+            r#"{"marker":"workspace","providers":{"x":{"models":[{"id":7}]}}}"#,
+        );
+        let loaded = fx
+            .load(&[("TESTAI_API_KEY", "k")])
+            .expect("workspace deep type error keeps prior config");
+        assert_eq!(loaded.value["marker"], json!("project"));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("ignoring workspace config")),
+            "{:?}",
+            loaded.warnings
+        );
+
+        // Main-file deep type errors still hard-fail (unmarshal gate).
+        let fx = fixture("main-deep-gate");
+        fx.write(
+            &fx.working.join("crush.json"),
+            r#"{"providers":{"x":{"models":[{"id":7}]}}}"#,
+        );
+        match fx.load(&[]) {
+            Err(ConfigError::TypeMismatch { path, .. }) => {
+                assert!(path.contains("providers.x.models"), "{path}");
+            }
+            other => panic!("expected TypeMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_enrich_pinned_ghost_model_falls_back_no_ghost() {
+        // I2 pure level: pins overlay pre-resolution, so an unknown
+        // pinned model validates to the resolved default.
+        let fx = fixture("pin-ghost");
+        fx.write(&fx.cache("providers.json"), TESTAI_CATALOG);
+        let pins: HashMap<String, Value> = [(
+            "large".to_string(),
+            json!({"provider": "testai", "model": "ghost"}),
+        )]
+        .into_iter()
+        .collect();
+        let loaded = fx
+            .load_pins(&[("TESTAI_API_KEY", "k")], &pins, true)
+            .expect("pinned reload");
+        assert_eq!(
+            loaded.value["models"]["large"]["model"],
+            json!("test-large"),
+            "ghost pin falls back to default, none survives"
+        );
+    }
+
+    #[test]
+    fn config_enrich_fallback_not_persisted_on_reload() {
+        // I6: initial load persists fallback corrections (Go Load);
+        // reloads (persist=false, the watcher path) resolve the same
+        // fallback in memory but never rewrite the stored file.
+        let fx = fixture("no-persist-reload");
+        fx.write(&fx.cache("providers.json"), TESTAI_CATALOG);
+        fx.write(
+            &fx.data(),
+            r#"{"models":{"large":{"provider":"testai","model":"ghost"}}}"#,
+        );
+        let vars = [("TESTAI_API_KEY", "k")];
+        let first = fx
+            .load_pins(&vars, &HashMap::new(), true)
+            .expect("initial load persists");
+        assert_eq!(first.value["models"]["large"]["model"], json!("test-large"));
+        let stored_before = std::fs::read(fx.data()).expect("stored fallback");
+        // Change the catalog default: ghost resurfaces via the persisted
+        // selection only if the catalog loses test-large — simpler: point
+        // the persisted selection back at an unknown model by rewriting
+        // the *project* selection, then reload with persist=false.
+        fx.write(
+            &fx.working.join("crush.json"),
+            r#"{"models":{"large":{"provider":"testai","model":"also-ghost"}}}"#,
+        );
+        let reloaded = fx
+            .load_pins(&vars, &HashMap::new(), false)
+            .expect("reload resolves fallback in memory");
+        assert_eq!(
+            reloaded.value["models"]["large"]["model"],
+            json!("test-large")
+        );
+        let stored_after = std::fs::read(fx.data()).expect("stored fallback after reload");
+        assert_eq!(
+            stored_after, stored_before,
+            "reload must not rewrite the stored fallback (Go ReloadFromDisk parity)"
+        );
+    }
+
+    #[test]
+    fn config_enrich_workspace_semantic_header_error_gates() {
+        // I1 mapping: header-resolution failures are post-merge
+        // configureProviders gates in Go (load.go:355), not
+        // loadFromBytes errors — a workspace file introducing one
+        // passes the trial, then gates the whole enriched load.
+        let fx = fixture("ws-header-gate");
+        fx.write(&fx.working.join("crush.json"), r#"{"marker":"project"}"#);
+        fx.write(
+            &fx.working.join(".crush").join("crush.json"),
+            r#"{"providers":{"local":{"type":"completions","base_url":"http://x/v1","api_key":"k","models":[{"id":"m"}],"extra_headers":{"Authorization":"Bearer ${MISSING_TOK:?need tok}"}}}}"#,
+        );
+        let err = fx.load(&[]).expect_err("workspace header gate");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("resolving provider local header \"Authorization\""),
+            "{msg}"
         );
     }
 }
