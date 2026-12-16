@@ -540,6 +540,15 @@ pub struct PinentryPromptRequest {
     pub retry_count: i64,
     #[serde(default, skip_serializing_if = "str_is_empty")]
     pub error: String,
+    /// Rust relay→host conveyance of Go's `status.cacheKey()`
+    /// (fingerprint‖key_id‖holder from gpg status lines, BEFORE the
+    /// `-u` display fallback is folded into `key`): the socket host
+    /// keys its credential cache on this, exactly as Go's runner
+    /// keys on the status-derived key. Empty means "status named
+    /// no key" → host never caches (Go parity). Not a Go wire
+    /// field: the host strips it before publishing the prompt.
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub cache_key: String,
 }
 
 /// Client → server pinentry answer via REST. Mirrors Go

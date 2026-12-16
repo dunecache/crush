@@ -204,15 +204,27 @@ Known limitations / follow-ons (honest status):
   SSE; the Go TUI does not consume the events yet); direct shell
   **`gpg` interception** (step 3b — a `BASH_ENV` function shim in
   supervisor-spawned shells implementing Go's `ShouldIntercept`
-  conditions: credential ops `exec` the `__pinentry-gpg` relay,
-  everything else runs plain gpg byte-identical; deviations:
-  absolute-path `gpg` and `sh`-resolved shells bypass the shim,
-  `command -v gpg` reports the function); and the
-  **`pinentry_cache_timeout` consumer** (#126 closed: the credential
-  cache lives server-side in the pinentry socket host with the
-  configured TTL — consulted pre-prompt, populated on answer,
-  forgotten on retry/rejection, cancelled never cached; the relay
-  keeps Go's zero-TTL wrapper parity). Queued next: the Go-side
+  conditions: credential ops run the `__pinentry-gpg` relay as a
+  plain function-tail command (no `exec` — compound commands
+  continue and EXIT traps fire, as under Go's middleware), misses
+  run plain gpg; the shim unsets `BASH_ENV` after sourcing so
+  descendant bashes do not re-source it, and `gpg2` conveys its
+  argv0 to the relay for `LookPath` parity. Deviations:
+  absolute-path `gpg` and `sh`-resolved shells bypass the shim;
+  `command -v`/`type gpg` report the function; explicit
+  `command gpg` bypasses the function (bash semantics); env-prefix
+  assignments (`GNUPGHOME=… gpg`) reach gpg/relay via bash's native
+  prefix export (test-pinned)); and the
+  **`pinentry_cache_timeout` consumer** (#126 closes with this PR's
+  merge: the credential cache lives server-side in the pinentry
+  socket host with the configured TTL, keyed on the relay-conveyed
+  status cache key (fingerprint‖key_id‖holder, Go parity —
+  never the `-u` display fallback; empty status key never caches);
+  consulted pre-prompt, populated on prompt answer (Go populates
+  on gpg-accept instead — a rejected secret can sit in the host
+  cache until the relay's retry-forget or TTL expiry), forgotten
+  on retry/rejection, cancelled never cached; the relay keeps
+  Go's zero-TTL wrapper parity). Queued next: the Go-side
   deletions for steps 0–3 (Go config loader/enrichment, Go pinentry
   watcher + in-process interception middleware, replaced by the
   Rust supervisor paths above) and Go TUI consumption of the

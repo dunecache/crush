@@ -744,6 +744,12 @@ impl Runner {
             }
         }
         let kind = classify_kind(status_raw);
+        // Go cache identity comes from the status lines alone
+        // (`status.cacheKey()`, `gpg.go:394-397`); the `-u` fallback
+        // below folds into the DISPLAY key only and must not become
+        // the cache key. Convey the status key to the socket host
+        // so its cache keys match Go's.
+        let status_cache_key = cache_key(&key);
         let mut req_key = key;
         // Security keys report no key ID in the status output, so
         // fall back to the key the caller asked to sign with.
@@ -757,6 +763,7 @@ impl Runner {
             kind: kind.to_string(),
             retry_count: (attempt - 1) as i64,
             error: last_err.map(|e| e.to_string()).unwrap_or_default(),
+            cache_key: status_cache_key,
         };
         match &self.prompter {
             None => Err(PromptError::NoPrompter),
@@ -1445,16 +1452,24 @@ impl std::fmt::Debug for PinentryIntegration {
 /// in-process `gpgHandler` middleware, `internal/shell/gpg.go`).
 /// Implements Go's `ShouldIntercept`/`hasCredentialOperation`
 /// (`gpg.go:515-563`) in POSIX shell: credential operations without
-/// their own pinentry management `exec` the `__pinentry-gpg` relay
+/// their own pinentry management run the `__pinentry-gpg` relay
 /// with verbatim argv; everything else falls through to
 /// `command gpg` (plain exec, byte-identical argv/exit/stderr).
-/// `__CRUSH_EXE__` is replaced with the shell-quoted supervisor
-/// binary path.
+/// The relay runs WITHOUT `exec` (plain function-tail command), so
+/// the calling shell survives: compound commands continue and EXIT
+/// traps fire, exactly as under Go's middleware, which returns an
+/// exit status to the script (`gpg.go:39-56`). The script ends by
+/// unsetting `BASH_ENV`: the functions stay defined in this shell,
+/// but descendant non-interactive bashes no longer re-source the
+/// shim (Go's middleware cannot see child processes either,
+/// `run.go:368-373`), and `BASH_ENV` does not leak into the child
+/// environment. `__CRUSH_EXE__` is replaced with the shell-quoted
+/// supervisor binary path.
 #[cfg(unix)]
 const GPG_SHIM_SCRIPT: &str = r#"# Crush integrated-pinentry gpg interception shim, sourced via
 # BASH_ENV in supervisor-spawned shells. Mirrors Go's
 # pinentry.ShouldIntercept/hasCredentialOperation (gpg.go:515-563):
-# credential ops without own pinentry management exec the
+# credential ops without own pinentry management run the
 # __pinentry-gpg relay; everything else runs plain gpg.
 __crush_gpg_cred_op() {
   local a rest ch cred=0
@@ -1481,16 +1496,21 @@ __crush_gpg_cred_op() {
 }
 gpg() {
   if __crush_gpg_cred_op "$@"; then
-    exec __CRUSH_EXE__ __pinentry-gpg "$@"
+    __CRUSH_EXE__ __pinentry-gpg "$@"
+    return $?
   fi
   command gpg "$@"
 }
 gpg2() {
   if __crush_gpg_cred_op "$@"; then
-    exec __CRUSH_EXE__ __pinentry-gpg "$@"
+    CRUSH_GPG_ARGV0=gpg2 __CRUSH_EXE__ __pinentry-gpg "$@"
+    return $?
   fi
   command gpg2 "$@"
 }
+# Functions stay defined in this shell; BASH_ENV must not leak to
+# descendant shells (they would re-source the shim) or child env.
+unset BASH_ENV
 "#;
 
 /// Writes the `gpg`/`gpg2` BASH_ENV function shim (see
@@ -1722,10 +1742,18 @@ async fn handle_connection(
         Err(_) => return,
     };
 
-    let cache_key_str = cache_key(&wire.request.key);
+    // Cache identity is the relay-conveyed status key (Go
+    // `status.cacheKey()`), NOT the request's display key with its
+    // `-u` fallback folded in; empty means gpg status named no key
+    // and Go would never cache (set/get on "" are no-ops there).
+    let cache_key_str = wire.request.cache_key.clone();
     if wire.request.retry_count > 0 {
-        cache.forget(&cache_key_str);
-    } else if let Some(cached_secret) = cache.get(&cache_key_str) {
+        if !cache_key_str.is_empty() {
+            cache.forget(&cache_key_str);
+        }
+    } else if !cache_key_str.is_empty()
+        && let Some(cached_secret) = cache.get(&cache_key_str)
+    {
         let resp = SocketResponse {
             secret: cached_secret,
             cancelled: false,
@@ -1766,7 +1794,12 @@ async fn handle_connection(
     }
 
     let services = provider();
-    let resp = match prompt_via_services(&services, wire.request, &token).await {
+    // The conveyed cache key is Rust relay↔host plumbing, not part
+    // of the published prompt (Go's wire has no such field): strip
+    // it before the request reaches the prompt service/SSE.
+    let mut request = wire.request;
+    request.cache_key.clear();
+    let resp = match prompt_via_services(&services, request, &token).await {
         Ok(secret) => {
             // Populate before answering (cancelled/error outcomes
             // below never reach this arm, so cancelled is never
@@ -1816,7 +1849,21 @@ pub async fn run_pinentry_gpg(
     stderr: OutputSink,
     token: &CancellationToken,
 ) -> i32 {
-    let mut gpg_args = vec!["gpg".to_string()];
+    // The shell shim's `gpg2` function passes its argv0 intent via
+    // env (the relay's own argv is fixed by dispatch); the git
+    // wrapper route never sets it and keeps Go's hardcoded `gpg`.
+    // Stripped from the env handed to the real gpg below.
+    let argv0 = env
+        .iter()
+        .find(|(key, _)| key == "CRUSH_GPG_ARGV0")
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "gpg".to_string());
+    let env: Vec<(String, String)> = env
+        .into_iter()
+        .filter(|(key, _)| key != "CRUSH_GPG_ARGV0")
+        .collect();
+    let mut gpg_args = vec![argv0];
     gpg_args.extend(args);
     let Some(socket_path) = socket.filter(|p| !p.as_os_str().is_empty()) else {
         return plain_gpg(&gpg_args, &env, &stdin, &stdout, &stderr, token).await;
@@ -1996,7 +2043,7 @@ mod tests {
 
     use super::{
         OutputSink, PassphraseCache, PinentryIntegration, PromptError, PrompterFn, Runner,
-        RunnerError, StdinSource, ask_credential_over_socket, prompt_via_services,
+        RunnerError, StdinSource, ask_credential_over_socket, cache_key, prompt_via_services,
         run_pinentry_gpg, shell_quote, write_gpg_wrapper,
     };
 
@@ -2035,6 +2082,9 @@ mod tests {
             kind: "passphrase".to_string(),
             retry_count: 0,
             error: String::new(),
+            // Status-derived cache identity (matches the
+            // fingerprint above, as the relay would convey).
+            cache_key: "FPR123".to_string(),
         }
     }
 
@@ -3066,5 +3116,272 @@ esac
             assert_eq!(got, secret);
             answerer.await.expect("answerer");
         }
+    }
+
+    /// Go `status.cacheKey()` precedence (`gpg.go:394-397`):
+    /// fingerprint ‖ key_id ‖ holder, first non-empty.
+    #[test]
+    fn pinentry_cache_key_precedence_rows() {
+        let key = |fingerprint: &str, key_id: &str, holder: &str| PinentryKey {
+            fingerprint: fingerprint.to_string(),
+            key_id: key_id.to_string(),
+            holder: holder.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(cache_key(&key("FPR", "KID", "Holder")), "FPR");
+        assert_eq!(cache_key(&key("", "KID", "Holder")), "KID");
+        assert_eq!(cache_key(&key("", "", "Holder Name")), "Holder Name");
+        assert_eq!(cache_key(&key("", "", "")), "");
+    }
+
+    /// The relay conveys the STATUS-derived cache key (Go
+    /// `status.cacheKey()`), never the `-u`-folded display key:
+    /// with no key status lines the conveyed key is empty while the
+    /// prompt request still folds `localUser` into `key.key_id`
+    /// for display (`gpg.go:198-200`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_cache_relay_conveys_status_key_not_localuser() {
+        const NO_KEY_GPG: &str = r#"#!/bin/sh
+pw=""
+eval "IFS= read -r pw <&3" || pw=""
+printf '[GNUPG:] CARDCTRL 3 SERIAL123\n' >&2
+if [ -n "$pw" ]; then
+  printf 'signed-output\n'
+  exit 0
+fi
+printf 'gpg: signing failed: Bad PIN\n' >&2
+exit 2
+"#;
+        let root = temp_root("statuskey");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let script = bin.join("gpg");
+        std::fs::write(&script, NO_KEY_GPG).expect("fake gpg");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Runner::with_prompter(
+            Some(recording_prompter(
+                vec![Ok("good".to_string())],
+                calls.clone(),
+            )),
+            Duration::ZERO,
+        );
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let token = CancellationToken::new();
+        runner
+            .run(
+                &token,
+                super::RunOptions {
+                    args: vec![
+                        "gpg".to_string(),
+                        "--detach-sign".to_string(),
+                        "--local-user".to_string(),
+                        "LOCALKEY999".to_string(),
+                    ],
+                    env: vec![("PATH".to_string(), path)],
+                    dir: root.clone(),
+                    stdin: StdinSource::Null,
+                    stdout: so,
+                    stderr: se,
+                },
+            )
+            .await
+            .expect("second attempt succeeds");
+        let calls = calls.lock().expect("calls");
+        assert_eq!(calls.len(), 1, "one prompt");
+        assert_eq!(
+            calls[0].key.key_id, "LOCALKEY999",
+            "-u folds into the DISPLAY key (Go parity)"
+        );
+        assert_eq!(
+            calls[0].cache_key, "",
+            "status key empty (CARDCTRL only) => conveyed cache key empty, never the -u value"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Host cache is keyed ONLY on the conveyed status key: a
+    /// second request with a different `-u`-folded display key but
+    /// the same status key hits; the same display key with a
+    /// different status key misses (Go `status.cacheKey()` parity).
+    #[tokio::test]
+    async fn pinentry_cache_host_keyed_on_conveyed_status_key() {
+        let (svc, broker) = service("ws1");
+        let _sub = broker.subscribe("ws1");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::from_secs(60),
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let sock = integ.socket_path().to_path_buf();
+        let token = CancellationToken::new();
+
+        let mut req1 = prompt_req("sk-1");
+        req1.cache_key = "STATUSFPR".to_string();
+        req1.key.key_id = "LOCALUSER1".to_string();
+        req1.key.fingerprint.clear();
+        let answerer = spawn_pinentry_answerer(svc.clone(), Some("s1-secret"));
+        assert_eq!(
+            ask_credential_over_socket(&sock, req1, &token)
+                .await
+                .expect("first prompts"),
+            "s1-secret"
+        );
+        answerer.await.expect("answerer");
+
+        // Same status key, different folded -u display key: hit.
+        let mut req2 = prompt_req("sk-2");
+        req2.cache_key = "STATUSFPR".to_string();
+        req2.key.key_id = "LOCALUSER2".to_string();
+        req2.key.fingerprint.clear();
+        let hit = tokio::time::timeout(
+            Duration::from_secs(3),
+            ask_credential_over_socket(&sock, req2, &token),
+        )
+        .await
+        .expect("same status key hits without prompting")
+        .expect("served from cache");
+        assert_eq!(hit, "s1-secret");
+
+        // Same display key, different status key: miss, prompts.
+        let mut req3 = prompt_req("sk-3");
+        req3.cache_key = "OTHERFPR".to_string();
+        req3.key.key_id = "LOCALUSER1".to_string();
+        req3.key.fingerprint.clear();
+        let answerer = spawn_pinentry_answerer(svc.clone(), Some("s2-secret"));
+        assert_eq!(
+            ask_credential_over_socket(&sock, req3, &token)
+                .await
+                .expect("different status key prompts"),
+            "s2-secret"
+        );
+        answerer.await.expect("answerer");
+    }
+
+    /// Empty conveyed status key => host never caches (Go: cache
+    /// key "" is never stored, `set` no-op) even within TTL.
+    #[tokio::test]
+    async fn pinentry_cache_host_empty_status_key_never_caches() {
+        let (svc, broker) = service("ws1");
+        let _sub = broker.subscribe("ws1");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::from_secs(60),
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let sock = integ.socket_path().to_path_buf();
+        let token = CancellationToken::new();
+
+        for (id, secret) in [("nokey-1", "secret-a"), ("nokey-2", "secret-b")] {
+            let mut req = prompt_req(id);
+            req.cache_key.clear();
+            let answerer = spawn_pinentry_answerer(svc.clone(), Some(secret));
+            let got = ask_credential_over_socket(&sock, req, &token)
+                .await
+                .expect("empty status key always prompts");
+            assert_eq!(got, secret);
+            answerer.await.expect("answerer");
+        }
+    }
+
+    /// `CRUSH_GPG_ARGV0=gpg2` (shim `gpg2` function) makes the relay
+    /// resolve/spawn `gpg2`: with only `gpg2` on PATH the probe-run
+    /// succeeds; with only `gpg` it fails LookPath like Go
+    /// (`gpg.go:110` uses `argv[0]`). Default (var unset) is `gpg`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_gpg2_argv0_relay_resolves_intended_binary() {
+        let root = temp_root("gpg2argv0");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        for name in ["gpg", "gpg2"] {
+            let script = bin.join(name);
+            std::fs::write(&script, FAKE_GPG).expect("fake gpg");
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let only2 = root.join("only2");
+        std::fs::create_dir_all(&only2).expect("only2 dir");
+        std::fs::rename(bin.join("gpg2"), only2.join("gpg2")).expect("move gpg2");
+        let only_gpg = root.join("onlygpg");
+        std::fs::create_dir_all(&only_gpg).expect("onlygpg dir");
+        std::fs::rename(bin.join("gpg"), only_gpg.join("gpg")).expect("move gpg");
+        let log = root.join("fake.log");
+
+        let env_for = |dir: &Path, argv0: Option<&str>| {
+            let mut env = vec![
+                ("PATH".to_string(), dir.display().to_string()),
+                ("FAKE_GPG_MODE".to_string(), "unprotected".to_string()),
+                ("FAKE_GPG_LOG".to_string(), log.display().to_string()),
+            ];
+            if let Some(argv0) = argv0 {
+                env.push(("CRUSH_GPG_ARGV0".to_string(), argv0.to_string()));
+            }
+            env
+        };
+        let token = CancellationToken::new();
+        let sock = Some(PathBuf::from("/nonexistent-pinentry.sock"));
+
+        // gpg2 intent + only gpg2 on PATH: probe succeeds.
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let code = run_pinentry_gpg(
+            vec!["--detach-sign".to_string()],
+            sock.clone(),
+            env_for(&only2, Some("gpg2")),
+            StdinSource::Null,
+            so,
+            se,
+            &token,
+        )
+        .await;
+        assert_eq!(code, 0, "gpg2-only PATH resolves gpg2 via argv0 intent");
+
+        // gpg2 intent + only gpg on PATH: LookPath fails => exit 1.
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let code = run_pinentry_gpg(
+            vec!["--detach-sign".to_string()],
+            sock.clone(),
+            env_for(&only_gpg, Some("gpg2")),
+            StdinSource::Null,
+            so,
+            se,
+            &token,
+        )
+        .await;
+        assert_eq!(code, 1, "gpg2 intent must not fall back to gpg");
+
+        // Default argv0 (no env intent) + only gpg2: LookPath fails.
+        let (so, _) = mem_sink();
+        let (se, _) = mem_sink();
+        let code = run_pinentry_gpg(
+            vec!["--detach-sign".to_string()],
+            sock,
+            env_for(&only2, None),
+            StdinSource::Null,
+            so,
+            se,
+            &token,
+        )
+        .await;
+        assert_eq!(code, 1, "default argv0 is gpg (git-wrapper parity)");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -790,6 +790,7 @@ mod tests {
                         kind: String::new(),
                         retry_count: 1,
                         error: "bad passphrase".to_string(),
+                        cache_key: String::new(),
                     },
                     &token,
                 )
