@@ -507,6 +507,15 @@ impl PinentryWatcher {
         self.lock_shared().tracked
     }
 
+    /// Wakes a sleeping watch loop so it re-samples activity on its
+    /// next pass (production pokes: shell-job starts via the manager
+    /// start hook, pinentry prompt registration). Harmless when the
+    /// loop is already polling or not running (the Notify permit is
+    /// consumed by the next idle wait).
+    pub fn wake(&self) {
+        self.inner.wake.notify_one();
+    }
+
     /// Launches the watch loop under `token` (a child token is taken,
     /// so [`shutdown`](Self::shutdown) can stop this loop without
     /// cancelling the workspace). No-op when already running or when
@@ -522,6 +531,10 @@ impl PinentryWatcher {
             .as_ref()
             .is_some_and(|task| !task.handle.is_finished())
         {
+            // Already running: poke so a dormant loop re-samples
+            // activity now instead of waiting out its idle timeout.
+            drop(running);
+            self.wake();
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -572,7 +585,12 @@ impl PinentryWatcher {
     }
 
     /// Go `loop` (`pinentry.go:174-201`): poll at `poll_interval`
-    /// only while busy, sleep on the wake signal otherwise.
+    /// only while busy, sleep on the wake signal otherwise. The idle
+    /// wait additionally times out after `poll_interval` and simply
+    /// re-samples `is_busy` (no lister call while idle), so activity
+    /// that starts without a poke (a closure-only signal flipping
+    /// between turns) is noticed within one poll interval at most —
+    /// defense in depth alongside the production pokes.
     async fn run_loop(self, token: CancellationToken) {
         loop {
             if token.is_cancelled() {
@@ -592,6 +610,7 @@ impl PinentryWatcher {
                     biased;
                     _ = token.cancelled() => break,
                     _ = &mut notified => {}
+                    _ = tokio::time::sleep(self.inner.config.poll_interval) => {}
                 }
                 continue;
             }
@@ -1161,21 +1180,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinentry_watcher_activity_signal_publishes() {
-        // Prompt-pending / shell-running activity (supplied closure)
-        // must wake polling exactly like a tracked command.
+    async fn pinentry_watcher_activity_flip_wakes_dormant_watcher_without_poke() {
+        // C1 regression: the watcher is proven dormant (no event, no
+        // lister call would publish), then the activity closure flips
+        // with NO poke of any kind — no track_command, no wake() —
+        // and the dialog snapshot must still publish, bounded by the
+        // idle re-sample timeout (<= poll_interval) plus one poll.
         let broker = Broker::new();
         let mut sub = broker.subscribe("ws1");
         let active = Arc::new(AtomicBool::new(false));
         let active2 = active.clone();
         let activity: ActivityFn = Arc::new(move || active2.load(Ordering::SeqCst));
-        let lister: ListerFn = Arc::new(|| Ok(vec![proc(10, "pinentry-tty")]));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let lister: ListerFn = Arc::new(move || {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![proc(10, "pinentry-tty")])
+        });
         let watcher = watcher_with(
             broker.clone(),
             activity,
             lister,
             WatcherConfig {
-                poll_interval: Duration::from_millis(1),
+                poll_interval: Duration::from_millis(5),
                 ..WatcherConfig::default()
             },
         );
@@ -1183,19 +1210,22 @@ mod tests {
         watcher.start(&token);
 
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), sub.recv())
+            tokio::time::timeout(Duration::from_millis(50), sub.recv())
                 .await
                 .is_err(),
             "idle watcher stays asleep"
         );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "dormant watcher must not call the lister while idle"
+        );
+
+        // NO poke: neither track_command() nor wake().
         active.store(true, Ordering::SeqCst);
-        // Activity flip is only sampled at loop top after a wake;
-        // a track/release cycle pokes the wake channel.
-        let guard = watcher.track_command();
-        guard.release();
         let payload = tokio::time::timeout(Duration::from_secs(5), sub.recv())
             .await
-            .expect("event after activity")
+            .expect("event after activity flip, no poke")
             .expect("subscription open");
         assert_eq!(
             serde_json::from_value::<PinentryWatcherEvent>(payload.payload["payload"].clone())
@@ -1206,6 +1236,84 @@ mod tests {
             }
         );
         watcher.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_watcher_manager_job_start_wakes_dormant_watcher() {
+        // C1 production-path regression: dormant watcher (proven by
+        // zero lister calls), then a real background-manager job
+        // starts for this workspace — the exact signal the shell
+        // tool / bang / background paths produce — with no manual
+        // poke from the test. The manager start hook wired the way
+        // `Supervisor::new` wires it fires the wake; the bounded
+        // idle re-sample is the backstop.
+        let broker = Broker::new();
+        let mut sub = broker.subscribe("ws1");
+        let manager = Arc::new(crate::background::BackgroundShellManager::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let lister: ListerFn = Arc::new(move || {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![proc(10, "pinentry-curses")])
+        });
+        let activity_manager = manager.clone();
+        let activity: ActivityFn =
+            Arc::new(move || activity_manager.running_count_for_owner("ws1") > 0);
+        let watcher = watcher_with(
+            broker.clone(),
+            activity,
+            lister,
+            WatcherConfig {
+                poll_interval: Duration::from_millis(5),
+                ..WatcherConfig::default()
+            },
+        );
+        // Same registration `Supervisor::new` performs.
+        let watcher_for_hook = watcher.clone();
+        manager.register_start_hook("ws1", Arc::new(move || watcher_for_hook.wake()));
+
+        let token = CancellationToken::new();
+        watcher.start(&token);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "watcher proven dormant before the job starts"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "crush-pinwatch-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // Production signal only: a manager job for ws1. No
+        // track_command, no watcher.wake() from the test.
+        let job = manager
+            .start("ws1", &dir, &crate::shell::sigint_default_sleep(30), "", 50)
+            .expect("start job");
+
+        let payload = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("event after manager job start, no manual poke")
+            .expect("subscription open");
+        assert_eq!(payload.payload_type, events::payload_type::PINENTRY_WATCHER);
+        assert_eq!(
+            serde_json::from_value::<PinentryWatcherEvent>(payload.payload["payload"].clone())
+                .expect("inner decodes"),
+            active_ctrl_l()
+        );
+
+        manager
+            .kill(job.id(), crate::background::KILL_WAIT_TIMEOUT)
+            .await
+            .expect("kill job");
+        watcher.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1242,16 +1350,28 @@ mod tests {
             "watcher must poll while tracked"
         );
 
+        // Teardown is the token alone (the `cancel_all` path cancels
+        // the workspace token): the loop must exit and polling must
+        // freeze WITHOUT watcher.shutdown() being called first.
         token.cancel();
-        watcher.shutdown().await;
-        assert!(!watcher.is_running(), "loop must exit on token cancel");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watcher.is_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            !watcher.is_running(),
+            "loop must exit on token cancel alone"
+        );
         let settled = calls.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             settled,
-            "no leaked poller after shutdown"
+            "no leaked poller after token cancel"
         );
+        // Hygiene only: reap the finished handle. Every assertion
+        // above already passed without it.
+        watcher.shutdown().await;
     }
 
     #[cfg(unix)]
