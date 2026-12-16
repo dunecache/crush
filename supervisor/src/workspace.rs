@@ -962,7 +962,6 @@ impl Registry {
         // validators (hook matchers included, Go `ValidateHooks`
         // parity) fail the create loudly on invalid config.
         let mut effective_args = args.clone();
-        let mut watch_ctx: Option<ConfigWatchCtx> = None;
         let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let discovery = crate::config_file::DiscoveryEnv::from_process_env();
@@ -981,7 +980,7 @@ impl Registry {
         for warning in &loaded.warnings {
             eprintln!("Config warning: {warning}");
         }
-        watch_ctx = Some(ConfigWatchCtx {
+        let watch_ctx = Some(ConfigWatchCtx {
             working: PathBuf::from(key),
             data_dir: PathBuf::from(&args.data_dir),
             discovery,
