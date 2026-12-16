@@ -9727,13 +9727,19 @@ mod tests {
         fixed: bool,
     ) -> Harness {
         let data_dir = temp_data_dir(tag);
+        if let Some(value) = &config {
+            std::fs::write(
+                data_dir.join("crush.json"),
+                serde_json::to_string(value).expect("serialize config fixture"),
+            )
+            .expect("write config fixture");
+        }
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config,
+                config: None,
                 ..Default::default()
             })
             .expect("create workspace");
@@ -9760,14 +9766,20 @@ mod tests {
         permission_mode: &str,
     ) -> Harness {
         let data_dir = temp_data_dir(tag);
+        if let Some(value) = &config {
+            std::fs::write(
+                data_dir.join("crush.json"),
+                serde_json::to_string(value).expect("serialize config fixture"),
+            )
+            .expect("write config fixture");
+        }
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 permission_mode: permission_mode.to_string(),
-                config,
+                config: None,
                 ..Default::default()
             })
             .expect("create workspace");
@@ -16227,7 +16239,7 @@ mod tests {
     fn mock_config(base: &str) -> Value {
         serde_json::json!({
             "providers": {
-                "mock": {"type": "openai", "base_url": format!("{base}/v1"), "api_key": "mock-key"}
+                "mock": {"type": "completions", "base_url": format!("{base}/v1"), "api_key": "mock-key", "models": [{"id": "gpt-mock", "name": "GPT Mock", "context_window": 200000}]}
             },
             "models": {"large": {"model": "gpt-mock", "provider": "mock"}}
         })
@@ -16598,10 +16610,11 @@ mod tests {
 
     #[tokio::test]
     async fn copilot_custom_key_entry_mints_under_literal_kind() {
-        // Entry-id dispatch: a copilot entry carried under a
-        // custom map key (`id: "copilot"`) resolves as copilot
-        // and its expired token mints — the exchange dispatches
-        // on the literal kind, not the snapshot map key.
+        // Entry-id dispatch: a copilot entry (`id: "copilot"`)
+        // resolves as copilot and its expired token mints — the
+        // exchange dispatches on the literal kind. (File-mode
+        // load sets the entry id from the map key, Go parity, so
+        // the fixture keys the entry "copilot".)
         let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
@@ -16619,14 +16632,15 @@ mod tests {
         let (chat_base, chat_cap) = spawn_mock_upstream(200, COPILOT_CHAT_OK.to_string()).await;
         let config = serde_json::json!({
             "providers": {
-                "my-copilot": {
+                "copilot": {
                     "id": "copilot", "type": "completions",
                     "api_key": "stale-tok", "base_url": chat_base,
+                    "models": [{"id": "gpt-x", "name": "GPT X", "context_window": 200000}],
                     "oauth": {"access_token": "stale-tok", "refresh_token": "gh-tok",
                               "expires_in": 1800, "expires_at": 1}
                 }
             },
-            "models": {"large": {"model": "gpt-x", "provider": "my-copilot"}}
+            "models": {"large": {"model": "gpt-x", "provider": "copilot"}}
         });
         let injected: Arc<dyn Provider> = Arc::new(crate::provider::NotConfiguredProvider);
         let h = harness_with_config("copilot-mint-custom-key", injected, Some(config), false);
@@ -16647,8 +16661,8 @@ mod tests {
         assert_eq!(auth, Some("Bearer minted-tok"), "serves minted: {chat:?}");
         let snap = h.supervisor.config_snapshot_value();
         assert_eq!(
-            snap["providers"]["my-copilot"]["api_key"], "minted-tok",
-            "write-back lands under the custom map key: {snap}"
+            snap["providers"]["copilot"]["api_key"], "minted-tok",
+            "write-back lands under the map key: {snap}"
         );
     }
 
@@ -18294,7 +18308,7 @@ mod tests {
     fn budget_config(context_window: i64) -> Value {
         serde_json::json!({
             "models": {"large": {"model": "m1", "provider": "p1"}},
-            "providers": {"p1": {"id": "p1", "models": [
+            "providers": {"p1": {"id": "p1", "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1", "models": [
                 {"id": "m1", "name": "M1", "context_window": context_window}
             ]}},
             "options": {}
@@ -20869,13 +20883,19 @@ mod tests {
         prompts: std::collections::BTreeMap<String, String>,
     ) -> Harness {
         let data_dir = temp_data_dir(tag);
+        if let Some(value) = &config {
+            std::fs::write(
+                data_dir.join("crush.json"),
+                serde_json::to_string(value).expect("serialize config fixture"),
+            )
+            .expect("write config fixture");
+        }
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config,
+                config: None,
                 prompts,
                 ..Default::default()
             })
@@ -20925,7 +20945,7 @@ mod tests {
         let provider_dyn: Arc<dyn Provider> = provider.clone();
         let config = serde_json::json!({
             "models": {"large": {"model": "m1", "provider": "p1"}},
-            "providers": {"p1": {"system_prompt_prefix": "PREFIX-MARKER"}}
+            "providers": {"p1": {"system_prompt_prefix": "PREFIX-MARKER", "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1", "models": [{"id": "m1", "name": "M1", "context_window": 200000}]}}
         });
         let mut prompts = std::collections::BTreeMap::new();
         prompts.insert("summary".to_string(), custom_path.display().to_string());
@@ -20962,7 +20982,7 @@ mod tests {
         let provider_dyn: Arc<dyn Provider> = provider.clone();
         let config = serde_json::json!({
             "models": {"large": {"model": "m1", "provider": "p1"}},
-            "providers": {"p1": {"system_prompt_prefix": "TITLE-PREFIX-MARKER"}}
+            "providers": {"p1": {"system_prompt_prefix": "TITLE-PREFIX-MARKER", "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1", "models": [{"id": "m1", "name": "M1", "context_window": 200000}]}}
         });
         let h = harness_with_prompts(
             "compacttitleprefix",
@@ -22514,14 +22534,20 @@ mod tests {
         channels: Vec<String>,
     ) -> Harness {
         let data_dir = temp_data_dir(tag);
+        if let Some(value) = &config {
+            std::fs::write(
+                data_dir.join("crush.json"),
+                serde_json::to_string(value).expect("serialize config fixture"),
+            )
+            .expect("write config fixture");
+        }
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 permission_mode: permission_mode.to_string(),
-                config,
+                config: None,
                 channels,
                 ..Default::default()
             })

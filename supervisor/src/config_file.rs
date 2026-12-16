@@ -743,19 +743,6 @@ fn atomic_write_file_impl(
     }
 }
 
-/// Whether a `CRUSH_SUPERVISOR_CONFIG_FILE` value enables Rust
-/// file loading. Step-1b cutover (Task 3): the default is **on** —
-/// unset, empty, or unparseable enables file loading; only an
-/// explicit ParseBool false (`0`, `f`, `F`, `FALSE`, `false`,
-/// `False`) restores snapshot mode. Mirrors the Go gate in
-/// `internal/cmd/root.go`.
-pub fn config_file_mode_enabled_for_value(value: Option<&str>) -> bool {
-    match value {
-        None => true,
-        Some(v) => parse_go_bool(v).unwrap_or(true),
-    }
-}
-
 /// Removes `dotted_key` from the JSON config file at `path`
 /// atomically (same temp-file-plus-rename discipline and 0o600
 /// mode as [`write_config_field`]). Mirrors Go's
@@ -877,29 +864,6 @@ fn mutate_config_file_with_writer(
     })?;
     // Go `ConfigStore.atomicWrite` always writes 0o600.
     atomic_write_file_with_writer(path, &data, 0o600, writer)
-}
-
-/// The cutover switch from process env.
-pub fn config_file_mode_enabled() -> bool {
-    config_file_mode_enabled_for_value(
-        std::env::var("CRUSH_SUPERVISOR_CONFIG_FILE")
-            .ok()
-            .as_deref(),
-    )
-}
-
-/// The cutover switch for a workspace-create request: the
-/// client-sent `env` entries win when they name the variable;
-/// otherwise the supervisor process env decides.
-pub fn config_file_mode_enabled_for_workspace_env(env_entries: &[String]) -> bool {
-    for entry in env_entries {
-        if let Some((key, value)) = entry.split_once('=')
-            && key == "CRUSH_SUPERVISOR_CONFIG_FILE"
-        {
-            return config_file_mode_enabled_for_value(Some(value));
-        }
-    }
-    config_file_mode_enabled()
 }
 
 // --- Discovery helpers ---------------------------------------------------
@@ -2532,41 +2496,6 @@ mod tests {
         fx.write(&fx.working.join("crush.json"), r#"{"marker":"json-wins"}"#);
         let loaded = fx.load().expect("both files load");
         assert_eq!(marker(&loaded).as_deref(), Some("json-wins"));
-    }
-
-    #[test]
-    fn config_file_cutover_switch_values() {
-        for (value, expected) in [
-            // Step-1b cutover: default ON; only explicit false is off.
-            (None, true),
-            (Some(""), true),
-            (Some("0"), false),
-            (Some("false"), false),
-            (Some("False"), false),
-            (Some("FALSE"), false),
-            (Some("f"), false),
-            (Some("F"), false),
-            (Some("bogus"), true),
-            (Some("1"), true),
-            (Some("true"), true),
-            (Some("True"), true),
-            (Some("TRUE"), true),
-            (Some("t"), true),
-            (Some("T"), true),
-        ] {
-            assert_eq!(
-                config_file_mode_enabled_for_value(value),
-                expected,
-                "{value:?}"
-            );
-        }
-        // Client-sent env entries win over process env.
-        assert!(config_file_mode_enabled_for_workspace_env(&[
-            "CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()
-        ]));
-        assert!(!config_file_mode_enabled_for_workspace_env(&[
-            "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()
-        ]));
     }
 
     #[test]

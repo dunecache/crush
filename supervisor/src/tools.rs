@@ -7853,13 +7853,19 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("crush-sup-tools-{}-{tag}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create workspace dir");
+        if let Some(value) = &config {
+            std::fs::write(
+                dir.join("crush.json"),
+                serde_json::to_string(value).expect("serialize config fixture"),
+            )
+            .expect("write config fixture");
+        }
         let registry = Registry::new(dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config,
+                config: None,
                 skills,
                 ..Default::default()
             })

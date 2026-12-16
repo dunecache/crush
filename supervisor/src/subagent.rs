@@ -2889,13 +2889,19 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&data_dir).expect("create data dir");
+        if let Some(value) = &config {
+            std::fs::write(
+                data_dir.join("crush.json"),
+                serde_json::to_string(value).expect("serialize config fixture"),
+            )
+            .expect("write config fixture");
+        }
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config,
+                config: None,
                 ..Default::default()
             })
             .expect("create workspace");
@@ -3872,10 +3878,10 @@ mod tests {
         let (base, captured) = spawn_child_capture_server(gate.clone()).await;
         let config = serde_json::json!({
             "providers": {
-                "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
+                "mockprov": {"type": "completions", "api_key": "test-key", "base_url": base, "models": [{"id": "parent-model", "name": "Parent Model", "context_window": 200000}]}
             },
             "models": {
-                "large": {"model": "parent-model", "provider": "openai"}
+                "large": {"model": "parent-model", "provider": "mockprov"}
             },
         });
         assert!(
@@ -3888,13 +3894,16 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::write(
+            data_dir.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -3973,7 +3982,7 @@ mod tests {
             serde_json::json!({
                 "description": "effort child",
                 "prompt": "inspect the workspace",
-                "model": "openai/child-model#high",
+                "model": "mockprov/child-model#high",
             }),
         )
         .await;
@@ -4090,7 +4099,7 @@ mod tests {
                     "oauth": {"access_token": "stale-tok", "refresh_token": "gh-tok",
                               "expires_at": 1, "expires_in": 1800}
                 },
-                "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
+                "openai": {"type": "completions", "api_key": "test-key", "base_url": base}
             },
             "models": {
                 "large": {"model": "parent-model", "provider": "openai"}
@@ -4100,13 +4109,16 @@ mod tests {
         let data_dir =
             std::env::temp_dir().join(format!("crush-sup-copilot-mint-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::write(
+            data_dir.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -4319,7 +4331,7 @@ mod tests {
                     "oauth": {"access_token": "stale-tok", "refresh_token": "gh-tok",
                               "expires_at": future_exp, "expires_in": 1800}
                 },
-                "openai": {"type": "openai", "api_key": "test-key",
+                "openai": {"type": "completions", "api_key": "test-key",
                            "base_url": format!("http://{chat_addr}")}
             },
             "models": {
@@ -4330,13 +4342,16 @@ mod tests {
         let data_dir =
             std::env::temp_dir().join(format!("crush-sup-copilot-401-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::write(
+            data_dir.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -4429,8 +4444,8 @@ mod tests {
         .await;
         let config = serde_json::json!({
             "providers": {
-                "openai": {
-                    "type": "openai", "api_key": "test-key", "base_url": base,
+                "mockprov": {
+                    "type": "completions", "api_key": "test-key", "base_url": base,
                     "models": [
                         {"id": "parent-model", "context_window": parent_cw},
                         {"id": "child-model", "context_window": 10_000}
@@ -4438,7 +4453,7 @@ mod tests {
                 }
             },
             "models": {
-                "large": {"model": "parent-model", "provider": "openai"}
+                "large": {"model": "parent-model", "provider": "mockprov"}
             },
         });
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -4447,13 +4462,16 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::write(
+            data_dir.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let registry = Registry::new(data_dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -4557,7 +4575,7 @@ mod tests {
                 "description": "budget child",
                 "prompt": "inspect the workspace",
                 "sessionID": child_id,
-                "model": "openai/child-model",
+                "model": "mockprov/child-model",
             }),
         )
         .await;
@@ -4606,7 +4624,7 @@ mod tests {
                 "description": "budget child",
                 "prompt": "inspect the workspace",
                 "sessionID": child_id,
-                "model": "openai/unknown-model",
+                "model": "mockprov/unknown-model",
             }),
         )
         .await;
@@ -4641,7 +4659,7 @@ mod tests {
             serde_json::json!({
                 "description": "effort child",
                 "prompt": "inspect the workspace",
-                "model": "openai/child-model#high",
+                "model": "mockprov/child-model#high",
             }),
         )
         .await;
@@ -4654,7 +4672,7 @@ mod tests {
                 "description": "follow up",
                 "prompt": "continue differently",
                 "sessionID": child_id,
-                "model": "openai/other-model#low",
+                "model": "mockprov/other-model#low",
             }),
         )
         .await;
@@ -4747,7 +4765,7 @@ mod tests {
                 serde_json::json!({
                     "description": "effort child",
                     "prompt": "inspect the workspace",
-                    "model": "openai/child-model#high",
+                    "model": "mockprov/child-model#high",
                 }),
             )
             .await
@@ -4769,7 +4787,7 @@ mod tests {
                 "description": "competing follow up",
                 "prompt": "continue differently",
                 "sessionID": child_id,
-                "model": "openai/other-model#low",
+                "model": "mockprov/other-model#low",
             }),
         )
         .await;
@@ -6492,14 +6510,15 @@ mod tests {
             "plan".to_string(),
             agent_def("plan", &["read", "grep", "glob"]),
         );
+        std::fs::write(
+            data_dir.join("crush.json"),
+            r#"{"options":{"agents_paths":["agents"]},"providers":{"mockprov":{"type":"completions","api_key":"test-key","base_url":"http://127.0.0.1:9/v1","models":[{"id":"parent-model","name":"Parent Model","context_window":200000}]}},"models":{"large":{"model":"parent-model","provider":"mockprov"}}}"#,
+        )
+        .expect("write config fixture");
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({
-                    "options": {"agents_paths": ["agents"]},
-                })),
                 agents: Some(agents),
                 ..Default::default()
             })
@@ -6666,6 +6685,8 @@ mod tests {
             agent_def("plan", &["read", "grep", "glob"]),
         );
         let config = serde_json::json!({
+            "providers": {"mockprov": {"type": "completions", "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1", "models": [{"id": "parent-model", "name": "Parent Model", "context_window": 200000}]}},
+            "models": {"large": {"model": "parent-model", "provider": "mockprov"}},
             "mcp": {"mock": {
                 "type": "stdio",
                 "command": "python3",
@@ -6678,12 +6699,15 @@ mod tests {
             }},
             "options": {"agents_paths": ["agents"]},
         });
+        std::fs::write(
+            data_dir.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let ws = registry
             .create(crate::proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 agents: Some(agents),
                 ..Default::default()
             })

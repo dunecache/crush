@@ -3767,13 +3767,17 @@ async fn run_parent_delegation(
     }
     bodies.push(chat_text_sse("parent done"));
     let (base, captured) = spawn_mock_sequence(bodies).await;
-    // Parent snapshot: selected model with NO reasoning_effort field.
+    // Parent config: selected model with NO reasoning_effort field.
+    // A custom mock provider id: file-mode load overwrites a known
+    // catalog provider's (openai) type with the catalog's responses
+    // type; a custom entry keeps the completions wire shape these
+    // chat-completions captures assert.
     let config = serde_json::json!({
         "providers": {
-            "openai": {"type": "openai", "api_key": "test-key", "base_url": base}
+            "mockprov": {"type": "completions", "api_key": "test-key", "base_url": base, "models": [{"id": "parent-model", "name": "Parent Model", "context_window": 200000}]}
         },
         "models": {
-            "large": {"model": "parent-model", "provider": "openai"}
+            "large": {"model": "parent-model", "provider": "mockprov"}
         },
     });
     let nanos = std::time::SystemTime::now()
@@ -3785,17 +3789,18 @@ async fn run_parent_delegation(
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create data dir");
+    // File-mode fixture: the same providers/models shape the
+    // snapshot harness carried, as crush.json in the workspace dir.
+    std::fs::write(
+        dir.join("crush.json"),
+        serde_json::to_string(&config).expect("serialize config fixture"),
+    )
+    .expect("write config fixture");
     let registry = Registry::new(dir.clone());
     let ws = registry
         .create(proto::Workspace {
             path: dir.display().to_string(),
             client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-            config: Some(config),
-            // Pin snapshot mode regardless of process env/defaults:
-            // file mode (default since Task 3) would load crush.json
-            // from the fresh temp dir (no providers) and ignore the
-            // in-memory snapshot this harness relies on.
-            env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
             ..Default::default()
         })
         .expect("create workspace");
@@ -3826,13 +3831,13 @@ async fn run_parent_delegation(
 
 #[tokio::test]
 async fn subagent_effort_override_reaches_child_chat_request_only() {
-    // Parent delegates with `openai/child-model#high`: the recording server
+    // Parent delegates with `mockprov/child-model#high`: the recording server
     // must see parent (no effort) → child (`reasoning_effort: "high"` under
     // the override model) → parent (still no effort, child answer folded in).
     let input = serde_json::json!({
         "description": "effort child",
         "prompt": "inspect the workspace",
-        "model": "openai/child-model#high",
+        "model": "mockprov/child-model#high",
     });
     let (captures, rc) =
         run_parent_delegation("valid", input, Some(chat_text_sse("child answer"))).await;
@@ -3889,14 +3894,14 @@ async fn subagent_effort_override_reaches_child_chat_request_only() {
 
 #[tokio::test]
 async fn subagent_invalid_effort_override_errors_without_child_request() {
-    // `openai/child-model#ultra`: real resolution rejects the unknown effort
+    // `mockprov/child-model#ultra`: real resolution rejects the unknown effort
     // in the subagent tool (the stub/fixed path would skip this), the error
     // names the invalid value, and NO child provider request is ever sent —
     // only the two parent steps hit the server.
     let input = serde_json::json!({
         "description": "bad effort child",
         "prompt": "inspect the workspace",
-        "model": "openai/child-model#ultra",
+        "model": "mockprov/child-model#ultra",
     });
     let (captures, rc) = run_parent_delegation("invalid", input, None).await;
     assert!(!rc.cancelled && rc.error.is_empty(), "run ok: {rc:?}");

@@ -4199,13 +4199,16 @@ mod tests {
                 }
             }
         });
+        std::fs::write(
+            aux.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let registry = Registry::new(aux.clone());
         let ws = registry
             .create(proto::Workspace {
                 path: aux.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -4744,13 +4747,16 @@ mod tests {
         } else {
             AppState::new().with_registry(Registry::new(root.clone()))
         };
+        std::fs::write(
+            work.join("crush.json"),
+            serde_json::to_string(&config).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let ws = state
             .registry
             .create(proto::Workspace {
                 path: work.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(config),
                 ..Default::default()
             })
             .expect("create login test workspace");

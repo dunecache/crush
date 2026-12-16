@@ -2211,12 +2211,12 @@ mod tests {
         set("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "20000");
 
         let registry = Registry::new(root.clone());
+        std::fs::write(work.join("crush.json"), r#"{"providers":{}}"#)
+            .expect("write config fixture");
         let ws = registry
             .create(crate::proto::Workspace {
                 path: work.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({"providers":{}})),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -2348,12 +2348,12 @@ mod tests {
         set("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "20000");
 
         let registry = Registry::new(root.clone());
+        std::fs::write(work.join("crush.json"), r#"{"providers":{}}"#)
+            .expect("write config fixture");
         let ws = registry
             .create(crate::proto::Workspace {
                 path: work.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({"providers":{}})),
                 ..Default::default()
             })
             .expect("create workspace");
@@ -2509,12 +2509,12 @@ mod tests {
 
         let registry = Registry::new(root.clone());
         let flows = LoginFlows::new(registry.clone(), Broker::new());
+        std::fs::write(work.join("crush.json"), r#"{"providers":{}}"#)
+            .expect("write config fixture");
         let ws = registry
             .create(crate::proto::Workspace {
                 path: work.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({"providers":{}})),
                 ..Default::default()
             })
             .expect("create workspace");

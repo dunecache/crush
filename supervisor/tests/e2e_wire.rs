@@ -48,7 +48,6 @@ fn apply_config_isolation(cmd: &mut Command, seed_root: &std::path::Path) {
         .env("CRUSH_GLOBAL_DATA", seed_root.join("global-data"))
         .env("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
         .env_remove("CRUSH_DATA_DIR")
-        .env_remove("CRUSH_SUPERVISOR_CONFIG_FILE")
         .env_remove("CRUSH_DISABLE_DEFAULT_PROVIDERS")
         .env_remove("CRUSH_SKILLS_DIR")
         .env_remove("CRUSH_AGENTS_DIR")
@@ -80,25 +79,6 @@ impl Server {
             ("CRUSH_SUPERVISOR_STUB", "1"),
             ("CRUSH_SUPERVISOR_STUB_SCRIPT", script_json),
             ("CRUSH_SUPERVISOR_STUB_DELAY_MS", delay_s.as_str()),
-        ])
-    }
-
-    /// Snapshot-mode spawn for tests whose subject is carried-config
-    /// echo semantics (pre-flip wire contract): pins
-    /// CRUSH_SUPERVISOR_CONFIG_FILE=0 in the supervisor process env
-    /// so create payloads are the config source, deterministically
-    /// on any machine.
-    fn spawn_snapshot() -> Server {
-        Server::spawn_with_envs(&[("CRUSH_SUPERVISOR_CONFIG_FILE", "0")])
-    }
-
-    fn spawn_stub_snapshot(script_json: &str, delay_ms: u64) -> Server {
-        let delay_s = delay_ms.to_string();
-        Server::spawn_with_envs(&[
-            ("CRUSH_SUPERVISOR_STUB", "1"),
-            ("CRUSH_SUPERVISOR_STUB_SCRIPT", script_json),
-            ("CRUSH_SUPERVISOR_STUB_DELAY_MS", delay_s.as_str()),
-            ("CRUSH_SUPERVISOR_CONFIG_FILE", "0"),
         ])
     }
 
@@ -454,6 +434,14 @@ fn unknown_route_answers_501_json() {
 const CLIENT_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 const CLIENT_ID_2: &str = "550e8400-e29b-41d4-a716-446655440001";
 
+/// Writes `config` as the workspace's crush.json fixture (the
+/// file-mode config source at `server.data_dir`, the path these
+/// tests create at) before workspace create.
+fn write_workspace_config_fixture(server: &Server, config: &serde_json::Value) {
+    std::fs::write(server.data_dir.join("crush.json"), config.to_string())
+        .expect("write workspace crush.json fixture");
+}
+
 fn create_workspace(server: &Server, path: &str, client_id: &str) -> (u16, serde_json::Value) {
     let body = format!(
         r#"{{"path":{path:?},"client_id":{client_id:?},"config":{{"options":{{"retry_max_attempts":1}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
@@ -531,14 +519,24 @@ fn shutdown_if_idle_is_409_until_registry_drains() {
 
 #[test]
 fn workspace_create_get_and_first_wins_duplicate() {
-    let mut server = Server::spawn_snapshot();
+    let mut server = Server::spawn();
+    write_workspace_config_fixture(
+        &server,
+        &serde_json::json!({"options": {"retry_max_attempts": 1}}),
+    );
     let path = server.data_dir.display().to_string();
 
     let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
     assert_eq!(status, 200, "create workspace: {ws}");
     let ws_id = ws["id"].as_str().expect("ws id").to_string();
     assert!(!ws_id.is_empty());
-    assert_eq!(ws["agents"]["coder"]["id"], "coder", "agents echoed: {ws}");
+    // File-mode create: the loaded crush.json fixture is the
+    // config source (retry_max_attempts arrives from disk, not
+    // from the carried create payload the helper still sends).
+    assert_eq!(
+        ws["config"]["options"]["retry_max_attempts"], 1,
+        "fixture config loaded: {ws}"
+    );
 
     let get_path = format!("/v1/workspaces/{ws_id}");
     let (status, body) = http(&server, "GET", &get_path, None).expect("get ws");
@@ -799,7 +797,11 @@ fn workspace_session_and_messages_round_trip() {
 
 #[test]
 fn workspace_config_set_get_remove_and_model() {
-    let mut server = Server::spawn_snapshot();
+    let mut server = Server::spawn();
+    write_workspace_config_fixture(
+        &server,
+        &serde_json::json!({"options": {"retry_max_attempts": 1}}),
+    );
     let path = server.data_dir.display().to_string();
     let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
     assert_eq!(status, 200, "create workspace: {ws}");
@@ -4417,14 +4419,16 @@ fn agent_retry_publishes_agent_retry_event_and_exhausts_once() {
     // retry budget of 2 the supervisor must publish an agent_retry
     // status for attempt 1, clear it on attempt 2, and surface the
     // provider error exactly once when the budget is exhausted.
-    let mut server = Server::spawn_stub_snapshot(
+    let mut server = Server::spawn_stub(
         r#"[{"error":{"status":429,"message":"rate limited","headers":{"retry-after-ms":"1"}}}]"#,
         0,
     );
-    let path = server.data_dir.display().to_string();
-    let body = format!(
-        r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"config":{{"options":{{"retry_max_attempts":2}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    write_workspace_config_fixture(
+        &server,
+        &serde_json::json!({"options": {"retry_max_attempts": 2}}),
     );
+    let path = server.data_dir.display().to_string();
+    let body = format!(r#"{{"path":{path:?},"client_id":{CLIENT_ID:?}}}"#);
     let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
     assert_eq!(status, 200, "create workspace: {resp}");
     let ws_id = json(&resp)["id"].as_str().expect("ws id").to_string();
@@ -4802,11 +4806,13 @@ fn agent_endpoints_validation_info_init_main_background() {
 
 #[test]
 fn agent_update_and_default_small_model_endpoints() {
-    let mut server = Server::spawn_stub_snapshot(r#"["ok",{"finish":"end_turn"}]"#, 0);
-    let path = server.data_dir.display().to_string();
-    let body = format!(
-        r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"config":{{"models":{{"large":{{"provider":"mock","model":"gpt-large"}},"small":{{"provider":"mock","model":"gpt-small"}}}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+    let mut server = Server::spawn_stub(r#"["ok",{"finish":"end_turn"}]"#, 0);
+    write_workspace_config_fixture(
+        &server,
+        &serde_json::json!({"models": {"large": {"provider": "mock", "model": "gpt-large"}, "small": {"provider": "mock", "model": "gpt-small"}}}),
     );
+    let path = server.data_dir.display().to_string();
+    let body = format!(r#"{{"path":{path:?},"client_id":{CLIENT_ID:?}}}"#);
     let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
     assert_eq!(status, 200, "create workspace: {resp}");
     let ws_id = json(&resp)["id"].as_str().expect("ws id").to_string();
@@ -6498,7 +6504,7 @@ fn mcp_management_surface_states_prompts_resources_and_errors() {
     {
         return;
     }
-    let mut server = Server::spawn_snapshot();
+    let mut server = Server::spawn();
     let path = server.data_dir.display().to_string();
     let config = serde_json::json!({
         "mcp": {
@@ -6512,6 +6518,7 @@ fn mcp_management_surface_states_prompts_resources_and_errors() {
         },
         "options": {"retry_max_attempts": 1},
     });
+    write_workspace_config_fixture(&server, &config);
     let (status, ws) = create_workspace_with_mcp(&server, &path, CLIENT_ID, &config);
     assert_eq!(status, 200, "create workspace: {ws}");
     let ws_id = ws["id"].as_str().expect("ws id").to_string();
@@ -6819,7 +6826,8 @@ fn mcp_toggles_config_start_and_repository_disabled() {
     {
         return;
     }
-    let mut server = Server::spawn_snapshot();
+    let mut server = Server::spawn();
+    write_workspace_config_fixture(&server, &mcp_mock_only_config());
     let path = server.data_dir.display().to_string();
     let (status, ws) =
         create_workspace_with_mcp(&server, &path, CLIENT_ID, &mcp_mock_only_config());

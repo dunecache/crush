@@ -891,27 +891,14 @@ impl Registry {
         let client_id = validate_client_id(&args.client_id)?;
         let key = resolve_key(&args.path);
 
-        // The carried config snapshot is validated before the
-        // duplicate-create first-wins join below, mirroring Go's
-        // load-time `ValidateHooks` (`internal/config/load.go:287`):
-        // a duplicate create carrying a different snapshot with an
-        // invalid hook matcher regex fails loudly with the same
-        // `InvalidConfig` error as a fresh create (which revalidates
-        // the same snapshot in `create_slow` — same function, so the
-        // two checks cannot disagree) instead of silently joining
-        // and discarding the bad snapshot. Bounded impact noted in
-        // review: the discarded snapshot was never stored or fired,
-        // the Go client pre-validates, and the gate's runtime
-        // skip-with-warning is the backstop — but loud admission
-        // beats a silent 200. Valid duplicates still join
-        // first-wins unchanged, snapshot discarded as before.
-        // Step 1a cutover: in file mode the carried snapshot is
-        // ignored entirely (the Rust loader validates the files
-        // it loads), so it is not pre-validated here either.
-        let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
-        let carried = ConfigSnapshot::new(args.config.clone());
-        if !file_mode && let Err(msg) = crate::gate::validate_hook_matchers(carried.as_value()) {
-            return Err(RegistryError::InvalidConfig(msg));
+        // Carried config snapshot: accepted for wire
+        // compatibility and ignored — workspace create always
+        // loads crush.json from disk (the Rust loader validates
+        // the files it loads, including hook matchers).
+        if args.config.as_ref().is_some_and(|c| !c.is_null()) {
+            eprintln!(
+                "Ignoring carried config snapshot in workspace create; loading config from files"
+            );
         }
 
         let mut arms: Vec<HoldTimerArm> = Vec::new();
@@ -969,58 +956,44 @@ impl Registry {
         client_id: &str,
         key: &str,
     ) -> (Result<proto::Workspace, RegistryError>, Vec<HoldTimerArm>) {
-        // Config source selection (step 1a cutover): file mode
-        // (`CRUSH_SUPERVISOR_CONFIG_FILE=1`) loads and validates
-        // crush.json from disk here and ignores any carried
-        // snapshot; the default snapshot mode keeps the carried
-        // snapshot, validated before anything is admitted,
-        // mirroring Go's load-time `ValidateHooks`
-        // (`internal/config/load.go:287`): an invalid hook matcher
-        // regex fails the create loudly, naming the bad pattern,
-        // rather than reaching the gate. The Go client pre-validates
-        // its own config; this guards direct proto entry.
+        // Config source: always load and validate crush.json
+        // from disk here. Any carried snapshot on the request was
+        // accepted-and-ignored in `create`; the loader's
+        // validators (hook matchers included, Go `ValidateHooks`
+        // parity) fail the create loudly on invalid config.
         let mut effective_args = args.clone();
-        let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
         let mut watch_ctx: Option<ConfigWatchCtx> = None;
         let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let config = if file_mode {
-            let discovery = crate::config_file::DiscoveryEnv::from_process_env();
-            let enrich = crate::config_enrich::EnrichEnv::from_process(&args.env, &discovery);
-            let loaded = match crate::config_enrich::load_workspace_config_enriched(
-                Path::new(key),
-                Path::new(&args.data_dir),
-                &discovery,
-                &enrich,
-                &HashMap::new(),
-                true,
-            ) {
-                Ok(loaded) => loaded,
-                Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
-            };
-            for warning in &loaded.warnings {
-                eprintln!("Config warning: {warning}");
-            }
-            watch_ctx = Some(ConfigWatchCtx {
-                working: PathBuf::from(key),
-                data_dir: PathBuf::from(&args.data_dir),
-                discovery,
-                enrich,
-                discovered_paths: loaded.discovered_paths.clone(),
-                fingerprint: crate::config_file::fingerprint_paths(&loaded.discovered_paths),
-                pinned_models: pinned_models.clone(),
-            });
-            // (pinned_models Arc shared with the Workspace below)
-            effective_args.config = Some(loaded.value.clone());
-            effective_args.agents = loaded.agents.clone();
-            ConfigSnapshot::from_value(loaded.value)
-        } else {
-            let config = ConfigSnapshot::new(args.config.clone());
-            if let Err(msg) = crate::gate::validate_hook_matchers(config.as_value()) {
-                return (Err(RegistryError::InvalidConfig(msg)), Vec::new());
-            }
-            config
+        let discovery = crate::config_file::DiscoveryEnv::from_process_env();
+        let enrich = crate::config_enrich::EnrichEnv::from_process(&args.env, &discovery);
+        let loaded = match crate::config_enrich::load_workspace_config_enriched(
+            Path::new(key),
+            Path::new(&args.data_dir),
+            &discovery,
+            &enrich,
+            &HashMap::new(),
+            true,
+        ) {
+            Ok(loaded) => loaded,
+            Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
         };
+        for warning in &loaded.warnings {
+            eprintln!("Config warning: {warning}");
+        }
+        watch_ctx = Some(ConfigWatchCtx {
+            working: PathBuf::from(key),
+            data_dir: PathBuf::from(&args.data_dir),
+            discovery,
+            enrich,
+            discovered_paths: loaded.discovered_paths.clone(),
+            fingerprint: crate::config_file::fingerprint_paths(&loaded.discovered_paths),
+            pinned_models: pinned_models.clone(),
+        });
+        // (pinned_models Arc shared with the Workspace below)
+        effective_args.config = Some(loaded.value.clone());
+        effective_args.agents = loaded.agents.clone();
+        let config = ConfigSnapshot::from_value(loaded.value);
         // Per-workspace data directory (Go parity: `config.Init`
         // resolves it from the workspace path, the client's
         // `--data-dir`, and the config snapshot). Opening goes
@@ -2664,12 +2637,10 @@ mod tests {
     }
 
     #[test]
-    fn config_file_mode_create_loads_from_disk_snapshot_mode_unchanged() {
-        // Step 1a cutover: with CRUSH_SUPERVISOR_CONFIG_FILE=1 (sent
-        // in the create request env), workspace create loads
-        // crush.json from disk and ignores any carried snapshot;
-        // with the switch off (the default), the carried snapshot
-        // stays the source of truth, unchanged.
+    fn config_file_mode_create_loads_from_disk_ignores_carried_snapshot() {
+        // Workspace create always loads crush.json from disk; a
+        // carried config snapshot on the request is accepted for
+        // wire compatibility and ignored.
         use std::sync::Mutex;
         static ENV_LOCK: Mutex<()> = Mutex::new(());
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2693,7 +2664,6 @@ mod tests {
             "CRUSH_GLOBAL_CONFIG",
             "CRUSH_GLOBAL_DATA",
             "CRUSH_DATA_DIR",
-            "CRUSH_SUPERVISOR_CONFIG_FILE",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -2704,43 +2674,23 @@ mod tests {
         set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
         set("CRUSH_GLOBAL_DATA", &root.join("global-data"));
         unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
-        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
 
         let client_id = "550e8400-e29b-41d4-a716-446655440000";
         let registry = Registry::new(PathBuf::new());
 
-        // Explicit =0 restores snapshot mode: carried snapshot wins.
+        // Carried snapshot is accepted and ignored: disk wins.
         let created = registry
             .create(proto::Workspace {
                 path: project.display().to_string(),
                 client_id: client_id.to_string(),
                 config: Some(serde_json::json!({"marker": "from-snapshot"})),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 ..Default::default()
             })
-            .expect("snapshot-mode create");
-        assert_eq!(
-            created.config.as_ref().and_then(|c| c.get("marker")),
-            Some(&serde_json::json!("from-snapshot"))
-        );
-        registry
-            .delete(&created.id, client_id)
-            .expect("delete snapshot-mode workspace");
-
-        // Switch on: disk wins, carried snapshot ignored.
-        let created = registry
-            .create(proto::Workspace {
-                path: project.display().to_string(),
-                client_id: client_id.to_string(),
-                config: Some(serde_json::json!({"marker": "from-snapshot"})),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()],
-                ..Default::default()
-            })
-            .expect("file-mode create");
+            .expect("carried-snapshot create");
         assert_eq!(
             created.config.as_ref().and_then(|c| c.get("marker")),
             Some(&serde_json::json!("from-disk")),
-            "file mode must load crush.json from disk: {:?}",
+            "carried snapshot must be ignored: {:?}",
             created.config
         );
         assert_eq!(
@@ -2752,13 +2702,11 @@ mod tests {
                 .and_then(Value::as_str),
             Some(project.join(".crush").display().to_string()).as_deref()
         );
-
         registry
             .delete(&created.id, client_id)
-            .expect("delete file-mode workspace");
+            .expect("delete carried-snapshot workspace");
 
-        // Step-1b cutover flip: no env entry at all now defaults to
-        // file mode (disk wins over the carried snapshot).
+        // Snapshot-free create loads the same file.
         let created = registry
             .create(proto::Workspace {
                 path: project.display().to_string(),
@@ -2809,7 +2757,6 @@ mod tests {
             "CRUSH_GLOBAL_CONFIG",
             "CRUSH_GLOBAL_DATA",
             "CRUSH_DATA_DIR",
-            "CRUSH_SUPERVISOR_CONFIG_FILE",
             "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
         ];
         let saved: Vec<(&str, Option<String>)> =
@@ -2821,7 +2768,6 @@ mod tests {
         set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
         set("CRUSH_GLOBAL_DATA", &root.join("global-data"));
         unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
-        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
         // Offline-deterministic: embedded catalog, no sync fetch stall.
         unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
 
@@ -2832,7 +2778,6 @@ mod tests {
             .create(proto::Workspace {
                 path: project.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()],
                 ..Default::default()
             })
             .expect("file-mode create spawns watcher");
@@ -2963,7 +2908,6 @@ mod tests {
             "CRUSH_GLOBAL_CONFIG",
             "CRUSH_GLOBAL_DATA",
             "CRUSH_DATA_DIR",
-            "CRUSH_SUPERVISOR_CONFIG_FILE",
             "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
             "TESTAI_API_KEY",
             "CATWALK_URL",
@@ -2978,7 +2922,6 @@ mod tests {
         set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
         set("CRUSH_GLOBAL_DATA", &global_data);
         unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
-        unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
         unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
         unsafe { std::env::set_var("TESTAI_API_KEY", "sekrit") };
         // Loopback discard endpoint: any catalog/hyper fetch that
@@ -2993,7 +2936,6 @@ mod tests {
             .create(proto::Workspace {
                 path: project.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=1".to_string()],
                 ..Default::default()
             })
             .expect("file-mode create");
@@ -3126,7 +3068,7 @@ mod tests {
                 client_id: client_id.to_string(),
                 env: vec![
                     "SECRET=hunter2".to_string(),
-                    "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string(),
+                    "CRUSH_TEST_CREATOR_ENV=0".to_string(),
                 ],
                 ..Default::default()
             })
@@ -3149,7 +3091,7 @@ mod tests {
                 client_id: client_id.to_string(),
                 env: vec![
                     "OTHER=1".to_string(),
-                    "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string(),
+                    "CRUSH_TEST_CREATOR_ENV=0".to_string(),
                 ],
                 ..Default::default()
             })
@@ -3162,7 +3104,7 @@ mod tests {
             ws.proto.env,
             vec![
                 "SECRET=hunter2".to_string(),
-                "CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()
+                "CRUSH_TEST_CREATOR_ENV=0".to_string()
             ]
         );
         drop(inner);
@@ -3173,8 +3115,8 @@ mod tests {
     #[test]
     fn hook_matcher_invalid_pattern_rejected_at_create_and_config_set() {
         // Go ValidateHooks parity: an invalid hook matcher fails
-        // loudly at ingestion (workspace create carrying a config
-        // snapshot, and `config/set`), naming the bad pattern,
+        // loudly at ingestion (file-mode workspace create loading
+        // crush.json, and `config/set`), naming the bad pattern,
         // instead of being stored silently to fail (or skip) at
         // gate time.
         let dir = std::env::temp_dir().join(format!(
@@ -3188,12 +3130,15 @@ mod tests {
         let bad_hooks = serde_json::json!({
             "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
         });
+        std::fs::write(
+            dir.join("crush.json"),
+            serde_json::to_string(&bad_hooks).expect("serialize config fixture"),
+        )
+        .expect("write config fixture");
         let create_err = registry
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(bad_hooks),
                 ..Default::default()
             })
             .expect_err("invalid matcher must fail workspace create");
@@ -3202,14 +3147,15 @@ mod tests {
             "error names the bad pattern: {create_err}"
         );
 
+        std::fs::write(
+            dir.join("crush.json"),
+            r#"{"hooks":{"PreToolUse":[{"command":"echo ok","matcher":"^shell$"}]}}"#,
+        )
+        .expect("write config fixture");
         let created = registry
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({
-                    "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
-                })),
                 ..Default::default()
             })
             .expect("valid matcher creates");
@@ -3242,72 +3188,66 @@ mod tests {
     }
 
     #[test]
-    fn hook_matcher_duplicate_create_validates_before_join() {
-        // The duplicate-create first-wins join must not bypass
-        // hook-matcher validation: a duplicate create carrying a
-        // different snapshot with an invalid matcher fails loudly
-        // with the same InvalidConfig shape as a fresh create, and
-        // the existing workspace is untouched. A duplicate create
-        // with a valid (even different) snapshot still joins
-        // first-wins unchanged.
+    fn hook_matcher_duplicate_create_joins_first_wins_without_reload() {
+        // File-mode create: hook-matcher validation happens in the
+        // file loader on fresh creates. A duplicate create joins
+        // first-wins without reloading crush.json, so a disk edit
+        // (valid or invalid) does not disturb the live workspace;
+        // the config watcher owns reload admission and keeps
+        // last-good on invalid edits.
         let dir = std::env::temp_dir().join(format!(
             "crush-sup-hookmatcherdup-{}-{}",
             std::process::id(),
             new_uuid()
         ));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
+        std::fs::write(
+            dir.join("crush.json"),
+            r#"{"hooks":{"PreToolUse":[{"command":"echo ok","matcher":"^shell$"}]}}"#,
+        )
+        .expect("write config fixture");
         let registry = Registry::new(PathBuf::new());
         let client_id = "550e8400-e29b-41d4-a716-446655440003";
         let created = registry
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({
-                    "hooks": {"PreToolUse": [{"command": "echo ok", "matcher": "^shell$"}]}
-                })),
                 ..Default::default()
             })
             .expect("valid matcher creates");
 
-        // Duplicate create with an invalid matcher: refused before
-        // the join, naming the bad pattern.
-        let dup_err = registry
+        // Disk edit introducing an invalid matcher: the duplicate
+        // create still joins first-wins (no reload on the join
+        // path), and the live workspace is untouched.
+        std::fs::write(
+            dir.join("crush.json"),
+            r#"{"hooks":{"PreToolUse":[{"command":"echo x","matcher":"["}]}}"#,
+        )
+        .expect("rewrite config fixture");
+        let dup = registry
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({
-                    "hooks": {"PreToolUse": [{"command": "echo x", "matcher": "["}]}
-                })),
                 ..Default::default()
             })
-            .expect_err("duplicate create with invalid matcher must fail");
-        assert!(
-            matches!(&dup_err, RegistryError::InvalidConfig(_)),
-            "expected InvalidConfig, got {dup_err}"
-        );
-        assert!(
-            dup_err.to_string().contains('['),
-            "error names the bad pattern: {dup_err}"
-        );
-        // The existing workspace is untouched: still the only
-        // workspace, still holding the original valid hook.
+            .expect("duplicate create joins without reload");
+        assert_eq!(dup.id, created.id);
         assert_eq!(registry.list().len(), 1, "no duplicate workspace");
         let got = registry.get(&created.id).expect("get workspace");
         let cfg = got.config.expect("config present");
         assert_eq!(cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$");
 
-        // Duplicate create with a valid but different snapshot
-        // still joins first-wins: same id, original config kept.
+        // Duplicate create after a valid (but different) disk edit
+        // also joins first-wins: same id, original config kept.
+        std::fs::write(
+            dir.join("crush.json"),
+            r#"{"hooks":{"PreToolUse":[{"command":"echo y","matcher":"(?i)SHELL"}]}}"#,
+        )
+        .expect("rewrite config fixture");
         let dup = registry
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: client_id.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({
-                    "hooks": {"PreToolUse": [{"command": "echo y", "matcher": "(?i)SHELL"}]}
-                })),
                 ..Default::default()
             })
             .expect("valid duplicate create joins");
@@ -3315,7 +3255,7 @@ mod tests {
         let cfg = dup.config.expect("config present");
         assert_eq!(
             cfg["hooks"]["PreToolUse"][0]["matcher"], "^shell$",
-            "first-wins snapshot is kept"
+            "first-wins config is kept"
         );
         assert_eq!(registry.list().len(), 1, "no duplicate workspace");
         registry.shutdown_all();
@@ -3363,7 +3303,6 @@ mod tests {
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: LIFECYCLE_CLIENT.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 ..Default::default()
             })
             .expect("create lifecycle workspace")
@@ -3616,7 +3555,6 @@ mod tests {
             reg_b.create(proto::Workspace {
                 path: dir_b.display().to_string(),
                 client_id: CLIENT_B.to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 ..Default::default()
             })
         });
@@ -3812,15 +3750,16 @@ mod tests {
             new_uuid()
         ));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
+        std::fs::write(
+            dir.join("crush.json"),
+            r#"{"mcp":{"remote":{"type":"http","url":"http://127.0.0.1:9/mcp","oauth":true}}}"#,
+        )
+        .expect("write config fixture");
         let registry = Registry::new(PathBuf::new());
         let created = registry
             .create(proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440003".to_string(),
-                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
-                config: Some(serde_json::json!({
-                    "mcp": {"remote": {"type": "http", "url": "http://127.0.0.1:9/mcp", "oauth": true}}
-                })),
                 ..Default::default()
             })
             .expect("create workspace");
