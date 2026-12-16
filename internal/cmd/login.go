@@ -311,6 +311,13 @@ func loginSuccessMessage(providerID string) string {
 func thinLogin(ctx context.Context, c *client.Client, workspaceID, provider string, force bool, out io.Writer, openURL func(string) error) error {
 	resp, err := c.LoginInitiate(ctx, workspaceID, provider, force)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Ctrl-C raced the initiation: the flow may exist
+			// server-side, so abandon it best-effort on a fresh
+			// context instead of orphaning the pending slot.
+			_ = c.LoginCancel(context.Background(), workspaceID, provider)
+			return ctx.Err()
+		}
 		return err
 	}
 	switch resp.Status {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/crush/internal/client"
 	"github.com/stretchr/testify/require"
@@ -141,6 +142,50 @@ func TestThinLoginAlreadyLoggedIn(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(out.String(), "You are already logged in to xAI with a Grok account.\nUse --force to re-authenticate.\n"), "output: %q", out.String())
+}
+
+// TestThinLoginCancelDuringInitiateCancelsServerSide checks the
+// Ctrl-C-during-initiation path: the client abandons the
+// possibly-started server flow best-effort and returns the
+// context error.
+func TestThinLoginCancelDuringInitiateCancelsServerSide(t *testing.T) {
+	t.Parallel()
+
+	var cancels atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/workspaces/ws1/login/copilot":
+			// Slow initiation: the context cancels first.
+			time.Sleep(300 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"status":"pending","provider":"copilot","flow_id":"f1","url":"https://github.com/login/device","user_code":"ABCD-1234"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/workspaces/ws1/login/copilot/cancel":
+			cancels.Add(1)
+			_, _ = w.Write([]byte(`{"status":"cancelled","provider":"copilot"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"unexpected"}`))
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	var out bytes.Buffer
+	err := thinLogin(
+		ctx,
+		thinTestClient(t, srv),
+		"ws1",
+		"copilot",
+		false,
+		&out,
+		func(string) error { return nil },
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, int64(1), cancels.Load(), "server-side flow abandoned")
 }
 
 // TestThinLoginFailedReturnsServerError checks a failed flow

@@ -59,7 +59,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, oneshot};
 
 use crate::broker::Broker;
-use crate::config_file::{DiscoveryEnv, remove_config_field, write_config_field};
+use crate::config_file::{
+    DiscoveryEnv, remove_config_field, write_config_field, write_config_fields,
+};
 use crate::oauth_exchange::{
     COPILOT_CLIENT_ID, OPENAI_CLIENT_ID, OPENAI_ISSUER, XAI_CLIENT_ID, copilot_exchange,
     copilot_refresh_token_from_disk, exchange_authorization_code, form_encode, go_quote_str,
@@ -235,6 +237,7 @@ enum FlowState {
     Completing,
     Complete,
     Failed(String),
+    Cancelled,
 }
 
 impl FlowState {
@@ -243,12 +246,30 @@ impl FlowState {
             FlowState::Pending | FlowState::Completing => "pending",
             FlowState::Complete => "complete",
             FlowState::Failed(_) => "failed",
+            FlowState::Cancelled => "cancelled",
         }
     }
     fn is_terminal(&self) -> bool {
-        matches!(self, FlowState::Complete | FlowState::Failed(_))
+        matches!(
+            self,
+            FlowState::Complete | FlowState::Failed(_) | FlowState::Cancelled
+        )
     }
 }
+
+/// Outcome of a completion attempt, reported to the caller as the
+/// entry's ACTUAL terminal state (claim-wins arbitration: losers
+/// observe the winner's outcome, never a fabricated success).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompleteOutcome {
+    Complete,
+    Failed(String),
+    Cancelled,
+}
+
+/// Sentinel error text carrying a gated cancel out of the persist
+/// block (compared by equality, never surfaced to clients).
+const CANCELLED_MARKER: &str = "\u{1}login-cancelled";
 
 #[derive(Debug, Clone, Default)]
 struct CallbackQuery {
@@ -262,6 +283,9 @@ struct FlowEntry {
     id: String,
     kind: ProviderKind,
     state: Mutex<FlowState>,
+    /// Woken on every state transition so completion losers
+    /// re-check promptly (claim-wins arbitration waits).
+    state_notify: Notify,
     cancelled: AtomicBool,
     cancel_notify: Notify,
     browser_tx: Mutex<Option<oneshot::Sender<CallbackQuery>>>,
@@ -279,6 +303,7 @@ impl FlowEntry {
             id,
             kind,
             state: Mutex::new(FlowState::Pending),
+            state_notify: Notify::new(),
             cancelled: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             browser_tx: Mutex::new(None),
@@ -288,6 +313,49 @@ impl FlowEntry {
     }
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Drop guard for a reserved single-flight slot (fix round 1,
+/// mirroring prompt_service's pending-guard pattern): if the
+/// initiate future is dropped before the poll/listener tasks are
+/// spawned (client disconnect mid-initiation), the reservation
+/// is released — entry cancelled and evicted — instead of
+/// blocking re-login with a phantom pending slot until restart.
+/// Disarmed on every normal return path once ownership passes
+/// to the spawned tasks (or the flow completes synchronously).
+struct LoginReserveGuard {
+    flows: LoginFlows,
+    workspace_id: String,
+    persisted: &'static str,
+    entry: Arc<FlowEntry>,
+    armed: bool,
+}
+
+impl LoginReserveGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LoginReserveGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.entry.cancelled.store(true, Ordering::SeqCst);
+        self.entry.cancel_notify.notify_waiters();
+        if let Ok(mut state) = self.entry.state.try_lock()
+            && matches!(&*state, FlowState::Pending)
+        {
+            *state = FlowState::Cancelled;
+        }
+        if let Ok(mut paste) = self.entry.paste.try_lock() {
+            *paste = None;
+        }
+        self.entry.state_notify.notify_waiters();
+        self.flows
+            .remove_entry(&self.workspace_id, self.persisted, &self.entry);
     }
 }
 
@@ -403,6 +471,13 @@ impl LoginFlows {
             }
             map.insert(key, entry.clone());
         }
+        let mut guard = LoginReserveGuard {
+            flows: self.clone(),
+            workspace_id: workspace_id.to_string(),
+            persisted,
+            entry: entry.clone(),
+            armed: true,
+        };
         // Copilot desktop-token shortcut (Go `loginCopilot`):
         // a disk GitHub token mints directly, before any device
         // prompt; mint failure is terminal for this initiation
@@ -410,27 +485,33 @@ impl LoginFlows {
         if kind == ProviderKind::Copilot
             && let Some(disk_token) = copilot_refresh_token_from_disk()
         {
-            return match copilot_exchange(&disk_token).await {
-                Ok(token) => match self.complete_token(&entry, workspace_id, token).await {
-                    Ok(()) => Ok(LoginInitiateResponse {
-                        status: "complete".to_string(),
-                        provider: persisted.to_string(),
-                        flow_id: Some(entry.id.clone()),
-                        url: None,
-                        auth_url: None,
-                        user_code: None,
-                        instructions: None,
-                        message: Some(
-                            "Found existing GitHub Copilot token on disk. Using it to authenticate..."
-                                .to_string(),
-                        ),
-                        expires_in: None,
-                    }),
-                    Err(e) => {
-                        self.remove_entry(workspace_id, persisted, &entry);
-                        Err(LoginError::Upstream(e))
+            let outcome = match copilot_exchange(&disk_token).await {
+                Ok(token) => {
+                    let outcome = self.complete_token(&entry, workspace_id, token).await;
+                    match outcome {
+                        CompleteOutcome::Complete => Ok(LoginInitiateResponse {
+                            status: "complete".to_string(),
+                            provider: persisted.to_string(),
+                            flow_id: Some(entry.id.clone()),
+                            url: None,
+                            auth_url: None,
+                            user_code: None,
+                            instructions: None,
+                            message: Some(
+                                "Found existing GitHub Copilot token on disk. Using it to authenticate..."
+                                    .to_string(),
+                            ),
+                            expires_in: None,
+                        }),
+                        CompleteOutcome::Failed(msg) => {
+                            self.remove_entry(workspace_id, persisted, &entry);
+                            Err(LoginError::Upstream(msg))
+                        }
+                        CompleteOutcome::Cancelled => {
+                            Err(LoginError::Upstream("authentication canceled".to_string()))
+                        }
                     }
-                },
+                }
                 Err(inner) => {
                     self.remove_entry(workspace_id, persisted, &entry);
                     Err(LoginError::Upstream(format!(
@@ -438,14 +519,19 @@ impl LoginFlows {
                     )))
                 }
             };
+            guard.disarm();
+            return outcome;
         }
         let start = match self.start_upstream(&entry, workspace_id, kind).await {
             Ok(info) => info,
             Err(e) => {
                 self.remove_entry(workspace_id, persisted, &entry);
+                guard.disarm();
                 return Err(LoginError::Upstream(e));
             }
         };
+        // Poll/listener tasks now own the entry lifecycle.
+        guard.disarm();
         Ok(LoginInitiateResponse {
             status: "pending".to_string(),
             provider: persisted.to_string(),
@@ -527,6 +613,10 @@ impl LoginFlows {
             .ok_or(LoginError::NoFlow(persisted))?;
         entry.cancelled.store(true, Ordering::SeqCst);
         entry.cancel_notify.notify_waiters();
+        // Pending settles Cancelled here; a Completing entry is
+        // owned by its finisher, whose persist gates observe the
+        // cancel flag and settle Cancelled without writing.
+        self.set_terminal(&entry, FlowState::Cancelled, true).await;
         self.remove_entry(workspace_id, persisted, &entry);
         Ok(LoginStatusResponse {
             status: "cancelled".to_string(),
@@ -556,6 +646,25 @@ impl LoginFlows {
         let entry = self
             .lookup(workspace_id, persisted)
             .ok_or(LoginError::NoFlow(persisted))?;
+        // Claim-wins: a terminal (or completing) entry answers
+        // with its ACTUAL outcome and never runs a second
+        // exchange — paste material is cleared on terminal
+        // transitions, and a Completing finisher's outcome is
+        // awaited rather than raced.
+        loop {
+            let state = entry.state.lock().await.clone();
+            match &state {
+                FlowState::Pending => break,
+                FlowState::Completing => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        entry.state_notify.notified(),
+                    )
+                    .await;
+                }
+                _ => return Ok(self.outcome_response(&entry, persisted).await),
+            }
+        }
         let paste = entry.paste.lock().await.clone();
         let Some((verifier, redirect_uri, expected_state)) = paste else {
             return Err(LoginError::BadRequest(
@@ -595,33 +704,126 @@ impl LoginFlows {
         let token = exchange_authorization_code(persisted, &code, &redirect_uri, &verifier)
             .await
             .map_err(LoginError::Upstream)?;
-        self.complete_token(&entry, workspace_id, token)
-            .await
-            .map_err(LoginError::Upstream)?;
-        Ok(LoginStatusResponse {
-            status: "complete".to_string(),
-            provider: persisted.to_string(),
-            flow_id: Some(entry.id.clone()),
-            error: None,
-        })
+        // The finisher race arbitrates here: losing to a
+        // concurrent callback finisher returns ITS actual
+        // terminal outcome (complete only if it completed).
+        match self.complete_token(&entry, workspace_id, token).await {
+            CompleteOutcome::Complete => Ok(LoginStatusResponse {
+                status: "complete".to_string(),
+                provider: persisted.to_string(),
+                flow_id: Some(entry.id.clone()),
+                error: None,
+            }),
+            CompleteOutcome::Failed(msg) => Ok(LoginStatusResponse {
+                status: "failed".to_string(),
+                provider: persisted.to_string(),
+                flow_id: Some(entry.id.clone()),
+                error: Some(msg),
+            }),
+            CompleteOutcome::Cancelled => Ok(LoginStatusResponse {
+                status: "cancelled".to_string(),
+                provider: persisted.to_string(),
+                flow_id: Some(entry.id.clone()),
+                error: None,
+            }),
+        }
     }
 
-    /// Claims the Pending -> Completing transition (exactly one
-    /// finisher wins races between callback / paste / device
-    /// completions), persists the token file-first exactly as
-    /// Go's `SetProviderAPIKey` oauth branch does, applies the
-    /// same write to the snapshot, and publishes `config_changed`.
+    /// Sets a terminal state (claim-wins: terminal states are
+    /// immutable once set), clears paste material, and wakes any
+    /// completion losers waiting on the transition. When
+    /// `only_from_pending` is set the transition is refused
+    /// unless the entry is still Pending — a running finisher
+    /// that claimed Completing owns the terminal transition, so
+    /// poll/waiter failures can never flip its outcome.
+    async fn set_terminal(
+        &self,
+        entry: &Arc<FlowEntry>,
+        terminal: FlowState,
+        only_from_pending: bool,
+    ) -> bool {
+        let transitioned = {
+            let mut state = entry.state.lock().await;
+            let allowed = !state.is_terminal()
+                && (!only_from_pending || matches!(&*state, FlowState::Pending));
+            if allowed {
+                *state = terminal;
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned {
+            *entry.paste.lock().await = None;
+            entry.state_notify.notify_waiters();
+        }
+        transitioned
+    }
+
+    /// Test seam: when `CRUSH_LOGIN_PERSIST_GATE_PATH` names a
+    /// path, the claiming finisher waits until that file exists
+    /// before the persist gates/writes (tests hold a completion
+    /// mid-persist to race cancel/delete against it). Unset in
+    /// production: a no-op.
+    async fn persist_gate(entry: &Arc<FlowEntry>) {
+        let Ok(path) = std::env::var("CRUSH_LOGIN_PERSIST_GATE_PATH") else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let path = std::path::PathBuf::from(path);
+        loop {
+            if path.exists() || entry.is_cancelled() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Claim-wins completion (fix round 1): exactly one finisher
+    /// claims Pending -> Completing and owns the terminal
+    /// transition; concurrent finishers wait for and return the
+    /// winner's actual outcome (never a fabricated success, and
+    /// never a second persist). The claimer re-checks the cancel
+    /// flag before the persist gate, after the gate, and between
+    /// the openai sequential writes; a cancel landing before the
+    /// writes aborts them with no `config_changed` publish.
+    /// Copilot/xai persist as ONE joint rename
+    /// (`write_config_fields`, Go `SetConfigFields` parity);
+    /// openai keeps the Go sequential shape (oauth write, then
+    /// api_key removal).
     async fn complete_token(
         &self,
         entry: &Arc<FlowEntry>,
         workspace_id: &str,
         token: Value,
-    ) -> Result<(), String> {
-        {
-            let mut state = entry.state.lock().await;
-            match &*state {
-                FlowState::Pending => *state = FlowState::Completing,
-                _ => return Ok(()),
+    ) -> CompleteOutcome {
+        // Claim loop: Pending -> Completing wins; Completing
+        // waits for the claimer's terminal transition; terminal
+        // states answer immediately with the stored outcome.
+        loop {
+            {
+                let mut state = entry.state.lock().await;
+                match &*state {
+                    FlowState::Pending => {
+                        *state = FlowState::Completing;
+                        break;
+                    }
+                    FlowState::Completing => {}
+                    FlowState::Complete => return CompleteOutcome::Complete,
+                    FlowState::Failed(msg) => {
+                        return CompleteOutcome::Failed(msg.clone());
+                    }
+                    FlowState::Cancelled => return CompleteOutcome::Cancelled,
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), entry.state_notify.notified())
+                .await;
+            if entry.is_cancelled() {
+                // The claimer observes the flag at its gates and
+                // settles Cancelled; keep waiting for that rather
+                // than inventing an outcome here.
             }
         }
         let persisted = entry.kind.persisted();
@@ -630,22 +832,39 @@ impl LoginFlows {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let persist = async {
+        // Persist gate (test seam), then cancel re-checks.
+        Self::persist_gate(entry).await;
+        if entry.is_cancelled() {
+            self.set_terminal(entry, FlowState::Cancelled, false).await;
+            return CompleteOutcome::Cancelled;
+        }
+        let persist: Result<(), String> = async {
             let lock = self.registry.refresh_lock_for(persisted);
             let _guard = lock.lock().await;
+            if entry.is_cancelled() {
+                return Err(CANCELLED_MARKER.to_string());
+            }
             let global = DiscoveryEnv::from_process_env().global_data;
-            write_config_field(&global, &format!("providers.{persisted}.oauth"), &token)
-                .map_err(|e| e.to_string())?;
             if persisted == "openai" {
+                write_config_field(&global, &format!("providers.{persisted}.oauth"), &token)
+                    .map_err(|e| e.to_string())?;
+                if entry.is_cancelled() {
+                    return Err(CANCELLED_MARKER.to_string());
+                }
                 // Either OAuth or an API key, never both (Go
                 // store.go:678).
                 remove_config_field(&global, "providers.openai.api_key")
                     .map_err(|e| e.to_string())?;
             } else {
-                write_config_field(
+                write_config_fields(
                     &global,
-                    &format!("providers.{persisted}.api_key"),
-                    &Value::String(access_token.clone()),
+                    &[
+                        (&format!("providers.{persisted}.oauth"), &token),
+                        (
+                            &format!("providers.{persisted}.api_key"),
+                            &Value::String(access_token.clone()),
+                        ),
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -664,7 +883,15 @@ impl LoginFlows {
         .await;
         match persist {
             Ok(()) => {
-                *entry.state.lock().await = FlowState::Complete;
+                if !self.set_terminal(entry, FlowState::Complete, false).await {
+                    // A terminal state won the race (cancelled
+                    // while the sync writes landed): the entry's
+                    // stored outcome stands and nothing publishes.
+                    return match &*entry.state.lock().await {
+                        FlowState::Failed(msg) => CompleteOutcome::Failed(msg.clone()),
+                        _ => CompleteOutcome::Cancelled,
+                    };
+                }
                 let payload = crate::events::ConfigChanged {
                     workspace_id: workspace_id.to_string(),
                 }
@@ -675,20 +902,80 @@ impl LoginFlows {
                     crate::events::event_type::UPDATED,
                     payload,
                 );
-                Ok(())
+                CompleteOutcome::Complete
+            }
+            Err(e) if e == CANCELLED_MARKER => {
+                self.set_terminal(entry, FlowState::Cancelled, false).await;
+                CompleteOutcome::Cancelled
             }
             Err(e) => {
                 let msg = format!("failed to save token: {e}");
-                *entry.state.lock().await = FlowState::Failed(msg.clone());
-                Err(msg)
+                self.set_terminal(entry, FlowState::Failed(msg.clone()), false)
+                    .await;
+                CompleteOutcome::Failed(msg)
             }
         }
     }
 
+    /// Fails a still-Pending flow. A Completing entry is owned by
+    /// its finisher (claim-wins): this is a no-op there, so a
+    /// poll/waiter error can never flip a running completion.
     async fn fail(&self, entry: &Arc<FlowEntry>, message: String) {
-        let mut state = entry.state.lock().await;
-        if matches!(&*state, FlowState::Pending | FlowState::Completing) {
-            *state = FlowState::Failed(message);
+        self.set_terminal(entry, FlowState::Failed(message), true)
+            .await;
+    }
+
+    /// Cancels every flow of a workspace and evicts its entries
+    /// (pending and terminal): listeners/polls observe the cancel
+    /// flag and exit, a claiming finisher aborts at its persist
+    /// gates without writing. Called by the workspace-delete
+    /// handler once the workspace is actually gone, keeping the
+    /// map bounded by live workspaces.
+    pub fn cancel_workspace(&self, workspace_id: &str) {
+        let entries: Vec<Arc<FlowEntry>> = {
+            let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(String, String)> = map
+                .keys()
+                .filter(|(ws, _)| ws == workspace_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for entry in entries {
+            entry.cancelled.store(true, Ordering::SeqCst);
+            entry.cancel_notify.notify_waiters();
+            if let Ok(mut state) = entry.state.try_lock()
+                && matches!(&*state, FlowState::Pending)
+            {
+                *state = FlowState::Cancelled;
+            }
+            if let Ok(mut paste) = entry.paste.try_lock() {
+                *paste = None;
+            }
+            entry.state_notify.notify_waiters();
+        }
+    }
+
+    /// Maps an entry's current state to the wire status response.
+    async fn outcome_response(
+        &self,
+        entry: &Arc<FlowEntry>,
+        persisted: &str,
+    ) -> LoginStatusResponse {
+        let state = entry.state.lock().await;
+        match &*state {
+            FlowState::Failed(msg) => LoginStatusResponse {
+                status: "failed".to_string(),
+                provider: persisted.to_string(),
+                flow_id: Some(entry.id.clone()),
+                error: Some(msg.clone()),
+            },
+            other => LoginStatusResponse {
+                status: other.label().to_string(),
+                provider: persisted.to_string(),
+                flow_id: Some(entry.id.clone()),
+                error: None,
+            },
         }
     }
 
@@ -1640,6 +1927,145 @@ mod tests {
             pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    static LOGIN_DROP_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Fix round 1 (I3a): dropping the initiate future before the
+    /// poll task spawns (client disconnect mid-initiation) must
+    /// release the single-flight reservation — a second initiate
+    /// succeeds instead of 409ing on a phantom pending slot.
+    #[tokio::test]
+    async fn login_dropped_initiate_future_frees_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = LOGIN_DROP_ENV_LOCK.lock().await;
+        let env_vars = [
+            "HOME",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_COPILOT_DEVICE_CODE_URL",
+            "CRUSH_COPILOT_ACCESS_TOKEN_URL",
+            "CRUSH_COPILOT_TOKEN_URL",
+            "CRUSH_LOGIN_POLL_INTERVAL_MS",
+            "CRUSH_LOGIN_FLOW_TIMEOUT_MS",
+        ];
+        let saved: Vec<(String, Option<String>)> = env_vars
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        let restore = |saved: &Vec<(String, Option<String>)>| {
+            for (k, v) in saved {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        };
+
+        // Delayed-first device mock: request 1 sleeps 500 ms,
+        // later requests answer immediately.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if first {
+                    first = false;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let body = r#"{"device_code":"dc-drop","user_code":"DROP-0001","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crush-login-drop-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("globaldata")).unwrap();
+        let set = |k: &str, v: &str| unsafe { std::env::set_var(k, v) };
+        set("HOME", root.join("home").to_str().unwrap());
+        set(
+            "CRUSH_GLOBAL_DATA",
+            root.join("globaldata").to_str().unwrap(),
+        );
+        set(
+            "CRUSH_COPILOT_DEVICE_CODE_URL",
+            &format!("http://{addr}/login/device/code"),
+        );
+        set(
+            "CRUSH_COPILOT_ACCESS_TOKEN_URL",
+            &format!("http://{addr}/login/oauth/access_token"),
+        );
+        set(
+            "CRUSH_COPILOT_TOKEN_URL",
+            &format!("http://{addr}/copilot_internal/v2/token"),
+        );
+        set("CRUSH_LOGIN_POLL_INTERVAL_MS", "10");
+        set("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "20000");
+
+        let registry = Registry::new(root.clone());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: work.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
+                config: Some(serde_json::json!({"providers":{}})),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let flows = LoginFlows::new(registry, Broker::new());
+
+        // First initiate: dropped mid-start (device mock delay).
+        let mut fut = Box::pin(flows.initiate(&ws.id, "copilot", false));
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(75), &mut fut).await {
+            panic!("initiate finished before drop point: {result:?}");
+        }
+        drop(fut);
+
+        // The guard must have freed the slot: re-initiate works.
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            flows.initiate(&ws.id, "copilot", false),
+        )
+        .await
+        .expect("second initiate timed out")
+        .expect("slot freed after dropped initiate");
+        assert_eq!(second.status, "pending");
+        let _ = flows.cancel(&ws.id, "copilot").await;
+        restore(&saved);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

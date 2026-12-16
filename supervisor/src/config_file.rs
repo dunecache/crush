@@ -744,9 +744,24 @@ pub fn config_file_mode_enabled_for_value(value: Option<&str>) -> bool {
 /// Task 4 login flow to retire `providers.openai.api_key` when an
 /// OpenAI OAuth login lands (Go `store.go:678`).
 pub fn remove_config_field(path: &Path, dotted_key: &str) -> Result<(), ConfigError> {
-    mutate_config_file_with_writer(path, dotted_key, None, &|p, b| {
+    mutate_config_file_with_writer(path, &[(dotted_key.to_string(), None)], &|p, b| {
         write_temp_file_create_new(p, b)
     })
+}
+
+/// Sets several fields in the JSON config file at `path` under
+/// ONE atomic rename: read once, apply every field, one
+/// temp-file-plus-rename (mode 0o600). Mirrors Go's joint
+/// `SetConfigFields` oauth write (`store.go:664`: oauth +
+/// api_key mirror land together or not at all) for the Task 4
+/// login completion; a failure anywhere (including the injected
+/// writer fault in tests) leaves the original pair intact.
+pub fn write_config_fields(path: &Path, fields: &[(&str, &Value)]) -> Result<(), ConfigError> {
+    let ops: Vec<(String, Option<Value>)> = fields
+        .iter()
+        .map(|(k, v)| (k.to_string(), Some((*v).clone())))
+        .collect();
+    mutate_config_file_with_writer(path, &ops, &|p, b| write_temp_file_create_new(p, b))
 }
 
 /// [`write_config_field`] with an injectable temp-file writer
@@ -758,18 +773,43 @@ pub(crate) fn write_config_field_with_writer(
     value: &Value,
     writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), ConfigError> {
-    mutate_config_file_with_writer(path, dotted_key, Some(value), writer)
+    mutate_config_file_with_writer(
+        path,
+        &[(dotted_key.to_string(), Some(value.clone()))],
+        writer,
+    )
 }
 
-/// Shared set/remove mutation for [`write_config_field`] and
-/// [`remove_config_field`]: `Some(value)` sets, `None` removes.
-fn mutate_config_file_with_writer(
+/// [`write_config_fields`] with an injectable temp-file writer
+/// (fault-injection seam: a failing writer must leave the whole
+/// field pair at its previous values).
+#[cfg(test)]
+pub(crate) fn write_config_fields_with_writer(
     path: &Path,
-    dotted_key: &str,
-    value: Option<&Value>,
+    fields: &[(&str, &Value)],
     writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), ConfigError> {
-    if !dotted_key.split('.').any(|p| !p.is_empty()) {
+    let ops: Vec<(String, Option<Value>)> = fields
+        .iter()
+        .map(|(k, v)| (k.to_string(), Some((*v).clone())))
+        .collect();
+    mutate_config_file_with_writer(path, &ops, writer)
+}
+
+/// Shared set/remove mutation for [`write_config_field`],
+/// [`write_config_fields`], and [`remove_config_field`]: each op
+/// is `(dotted_key, Some(value))` to set or `(dotted_key, None)`
+/// to remove; all ops land in one atomic rename.
+fn mutate_config_file_with_writer(
+    path: &Path,
+    ops: &[(String, Option<Value>)],
+    writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    if ops.is_empty()
+        || ops
+            .iter()
+            .any(|(k, _)| !k.split('.').any(|p| !p.is_empty()))
+    {
         return Err(ConfigError::Write {
             path: path.to_path_buf(),
             message: "empty config key".to_string(),
@@ -802,12 +842,14 @@ fn mutate_config_file_with_writer(
             message: "config root is not a JSON object".to_string(),
         });
     }
-    match value {
-        Some(v) => {
-            crate::config_sync::apply_set(&mut root, dotted_key, v.clone());
-        }
-        None => {
-            crate::config_sync::apply_remove(&mut root, dotted_key);
+    for (dotted_key, value) in ops {
+        match value {
+            Some(v) => {
+                crate::config_sync::apply_set(&mut root, dotted_key, v.clone());
+            }
+            None => {
+                crate::config_sync::apply_remove(&mut root, dotted_key);
+            }
         }
     }
     let data = serde_json::to_vec(&root).map_err(|e| ConfigError::Write {
@@ -2535,6 +2577,60 @@ mod tests {
         assert_eq!(parsed["providers"]["openai"]["api_key"], json!("sekrit"));
         assert_eq!(parsed["options"]["debug"], json!(true));
 
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "no temp litter: {entries:?}");
+    }
+
+    /// Task 4 fix (I4): the copilot/xai oauth+api_key pair lands
+    /// under ONE rename — an injected writer failure leaves BOTH
+    /// fields at their previous values (never a new oauth beside
+    /// a stale api_key).
+    #[test]
+    fn config_file_write_config_fields_joint_atomic_pair() {
+        let fx = fixture("atomic-fields");
+        let dir = fx.root.join("atomic-target");
+        std::fs::create_dir_all(&dir).expect("target dir");
+        let path = dir.join("crush.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"copilot":{"oauth":{"access_token":"old"},"api_key":"old"}}}"#,
+        )
+        .expect("seed");
+        let new_oauth = json!({"access_token":"new"});
+        let fields: [(&str, &Value); 2] = [
+            ("providers.copilot.oauth", &new_oauth),
+            ("providers.copilot.api_key", &json!("new")),
+        ];
+        let result = write_config_fields_with_writer(&path, &fields, &|_, _| {
+            Err(std::io::Error::other("injected joint write failure"))
+        });
+        assert!(result.is_err(), "injected failure surfaces");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read back"))
+                .expect("parse");
+        assert_eq!(
+            parsed["providers"]["copilot"]["oauth"]["access_token"],
+            json!("old"),
+            "oauth unchanged on joint failure: {parsed}"
+        );
+        assert_eq!(
+            parsed["providers"]["copilot"]["api_key"],
+            json!("old"),
+            "api_key unchanged on joint failure: {parsed}"
+        );
+        // Success path lands both fields together.
+        write_config_fields(&path, &fields).expect("joint write");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read back"))
+                .expect("parse");
+        assert_eq!(
+            parsed["providers"]["copilot"]["oauth"]["access_token"],
+            json!("new")
+        );
+        assert_eq!(parsed["providers"]["copilot"]["api_key"], json!("new"));
         let entries: Vec<_> = std::fs::read_dir(&dir)
             .expect("read dir")
             .filter_map(Result::ok)

@@ -226,14 +226,23 @@ impl AppState {
     pub fn explicit_for_host_with_data_dir(host: &Host, data_dir: PathBuf) -> Self {
         let mut state = Self::for_host_with_data_dir(host, data_dir);
         state.registry = Registry::explicit(state.registry.data_dir().to_path_buf());
+        state.rebuild_login_flows();
         state
+    }
+
+    /// Rebuilds the login flows against the CURRENT registry +
+    /// broker. LoginFlows holds clones of both, so every swap of
+    /// either must go through here — a stale pair silently reads
+    /// a dead registry (the explicit-server 404 bug).
+    fn rebuild_login_flows(&mut self) {
+        self.login_flows = LoginFlows::new(self.registry.clone(), self.broker.clone());
     }
 
     /// Creates state with an explicit registry (tests, embeddings).
     #[allow(dead_code)]
     pub fn with_registry(mut self, registry: Registry) -> Self {
-        self.login_flows = LoginFlows::new(registry.clone(), self.broker.clone());
         self.registry = registry;
+        self.rebuild_login_flows();
         self
     }
 
@@ -241,6 +250,7 @@ impl AppState {
     #[allow(dead_code)]
     pub fn with_broker(mut self, broker: Broker) -> Self {
         self.broker = broker;
+        self.rebuild_login_flows();
         self
     }
 
@@ -1445,7 +1455,16 @@ async fn delete_workspace(
     Query(q): Query<ClientIdQuery>,
 ) -> Response {
     match state.registry.delete(&id, &q.client_id) {
-        Ok(()) => Response::new(Body::empty()),
+        Ok(()) => {
+            // Once the workspace is actually gone, cancel and
+            // evict its login flows: listeners/polls stop (ports
+            // freed), a gated finisher aborts before writing,
+            // and terminal entries cannot accumulate.
+            if state.registry.get(&id).is_err() {
+                state.login_flows.cancel_workspace(&id);
+            }
+            Response::new(Body::empty())
+        }
         Err(e) => registry_err_response(e),
     }
 }
@@ -4448,6 +4467,7 @@ mod tests {
         "CRUSH_XAI_FORCE_DEVICE",
         "CRUSH_LOGIN_POLL_INTERVAL_MS",
         "CRUSH_LOGIN_FLOW_TIMEOUT_MS",
+        "CRUSH_LOGIN_PERSIST_GATE_PATH",
     ];
 
     struct LoginMock {
@@ -4616,6 +4636,29 @@ mod tests {
         extra_env: &[(&str, &str)],
         pre_seed_global: Option<&str>,
     ) -> (LoginHarness, LoginMock) {
+        login_harness_impl(config, mock_routes, extra_env, pre_seed_global, false).await
+    }
+
+    /// Harness with an explicit-server state
+    /// (`AppState::explicit_for_host_with_data_dir`, the
+    /// `crush server` path) instead of `with_registry` — the C1
+    /// regression shape.
+    async fn login_harness_explicit(
+        config: Value,
+        mock_routes: Vec<(&str, Vec<(u16, &str)>)>,
+        extra_env: &[(&str, &str)],
+        pre_seed_global: Option<&str>,
+    ) -> (LoginHarness, LoginMock) {
+        login_harness_impl(config, mock_routes, extra_env, pre_seed_global, true).await
+    }
+
+    async fn login_harness_impl(
+        config: Value,
+        mock_routes: Vec<(&str, Vec<(u16, &str)>)>,
+        extra_env: &[(&str, &str)],
+        pre_seed_global: Option<&str>,
+        explicit: bool,
+    ) -> (LoginHarness, LoginMock) {
         let guard = LOGIN_ENV_LOCK.lock().await;
         let saved_env: Vec<(String, Option<String>)> = LOGIN_ENV_VARS
             .iter()
@@ -4682,8 +4725,15 @@ mod tests {
         for (k, v) in extra_env {
             set(k, v);
         }
-        let registry = Registry::new(root.clone());
-        let ws = registry
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = if explicit {
+            AppState::explicit_for_host_with_data_dir(&Host::Tcp(addr), root.clone())
+        } else {
+            AppState::new().with_registry(Registry::new(root.clone()))
+        };
+        let ws = state
+            .registry
             .create(proto::Workspace {
                 path: work.display().to_string(),
                 client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
@@ -4692,9 +4742,6 @@ mod tests {
                 ..Default::default()
             })
             .expect("create login test workspace");
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = AppState::new().with_registry(registry);
         tokio::spawn(async move {
             let host = Host::Tcp(addr);
             let _ = axum::serve(listener, router(state.rebound_to(&host))).await;
@@ -4716,6 +4763,7 @@ mod tests {
         let client = reqwest::Client::new();
         let req = match method {
             "GET" => client.get(url),
+            "DELETE" => client.delete(url),
             _ => client.post(url),
         };
         let req = match body {
@@ -5463,5 +5511,410 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "unknown workspace 404s");
+    }
+
+    // --- Fix round 1: C1 / I1 / I2 / I3 -----------------------------------
+
+    /// C1: the explicit-server state (`crush server`) swaps in a
+    /// fresh explicit registry; login_flows must be rebuilt
+    /// against it or every login 404s against the empty original
+    /// registry.
+    #[tokio::test]
+    async fn login_explicit_registry_state_resolves_workspace() {
+        let (h, _mock) = login_harness_explicit(
+            serde_json::json!({"providers":{}}),
+            vec![
+                (
+                    "/login/device/code",
+                    vec![(
+                        200,
+                        r#"{"device_code":"dc-x","user_code":"EXPL-0001","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#,
+                    )],
+                ),
+                (
+                    "/login/oauth/access_token",
+                    vec![(200, r#"{"error":"authorization_pending"}"#)],
+                ),
+            ],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "explicit initiate: {body}");
+        assert_eq!(body["status"], "pending", "explicit initiate: {body}");
+        let (status, body) = login_http(
+            "GET",
+            &format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "explicit status: {body}");
+        assert_eq!(body["status"], "pending");
+        let _ = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/copilot/cancel",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({})),
+        )
+        .await;
+    }
+
+    /// I1: callback finisher fails (token endpoint 500) ⇒ flow
+    /// Failed; a later paste sees the ACTUAL failed outcome and
+    /// runs NO second exchange.
+    #[tokio::test]
+    async fn login_paste_after_callback_failure_no_second_exchange() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![
+                    (500, r#"{"error":"server_error"}"#),
+                    (
+                        200,
+                        r#"{"access_token":"xai-second","refresh_token":"r2","id_token":"","expires_in":3600}"#,
+                    ),
+                ],
+            )],
+            &[],
+            Some(sentinel),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let auth_url = body["auth_url"].as_str().unwrap_or_default().to_string();
+        let state = login_query_param(&auth_url, "state");
+        let origin = url
+            .split("/auth/start")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let cb = reqwest::Client::new()
+            .get(format!("{origin}/callback?code=cb-code&state={state}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status().as_u16(), 200, "callback page");
+        let failed = login_poll_status(&h, "grok").await;
+        assert_eq!(failed["status"], "failed", "failed: {failed}");
+        assert_eq!(
+            mock.count_path("/oauth2/token"),
+            1,
+            "one exchange by callback"
+        );
+        let (status, body) = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/code",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({"code":"pasted-code"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "paste after failure: {body}");
+        assert_eq!(
+            body["status"], "failed",
+            "paste sees actual outcome: {body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exchange authorization code"),
+            "stored failure text: {body}"
+        );
+        assert_eq!(
+            mock.count_path("/oauth2/token"),
+            1,
+            "paste ran no second exchange"
+        );
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "file untouched");
+    }
+
+    /// I1 race: callback and paste finish concurrently — exactly
+    /// one persist lands (joint pair consistent) and the paste
+    /// caller observes the winner's complete outcome.
+    #[tokio::test]
+    async fn login_concurrent_callback_and_paste_single_persist() {
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![
+                    (
+                        200,
+                        r#"{"access_token":"race-a","refresh_token":"ra","id_token":"","expires_in":3600}"#,
+                    ),
+                    (
+                        200,
+                        r#"{"access_token":"race-b","refresh_token":"rb","id_token":"","expires_in":3600}"#,
+                    ),
+                ],
+            )],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let auth_url = body["auth_url"].as_str().unwrap_or_default().to_string();
+        let state = login_query_param(&auth_url, "state");
+        let origin = url
+            .split("/auth/start")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let paste_url = format!(
+            "{}/v1/workspaces/{}/login/grok/code",
+            h.base, h.workspace_id
+        );
+        let cb_url = format!("{origin}/callback?code=cb-code&state={state}");
+        let (cb, paste) = tokio::join!(
+            async {
+                reqwest::Client::new()
+                    .get(&cb_url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            },
+            login_http(
+                "POST",
+                &paste_url,
+                Some(serde_json::json!({"code":"pasted-code"})),
+            ),
+        );
+        assert_eq!(cb, 200, "callback page");
+        assert_eq!(paste.0, StatusCode::OK, "paste: {}", paste.1);
+        assert_eq!(
+            paste.1["status"], "complete",
+            "paste sees winner: {}",
+            paste.1
+        );
+        let final_body = login_poll_status(&h, "grok").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        let exchanges = mock.count_path("/oauth2/token");
+        assert!(
+            (1..=2).contains(&exchanges),
+            "exchanges bounded by racers: {exchanges}"
+        );
+        let global = h.global_json();
+        let oauth = global["providers"]["xai"]["oauth"]["access_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            oauth == "race-a" || oauth == "race-b",
+            "one persisted token: {global}"
+        );
+        assert_eq!(
+            global["providers"]["xai"]["api_key"], oauth,
+            "joint pair consistent (single persist): {global}"
+        );
+    }
+
+    /// Shared gated-persist driver for I2/I3: initiate grok,
+    /// install the persist gate, drive the callback (exchange
+    /// lands, finisher holds at the gate), and return the
+    /// callback origin. The caller then cancels or deletes,
+    /// releases the gate, and asserts the file.
+    async fn login_gated_grok_finisher(h: &LoginHarness, mock: &LoginMock) -> String {
+        let gate = h.root.join("persist-gate");
+        unsafe { std::env::set_var("CRUSH_LOGIN_PERSIST_GATE_PATH", gate.to_str().unwrap()) };
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let auth_url = body["auth_url"].as_str().unwrap_or_default().to_string();
+        let state = login_query_param(&auth_url, "state");
+        let origin = url
+            .split("/auth/start")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let cb = reqwest::Client::new()
+            .get(format!("{origin}/callback?code=cb-code&state={state}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status().as_u16(), 200, "callback page");
+        // Exchange landed; the finisher now holds at the gate
+        // (or is between exchange and claim — either way the
+        // cancel/delete below must win before any write).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mock.count_path("/oauth2/token") < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exchange never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        origin
+    }
+
+    /// I2: cancel landing while the finisher is gated mid-persist
+    /// aborts the writes — file byte-identical, slot freed.
+    #[tokio::test]
+    async fn login_cancel_during_persist_gate_file_untouched() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![(
+                    200,
+                    r#"{"access_token":"gated-access","refresh_token":"gated-refresh","id_token":"","expires_in":3600}"#,
+                )],
+            )],
+            &[],
+            Some(sentinel),
+        )
+        .await;
+        let _origin = login_gated_grok_finisher(&h, &mock).await;
+        let (status, body) = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/cancel",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cancel: {body}");
+        assert_eq!(body["status"], "cancelled");
+        std::fs::write(h.root.join("persist-gate"), b"open").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "abandoned persist wrote nothing");
+        // Slot freed: a fresh initiation succeeds.
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "re-initiate: {body}");
+        assert_eq!(body["status"], "pending");
+        let _ = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/cancel",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({})),
+        )
+        .await;
+    }
+
+    /// I3: deleting the workspace mid-flow cancels its login
+    /// flows — the loopback listener port is freed for rebind.
+    #[tokio::test]
+    async fn login_workspace_delete_midflow_frees_listener() {
+        let (h, _mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![("/oauth2/token", vec![(200, "{}")])],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let port: u16 = url
+            .split("127.0.0.1:")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("callback port in start url");
+        let (status, _) = login_http(
+            "DELETE",
+            &format!(
+                "{}/v1/workspaces/{}?client_id=550e8400-e29b-41d4-a716-446655440000",
+                h.base, h.workspace_id
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "delete workspace");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(_bound) => break,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "callback listener port {port} never freed after workspace delete"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    /// I3: a flow whose finisher is gated mid-persist when the
+    /// workspace is deleted must not persist credentials.
+    #[tokio::test]
+    async fn login_completing_after_delete_does_not_persist() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![(
+                    200,
+                    r#"{"access_token":"gated-access","refresh_token":"gated-refresh","id_token":"","expires_in":3600}"#,
+                )],
+            )],
+            &[],
+            Some(sentinel),
+        )
+        .await;
+        let _origin = login_gated_grok_finisher(&h, &mock).await;
+        let (status, _) = login_http(
+            "DELETE",
+            &format!(
+                "{}/v1/workspaces/{}?client_id=550e8400-e29b-41d4-a716-446655440000",
+                h.base, h.workspace_id
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "delete workspace");
+        std::fs::write(h.root.join("persist-gate"), b"open").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "post-delete completion wrote nothing");
     }
 }
