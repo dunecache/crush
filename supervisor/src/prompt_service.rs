@@ -340,6 +340,10 @@ pub struct PromptService {
     inner: Arc<Mutex<PromptInner>>,
     pinentry_turn: Arc<tokio::sync::Mutex<()>>,
     ssh_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Invoked after a pinentry prompt registers pending (the
+    /// owning workspace's pinentry watcher poke, wired by
+    /// `Supervisor::new`); `None` in isolated uses.
+    pending_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl PromptService {
@@ -353,7 +357,18 @@ impl PromptService {
             inner: Arc::new(Mutex::new(PromptInner::default())),
             pinentry_turn: Arc::new(tokio::sync::Mutex::new(())),
             ssh_turn: Arc::new(tokio::sync::Mutex::new(())),
+            pending_hook: Mutex::new(None),
         }
+    }
+
+    /// Installs the hook invoked right after a pinentry prompt
+    /// registers pending (see the field docs). Replaces any prior
+    /// hook.
+    pub fn set_pending_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .pending_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
     /// The workspace id this service publishes under.
@@ -453,6 +468,19 @@ impl PromptService {
             });
             generation
         };
+        // Pinentry-pending poke: the owning workspace's watcher must
+        // not stay asleep on the closure-only activity signal when a
+        // prompt registers between turns. Fired after the slot is
+        // visible (lock released) and before the request publishes.
+        if kind == PromptKind::Pinentry
+            && let Some(hook) = self
+                .pending_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        {
+            hook();
+        }
         // Go's deferred pending-clear: an abort or panic unwinding
         // this future drops the guard, frees the slot, and notifies.
         let _pending_guard = PromptPendingGuard {
@@ -632,6 +660,13 @@ impl PromptService {
         }
     }
 
+    /// Whether a pinentry prompt is currently awaiting an answer.
+    /// The per-workspace pinentry watcher's activity probe samples
+    /// this so polling stays awake while a prompt is active.
+    pub fn has_pending_pinentry(&self) -> bool {
+        self.lock().pinentry.is_some()
+    }
+
     /// The pinentry prompt currently awaiting an answer, if any.
     pub fn pending_pinentry(&self) -> Option<PinentryPromptRequest> {
         self.lock()
@@ -755,6 +790,7 @@ mod tests {
                         kind: String::new(),
                         retry_count: 1,
                         error: "bad passphrase".to_string(),
+                        cache_key: String::new(),
                     },
                     &token,
                 )

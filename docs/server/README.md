@@ -12,19 +12,27 @@ the server over HTTP. You get two things out of that:
 - Other programs, like an editor plugin or a script, can talk to Crush too. See
   [API.md](./API.md).
 
-Client/server mode is off by default.
+Client/server mode is on by default off Windows: the first `crush` you start
+auto-starts a background server and connects to it. On Windows it stays off by
+default (local mode), pending Windows server support.
 
-## Turning it on
+## Turning it on or off
 
-Set `CRUSH_CLIENT_SERVER` and run Crush like you normally would:
+`CRUSH_CLIENT_SERVER` overrides the default both ways. Set it and run Crush
+like you normally would:
 
 ```bash
-export CRUSH_CLIENT_SERVER=1
+export CRUSH_CLIENT_SERVER=1   # on (the default off Windows; turns it on on Windows)
+export CRUSH_CLIENT_SERVER=false # off: run locally in this process
 crush
 ```
 
-`1` and `true` both work, but `yes` and `on` don't. Add the `export` to your
-shell profile to keep it on.
+`1` and `true` turn it on, `0` and `false` turn it off, but `yes` and `on`
+don't. Add the `export` to your shell profile to keep it set.
+
+To opt out in config instead, set `client_server: false` under
+`options.experimental` in `crush.json`. The environment variable wins over
+the config value when both are set.
 
 The first time, there's no server yet, so Crush starts one in the background,
 waits for it to come up, and connects to it. After that, every `crush` you run
@@ -147,8 +155,14 @@ same.
 
 The server gets its environment from the terminal that started it, and it reads
 that environment once. Everything that runs inside the server uses it: your
-config (including any `$VARIABLES` in your [`crushrc`](../config/README.md)),
-MCP servers, and the commands the agent runs.
+config (`$VARIABLES` in `crush.json` provider keys, headers, and endpoints
+expand against it), MCP servers, and the commands the agent runs.
+
+By default the Rust supervisor loads `crush.json` itself (file mode) and
+watches it for edits. Set `CRUSH_SUPERVISOR_CONFIG_FILE=0` to roll back to the
+legacy behavior where the client sends a config snapshot instead. The Rust
+supervisor reads `crush.json` only and ignores `crushrc`; the Go client still
+evaluates `crushrc` when it loads that legacy snapshot.
 
 That has a catch. Say you start Crush in one terminal, then open a second
 terminal, activate a Python virtualenv, and start Crush there too. The agent in
@@ -254,7 +268,7 @@ workspace keeps the settings it was opened with. See
 
 | Variable                     | Default          | Read by | What it does                                                                               |
 | ---------------------------- | ---------------- | ------- | ------------------------------------------------------------------------------------------ |
-| `CRUSH_CLIENT_SERVER`        | off              | client  | Turns client/server mode on. Takes `1` or `true`.                                          |
+| `CRUSH_CLIENT_SERVER`        | on off Windows, off on Windows | client  | Turns client/server mode on or off, overriding `client_server` in config. Takes `1`/`true` to turn on, `0`/`false` to turn off. |
 | `CRUSH_SERVER_READY_TIMEOUT` | `10s`            | client  | How long a client waits for a server it just started. Takes a duration like `30s` or `2m`. |
 | `CRUSH_SERVER_IDLE_TIMEOUT`  | `60`             | server  | Seconds the server stays up after its last workspace closes. `0` means exit right away.    |
 | `CRUSH_SERVER_DETACH_GRACE`  | `10`             | server  | Seconds the server waits for a client that dropped off to come back. `0` means don't wait. |

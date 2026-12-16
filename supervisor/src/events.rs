@@ -17,6 +17,10 @@ pub mod payload_type {
     pub const QUESTION_NOTIFICATION: &str = "question_batch_notification";
     pub const PINENTRY_PROMPT_REQUEST: &str = "pinentry_prompt_request";
     pub const PINENTRY_PROMPT_NOTIFICATION: &str = "pinentry_prompt_notification";
+    /// Additive (Go drops the watcher event for SSE,
+    /// `internal/server/events.go:224-228`); inner payload shape is
+    /// Go `pinentry.Event` verbatim.
+    pub const PINENTRY_WATCHER: &str = "pinentry_watcher";
     pub const SSH_PROMPT_REQUEST: &str = "ssh_prompt_request";
     pub const SSH_PROMPT_NOTIFICATION: &str = "ssh_prompt_notification";
     pub const TOOL_PROGRESS: &str = "tool_progress";

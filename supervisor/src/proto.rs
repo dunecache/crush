@@ -540,6 +540,15 @@ pub struct PinentryPromptRequest {
     pub retry_count: i64,
     #[serde(default, skip_serializing_if = "str_is_empty")]
     pub error: String,
+    /// Rust relay→host conveyance of Go's `status.cacheKey()`
+    /// (fingerprint‖key_id‖holder from gpg status lines, BEFORE the
+    /// `-u` display fallback is folded into `key`): the socket host
+    /// keys its credential cache on this, exactly as Go's runner
+    /// keys on the status-derived key. Empty means "status named
+    /// no key" → host never caches (Go parity). Not a Go wire
+    /// field: the host strips it before publishing the prompt.
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub cache_key: String,
 }
 
 /// Client → server pinentry answer via REST. Mirrors Go
@@ -585,6 +594,20 @@ pub struct PinentryResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinentryResolvedNotification {
     pub request_id: String,
+}
+
+/// Terminal pinentry watcher state, published on state change while a
+/// shell command runs. Mirrors Go `pinentry.Event`
+/// (`internal/pinentry/pinentry.go:31-44`) JSON exactly: `active` and
+/// `touch_pending` always emitted, `ctrl_l_redraw` omitted when false.
+/// (Go's server drops this event for SSE today; Rust publishes it
+/// additively under the `pinentry_watcher` payload type.)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryWatcherEvent {
+    pub active: bool,
+    pub touch_pending: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub ctrl_l_redraw: bool,
 }
 
 /// SSE wire format for an integrated SSH askpass prompt: an

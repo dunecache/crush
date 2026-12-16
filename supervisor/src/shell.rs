@@ -3,10 +3,12 @@
 //! kills. The shell binary is resolved from the child's effective
 //! PATH (`bash`, then absolute fallbacks, then `sh`; see
 //! `resolve_shell`) and always run non-login with `-c`, so no
-//! profile/rc files execute (`BASH_ENV` is stripped too — Go's
-//! interpreter never sources startup files) — Go parity with the
-//! non-interactive interpreter (`interp.Interactive(false)`,
-//! `internal/shell/run.go`).
+//! profile/rc files execute (the caller's `BASH_ENV` is stripped —
+//! Go's interpreter never sources startup files; when the
+//! integrated pinentry is enabled, `BASH_ENV` instead points at
+//! the integration's own `gpg` function shim, see `apply_child_env`)
+//! — Go parity with the non-interactive interpreter
+//! (`interp.Interactive(false)`, `internal/shell/run.go`).
 //!
 //! Port of the Go `internal/shell` execution path (`ExecStream`,
 //! `exec_unix.go` escalation, `truncate.go` persist bounding):
@@ -512,8 +514,10 @@ impl Shell {
 /// (`shell.go`) and `withNonInteractiveEnv` (`run.go`). When the
 /// integrated pinentry is enabled, its git-wrapper vars are forced
 /// last (replacing the stripped stale values, exactly like Go's
-/// override set); likewise the integrated ssh askpass vars when it
-/// is enabled. Absent integrations leave the strip-only result.
+/// override set) and `BASH_ENV` is set to its `gpg` function shim
+/// (the direct-shell interception seam); likewise the integrated
+/// ssh askpass vars when it is enabled. Absent integrations leave
+/// the strip-only result.
 ///
 /// `PATH` is applied separately from `effective_path` (computed once
 /// by the caller via [`effective_path_env`], the same value shell
@@ -559,6 +563,16 @@ fn apply_child_env(
         for (key, value) in integration.git_wrapper_env() {
             cmd.env(key, value);
         }
+        // Direct shell `gpg` interception seam (Go `gpgHandler`
+        // middleware parity): bash sources this shim for `-c`
+        // children, defining `gpg`/`gpg2` functions that exec the
+        // `__pinentry-gpg` relay under Go's interception conditions
+        // and run plain gpg otherwise. Only set when the
+        // integration is enabled; the caller's `BASH_ENV` stays
+        // stripped (filtered above), so no user startup file can
+        // replace the shim — and with no integration the strip-only
+        // behavior is unchanged.
+        cmd.env("BASH_ENV", integration.gpg_shim_path());
     }
     if let Some(integration) = sshaskpass {
         for (key, value) in integration.askpass_env() {
@@ -2113,6 +2127,614 @@ mod tests {
         drop(pin);
         drop(ssh);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake plain `gpg`: echoes argv to stdout, drains stdin into
+    /// `$FAKE_GPG_STDIN_LOG`, prints a stderr line, exits
+    /// `$FAKE_GPG_EXIT`. Lets shell-seam tests assert byte-level
+    /// passthrough (argv/exit/stderr/stdin) for condition misses.
+    #[cfg(unix)]
+    const FAKE_GPG_SHELL: &str = r#"#!/bin/sh
+printf 'GPG'
+for a in "$@"; do printf ' <%s>' "$a"; done
+printf '\n'
+printf 'GNUPGHOME=<%s>\n' "${GNUPGHOME:-}" >> "${FAKE_GPG_ENV_LOG:-/dev/null}"
+cat > "${FAKE_GPG_STDIN_LOG:-/dev/null}"
+printf 'gpg-stderr\n' >&2
+exit "${FAKE_GPG_EXIT:-0}"
+"#;
+
+    /// Fake `__pinentry-gpg` relay: logs every argv to
+    /// `$FAKE_RELAY_LOG`, exits `$FAKE_RELAY_EXIT`. The real relay's
+    /// loopback/cancel semantics are covered by the pinentry unit
+    /// tests; the shell seam only needs to prove the shim execs it
+    /// with verbatim argv and propagates its exit status.
+    #[cfg(unix)]
+    const FAKE_RELAY_SHELL: &str = r#"#!/bin/sh
+{
+  printf 'RELAY'
+  for a in "$@"; do printf ' <%s>' "$a"; done
+  printf '\n'
+  printf 'ENV argv0=<%s> gnupghome=<%s>\n' "${CRUSH_GPG_ARGV0:-}" "${GNUPGHOME:-}"
+} >> "${FAKE_RELAY_LOG:-/dev/null}"
+exit "${FAKE_RELAY_EXIT:-0}"
+"#;
+
+    /// Seam fixture: a root with `bin/gpg` + `bin/gpg2` fakes and a
+    /// fake relay binary, plus a started integration whose
+    /// executable is the fake relay (so the shim execs it).
+    #[cfg(unix)]
+    struct GpgInterceptFixture {
+        dir: PathBuf,
+        relay_log: PathBuf,
+        stdin_log: PathBuf,
+        gpg_env_log: PathBuf,
+        integ: std::sync::Arc<crate::pinentry::PinentryIntegration>,
+    }
+
+    #[cfg(unix)]
+    fn gpg_intercept_fixture(tag: &str) -> GpgInterceptFixture {
+        use std::time::Duration;
+
+        use crate::pinentry::PinentryIntegration;
+
+        let dir = temp_dir(tag);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        write_executable(&bin.join("gpg"), FAKE_GPG_SHELL);
+        write_executable(&bin.join("gpg2"), FAKE_GPG_SHELL);
+        let relay = dir.join("fake-relay");
+        write_executable(&relay, FAKE_RELAY_SHELL);
+        let integ = PinentryIntegration::start(
+            &relay,
+            Duration::ZERO,
+            std::sync::Arc::new(Vec::new),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        GpgInterceptFixture {
+            relay_log: dir.join("relay.log"),
+            stdin_log: dir.join("stdin.log"),
+            gpg_env_log: dir.join("gpg-env.log"),
+            dir,
+            integ,
+        }
+    }
+
+    /// Caller env prefixing the fake bin dir on PATH plus the fake
+    /// knobs; `gpg_exit`/`relay_exit` steer the fakes.
+    #[cfg(unix)]
+    fn gpg_intercept_env(
+        fx: &GpgInterceptFixture,
+        gpg_exit: &str,
+        relay_exit: &str,
+    ) -> Vec<(String, String)> {
+        let path = format!(
+            "{}:{}",
+            fx.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        vec![
+            ("PATH".to_string(), path),
+            ("FAKE_GPG_EXIT".to_string(), gpg_exit.to_string()),
+            ("FAKE_RELAY_EXIT".to_string(), relay_exit.to_string()),
+            (
+                "FAKE_RELAY_LOG".to_string(),
+                fx.relay_log.display().to_string(),
+            ),
+            (
+                "FAKE_GPG_STDIN_LOG".to_string(),
+                fx.stdin_log.display().to_string(),
+            ),
+            (
+                "FAKE_GPG_ENV_LOG".to_string(),
+                fx.gpg_env_log.display().to_string(),
+            ),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn gpg_intercept_relay_log(fx: &GpgInterceptFixture) -> String {
+        std::fs::read_to_string(&fx.relay_log).unwrap_or_default()
+    }
+
+    /// Go-parity condition table, hit rows (credential ops without
+    /// own pinentry management — `gpg.go:515-563`): the shim must
+    /// run the relay with verbatim argv and never run plain gpg.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_shim_hits_exec_relay_with_verbatim_argv() {
+        let fx = gpg_intercept_fixture("gpg-intercept-hits");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let env = gpg_intercept_env(&fx, "7", "5");
+        let token = CancellationToken::new();
+
+        // The shim unsets BASH_ENV while sourcing (functions stay
+        // defined in this shell, descendant bashes do not re-source
+        // it, and the variable never leaks into child env).
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "printenv BASH_ENV",
+                &fx.dir,
+                &env,
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(
+            outcome.exit_code,
+            1,
+            "BASH_ENV unset by shim (printenv misses): stderr {}",
+            err.string()
+        );
+        assert!(
+            out.string().is_empty(),
+            "BASH_ENV must not leak: {}",
+            out.string()
+        );
+
+        let hits: [(&str, &str); 11] = [
+            ("gpg --sign f", "RELAY <__pinentry-gpg> <--sign> <f>"),
+            ("gpg -s f", "RELAY <__pinentry-gpg> <-s> <f>"),
+            ("gpg -bsau KEYID", "RELAY <__pinentry-gpg> <-bsau> <KEYID>"),
+            (
+                "gpg --clearsign f",
+                "RELAY <__pinentry-gpg> <--clearsign> <f>",
+            ),
+            (
+                "gpg --clear-sign f",
+                "RELAY <__pinentry-gpg> <--clear-sign> <f>",
+            ),
+            (
+                "gpg --detach-sign f",
+                "RELAY <__pinentry-gpg> <--detach-sign> <f>",
+            ),
+            (
+                "gpg --decrypt f.gpg",
+                "RELAY <__pinentry-gpg> <--decrypt> <f.gpg>",
+            ),
+            ("gpg -d f.gpg", "RELAY <__pinentry-gpg> <-d> <f.gpg>"),
+            ("gpg -c f", "RELAY <__pinentry-gpg> <-c> <f>"),
+            (
+                "gpg --symmetric f",
+                "RELAY <__pinentry-gpg> <--symmetric> <f>",
+            ),
+            ("gpg2 -s f", "RELAY <__pinentry-gpg> <-s> <f>"),
+        ];
+        for (command, want_log) in hits {
+            let _ = std::fs::write(&fx.relay_log, "");
+            let (out, err) = buffers();
+            let outcome = shell
+                .exec_stream(&token, command, &fx.dir, &env, out.clone(), err.clone())
+                .await;
+            assert_eq!(
+                outcome.exit_code,
+                5,
+                "relay exit propagates for {command:?}: stderr {}",
+                err.string()
+            );
+            assert_eq!(
+                gpg_intercept_relay_log(&fx)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim(),
+                want_log,
+                "relay argv verbatim for {command:?}"
+            );
+            assert!(
+                !out.string().contains("GPG <"),
+                "plain gpg must not run on hit {command:?}: {}",
+                out.string()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Go-parity condition table, miss rows: plain gpg runs
+    /// byte-identical (argv/exit/stderr/stdin) and the relay is
+    /// never exec'd. (Regression guard: passes before the seam
+    /// lands because plain exec is today's behavior; the hit test
+    /// above is the red-first driver.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_shim_misses_run_plain_gpg_verbatim() {
+        let fx = gpg_intercept_fixture("gpg-intercept-misses");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let env = gpg_intercept_env(&fx, "7", "5");
+        let token = CancellationToken::new();
+
+        let misses: [(&str, &str); 9] = [
+            ("gpg --list-keys", "GPG <--list-keys>"),
+            ("gpg --verify sig f", "GPG <--verify> <sig> <f>"),
+            ("gpg", "GPG"),
+            ("gpg -e f", "GPG <-e> <f>"),
+            (
+                "gpg --passphrase-fd 0 -s f",
+                "GPG <--passphrase-fd> <0> <-s> <f>",
+            ),
+            (
+                "gpg --passphrase=secret -s f",
+                "GPG <--passphrase=secret> <-s> <f>",
+            ),
+            (
+                "gpg --pinentry-mode loopback -s f",
+                "GPG <--pinentry-mode> <loopback> <-s> <f>",
+            ),
+            (
+                "gpg --pinentry-mode=loopback -s f",
+                "GPG <--pinentry-mode=loopback> <-s> <f>",
+            ),
+            ("gpg2 --list-keys", "GPG <--list-keys>"),
+        ];
+        for (command, want_out) in misses {
+            let _ = std::fs::write(&fx.relay_log, "");
+            let (out, err) = buffers();
+            let outcome = shell
+                .exec_stream(&token, command, &fx.dir, &env, out.clone(), err.clone())
+                .await;
+            assert_eq!(
+                outcome.exit_code, 7,
+                "plain gpg exit passthrough for {command:?}"
+            );
+            assert_eq!(
+                out.string().trim(),
+                want_out,
+                "plain argv verbatim for {command:?}"
+            );
+            assert!(
+                err.string().contains("gpg-stderr"),
+                "plain stderr passthrough for {command:?}: {}",
+                err.string()
+            );
+            assert!(
+                gpg_intercept_relay_log(&fx).is_empty(),
+                "relay must not run on miss {command:?}"
+            );
+        }
+
+        // Stdin reaches plain gpg unspooled on a miss.
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream_with_stdin(
+                &token,
+                "gpg --list-keys",
+                &fx.dir,
+                &env,
+                Some(b"payload-bytes"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 7, "stderr: {}", err.string());
+        assert_eq!(
+            std::fs::read(&fx.stdin_log)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default(),
+            "payload-bytes",
+            "stdin passthrough on miss"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Relay exit codes propagate through the bash `exec`: cancel
+    /// surfaces as gpg's exit 2 (`wrapper_exit_code` parity — the
+    /// relay's own cancel→2 mapping is unit-tested in pinentry.rs).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_relay_exit_code_propagates_through_bash() {
+        let fx = gpg_intercept_fixture("gpg-intercept-exit");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let token = CancellationToken::new();
+
+        let (out, err) = buffers();
+        let env = gpg_intercept_env(&fx, "7", "2");
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg --detach-sign --local-user KEYID123",
+                &fx.dir,
+                &env,
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 2, "relay cancel exit 2 propagates");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Without the integration there is no shim: `BASH_ENV` stays
+    /// stripped and even a credential op runs plain gpg.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_absent_without_integration() {
+        let fx = gpg_intercept_fixture("gpg-intercept-absent");
+        let env = gpg_intercept_env(&fx, "7", "5");
+        let token = CancellationToken::new();
+
+        let (out, err) = buffers();
+        let outcome = Shell::new()
+            .exec_stream(&token, "gpg -s f", &fx.dir, &env, out.clone(), err.clone())
+            .await;
+        assert_eq!(outcome.exit_code, 7, "plain gpg: stderr {}", err.string());
+        assert_eq!(out.string().trim(), "GPG <-s> <f>", "plain argv verbatim");
+        assert!(
+            gpg_intercept_relay_log(&fx).is_empty(),
+            "no relay without integration"
+        );
+
+        let (out, err) = buffers();
+        let outcome = Shell::new()
+            .exec_stream(
+                &token,
+                "printenv BASH_ENV; echo rc=$?",
+                &fx.dir,
+                &env,
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            !out.string().contains("gpg-shim"),
+            "BASH_ENV stripped without integration: {}",
+            out.string()
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// The shim must NOT `exec` the relay (round-1 C1): the calling
+    /// shell survives a hit, so compound commands continue exactly
+    /// as under Go's middleware (which returns an exit status to
+    /// the script, `gpg.go:39-56`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_compound_commands_continue_after_hit_and_miss() {
+        let fx = gpg_intercept_fixture("gpg-intercept-compound");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let token = CancellationToken::new();
+
+        // Hit, relay succeeds: `;` continuation runs.
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg -s f; echo done",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "0"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            out.string().contains("done"),
+            "script continues after hit: {}",
+            out.string()
+        );
+
+        // Hit, relay fails: `&&` short-circuits, `;` still runs.
+        let _ = std::fs::write(&fx.relay_log, "");
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg -s f && echo yes; echo done",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "5"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            !out.string().contains("yes"),
+            "&& must short-circuit on relay failure: {}",
+            out.string()
+        );
+        assert!(
+            out.string().contains("done"),
+            "script continues after failed hit: {}",
+            out.string()
+        );
+        assert!(
+            gpg_intercept_relay_log(&fx).contains("RELAY <__pinentry-gpg> <-s> <f>"),
+            "hit reached the relay: {}",
+            gpg_intercept_relay_log(&fx)
+        );
+
+        // Miss: plain gpg failure does not truncate the script either.
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg --list-keys; echo done",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "5"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            out.string().contains("GPG <--list-keys>") && out.string().contains("done"),
+            "script continues after miss: {}",
+            out.string()
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// EXIT traps fire after a shim hit (the pre-fix `exec` replaced
+    /// the shell, so the trap never ran).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_exit_trap_fires_after_hit() {
+        let fx = gpg_intercept_fixture("gpg-intercept-trap");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let token = CancellationToken::new();
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "trap 'echo trapped' EXIT; gpg -s f",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "0"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            out.string().contains("trapped"),
+            "EXIT trap must fire after hit: {}",
+            out.string()
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Descendant non-interactive bashes do NOT re-source the shim
+    /// (it unsets BASH_ENV): `bash -c 'gpg …'` inside a spawned
+    /// shell runs plain gpg — Go's middleware likewise cannot see
+    /// child processes (`run.go:368-373`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_nested_bash_not_intercepted() {
+        let fx = gpg_intercept_fixture("gpg-intercept-nested");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let token = CancellationToken::new();
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "bash -c 'gpg -s f'",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "5"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(
+            outcome.exit_code,
+            7,
+            "plain nested gpg exit: {}",
+            err.string()
+        );
+        assert_eq!(
+            out.string().trim(),
+            "GPG <-s> <f>",
+            "nested bash runs plain gpg: {}",
+            out.string()
+        );
+        assert!(
+            gpg_intercept_relay_log(&fx).is_empty(),
+            "nested bash must not intercept"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Env-prefixed invocations (`GNUPGHOME=… gpg …`, Go passes the
+    /// prefix env to its runner): bash exports prefix assignments
+    /// for the duration of a function call (verified empirically,
+    /// `declare -x` inside the function, bash 5.3 default+POSIX
+    /// modes), so the prefix reaches both the relay (hit) and plain
+    /// gpg (miss) child environments. Pinned here on the harness
+    /// bash; see report for the allexport alternative considered
+    /// and rejected (it would export every unexported shell var).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_env_prefix_reaches_relay_and_plain() {
+        let fx = gpg_intercept_fixture("gpg-intercept-envprefix");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let token = CancellationToken::new();
+
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "GNUPGHOME=/fake/gnupg gpg -s f",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "0"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            gpg_intercept_relay_log(&fx).contains("gnupghome=</fake/gnupg>"),
+            "prefix env reaches relay child: {}",
+            gpg_intercept_relay_log(&fx)
+        );
+
+        let _ = std::fs::write(&fx.gpg_env_log, "");
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "GNUPGHOME=/fake/gnupg gpg --list-keys",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "0", "5"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        let env_log = std::fs::read_to_string(&fx.gpg_env_log).unwrap_or_default();
+        assert!(
+            env_log.contains("GNUPGHOME=</fake/gnupg>"),
+            "prefix env reaches plain gpg child: {env_log}"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// The `gpg2` shim function conveys argv0 intent to the relay
+    /// via `CRUSH_GPG_ARGV0` (relay-side resolution is unit-tested
+    /// in pinentry.rs); plain `gpg` conveys none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpg_intercept_gpg2_conveys_argv0_intent() {
+        let fx = gpg_intercept_fixture("gpg-intercept-gpg2");
+        let shell = Shell::with_pinentry(Some(fx.integ.clone()));
+        let token = CancellationToken::new();
+
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg2 -s f",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "0"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            gpg_intercept_relay_log(&fx).contains("argv0=<gpg2>"),
+            "gpg2 intent conveyed: {}",
+            gpg_intercept_relay_log(&fx)
+        );
+
+        let _ = std::fs::write(&fx.relay_log, "");
+        let (out, err) = buffers();
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg -s f",
+                &fx.dir,
+                &gpg_intercept_env(&fx, "7", "0"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", err.string());
+        assert!(
+            gpg_intercept_relay_log(&fx).contains("argv0=<>"),
+            "plain gpg conveys no argv0 intent: {}",
+            gpg_intercept_relay_log(&fx)
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
     #[cfg(unix)]

@@ -157,8 +157,8 @@
       "properties": {
         "client_server": {
           "type": "boolean",
-          "description": "Run the agent in a background server that the TUI attaches to. Overridden by CRUSH_CLIENT_SERVER.",
-          "default": false
+          "description": "Run the agent in a background server that the TUI attaches to. On by default off Windows (local in-process mode on Windows); set false to run locally. Overridden by CRUSH_CLIENT_SERVER.",
+          "default": true
         },
         "server_ready_timeout": {
           "type": "integer",
@@ -1084,6 +1084,22 @@
           "type": "boolean",
           "description": "Collapse assistant reasoning to a one-line header by default. Expand it with space or a click",
           "default": true
+        },
+        "leader": {
+          "type": "string",
+          "description": "Leader key that arms chord keybindings",
+          "default": "ctrl+x",
+          "examples": [
+            "ctrl+x",
+            "ctrl+space"
+          ]
+        },
+        "keybindings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object",
+          "description": "Rebindable TUI keybindings as action to space-separated keys. Use leader \u003ckey\u003e to place an action behind the leader key"
         }
       },
       "additionalProperties": false,

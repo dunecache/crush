@@ -1250,7 +1250,7 @@ pub fn global_agents_dirs() -> Vec<PathBuf> {
 /// absolute, or `None` outside a working tree / on any failure.
 /// Not memoized (Go caches per-process); callers that poll should
 /// cache the resulting directory list themselves.
-fn worktree_root(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn worktree_root(dir: &Path) -> Option<PathBuf> {
     let out = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)

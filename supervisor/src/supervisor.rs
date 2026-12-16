@@ -406,6 +406,12 @@ struct SupervisorInner {
     /// slot per kind, queued turns). Shared by every clone of this
     /// supervisor.
     prompt_service: Arc<PromptService>,
+    /// The workspace's pinentry terminal watcher: polls the process
+    /// table while this workspace's shell jobs run or a pinentry
+    /// prompt is pending, publishing watcher events on this
+    /// workspace's broker (Go's process-global watcher, per-workspace
+    /// adaptation). Started at construction under the workspace token.
+    pinentry_watcher: crate::pinentry_watcher::PinentryWatcher,
     /// The MCP channel-push receiver awaiting spawn (taken once
     /// by `ensure_channel_router`; held here because
     /// `Supervisor::new` may run outside a tokio runtime, where
@@ -1493,6 +1499,43 @@ impl Supervisor {
         let background = BackgroundShellManager::global();
         let question_broker = Arc::new(QuestionBroker::new(workspace_id.clone(), broker.clone()));
         let prompt_service = Arc::new(PromptService::new(workspace_id.clone(), broker.clone()));
+        // Pinentry terminal watcher (step 3a): polls only while this
+        // workspace has running shell jobs (manager owner activity —
+        // covering the shell tool, bang endpoint, and background
+        // jobs, all of which run as owner-tagged manager jobs) or a
+        // pinentry prompt is pending on this workspace's prompt
+        // service. Publishes on this workspace's broker namespace.
+        let pinentry_watcher = {
+            let activity_manager = background.clone();
+            let activity_prompt = prompt_service.clone();
+            let activity_ws = workspace_id.clone();
+            crate::pinentry_watcher::PinentryWatcher::with_config(
+                workspace_id.clone(),
+                broker.clone(),
+                Arc::new(move || {
+                    activity_manager.running_count_for_owner(&activity_ws) > 0
+                        || activity_prompt.has_pending_pinentry()
+                }),
+                Arc::new(crate::pinentry_watcher::ps_lister),
+                crate::pinentry_watcher::WatcherConfig::default(),
+            )
+        };
+        // Production pokes (defense in depth alongside the watcher's
+        // bounded idle re-sample): shell-job starts reach the watcher
+        // via the manager's per-owner start hook (owner-tagged, so
+        // this workspace only ever wakes its own watcher), and a
+        // pinentry prompt registering pending pokes via the prompt
+        // service hook. Both fire `wake()` only — polling itself
+        // stays gated by the activity closure inside the loop.
+        {
+            let watcher_for_jobs = pinentry_watcher.clone();
+            background.register_start_hook(
+                workspace_id.clone(),
+                Arc::new(move || watcher_for_jobs.wake()),
+            );
+            let watcher_for_prompt = pinentry_watcher.clone();
+            prompt_service.set_pending_hook(Arc::new(move || watcher_for_prompt.wake()));
+        }
         let subagent = Arc::new(crate::subagent::SubagentRuntime::new());
         // Production tool dispatch: the tools registry (shell tool)
         // with its fail-closed permission check. Tests and embeddings
@@ -1518,6 +1561,7 @@ impl Supervisor {
             permission_broker,
             question_broker,
             prompt_service,
+            pinentry_watcher,
             channel_rx: Mutex::new(mcp.subscribe_channel_pushes()),
             channel_inject_lock: tokio::sync::Mutex::new(()),
             custom_agents: Mutex::new(None),
@@ -1542,6 +1586,11 @@ impl Supervisor {
         // runtime no-ops and the first `run_active` re-ensures
         // (issue #124).
         supervisor.ensure_retained_sweeper();
+        // Pinentry watcher (Go `app.Pinentry.Start(app.eventsCtx)`):
+        // loop lives under the workspace token and stops with it.
+        // No-op outside a runtime; `exec_foreground` / `run_active`
+        // re-ensure on later passes, like the sweeper above.
+        supervisor.ensure_pinentry_watcher();
         // Start this workspace's MCP servers from the synced
         // snapshot (Go `ArmInit` + `Initialize` at app startup).
         // No-op without a runtime or without configured servers:
@@ -1797,6 +1846,14 @@ impl Supervisor {
     /// turn inside a runtime spawns it here instead.
     pub(crate) fn ensure_retained_sweeper(&self) {
         crate::subagent::spawn_retained_sweeper(self.subagent.clone(), self.workspace_token());
+    }
+
+    /// Spawns the pinentry watcher loop (once per runtime, issue
+    /// #124 pattern): a supervisor constructed outside a tokio
+    /// runtime starts it on the first pass inside one.
+    pub(crate) fn ensure_pinentry_watcher(&self) {
+        let token = self.workspace_token();
+        self.inner.pinentry_watcher.start(&token);
     }
 
     /// Runs one validated channel push as an agent turn in its
@@ -3073,6 +3130,14 @@ impl Supervisor {
         self.inner.prompt_service.clone()
     }
 
+    /// The workspace's pinentry terminal watcher (step 3a): started
+    /// under the workspace token at construction, publishes
+    /// `pinentry_watcher` events on this workspace's broker while
+    /// shell activity or a pending pinentry prompt keeps it polling.
+    pub fn pinentry_watcher(&self) -> crate::pinentry_watcher::PinentryWatcher {
+        self.inner.pinentry_watcher.clone()
+    }
+
     /// Live SSE subscriptions on this workspace's prompt broker
     /// namespace (see `PromptService::subscriber_count`): the
     /// zero-subscriber gate a pinentry/askpass producer samples at
@@ -3155,6 +3220,11 @@ impl Supervisor {
         token: &CancellationToken,
         auto_background_after: Duration,
     ) -> ForegroundOutcome {
+        // Let the pinentry watcher poll at full rate for the lifetime
+        // of the command (Go `pinentry.TrackCommand()` in
+        // `execCommon`); the RAII guard releases on return.
+        self.ensure_pinentry_watcher();
+        let _pinentry_track = self.inner.pinentry_watcher.track_command();
         let cwd = match self.inner.registry.workspace_path(&self.inner.workspace_id) {
             Ok(path) => path,
             Err(err) => {
@@ -3547,7 +3617,9 @@ impl Supervisor {
         let mut gated_ctx = ctx.clone();
         gated_ctx.session_dir = session_dir.clone();
         let snapshot = self.config_snapshot_value();
-        let hooks = HookRunner::from_snapshot(&snapshot).with_project_dir(ws_cwd.clone());
+        let hooks = HookRunner::from_snapshot(&snapshot)
+            .with_project_dir(ws_cwd.clone())
+            .with_pinentry_watcher(self.inner.pinentry_watcher.clone());
         // Snapshot `permissions.allowed_tools` rides into the broker
         // read fresh per dispatch (like the hooks above), so config
         // reloads apply; listed tools skip the prompt there.
@@ -4455,8 +4527,9 @@ impl Supervisor {
             .workspace_path(&self.inner.workspace_id)
             .unwrap_or_else(|_| PathBuf::from("."));
         let session_dir = self.session_directory(session_id, &ws_cwd);
-        let runner =
-            HookRunner::for_event(&self.config_snapshot_value(), event).with_project_dir(ws_cwd);
+        let runner = HookRunner::for_event(&self.config_snapshot_value(), event)
+            .with_project_dir(ws_cwd)
+            .with_pinentry_watcher(self.inner.pinentry_watcher.clone());
         runner
             .run_lifecycle_event(event, session_id, trigger.as_str(), &session_dir, token)
             .await
@@ -5981,6 +6054,7 @@ impl Supervisor {
         // inside a runtime guarantees the sweeper is running;
         // once spawned this is an atomic-flag no-op.
         self.ensure_retained_sweeper();
+        self.ensure_pinentry_watcher();
         let rc = self
             .run_active_inner(
                 run_token,
@@ -9658,6 +9732,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config,
                 ..Default::default()
             })
@@ -9690,6 +9765,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 permission_mode: permission_mode.to_string(),
                 config,
                 ..Default::default()
@@ -16886,6 +16962,203 @@ mod tests {
             .is_ok()
     }
 
+    /// Step 3a wiring: the workspace pinentry watcher starts with the
+    /// supervisor, `exec_foreground` tracks the command (Go
+    /// `TrackCommand` parity) while the manager job runs for this
+    /// workspace, and `cancel_all` teardown stops the loop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_watcher_tracks_exec_foreground_and_stops_on_teardown() {
+        let h = harness("pinwatch-fg", stub(vec![]));
+        seed_session(&h, "s1");
+        let watcher = h.supervisor.pinentry_watcher();
+        assert!(
+            watcher.is_running(),
+            "watcher loop starts at construction inside a runtime"
+        );
+
+        let token = CancellationToken::new();
+        let run_token = token.clone();
+        let run = h.supervisor.clone();
+        let handle = tokio::spawn(async move {
+            run.exec_foreground(
+                "s1",
+                "call-pinwatch",
+                &crate::shell::sigint_default_sleep(30),
+                "pinentry watcher test",
+                &run_token,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+
+        let manager = h.supervisor.background_manager();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if watcher.tracked_count() == 1 && manager.running_count_for_owner(&h.ws_id) == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher tracking / manager activity never engaged: tracked={} running={}",
+                watcher.tracked_count(),
+                manager.running_count_for_owner(&h.ws_id)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        token.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("exec returns after cancel")
+            .expect("exec task joins");
+        assert_eq!(outcome, ForegroundOutcome::Cancelled);
+        assert_eq!(watcher.tracked_count(), 0, "track guard released on return");
+
+        // Teardown is `cancel_all` alone (it cancels the workspace
+        // token the loop runs under): assert the loop stops BEFORE
+        // any watcher.shutdown() call, then reap the handle.
+        h.supervisor.cancel_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watcher.is_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !watcher.is_running(),
+            "watcher loop must stop on cancel_all token cancel alone"
+        );
+        watcher.shutdown().await;
+    }
+
+    /// C1 production-path regression: with the watcher dormant
+    /// between turns, starting a shell job through the background
+    /// manager (the funnel the shell tool foreground/background arms
+    /// and the bang endpoint all use) must wake it — no
+    /// `track_command`, no manual poke from the test — so a
+    /// gpg-agent dialog appearing during that job publishes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_watcher_wakes_on_manager_job_start_from_dormant() {
+        // Probe: real ps must surface this process, and rustc must
+        // exist to build the fake dialog (skip otherwise, like the
+        // watcher's own real-process test).
+        let Ok(procs) = crate::pinentry_watcher::ps_lister() else {
+            return;
+        };
+        let me = std::process::id() as i32;
+        if !procs.iter().any(|p| p.pid == me) {
+            return;
+        }
+        let rustc = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("rustc"))
+                .find(|candidate| candidate.is_file())
+        });
+        let Some(rustc) = rustc else {
+            return;
+        };
+
+        let h = harness("pinwatch-dormant", stub(vec![]));
+        let watcher = h.supervisor.pinentry_watcher();
+        assert!(watcher.is_running(), "watcher loop running");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        // Dormant proof: no activity, so no polling, no events.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), sub.recv())
+                .await
+                .is_err(),
+            "dormant watcher must not publish"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "crush-pinwatch-dormant-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let src = dir.join("fakeproc.rs");
+        std::fs::write(
+            &src,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+        )
+        .expect("write fake source");
+        let fake_pin = dir.join("pinentry-curses");
+        let built = std::process::Command::new(&rustc)
+            .args(["-O", "-o"])
+            .arg(&fake_pin)
+            .arg(&src)
+            .output()
+            .expect("run rustc");
+        if !built.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut fake = std::process::Command::new(&fake_pin)
+            .spawn()
+            .expect("spawn fake pinentry");
+
+        let ws_path = h.registry.get(&h.ws_id).expect("workspace").path;
+        let manager = h.supervisor.background_manager();
+        // Production signal only. No track_command, no watcher.wake().
+        let job = manager
+            .start(
+                &h.ws_id,
+                &PathBuf::from(ws_path),
+                &crate::shell::sigint_default_sleep(30),
+                "dormant wake test",
+                50,
+            )
+            .expect("start manager job");
+
+        // Expect the watcher event (tolerating unrelated payloads).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let seen = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let payload = tokio::time::timeout(remaining, sub.recv())
+                .await
+                .expect("watcher event within bound after job start")
+                .expect("subscription open");
+            if payload.payload_type == crate::events::payload_type::PINENTRY_WATCHER {
+                break serde_json::from_value::<crate::proto::PinentryWatcherEvent>(
+                    payload.payload["payload"].clone(),
+                )
+                .expect("inner decodes");
+            }
+            assert!(Instant::now() < deadline, "only unrelated payloads arrived");
+        };
+        assert_eq!(
+            seen,
+            crate::proto::PinentryWatcherEvent {
+                active: true,
+                touch_pending: false,
+                ctrl_l_redraw: true,
+            },
+            "manager job start must wake the dormant watcher to publish the dialog"
+        );
+
+        let _ = fake.kill();
+        let _ = fake.wait();
+        manager
+            .kill(job.id(), crate::background::KILL_WAIT_TIMEOUT)
+            .await
+            .expect("kill job");
+        // cancel_all token stops the loop by itself (no shutdown poke).
+        h.supervisor.cancel_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watcher.is_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !watcher.is_running(),
+            "watcher must stop on cancel_all alone"
+        );
+        watcher.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// (d) Detach flow: a detach requested mid-run backgrounds the job,
     /// which keeps running and whose output stays readable.
     #[cfg(unix)]
@@ -20601,6 +20874,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config,
                 prompts,
                 ..Default::default()
@@ -22245,6 +22519,7 @@ mod tests {
             .create(proto::Workspace {
                 path: data_dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 permission_mode: permission_mode.to_string(),
                 config,
                 channels,

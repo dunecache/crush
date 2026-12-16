@@ -3791,6 +3791,11 @@ async fn run_parent_delegation(
             path: dir.display().to_string(),
             client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             config: Some(config),
+            // Pin snapshot mode regardless of process env/defaults:
+            // file mode (default since Task 3) would load crush.json
+            // from the fresh temp dir (no providers) and ignore the
+            // in-memory snapshot this harness relies on.
+            env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
             ..Default::default()
         })
         .expect("create workspace");
