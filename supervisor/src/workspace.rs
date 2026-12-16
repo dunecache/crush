@@ -1147,16 +1147,20 @@ impl Registry {
                 let data_dir = ctx.data_dir.clone();
                 let discovery = ctx.discovery.clone();
                 let enrich = ctx.enrich.clone();
-                let pins = ctx
-                    .pinned_models
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let pins_used = pins.clone();
+                let pinned_models = ctx.pinned_models.clone();
                 let prev = fingerprint.clone();
                 let tick_paths = paths.clone();
+                // Snapshot the pins inside the blocking tick, as
+                // close to the file read as possible: snapshotting
+                // before `spawn_blocking` lets a queued closure read
+                // a file edited after a concurrent `config_apply_set`
+                // while still resolving against the pre-set pins.
                 let polled = tokio::task::spawn_blocking(move || {
-                    crate::config_file::config_watch_tick(
+                    let pins = pinned_models
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let pair = crate::config_file::config_watch_tick(
                         &working,
                         &data_dir,
                         &discovery,
@@ -1164,34 +1168,41 @@ impl Registry {
                         &pins,
                         &prev,
                         &tick_paths,
-                    )
+                    );
+                    (pair, pins)
                 })
                 .await;
-                let (tick, next) = match polled {
+                let ((tick, next), pins_used) = match polled {
                     Ok(pair) => pair,
                     Err(_) => break,
                 };
                 fingerprint = next;
+                // Pin drift during the load (a model choice landed
+                // after our snapshot): discard a reload resolved
+                // against the stale pins instead of applying it, and
+                // force one more tick so the fresh pins re-resolve
+                // instead of waiting for the next file edit. Go
+                // serializes this via writeMu; the drift check is
+                // the supervisor equivalent. Applying the stale
+                // reload would expose new file content resolved
+                // against superseded pins until the corrective tick.
+                let current_pins = ctx
+                    .pinned_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 match tick {
                     crate::config_file::ConfigWatchTick::Reloaded(loaded) => {
-                        paths = loaded.discovered_paths.clone();
-                        registry.apply_config_reload(&ws_id, *loaded);
+                        if current_pins == pins_used {
+                            paths = loaded.discovered_paths.clone();
+                            registry.apply_config_reload(&ws_id, *loaded);
+                        }
                     }
                     crate::config_file::ConfigWatchTick::KeptLastGood(e) => {
                         eprintln!("Config warning: reload failed, keeping previous config: {e}");
                     }
                     crate::config_file::ConfigWatchTick::Unchanged => {}
                 }
-                // Pin drift during the load (a model choice landed
-                // after our snapshot): force one more tick so the
-                // fresh pins re-resolve instead of waiting for the
-                // next file edit. Go serializes this via writeMu;
-                // the drift check is the supervisor equivalent.
-                let current_pins = ctx
-                    .pinned_models
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
                 if current_pins != pins_used {
                     fingerprint = Vec::new();
                 }
@@ -2928,13 +2939,20 @@ mod tests {
         let home = root.join("home");
         std::fs::create_dir_all(&project).expect("project dir");
         let cfg = project.join("crush.json");
-        std::fs::write(&cfg, r#"{"marker":"v1"}"#).expect("seed config");
+        // `disable_provider_auto_update` in the fixture file itself
+        // (not only the env flag) keeps enrichment offline even if
+        // a parallel test stomps the process env before create.
+        std::fs::write(
+            &cfg,
+            r#"{"marker":"v1","options":{"disable_provider_auto_update":true}}"#,
+        )
+        .expect("seed config");
         // Catalog cache fixture in the global-data dir.
         let global_data = root.join("global-data");
         std::fs::create_dir_all(&global_data).expect("global data dir");
         std::fs::write(
             global_data.join("providers.json"),
-            r#"[{"name":"Test AI","id":"testai","api_key":"$TESTAI_API_KEY","api_endpoint":"https://api.testai.example/v1","type":"responses","default_large_model_id":"test-large","default_small_model_id":"test-small","models":[{"id":"test-large","name":"Test Large","context_window":200000,"default_max_tokens":4096,"reasoning":{"thinking":"never"},"capabilities":{"vision":false,"audio":false}},{"id":"test-small","name":"Test Small","context_window":100000,"default_max_tokens":2048,"reasoning":{"thinking":"never"},"capabilities":{"vision":false,"audio":false}}]}]"#,
+            r#"[{"name":"Test AI","id":"testai","api_key":"$TESTAI_API_KEY","api_endpoint":"http://127.0.0.1:9/v1","type":"responses","default_large_model_id":"test-large","default_small_model_id":"test-small","models":[{"id":"test-large","name":"Test Large","context_window":200000,"default_max_tokens":4096,"reasoning":{"thinking":"never"},"capabilities":{"vision":false,"audio":false}},{"id":"test-small","name":"Test Small","context_window":100000,"default_max_tokens":2048,"reasoning":{"thinking":"never"},"capabilities":{"vision":false,"audio":false}}]}]"#,
         )
         .expect("catalog cache fixture");
 
@@ -2948,6 +2966,8 @@ mod tests {
             "CRUSH_SUPERVISOR_CONFIG_FILE",
             "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
             "TESTAI_API_KEY",
+            "CATWALK_URL",
+            "HYPER_URL",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -2961,6 +2981,10 @@ mod tests {
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_CONFIG_FILE") };
         unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
         unsafe { std::env::set_var("TESTAI_API_KEY", "sekrit") };
+        // Loopback discard endpoint: any catalog/hyper fetch that
+        // somehow runs hits 127.0.0.1 only, never the network.
+        unsafe { std::env::set_var("CATWALK_URL", "http://127.0.0.1:9") };
+        unsafe { std::env::set_var("HYPER_URL", "http://127.0.0.1:9") };
 
         let client_id = "550e8400-e29b-41d4-a716-446655440000";
         let registry = Registry::new(PathBuf::new());
@@ -2998,6 +3022,21 @@ mod tests {
                 .as_str()
                 .map(str::to_string)
         };
+        // White-box pin-map read: localizes a failure to pin
+        // recording (`config_apply_set`) vs reload adoption (watcher).
+        let pinned_model = |registry: &Registry, kind: &str| -> Option<String> {
+            let inner = registry.lock();
+            inner
+                .workspaces
+                .get(&ws_id)?
+                .pinned_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(kind)?
+                .get("model")?
+                .as_str()
+                .map(str::to_string)
+        };
 
         // config/set choice pins like config_apply_model (Go
         // pinPreferredModelLocked): a reload must not clobber it.
@@ -3008,7 +3047,16 @@ mod tests {
                 serde_json::json!({"provider": "testai", "model": "test-small"}),
             )
             .expect("config/set pin");
-        std::fs::write(&cfg, r#"{"marker":"v2"}"#).expect("edit v2");
+        assert_eq!(
+            pinned_model(&registry, "large").as_deref(),
+            Some("test-small"),
+            "config/set records the pin synchronously"
+        );
+        std::fs::write(
+            &cfg,
+            r#"{"marker":"v2","options":{"disable_provider_auto_update":true}}"#,
+        )
+        .expect("edit v2");
         wait_for(&registry, &ws_id, |c| {
             c.get("marker").and_then(Value::as_str) == Some("v2")
         })
@@ -3029,7 +3077,16 @@ mod tests {
                 serde_json::json!({"provider": "testai", "model": "ghost"}),
             )
             .expect("config/set ghost pin");
-        std::fs::write(&cfg, r#"{"marker":"v3"}"#).expect("edit v3");
+        assert_eq!(
+            pinned_model(&registry, "large").as_deref(),
+            Some("ghost"),
+            "config/set records the ghost pin synchronously"
+        );
+        std::fs::write(
+            &cfg,
+            r#"{"marker":"v3","options":{"disable_provider_auto_update":true}}"#,
+        )
+        .expect("edit v3");
         wait_for(&registry, &ws_id, |c| {
             c.get("marker").and_then(Value::as_str) == Some("v3")
         })
