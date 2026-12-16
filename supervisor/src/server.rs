@@ -2040,7 +2040,19 @@ async fn delete_client(
     AxumPath(client_id): AxumPath<String>,
 ) -> Response {
     match state.registry.retire_client(&client_id) {
-        Ok(()) => Response::new(Body::empty()),
+        Ok(()) => {
+            // Fix round 2: retire removes workspaces left with no
+            // clients (auto-close path); cancel + evict the login
+            // flows of exactly those workspaces (registry.get
+            // errors), mirroring the workspace-delete handler.
+            // Surviving workspaces keep their flows untouched.
+            for ws_id in state.login_flows.workspace_ids() {
+                if state.registry.get(&ws_id).is_err() {
+                    state.login_flows.cancel_workspace(&ws_id);
+                }
+            }
+            Response::new(Body::empty())
+        }
         Err(e) => registry_err_response(e),
     }
 }
@@ -5916,5 +5928,116 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
         assert_eq!(on_disk, sentinel, "post-delete completion wrote nothing");
+    }
+
+    // --- Fix round 2: N1 loser bound / N2 retire eviction ---------------
+
+    /// N1: a paste loser waiting on a gated (wedged) claimer is
+    /// bounded by the flow timeout — it settles the entry
+    /// Failed(timeout) and returns that outcome instead of
+    /// spinning behind Completing forever.
+    #[tokio::test]
+    async fn login_loser_wait_bounded_by_flow_timeout() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![(
+                    200,
+                    r#"{"access_token":"gated-access","refresh_token":"gated-refresh","id_token":"","expires_in":3600}"#,
+                )],
+            )],
+            &[("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "400")],
+            Some(sentinel),
+        )
+        .await;
+        let _origin = login_gated_grok_finisher(&h, &mock).await;
+        // Let the callback claimer park at the persist gate so
+        // the paste below is deterministically a loser.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let (status, body) = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/code",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({"code":"pasted-code"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "bounded loser: {body}");
+        assert_eq!(body["status"], "failed", "bounded loser outcome: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "timeout text: {body}"
+        );
+        assert_eq!(mock.count_path("/oauth2/token"), 1, "loser never exchanged");
+        let (status, body) = login_http(
+            "GET",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "status: {body}");
+        assert_eq!(body["status"], "failed", "settled, not pending: {body}");
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "file untouched");
+        // Release the gate: the late claimer rechecks and writes
+        // nothing (stored Failed outcome stands).
+        std::fs::write(h.root.join("persist-gate"), b"open").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "late claimer wrote nothing");
+    }
+
+    /// N2: retiring the workspace's last client removes the
+    /// workspace and evicts its login flows (listener freed),
+    /// mirroring the workspace-delete path.
+    #[tokio::test]
+    async fn login_client_retire_frees_listener() {
+        let (h, _mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![("/oauth2/token", vec![(200, "{}")])],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let port: u16 = url
+            .split("127.0.0.1:")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("callback port in start url");
+        let (status, _) = login_http(
+            "DELETE",
+            &format!("{}/v1/clients/550e8400-e29b-41d4-a716-446655440000", h.base),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "retire client");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(_bound) => break,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "callback listener port {port} never freed after client retire"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
     }
 }

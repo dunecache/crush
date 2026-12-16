@@ -295,6 +295,11 @@ struct FlowEntry {
     /// browser flow; `None` for every other flow shape. Set once
     /// at browser start under the lock, read by the paste endpoint.
     paste: Mutex<Option<(String, String, String)>>,
+    /// Ownership token of the current Completing claimer (fix
+    /// round 2): the claim-settle drop guard only settles the
+    /// entry when the token still matches its own claim.
+    claim_token: Mutex<Option<u64>>,
+    claim_seq: std::sync::atomic::AtomicU64,
 }
 
 impl FlowEntry {
@@ -309,6 +314,8 @@ impl FlowEntry {
             browser_tx: Mutex::new(None),
             browser_rx: Mutex::new(None),
             paste: Mutex::new(None),
+            claim_token: Mutex::new(None),
+            claim_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
     fn is_cancelled(&self) -> bool {
@@ -356,6 +363,60 @@ impl Drop for LoginReserveGuard {
         self.entry.state_notify.notify_waiters();
         self.flows
             .remove_entry(&self.workspace_id, self.persisted, &self.entry);
+    }
+}
+
+/// Settle-on-drop guard for a completion claimer (fix round 2):
+/// droppable claimers (paste `/code` handler, copilot-disk
+/// initiate handler) arm this after winning the
+/// Pending→Completing claim. If their future is dropped
+/// (client disconnect) while they still own the claim, Drop
+/// settles the entry `Failed("authentication canceled")` —
+/// claim-token checked, terminal-immutable otherwise — instead
+/// of leaving Completing wedged forever (losers would spin and
+/// the slot would 409 until restart). Disarmed once the
+/// claimer itself sets the terminal state. Spawned browser/
+/// device claimers also arm it: a task abort settles the same
+/// way. Drop is synchronous (`try_lock` only); a contended
+/// lock simply skips the settle and the bounded loser wait
+/// (below) is the backstop.
+struct LoginClaimGuard {
+    entry: Arc<FlowEntry>,
+    token: u64,
+    armed: bool,
+}
+
+impl LoginClaimGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LoginClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut transitioned = false;
+        if let Ok(mut state) = self.entry.state.try_lock()
+            && matches!(&*state, FlowState::Completing)
+        {
+            let owns = self
+                .entry
+                .claim_token
+                .try_lock()
+                .is_ok_and(|tok| *tok == Some(self.token));
+            if owns {
+                *state = FlowState::Failed("authentication canceled".to_string());
+                transitioned = true;
+            }
+        }
+        if transitioned {
+            if let Ok(mut paste) = self.entry.paste.try_lock() {
+                *paste = None;
+            }
+            self.entry.state_notify.notify_waiters();
+        }
     }
 }
 
@@ -650,12 +711,25 @@ impl LoginFlows {
         // with its ACTUAL outcome and never runs a second
         // exchange — paste material is cleared on terminal
         // transitions, and a Completing finisher's outcome is
-        // awaited rather than raced.
+        // awaited rather than raced. The Completing wait is
+        // BOUNDED by the flow timeout (fix round 2): on expiry
+        // the entry settles Failed(timeout) instead of spinning
+        // behind a wedged/dropped claimer forever.
+        let wait_deadline = std::time::Instant::now() + flow_timeout();
         loop {
             let state = entry.state.lock().await.clone();
             match &state {
                 FlowState::Pending => break,
                 FlowState::Completing => {
+                    if std::time::Instant::now() >= wait_deadline {
+                        self.set_terminal(
+                            &entry,
+                            FlowState::Failed("authorization timed out".to_string()),
+                            false,
+                        )
+                        .await;
+                        return Ok(self.outcome_response(&entry, persisted).await);
+                    }
                     let _ = tokio::time::timeout(
                         Duration::from_millis(50),
                         entry.state_notify.notified(),
@@ -777,6 +851,17 @@ impl LoginFlows {
             if path.exists() || entry.is_cancelled() {
                 return;
             }
+            // A loser bound-expiry may have settled the entry
+            // terminal while the claimer waited: stop gating so
+            // the post-gate recheck can return the stored
+            // outcome without writing.
+            if entry
+                .state
+                .try_lock()
+                .is_ok_and(|state| state.is_terminal())
+            {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -802,12 +887,23 @@ impl LoginFlows {
         // Claim loop: Pending -> Completing wins; Completing
         // waits for the claimer's terminal transition; terminal
         // states answer immediately with the stored outcome.
+        // The wait is BOUNDED by the flow timeout (fix round 2):
+        // on expiry a still-Completing entry settles
+        // Failed("authorization timed out") so a wedged/dropped
+        // claimer can never spin losers forever (its late
+        // terminal transition is refused afterwards, and its
+        // post-gate recheck then writes nothing). The
+        // claim-settle drop guard armed below is the primary
+        // mechanism; this bound is the backstop.
+        let claim_deadline = std::time::Instant::now() + flow_timeout();
+        let claim_token: u64;
         loop {
             {
                 let mut state = entry.state.lock().await;
                 match &*state {
                     FlowState::Pending => {
                         *state = FlowState::Completing;
+                        claim_token = entry.claim_seq.fetch_add(1, Ordering::SeqCst) + 1;
                         break;
                     }
                     FlowState::Completing => {}
@@ -818,24 +914,61 @@ impl LoginFlows {
                     FlowState::Cancelled => return CompleteOutcome::Cancelled,
                 }
             }
+            if std::time::Instant::now() >= claim_deadline {
+                self.set_terminal(
+                    entry,
+                    FlowState::Failed("authorization timed out".to_string()),
+                    false,
+                )
+                .await;
+                return match &*entry.state.lock().await {
+                    FlowState::Failed(msg) => CompleteOutcome::Failed(msg.clone()),
+                    FlowState::Complete => CompleteOutcome::Complete,
+                    _ => CompleteOutcome::Failed("authorization timed out".to_string()),
+                };
+            }
             let _ = tokio::time::timeout(Duration::from_millis(50), entry.state_notify.notified())
                 .await;
-            if entry.is_cancelled() {
-                // The claimer observes the flag at its gates and
-                // settles Cancelled; keep waiting for that rather
-                // than inventing an outcome here.
-            }
         }
+        *entry.claim_token.lock().await = Some(claim_token);
+        let mut claim_guard = LoginClaimGuard {
+            entry: entry.clone(),
+            token: claim_token,
+            armed: true,
+        };
         let persisted = entry.kind.persisted();
         let access_token = token
             .get("access_token")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        // Persist gate (test seam), then cancel re-checks.
+        // Persist gate (test seam), then re-checks: a loser
+        // bound-expiry (or any other settler) may have terminated
+        // the entry while we waited — a late claimer writes
+        // nothing and reports the stored outcome.
         Self::persist_gate(entry).await;
+        {
+            let state = entry.state.lock().await;
+            match &*state {
+                FlowState::Completing | FlowState::Pending => {}
+                FlowState::Complete => {
+                    claim_guard.disarm();
+                    return CompleteOutcome::Complete;
+                }
+                FlowState::Failed(msg) => {
+                    let msg = msg.clone();
+                    claim_guard.disarm();
+                    return CompleteOutcome::Failed(msg);
+                }
+                FlowState::Cancelled => {
+                    claim_guard.disarm();
+                    return CompleteOutcome::Cancelled;
+                }
+            }
+        }
         if entry.is_cancelled() {
             self.set_terminal(entry, FlowState::Cancelled, false).await;
+            claim_guard.disarm();
             return CompleteOutcome::Cancelled;
         }
         let persist: Result<(), String> = async {
@@ -887,6 +1020,7 @@ impl LoginFlows {
                     // A terminal state won the race (cancelled
                     // while the sync writes landed): the entry's
                     // stored outcome stands and nothing publishes.
+                    claim_guard.disarm();
                     return match &*entry.state.lock().await {
                         FlowState::Failed(msg) => CompleteOutcome::Failed(msg.clone()),
                         _ => CompleteOutcome::Cancelled,
@@ -902,16 +1036,19 @@ impl LoginFlows {
                     crate::events::event_type::UPDATED,
                     payload,
                 );
+                claim_guard.disarm();
                 CompleteOutcome::Complete
             }
             Err(e) if e == CANCELLED_MARKER => {
                 self.set_terminal(entry, FlowState::Cancelled, false).await;
+                claim_guard.disarm();
                 CompleteOutcome::Cancelled
             }
             Err(e) => {
                 let msg = format!("failed to save token: {e}");
                 self.set_terminal(entry, FlowState::Failed(msg.clone()), false)
                     .await;
+                claim_guard.disarm();
                 CompleteOutcome::Failed(msg)
             }
         }
@@ -923,6 +1060,22 @@ impl LoginFlows {
     async fn fail(&self, entry: &Arc<FlowEntry>, message: String) {
         self.set_terminal(entry, FlowState::Failed(message), true)
             .await;
+    }
+
+    /// Distinct workspace ids holding flow entries (fix round 2:
+    /// the client-retire handler intersects this with registry
+    /// survivors to evict flows of workspaces retire removed).
+    pub fn workspace_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .map(|(ws, _)| ws.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Cancels every flow of a workspace and evicts its entries
@@ -2064,6 +2217,169 @@ mod tests {
         .expect("slot freed after dropped initiate");
         assert_eq!(second.status, "pending");
         let _ = flows.cancel(&ws.id, "copilot").await;
+        restore(&saved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fix round 2 (N1): dropping the paste claimer future
+    /// mid-persist (gated) settles the entry via the claim
+    /// drop-guard — Failed("authentication canceled"), never
+    /// Completing-forever; the slot is reusable afterwards.
+    #[tokio::test]
+    async fn login_dropped_paste_claimer_settles_failed() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = LOGIN_DROP_ENV_LOCK.lock().await;
+        let env_vars = [
+            "HOME",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_XAI_TOKEN_URL",
+            "CRUSH_XAI_AUTHORIZE_URL",
+            "CRUSH_LOGIN_PERSIST_GATE_PATH",
+            "CRUSH_LOGIN_POLL_INTERVAL_MS",
+            "CRUSH_LOGIN_FLOW_TIMEOUT_MS",
+        ];
+        let saved: Vec<(String, Option<String>)> = env_vars
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        let restore = |saved: &Vec<(String, Option<String>)>| {
+            for (k, v) in saved {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        };
+
+        // Token mock: count exchanges, answer a token JSON.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let counter = exchanges.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                let body = r#"{"access_token":"paste-access","refresh_token":"paste-refresh","id_token":"","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crush-login-drop-paste-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("globaldata")).unwrap();
+        let sentinel = r#"{"providers":{}}"#;
+        std::fs::write(root.join("globaldata/crush.json"), sentinel).unwrap();
+        let set = |k: &str, v: &str| unsafe { std::env::set_var(k, v) };
+        set("HOME", root.join("home").to_str().unwrap());
+        set(
+            "CRUSH_GLOBAL_DATA",
+            root.join("globaldata").to_str().unwrap(),
+        );
+        set(
+            "CRUSH_XAI_TOKEN_URL",
+            &format!("http://{addr}/oauth2/token"),
+        );
+        set(
+            "CRUSH_XAI_AUTHORIZE_URL",
+            &format!("http://{addr}/oauth2/authorize"),
+        );
+        set(
+            "CRUSH_LOGIN_PERSIST_GATE_PATH",
+            root.join("persist-gate").to_str().unwrap(),
+        );
+        set("CRUSH_LOGIN_POLL_INTERVAL_MS", "10");
+        set("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "20000");
+
+        let registry = Registry::new(root.clone());
+        let ws = registry
+            .create(crate::proto::Workspace {
+                path: work.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
+                config: Some(serde_json::json!({"providers":{}})),
+                ..Default::default()
+            })
+            .expect("create workspace");
+        let flows = LoginFlows::new(registry, Broker::new());
+        let initiated = flows
+            .initiate(&ws.id, "grok", false)
+            .await
+            .expect("grok browser initiate");
+        assert_eq!(initiated.status, "pending");
+
+        // Paste claimer: exchange lands, then parks at the gate.
+        let mut fut = Box::pin(flows.complete_with_code(&ws.id, "grok", "pasted-code"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while exchanges.load(AtomicOrdering::SeqCst) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "paste exchange never landed"
+            );
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(25), &mut fut).await {
+                panic!("paste finished before gate: {result:?}");
+            }
+        }
+        // Deterministic park at the persist gate (claim armed).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(fut);
+
+        let status = flows
+            .status(&ws.id, "grok")
+            .await
+            .expect("status after claimer drop");
+        assert_eq!(status.status, "failed", "settled by drop guard: {status:?}");
+        assert!(
+            status
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("authentication canceled"),
+            "drop-settle text: {status:?}"
+        );
+        let on_disk = std::fs::read_to_string(root.join("globaldata/crush.json")).unwrap();
+        assert_eq!(on_disk, sentinel, "dropped claimer persisted nothing");
+        // Slot reusable: terminal entry is replaced on initiate.
+        let again = flows
+            .initiate(&ws.id, "grok", false)
+            .await
+            .expect("re-initiate after drop-settle");
+        assert_eq!(again.status, "pending");
+        let _ = flows.cancel(&ws.id, "grok").await;
         restore(&saved);
         let _ = std::fs::remove_dir_all(&root);
     }

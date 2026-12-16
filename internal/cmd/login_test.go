@@ -188,6 +188,39 @@ func TestThinLoginCancelDuringInitiateCancelsServerSide(t *testing.T) {
 	require.Equal(t, int64(1), cancels.Load(), "server-side flow abandoned")
 }
 
+// TestThinLoginCancelledStatus checks the fix-round-2 N3 case:
+// a server-settled cancelled status surfaces as the Go
+// context-cancelled outcome ("authentication canceled"), not an
+// unexpected-status error.
+func TestThinLoginCancelledStatus(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"status":"pending","provider":"copilot","flow_id":"f1","url":"https://github.com/login/device","user_code":"ABCD-1234"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"cancelled","provider":"copilot","flow_id":"f1"}`))
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	err := thinLogin(
+		context.Background(),
+		thinTestClient(t, srv),
+		"ws1",
+		"copilot",
+		false,
+		&out,
+		func(string) error { return nil },
+	)
+	require.Error(t, err)
+	require.Equal(t, "authentication canceled", err.Error())
+	require.Contains(t, out.String(), "Waiting for authorization...")
+	require.NotContains(t, out.String(), "authenticated")
+}
+
 // TestThinLoginFailedReturnsServerError checks a failed flow
 // surfaces the server error text as the command error.
 func TestThinLoginFailedReturnsServerError(t *testing.T) {

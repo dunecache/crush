@@ -367,6 +367,12 @@ func thinLogin(ctx context.Context, c *client.Client, workspaceID, provider stri
 		switch st.Status {
 		case "pending":
 			continue
+		case "cancelled":
+			// The server settled the flow cancelled (another
+			// client cancelled, the finisher was abandoned, or
+			// the entry was cancelled by teardown): mirror the
+			// Go TUI cancel outcome.
+			return errors.New("authentication canceled")
 		case "complete":
 			fmt.Fprintln(out, "Exchanging token...")
 			fmt.Fprintln(out)
