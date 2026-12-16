@@ -632,6 +632,13 @@ impl PromptService {
         }
     }
 
+    /// Whether a pinentry prompt is currently awaiting an answer.
+    /// The per-workspace pinentry watcher's activity probe samples
+    /// this so polling stays awake while a prompt is active.
+    pub fn has_pending_pinentry(&self) -> bool {
+        self.lock().pinentry.is_some()
+    }
+
     /// The pinentry prompt currently awaiting an answer, if any.
     pub fn pending_pinentry(&self) -> Option<PinentryPromptRequest> {
         self.lock()

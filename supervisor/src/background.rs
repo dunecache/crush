@@ -350,6 +350,18 @@ impl BackgroundShellManager {
         self.lock().shells.keys().cloned().collect()
     }
 
+    /// How many of `owner`'s jobs are still running (started but not
+    /// completed). The per-workspace pinentry watcher's activity
+    /// probe samples this: Go's watcher polls while shell commands
+    /// tracked for the workspace execute.
+    pub fn running_count_for_owner(&self, owner: &str) -> usize {
+        self.lock()
+            .shells
+            .values()
+            .filter(|shell| shell.owner == owner && shell.completed_at.load(Ordering::SeqCst) == 0)
+            .count()
+    }
+
     /// Removes and returns the shell with the given ID.
     fn take(&self, id: &str) -> Result<Arc<BackgroundShell>, String> {
         self.lock()
