@@ -170,24 +170,34 @@ func TestLookupConfigs_BoundedByProject(t *testing.T) {
 		require.Contains(t, got, GlobalConfigData())
 	})
 
-	t.Run("global shell config (crushrc) is included", func(t *testing.T) {
+	t.Run("global config directory is always included", func(t *testing.T) {
 		project := t.TempDir()
 
 		got := lookupConfigs(project)
-		// A global crushrc is discovered only beside the user config. The data
-		// directory is machine-owned state and must never execute a crushrc.
-		require.Contains(t, got, shellConfigSibling(GlobalConfig()))
-		require.NotContains(t, got, shellConfigSibling(GlobalConfigData()))
+		// Global user config and machine-owned data JSON are always
+		// prepended, even when no project file exists.
+		require.Contains(t, got, GlobalConfig())
+		require.Contains(t, got, GlobalConfigData())
 	})
 
-	t.Run("project crushrc and .crushrc are discovered", func(t *testing.T) {
+	t.Run("project crush.json and .crush.json are discovered", func(t *testing.T) {
+		project := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(project, "crush.json"), []byte("{}"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(project, ".crush.json"), []byte("{}"), 0o644))
+
+		got := lookupConfigs(project)
+		require.Contains(t, got, filepath.Join(project, "crush.json"))
+		require.Contains(t, got, filepath.Join(project, ".crush.json"))
+	})
+
+	t.Run("crushrc is ignored", func(t *testing.T) {
 		project := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(project, "crushrc"), []byte(""), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(project, ".crushrc"), []byte(""), 0o644))
 
 		got := lookupConfigs(project)
-		require.Contains(t, got, filepath.Join(project, "crushrc"))
-		require.Contains(t, got, filepath.Join(project, ".crushrc"))
+		require.NotContains(t, got, filepath.Join(project, "crushrc"))
+		require.NotContains(t, got, filepath.Join(project, ".crushrc"))
 	})
 
 	t.Run("system config is loaded first", func(t *testing.T) {
@@ -235,11 +245,9 @@ func TestLoadFromConfigPaths_InvalidJSON(t *testing.T) {
 	})
 }
 
-// TestLoadFromConfigPaths_ConflictWarningNamesKeys verifies that when a JSON
-// config and a crushrc coexist in the same directory, the merge warning names
-// the overlapping top-level keys so incremental migrations can spot stale
-// duplicates.
-func TestLoadFromConfigPaths_ConflictWarningNamesKeys(t *testing.T) {
+// TestLookupConfigs_IgnoredCrushrcWarns verifies the JSON-only loader warns
+// once per directory carrying a crushrc while still loading crush.json.
+func TestLookupConfigs_IgnoredCrushrcWarns(t *testing.T) {
 	capture := func(t *testing.T) *strings.Builder {
 		t.Helper()
 		var buf strings.Builder
@@ -249,32 +257,35 @@ func TestLoadFromConfigPaths_ConflictWarningNamesKeys(t *testing.T) {
 		return &buf
 	}
 
-	t.Run("names overlapping keys", func(t *testing.T) {
+	t.Run("warns when a crushrc is present", func(t *testing.T) {
+		globalDir := t.TempDir()
+		t.Setenv("CRUSH_GLOBAL_CONFIG", globalDir)
 		buf := capture(t)
-		tmpDir := t.TempDir()
-		jsonPath := filepath.Join(tmpDir, "crush.json")
-		rcPath := filepath.Join(tmpDir, "crushrc")
-		require.NoError(t, os.WriteFile(jsonPath, []byte(`{"options":{"debug":true},"providers":{}}`), 0o644))
-		require.NoError(t, os.WriteFile(rcPath, []byte("option debug true\n"), 0o644))
 
-		_, _, err := loadFromConfigPaths(context.Background(), []string{jsonPath, rcPath})
+		project := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(project, "crush.json"), []byte(`{"options":{"debug":true}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(project, "crushrc"), []byte("option debug false\n"), 0o644))
+
+		paths := lookupConfigs(project)
+		require.Contains(t, paths, filepath.Join(project, "crush.json"))
+		require.NotContains(t, paths, filepath.Join(project, "crushrc"))
+		require.Contains(t, buf.String(), "Ignoring crushrc")
+
+		cfg, _, err := loadFromConfigPaths(context.Background(), paths)
 		require.NoError(t, err)
-		require.Contains(t, buf.String(), "crushrc taking precedence")
-		require.Contains(t, buf.String(), `"conflicting_keys":"options"`)
+		require.True(t, cfg.Options.Debug, "crush.json wins; crushrc is not evaluated")
 	})
 
-	t.Run("no warning when nothing overlaps", func(t *testing.T) {
+	t.Run("no warning without a crushrc", func(t *testing.T) {
+		globalDir := t.TempDir()
+		t.Setenv("CRUSH_GLOBAL_CONFIG", globalDir)
 		buf := capture(t)
-		tmpDir := t.TempDir()
-		jsonPath := filepath.Join(tmpDir, "crush.json")
-		rcPath := filepath.Join(tmpDir, "crushrc")
-		require.NoError(t, os.WriteFile(jsonPath, []byte(`{"providers":{}}`), 0o644))
-		require.NoError(t, os.WriteFile(rcPath, []byte("option debug true\n"), 0o644))
 
-		_, _, err := loadFromConfigPaths(context.Background(), []string{jsonPath, rcPath})
-		require.NoError(t, err)
-		require.NotContains(t, buf.String(), "crushrc taking precedence",
-			"disjoint coexistence should not warn")
+		project := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(project, "crush.json"), []byte(`{"providers":{}}`), 0o644))
+
+		lookupConfigs(project)
+		require.NotContains(t, buf.String(), "Ignoring crushrc")
 	})
 }
 
@@ -2988,8 +2999,8 @@ func TestConfig_PromptOverrides(t *testing.T) {
 	t.Setenv("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "crushrc")
-	require.NoError(t, os.WriteFile(cfgPath, []byte("option prompt coder /etc/crush/coder.md.tpl\n"), 0o644))
+	cfgPath := filepath.Join(dir, "crush.json")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`{"options":{"prompts":{"coder":"/etc/crush/coder.md.tpl"}}}`), 0o644))
 
 	cfg, err := Init(t.Context(), dir, "", false)
 	require.NoError(t, err)
@@ -3002,8 +3013,8 @@ func TestConfig_PromptOverrideUnknownNameFails(t *testing.T) {
 	t.Setenv("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "crushrc")
-	require.NoError(t, os.WriteFile(cfgPath, []byte("option prompt codr /etc/crush/coder.md.tpl\n"), 0o644))
+	cfgPath := filepath.Join(dir, "crush.json")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`{"options":{"prompts":{"codr":"/etc/crush/coder.md.tpl"}}}`), 0o644))
 
 	_, err := Init(t.Context(), dir, "", false)
 	require.ErrorContains(t, err, `unknown prompt "codr"`)
@@ -3017,8 +3028,8 @@ func TestConfig_PromptPathsAnchorToTheirConfigFile(t *testing.T) {
 	t.Setenv("CRUSH_GLOBAL_CONFIG", globalDir)
 	t.Setenv("CRUSH_GLOBAL_DATA", t.TempDir())
 
-	require.NoError(t, os.WriteFile(filepath.Join(globalDir, "crushrc"), []byte(
-		"option prompt summary prompts/summary.md\noption prompt title prompts/title.md\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(globalDir, "crush.json"), []byte(
+		`{"options":{"prompts":{"summary":"prompts/summary.md","title":"prompts/title.md"}}}`), 0o644))
 
 	project := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(project, "crush.json"), []byte(

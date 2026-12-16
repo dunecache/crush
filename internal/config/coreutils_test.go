@@ -2,6 +2,8 @@ package config_test
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/config"
@@ -56,15 +58,20 @@ func TestConfigValidateCoreutils(t *testing.T) {
 	require.Contains(t, err.Error(), "unknown coreutils mode")
 }
 
-func TestShellConfigOptionCoreutils(t *testing.T) {
-	store := loadCrushSh(t, `option coreutils turtle`)
+func TestConfigCoreutilsFromJSONFile(t *testing.T) {
+	isolated := t.TempDir()
+	t.Setenv("CRUSH_GLOBAL_CONFIG", filepath.Join(isolated, ".config", "crush"))
+	t.Setenv("CRUSH_GLOBAL_DATA", filepath.Join(isolated, ".local", "share", "crush"))
 
+	workDir := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workDir, "crush.json"),
+		[]byte(`{"options":{"coreutils":"turtle"}}`),
+		0o644,
+	))
+
+	store, err := config.Load(t.Context(), workDir, "", false)
+	require.NoError(t, err)
 	require.Equal(t, config.CoreutilsTurtle, store.Config().Options.Coreutils)
 	require.Equal(t, config.CoreutilsTurtle, store.Config().Options.GetCoreutils())
-}
-
-func TestShellConfigOptionCoreutilsRejectsInvalidValue(t *testing.T) {
-	_, err := loadCrushShErr(t, `option coreutils bogus`)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "expects turtle, system, auto, or off")
 }

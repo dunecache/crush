@@ -27,7 +27,6 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/keybind"
-	"github.com/charmbracelet/crush/internal/shellconfig"
 	"github.com/qjebbs/go-jsons"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -390,7 +389,7 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 
 	// Capture initial staleness snapshot. Track every discovered config path,
 	// not just the ones that loaded, so a config file created after startup
-	// (e.g. a crushrc added mid-session) is detected as a change.
+	// (e.g. a crush.json added mid-session) is detected as a change.
 	store.captureStalenessSnapshot(append(slices.Clone(configPaths), loadedPaths...))
 
 	return store, nil
@@ -1007,24 +1006,20 @@ func applySelection(cfg *Config, def, sel SelectedModel) (SelectedModel, bool) {
 // up. Global user-level config locations are always included
 // regardless of the boundary.
 func lookupConfigs(cwd string) []string {
-	// Prepend global user config and machine-owned data JSON. Only the user
-	// config directory contributes a crushrc; the data directory is writable
-	// machine state and must never be executed as Bash. Missing files are
-	// skipped when loaded.
+	// Prepend global user config and machine-owned data JSON. Missing files
+	// are skipped when loaded.
 	configPaths := []string{
 		systemConfigPath,
 		GlobalConfig(),
-		shellConfigSibling(GlobalConfig()),
 		GlobalConfigData(),
 	}
 
+	warnIgnoredCrushrcs(cwd)
+
 	// Ordered high-to-low priority within a directory. LookupBounded returns
 	// matches in this order, and the later reverse + merge make the earliest
-	// listed name win on conflict. So: .crushrc beats crushrc, both beat the
-	// JSON configs, and .crush.json beats crush.json.
+	// listed name win on conflict, so .crush.json beats crush.json.
 	configNames := []string{
-		"." + appName + "rc",
-		appName + "rc",
 		"." + appName + ".json",
 		appName + ".json",
 	}
@@ -1045,12 +1040,6 @@ func loadFromConfigPaths(ctx context.Context, configPaths []string) (*Config, []
 	var configs [][]byte
 	var loaded []string
 
-	// Track directories that have both crush.json and crushrc to warn
-	// about potential confusion, along with the top-level keys each
-	// defines so we can report conflicts.
-	jsonDirKeys := make(map[string]map[string]bool)
-	shDirKeys := make(map[string]map[string]bool)
-
 	for _, path := range configPaths {
 		if path == "" {
 			continue
@@ -1066,52 +1055,13 @@ func loadFromConfigPaths(ctx context.Context, configPaths []string) (*Config, []
 			continue
 		}
 
-		dir := filepath.Dir(path)
-		if isShellConfig(path) {
-			jsonBytes, err := shellconfig.LoadShellConfig(ctx, path, data)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to load shell config %s: %w", path, err)
-			}
-			if len(jsonBytes) > 0 {
-				if !json.Valid(jsonBytes) {
-					return nil, nil, fmt.Errorf("shell config %s produced invalid JSON", path)
-				}
-				jsonBytes = anchorPromptPaths(jsonBytes, dir)
-				addTopLevelKeys(shDirKeys, dir, jsonBytes)
-				configs = append(configs, jsonBytes)
-				loaded = append(loaded, path)
-			}
-		} else {
-			if !json.Valid(data) {
-				return nil, nil, fmt.Errorf("invalid JSON in config file %s", path)
-			}
-			data = migrateCatwalkV2File(path, data)
-			data = anchorPromptPaths(data, dir)
-			addTopLevelKeys(jsonDirKeys, dir, data)
-			configs = append(configs, data)
-			loaded = append(loaded, path)
+		if !json.Valid(data) {
+			return nil, nil, fmt.Errorf("invalid JSON in config file %s", path)
 		}
-	}
-
-	// Warn if both a JSON config and a crushrc exist in the same directory
-	// and define overlapping top-level keys. Disjoint coexistence is
-	// intentional and not worth warning about.
-	for dir, jKeys := range jsonDirKeys {
-		sKeys, ok := shDirKeys[dir]
-		if !ok {
-			continue
-		}
-		var conflicts []string
-		for k := range jKeys {
-			if sKeys[k] {
-				conflicts = append(conflicts, k)
-			}
-		}
-		if len(conflicts) > 0 {
-			slices.Sort(conflicts)
-			slog.Warn("Found both a JSON config and a crushrc in the same directory; merging with crushrc taking precedence",
-				"dir", dir, "conflicting_keys", strings.Join(conflicts, ", "))
-		}
+		data = migrateCatwalkV2File(path, data)
+		data = anchorPromptPaths(data, filepath.Dir(path))
+		configs = append(configs, data)
+		loaded = append(loaded, path)
 	}
 
 	cfg, err := loadFromBytes(configs)
@@ -1119,6 +1069,54 @@ func loadFromConfigPaths(ctx context.Context, configPaths []string) (*Config, []
 		return nil, nil, err
 	}
 	return cfg, loaded, nil
+}
+
+// warnIgnoredCrushrcs logs a warning for every directory that still carries a
+// crushrc or .crushrc. The loader reads crush.json only; crushrc support was
+// removed. Warnings are best-effort and never fatal, mirroring the Rust
+// config loader's warn-only behavior.
+func warnIgnoredCrushrcs(cwd string) {
+	var dirs []string
+	if global := filepath.Dir(GlobalConfig()); global != "" {
+		dirs = append(dirs, global)
+	}
+	dirs = append(dirs, projectChain(cwd)...)
+
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		for _, name := range []string{appName + "rc", "." + appName + "rc"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				slog.Warn("Ignoring crushrc; the config loader reads crush.json only", "path", filepath.Join(dir, name))
+				break
+			}
+		}
+	}
+}
+
+// projectChain returns the directories from cwd up to the project boundary,
+// nearest first, mirroring the Rust loader's bounded project chain.
+func projectChain(cwd string) []string {
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		abs = cwd
+	}
+	boundary := projectBoundary(abs)
+	var dirs []string
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		dirs = append(dirs, dir)
+		if dir == boundary {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	return dirs
 }
 
 // anchorPromptPaths makes the relative options.prompts paths in one config
@@ -1144,20 +1142,6 @@ func anchorPromptPaths(data []byte, dir string) []byte {
 	return data
 }
 
-// addTopLevelKeys records the top-level JSON keys present in data into the
-// set for dir.
-func addTopLevelKeys(m map[string]map[string]bool, dir string, data []byte) {
-	keys := m[dir]
-	if keys == nil {
-		keys = make(map[string]bool)
-		m[dir] = keys
-	}
-	gjson.ParseBytes(data).ForEach(func(key, _ gjson.Result) bool {
-		keys[key.String()] = true
-		return true
-	})
-}
-
 func loadFromBytes(configs [][]byte) (*Config, error) {
 	if len(configs) == 0 {
 		return &Config{}, nil
@@ -1167,9 +1151,8 @@ func loadFromBytes(configs [][]byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Safety net for sources that cannot be rewritten on disk (e.g.
-	// crushrc builtins producing JSON): migrate the merged result in
-	// memory so decoding always sees the v3 schema.
+	// Safety net for sources that cannot be rewritten on disk: migrate the
+	// merged result in memory so decoding always sees the v3 schema.
 	data, _ = migrateCatwalkV2(data)
 	if wd := gjson.GetBytes(data, "options.working_dir"); wd.Exists() && wd.String() != "" {
 		slog.Warn(
@@ -1313,20 +1296,6 @@ func GlobalConfig() string {
 		return filepath.Join(crushGlobal, fmt.Sprintf("%s.json", appName))
 	}
 	return filepath.Join(home.Config(), appName, fmt.Sprintf("%s.json", appName))
-}
-
-// shellConfigSibling returns the crushrc path that sits alongside a given
-// crush.json path (same directory). Used so global config locations pick up a
-// shell config, not just JSON.
-func shellConfigSibling(jsonPath string) string {
-	return filepath.Join(filepath.Dir(jsonPath), appName+"rc")
-}
-
-// isShellConfig reports whether a config path is a shell config (crushrc or
-// the hidden .crushrc), as opposed to a JSON config.
-func isShellConfig(path string) bool {
-	base := filepath.Base(path)
-	return base == appName+"rc" || base == "."+appName+"rc"
 }
 
 // GlobalCacheDir returns the path to the global cache directory for the

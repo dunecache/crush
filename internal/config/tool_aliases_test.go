@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/config"
@@ -62,25 +64,34 @@ func TestSanitizeProviderParamAliases(t *testing.T) {
 	require.Equal(t, map[string]map[string]string{"peek": {"file_path": "path"}}, provider.ToolParamAliases)
 }
 
-func TestShellConfigProviderToolAliases(t *testing.T) {
-	store := loadCrushSh(t, `provider add custom \
-  --type openai-compat --base-url "http://localhost:1/v1" --api-key k \
-  --tool-alias peek read --tool-alias lookup grep \
-  --tool-param-alias peek file_path path --tool-param-alias peek offset line
-model add custom/m1 --name M1`)
+func TestProviderToolAliasesFromJSON(t *testing.T) {
+	t.Setenv("CRUSH_GLOBAL_CONFIG", t.TempDir())
+	t.Setenv("CRUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
 
-	provider, ok := store.Config().Providers.Get("custom")
+	workDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "crush.json"), []byte(`{
+		"providers": {
+			"custom": {
+				"type": "openai-compat",
+				"base_url": "http://localhost:1/v1",
+				"api_key": "k",
+				"tool_aliases": {"peek": "read", "lookup": "grep"},
+				"tool_param_aliases": {"peek": {"file_path": "path", "offset": "line"}},
+				"models": [{"id": "m1", "name": "M1"}]
+			}
+		}
+	}`), 0o644))
+
+	store, err := config.Load(t.Context(), workDir, "", false)
+	require.NoError(t, err)
+	cfg := store.Config()
+	cfg.SanitizeProviderToolAliases()
+
+	provider, ok := cfg.Providers.Get("custom")
 	require.True(t, ok)
 	require.Equal(t, map[string]string{"peek": "read", "lookup": "grep"}, provider.ToolAliases)
 	require.Equal(t, map[string]map[string]string{
 		"peek": {"file_path": "path", "offset": "line"},
 	}, provider.ToolParamAliases)
-}
-
-func TestShellConfigProviderToolAliasConflict(t *testing.T) {
-	_, err := loadCrushShErr(t, `provider add custom --tool-alias peek read --tool-alias peek grep`)
-	require.ErrorContains(t, err, "conflicting tool aliases")
-
-	_, err = loadCrushShErr(t, `provider add custom --tool-alias peek read --tool-param-alias peek file_path path --tool-param-alias peek file_path name`)
-	require.ErrorContains(t, err, "conflicting parameter aliases")
 }

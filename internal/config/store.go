@@ -220,7 +220,6 @@ func (s *ConfigStore) ShouldOnboard() bool {
 	userScoped := []string{
 		systemConfigPath,
 		GlobalConfig(),
-		shellConfigSibling(GlobalConfig()),
 		GlobalConfigData(),
 	}
 	for _, loaded := range s.loadedPaths {

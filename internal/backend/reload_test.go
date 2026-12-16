@@ -25,8 +25,8 @@ func TestReloadConfig_ReloadsEachWorkspace(t *testing.T) {
 	good := insertReloadWorkspace(t, b)
 	bad := insertReloadWorkspace(t, b)
 
-	writeCrushrc(t, good, "option notifications osc\n")
-	writeCrushrc(t, bad, "exit 1\n")
+	writeCrushJSON(t, good, `{"options":{"notifications":"osc"}}`)
+	writeCrushJSON(t, bad, `{not valid json`)
 
 	err := b.ReloadConfig(t.Context())
 	require.ErrorContains(t, err, bad.ID)
@@ -39,7 +39,7 @@ func insertReloadWorkspace(t *testing.T, b *Backend) *Workspace {
 	t.Helper()
 	wd := t.TempDir()
 	ws := &Workspace{ID: uuid.New().String(), Path: wd}
-	writeCrushrc(t, ws, "option notifications bell\n")
+	writeCrushJSON(t, ws, `{"options":{"notifications":"bell"}}`)
 	cfg, err := config.Init(t.Context(), wd, "", false)
 	require.NoError(t, err)
 	ws.Cfg = cfg
@@ -47,7 +47,7 @@ func insertReloadWorkspace(t *testing.T, b *Backend) *Workspace {
 	return ws
 }
 
-func writeCrushrc(t *testing.T, ws *Workspace, body string) {
+func writeCrushJSON(t *testing.T, ws *Workspace, body string) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(ws.Path, "crushrc"), []byte(body), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(ws.Path, "crush.json"), []byte(body), 0o644))
 }

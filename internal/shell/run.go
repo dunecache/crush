@@ -385,9 +385,8 @@ func standardHandlers(base interp.ExecHandlerFunc, blockFuncs []BlockFunc, coreu
 }
 
 // builtinHandler returns middleware that dispatches recognized Crush
-// builtins to their in-process Go implementations. All builtins (jq plus the
-// config builtins registered by shellconfig) live in the builtins map; config
-// builtins are no-ops without a ConfigBuilder on the context.
+// builtins to their in-process Go implementations. Builtins live in the
+// builtins map (currently jq).
 func builtinHandler() execMiddleware {
 	return func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		return func(ctx context.Context, args []string) error {

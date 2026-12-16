@@ -35,7 +35,7 @@ type discoveredModel struct {
 
 // applyDiscoveredMetadata fills the zero-valued fields of m from what the
 // provider's /v1/models entry reported. Only absent fields are written, so a
-// value the user set in crush.json or crushrc always wins; models the user
+// value the user set in crush.json always wins; models the user
 // listed by ID are skipped by DiscoverModels altogether.
 //
 // Capability inference cannot distinguish "the endpoint says no" from "the
