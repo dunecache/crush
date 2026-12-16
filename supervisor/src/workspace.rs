@@ -1849,6 +1849,29 @@ impl Registry {
             || ws.config.get_path("providers.copilot.oauth").is_some())
     }
 
+    /// Reports whether the snapshot carries an OAuth token for
+    /// `provider_id` — `providers.<id>.oauth` present and not JSON
+    /// null. This is the Task 4 login already-logged-in check,
+    /// mirroring Go's `pc.OAuthToken != nil` tests in
+    /// `internal/cmd/login.go` (presence only, no expiry check: an
+    /// expired-but-present token still counts as logged in, as in
+    /// Go). Unknown workspace errors [`RegistryError::NotFound`].
+    pub fn config_has_oauth_token(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+    ) -> Result<bool, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws
+            .config
+            .get_path(&format!("providers.{provider_id}.oauth"))
+            .is_some_and(|v| !v.is_null()))
+    }
+
     /// Writes a refreshed token back to the snapshot, mirroring
     /// Go's `applyToken` + `tokenFields` write-back
     /// (`store.go:968`, `store.go:978`): `providers.<id>.oauth` is

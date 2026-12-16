@@ -28,6 +28,7 @@ use crush_supervisor::broker::{Broker, Subscription};
 use crush_supervisor::db::{self, CreateSessionParams, UpdateSessionParams};
 use crush_supervisor::events::{self, Payload};
 use crush_supervisor::gate::PermissionMode;
+use crush_supervisor::login_flow::{LoginError, LoginFlows};
 use crush_supervisor::mcp::{McpError, McpState};
 use crush_supervisor::pinentry::{DEFAULT_PROMPT_TIMEOUT, PinentryIntegration, ServicesProvider};
 use crush_supervisor::prompt_service::PromptService;
@@ -91,6 +92,9 @@ pub struct AppState {
     addr: String,
     registry: Registry,
     broker: Broker,
+    /// Task 4 login initiation flows (copilot/openai/grok),
+    /// single-flight per (workspace, provider).
+    login_flows: LoginFlows,
     provider: Arc<dyn Provider>,
     /// Per-workspace run supervisors, created lazily on agent init
     /// or first dispatch. A workspace's entry is dropped from the
@@ -180,6 +184,8 @@ impl AppState {
     }
 
     fn for_network_data_dir(network: &str, addr: &str, data_dir: PathBuf) -> Self {
+        let registry = Registry::new(data_dir);
+        let broker = Broker::new();
         AppState {
             inner: Arc::new(AppStateInner {
                 closing: AtomicBool::new(false),
@@ -189,8 +195,9 @@ impl AppState {
             }),
             network: network.to_string(),
             addr: addr.to_string(),
-            registry: Registry::new(data_dir),
-            broker: Broker::new(),
+            login_flows: LoginFlows::new(registry.clone(), broker.clone()),
+            registry,
+            broker,
             provider: provider::provider_from_env(),
             supervisors: Arc::new(Mutex::new(HashMap::new())),
             tcp_token: None,
@@ -225,6 +232,7 @@ impl AppState {
     /// Creates state with an explicit registry (tests, embeddings).
     #[allow(dead_code)]
     pub fn with_registry(mut self, registry: Registry) -> Self {
+        self.login_flows = LoginFlows::new(registry.clone(), self.broker.clone());
         self.registry = registry;
         self
     }
@@ -571,6 +579,7 @@ impl AppState {
             broker: self.broker.clone(),
             provider: self.provider.clone(),
             supervisors: self.supervisors.clone(),
+            login_flows: self.login_flows.clone(),
             tcp_token: self.tcp_token.clone(),
         }
     }
@@ -693,6 +702,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{id}/config/import-copilot",
             post(post_config_import_copilot),
+        )
+        .route(
+            "/v1/workspaces/{id}/login/{provider}",
+            post(post_login_initiate).get(get_login_status),
+        )
+        .route(
+            "/v1/workspaces/{id}/login/{provider}/cancel",
+            post(post_login_cancel),
+        )
+        .route(
+            "/v1/workspaces/{id}/login/{provider}/code",
+            post(post_login_code),
         )
         .route(
             "/v1/workspaces/{id}/sessions",
@@ -1888,6 +1909,110 @@ async fn post_config_import_copilot(
             StatusCode::OK,
             &serde_json::json!({ "token": token, "success": false }),
         ),
+    }
+}
+
+/// `POST …/login/{provider}` body: `{force}` (Go `--force`
+/// semantics: skip the already-logged-in short-circuit).
+#[derive(Debug, Deserialize, Default)]
+struct LoginInitiateRequest {
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST …/login/{provider}/code` body (Grok paste fallback).
+#[derive(Debug, Deserialize, Default)]
+struct LoginCodeRequest {
+    #[serde(default)]
+    code: String,
+}
+
+/// Maps a [`LoginError`] to its HTTP shape. All login routes sit
+/// behind the same cross-origin/bearer middleware as every other
+/// route (TCP bearer when configured, identity on unix sockets).
+fn login_error_response(err: LoginError) -> Response {
+    match err {
+        LoginError::WorkspaceNotFound => {
+            error_response(StatusCode::NOT_FOUND, "workspace not found")
+        }
+        LoginError::AlreadyInProgress(provider) => error_response(
+            StatusCode::CONFLICT,
+            &format!("login already in progress for provider {provider}"),
+        ),
+        LoginError::HyperUnsupported => error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "hyper login is not supported by the Rust supervisor; Hyper login runs in the Go client",
+        ),
+        LoginError::UnknownPlatform(arg) => {
+            error_response(StatusCode::BAD_REQUEST, &format!("unknown platform: {arg}"))
+        }
+        LoginError::NoFlow(provider) => error_response(
+            StatusCode::NOT_FOUND,
+            &format!("no login in progress for provider {provider}"),
+        ),
+        LoginError::BadRequest(msg) => error_response(StatusCode::BAD_REQUEST, &msg),
+        LoginError::Upstream(msg) => error_response(StatusCode::BAD_GATEWAY, &msg),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/login/{provider}`: initiate a login
+/// flow (copilot device, openai browser callback, grok browser
+/// with device fallback). Hyper answers 501 (Go in-process flow
+/// in every mode — task-4 builder ruling).
+async fn post_login_initiate(
+    State(state): State<AppState>,
+    AxumPath((id, provider)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let body: LoginInitiateRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match state.login_flows.initiate(&id, &provider, body.force).await {
+        Ok(resp) => json_response(StatusCode::OK, &resp),
+        Err(e) => login_error_response(e),
+    }
+}
+
+/// `GET /v1/workspaces/{id}/login/{provider}`: poll flow status.
+async fn get_login_status(
+    State(state): State<AppState>,
+    AxumPath((id, provider)): AxumPath<(String, String)>,
+) -> Response {
+    match state.login_flows.status(&id, &provider).await {
+        Ok(resp) => json_response(StatusCode::OK, &resp),
+        Err(e) => login_error_response(e),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/login/{provider}/cancel`: abandon.
+async fn post_login_cancel(
+    State(state): State<AppState>,
+    AxumPath((id, provider)): AxumPath<(String, String)>,
+) -> Response {
+    match state.login_flows.cancel(&id, &provider).await {
+        Ok(resp) => json_response(StatusCode::OK, &resp),
+        Err(e) => login_error_response(e),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/login/{provider}/code`: Grok paste.
+async fn post_login_code(
+    State(state): State<AppState>,
+    AxumPath((id, provider)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let body: LoginCodeRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match state
+        .login_flows
+        .complete_with_code(&id, &provider, &body.code)
+        .await
+    {
+        Ok(resp) => json_response(StatusCode::OK, &resp),
+        Err(e) => login_error_response(e),
     }
 }
 
@@ -4301,5 +4426,1042 @@ mod tests {
             Some("localhost:")
         );
         assert_eq!(origin_host("http://localhost:abc"), None);
+    }
+
+    // --- Task 4 login initiation endpoints (red first) ---------------------
+
+    static LOGIN_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static LOGIN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    const LOGIN_ENV_VARS: &[&str] = &[
+        "HOME",
+        "CRUSH_GLOBAL_DATA",
+        "CRUSH_COPILOT_DEVICE_CODE_URL",
+        "CRUSH_COPILOT_ACCESS_TOKEN_URL",
+        "CRUSH_COPILOT_TOKEN_URL",
+        "CRUSH_OPENAI_TOKEN_URL",
+        "CRUSH_OPENAI_AUTHORIZE_URL",
+        "CRUSH_OPENAI_CALLBACK_PORTS",
+        "CRUSH_XAI_TOKEN_URL",
+        "CRUSH_XAI_AUTHORIZE_URL",
+        "CRUSH_XAI_DEVICE_CODE_URL",
+        "CRUSH_XAI_FORCE_DEVICE",
+        "CRUSH_LOGIN_POLL_INTERVAL_MS",
+        "CRUSH_LOGIN_FLOW_TIMEOUT_MS",
+    ];
+
+    struct LoginMock {
+        base: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    }
+
+    impl LoginMock {
+        fn paths(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, p, _)| p.clone())
+                .collect()
+        }
+        fn count_path(&self, path: &str) -> usize {
+            self.paths().iter().filter(|p| *p == path).count()
+        }
+        fn body_for(&self, idx: usize) -> String {
+            self.requests.lock().unwrap()[idx].2.clone()
+        }
+    }
+
+    async fn spawn_login_mock(routes: Vec<(&str, Vec<(u16, &str)>)>) -> LoginMock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs = requests.clone();
+        let routes: Vec<(String, Vec<(u16, String)>)> = routes
+            .into_iter()
+            .map(|(p, rs)| {
+                (
+                    p.to_string(),
+                    rs.into_iter().map(|(s, b)| (s, b.to_string())).collect(),
+                )
+            })
+            .collect();
+        tokio::spawn(async move {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                // Read head + content-length body.
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sock.read(&mut chunk),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break None,
+                        Ok(Ok(n)) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                            if buf.len() > 65536 {
+                                break None;
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_len {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                let mut parts = head.split_whitespace();
+                let _method = parts.next().unwrap_or_default().to_string();
+                let target = parts.next().unwrap_or_default().to_string();
+                let path = target.split('?').next().unwrap_or("").to_string();
+                reqs.lock()
+                    .unwrap()
+                    .push((_method.clone(), path.clone(), body));
+                let script = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, rs)| rs.clone())
+                    .unwrap_or_else(|| vec![(404, "{}".to_string())]);
+                let idx = {
+                    let c = counts.entry(path.clone()).or_insert(0);
+                    let i = (*c).min(script.len() - 1);
+                    *c += 1;
+                    i
+                };
+                let (status, resp_body) = script[idx].clone();
+                let status_text = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {status_text}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        LoginMock {
+            base: format!("http://{addr}"),
+            requests,
+        }
+    }
+
+    struct LoginHarness {
+        base: String,
+        workspace_id: String,
+        root: PathBuf,
+        saved_env: Vec<(String, Option<String>)>,
+        _env_guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl LoginHarness {
+        fn global_file(&self) -> PathBuf {
+            self.root.join("globaldata").join("crush.json")
+        }
+        fn global_json(&self) -> Value {
+            let data = std::fs::read_to_string(self.global_file())
+                .unwrap_or_else(|e| panic!("global file unreadable: {e}"));
+            serde_json::from_str(&data).unwrap()
+        }
+        fn restore_env(&self) {
+            for (k, v) in &self.saved_env {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for LoginHarness {
+        fn drop(&mut self) {
+            self.restore_env();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    async fn login_harness(
+        config: Value,
+        mock_routes: Vec<(&str, Vec<(u16, &str)>)>,
+        extra_env: &[(&str, &str)],
+        pre_seed_global: Option<&str>,
+    ) -> (LoginHarness, LoginMock) {
+        let guard = LOGIN_ENV_LOCK.lock().await;
+        let saved_env: Vec<(String, Option<String>)> = LOGIN_ENV_VARS
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        let n = LOGIN_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crush-login-test-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("globaldata")).unwrap();
+        if let Some(seed) = pre_seed_global {
+            std::fs::write(root.join("globaldata").join("crush.json"), seed).unwrap();
+        }
+        let mock = spawn_login_mock(mock_routes).await;
+        let set = |k: &str, v: &str| unsafe { std::env::set_var(k, v) };
+        set("HOME", root.join("home").to_str().unwrap());
+        set(
+            "CRUSH_GLOBAL_DATA",
+            root.join("globaldata").to_str().unwrap(),
+        );
+        set(
+            "CRUSH_COPILOT_DEVICE_CODE_URL",
+            &format!("{}/login/device/code", mock.base),
+        );
+        set(
+            "CRUSH_COPILOT_ACCESS_TOKEN_URL",
+            &format!("{}/login/oauth/access_token", mock.base),
+        );
+        set(
+            "CRUSH_COPILOT_TOKEN_URL",
+            &format!("{}/copilot_internal/v2/token", mock.base),
+        );
+        set(
+            "CRUSH_OPENAI_TOKEN_URL",
+            &format!("{}/oauth/token", mock.base),
+        );
+        set(
+            "CRUSH_OPENAI_AUTHORIZE_URL",
+            &format!("{}/oauth/authorize", mock.base),
+        );
+        set("CRUSH_OPENAI_CALLBACK_PORTS", "0");
+        set(
+            "CRUSH_XAI_TOKEN_URL",
+            &format!("{}/oauth2/token", mock.base),
+        );
+        set(
+            "CRUSH_XAI_AUTHORIZE_URL",
+            &format!("{}/oauth2/authorize", mock.base),
+        );
+        set(
+            "CRUSH_XAI_DEVICE_CODE_URL",
+            &format!("{}/oauth2/device/code", mock.base),
+        );
+        set("CRUSH_LOGIN_POLL_INTERVAL_MS", "10");
+        set("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "20000");
+        for (k, v) in extra_env {
+            set(k, v);
+        }
+        let registry = Registry::new(root.clone());
+        let ws = registry
+            .create(proto::Workspace {
+                path: work.display().to_string(),
+                client_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
+                config: Some(config),
+                ..Default::default()
+            })
+            .expect("create login test workspace");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = AppState::new().with_registry(registry);
+        tokio::spawn(async move {
+            let host = Host::Tcp(addr);
+            let _ = axum::serve(listener, router(state.rebound_to(&host))).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        (
+            LoginHarness {
+                base: format!("http://{addr}"),
+                workspace_id: ws.id,
+                root,
+                saved_env,
+                _env_guard: guard,
+            },
+            mock,
+        )
+    }
+
+    async fn login_http(method: &str, url: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let client = reqwest::Client::new();
+        let req = match method {
+            "GET" => client.get(url),
+            _ => client.post(url),
+        };
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(serde_json::to_string(&b).unwrap()),
+            None => req,
+        };
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+        (StatusCode::from_u16(status.as_u16()).unwrap(), json)
+    }
+
+    async fn login_poll_status(h: &LoginHarness, provider: &str) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let (status, body) = login_http(
+                "GET",
+                &format!(
+                    "{}/v1/workspaces/{}/login/{}",
+                    h.base, h.workspace_id, provider
+                ),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "status poll: {body}");
+            let st = body.get("status").and_then(Value::as_str).unwrap_or("");
+            if st != "pending" {
+                return body;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "login flow never settled: {body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    fn login_query_param(url: &str, key: &str) -> String {
+        let query = url.split('?').nth(1).unwrap_or_default();
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return v.to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn login_jwt(payload_json: &str) -> String {
+        use base64::Engine;
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "{}.{}.sig",
+            enc.encode(b"{\"alg\":\"none\"}"),
+            enc.encode(payload_json.as_bytes())
+        )
+    }
+
+    #[tokio::test]
+    async fn login_copilot_device_flow_persists_and_completes() {
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![
+                (
+                    "/login/device/code",
+                    vec![(
+                        200,
+                        r#"{"device_code":"dc-1","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#,
+                    )],
+                ),
+                (
+                    "/login/oauth/access_token",
+                    vec![
+                        (200, r#"{"error":"authorization_pending"}"#),
+                        (200, r#"{"access_token":"gho-token"}"#),
+                    ],
+                ),
+                (
+                    "/copilot_internal/v2/token",
+                    vec![(200, r#"{"token":"cop-access","expires_at":4102444800}"#)],
+                ),
+            ],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        assert_eq!(body["status"], "pending", "initiate: {body}");
+        assert_eq!(body["provider"], "copilot");
+        assert_eq!(body["user_code"], "ABCD-1234");
+        assert_eq!(body["url"], "https://github.com/login/device");
+        assert!(
+            body["instructions"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ABCD-1234"),
+            "instructions carry the code: {body}"
+        );
+        assert!(
+            mock.body_for(0).contains("client_id=Iv1.b507a08c87ecfe98"),
+            "device request client_id: {}",
+            mock.body_for(0)
+        );
+        let final_body = login_poll_status(&h, "copilot").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        let global = h.global_json();
+        assert_eq!(
+            global["providers"]["copilot"]["oauth"]["access_token"], "cop-access",
+            "persisted oauth: {global}"
+        );
+        assert_eq!(
+            global["providers"]["copilot"]["oauth"]["refresh_token"], "gho-token",
+            "github token is the refresh token: {global}"
+        );
+        assert_eq!(
+            global["providers"]["copilot"]["oauth"]["expires_at"].as_i64(),
+            Some(4102444800),
+            "expires_at persisted: {global}"
+        );
+        assert_eq!(
+            global["providers"]["copilot"]["api_key"], "cop-access",
+            "api_key mirror (Go SetProviderAPIKey oauth branch): {global}"
+        );
+        let (status, cfg) = login_http(
+            "GET",
+            &format!("{}/v1/workspaces/{}/config", h.base, h.workspace_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            cfg["providers"]["copilot"]["oauth"]["access_token"],
+            "cop-access"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_openai_browser_flow_persists_oauth_only() {
+        let id_token = login_jwt(r#"{"chatgpt_account_id":"acct-123"}"#);
+        let token_body = format!(
+            r#"{{"access_token":"oa-access","refresh_token":"oa-refresh","id_token":"{id_token}","expires_in":3600}}"#
+        );
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth/token",
+                vec![(200, Box::leak(token_body.into_boxed_str()) as &str)],
+            )],
+            &[],
+            Some(r#"{"providers":{"openai":{"api_key":"old-key"}}}"#),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/openai", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        assert_eq!(body["status"], "pending", "initiate: {body}");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let auth_url = body["auth_url"].as_str().unwrap_or_default().to_string();
+        assert!(url.contains("/auth/start"), "handoff url: {url}");
+        assert!(
+            auth_url.contains("/oauth/authorize"),
+            "auth url: {auth_url}"
+        );
+        assert!(
+            auth_url.contains("code_challenge="),
+            "pkce in auth url: {auth_url}"
+        );
+        let state = login_query_param(&auth_url, "state");
+        assert!(!state.is_empty(), "state in auth url: {auth_url}");
+        // Drive the loopback callback on the handoff origin.
+        let origin = url
+            .split("/auth/start")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let cb = reqwest::Client::new()
+            .get(format!(
+                "{origin}/auth/callback?code=test-code&state={state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status().as_u16(), 200, "callback page");
+        let final_body = login_poll_status(&h, "openai").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        let captured = mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.2.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            captured.contains("grant_type=authorization_code"),
+            "exchange grant: {captured}"
+        );
+        assert!(
+            captured.contains("code=test-code"),
+            "exchange code: {captured}"
+        );
+        assert!(
+            captured.contains("code_verifier="),
+            "exchange verifier: {captured}"
+        );
+        let global = h.global_json();
+        assert_eq!(
+            global["providers"]["openai"]["oauth"]["access_token"], "oa-access",
+            "persisted oauth: {global}"
+        );
+        assert_eq!(
+            global["providers"]["openai"]["oauth"]["account_id"], "acct-123",
+            "account from id_token claims: {global}"
+        );
+        assert!(
+            global["providers"]["openai"]
+                .as_object()
+                .and_then(|o| o.get("api_key"))
+                .is_none(),
+            "openai oauth login removes api_key (either/or): {global}"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_grok_browser_flow_persists_and_completes() {
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![(
+                    200,
+                    r#"{"access_token":"xai-access","refresh_token":"xai-refresh","id_token":"","expires_in":3600}"#,
+                )],
+            )],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        assert_eq!(body["status"], "pending", "initiate: {body}");
+        assert_eq!(body["provider"], "xai");
+        let url = body["url"].as_str().unwrap_or_default().to_string();
+        let auth_url = body["auth_url"].as_str().unwrap_or_default().to_string();
+        assert!(url.contains("/auth/start"), "handoff url: {url}");
+        assert!(auth_url.contains("nonce="), "nonce in auth url: {auth_url}");
+        let state = login_query_param(&auth_url, "state");
+        let origin = url
+            .split("/auth/start")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        // CORS preflight from accounts.x.ai must not settle the flow.
+        let preflight = reqwest::Client::new()
+            .request(reqwest::Method::OPTIONS, format!("{origin}/callback"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status().as_u16(), 204, "preflight");
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://accounts.x.ai"),
+            "preflight ACAO"
+        );
+        let cb = reqwest::Client::new()
+            .get(format!("{origin}/callback?code=grok-code&state={state}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status().as_u16(), 200, "callback page");
+        let final_body = login_poll_status(&h, "grok").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        assert_eq!(mock.count_path("/oauth2/token"), 1);
+        let global = h.global_json();
+        assert_eq!(
+            global["providers"]["xai"]["oauth"]["access_token"], "xai-access",
+            "persisted under xai: {global}"
+        );
+        assert_eq!(
+            global["providers"]["xai"]["api_key"], "xai-access",
+            "api_key mirror: {global}"
+        );
+        assert!(
+            global
+                .get("providers")
+                .and_then(|p| p.get("grok"))
+                .is_none(),
+            "no grok provider key: {global}"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_grok_device_fallback_completes() {
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![
+                (
+                    "/oauth2/device/code",
+                    vec![(
+                        200,
+                        r#"{"device_code":"gdc-1","user_code":"WXYZ-9876","verification_uri":"https://x.ai/device","expires_in":900,"interval":1}"#,
+                    )],
+                ),
+                (
+                    "/oauth2/token",
+                    vec![
+                        (400, r#"{"error":"authorization_pending"}"#),
+                        (
+                            200,
+                            r#"{"access_token":"xai-dev-access","refresh_token":"xai-dev-refresh","id_token":"","expires_in":3600}"#,
+                        ),
+                    ],
+                ),
+            ],
+            &[("CRUSH_XAI_FORCE_DEVICE", "1")],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/xai", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        assert_eq!(body["user_code"], "WXYZ-9876", "initiate: {body}");
+        assert_eq!(body["url"], "https://x.ai/device");
+        let final_body = login_poll_status(&h, "xai").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        assert!(mock.count_path("/oauth2/device/code") >= 1);
+        let global = h.global_json();
+        assert_eq!(
+            global["providers"]["xai"]["oauth"]["access_token"], "xai-dev-access",
+            "persisted: {global}"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_already_logged_in_messages_per_provider() {
+        let oauth =
+            serde_json::json!({"access_token":"tok","expires_in":3600,"expires_at":4102444800i64});
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{
+                "copilot":{"oauth":oauth},
+                "openai":{"oauth":oauth},
+                "xai":{"oauth":oauth}
+            }}),
+            vec![],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let cases = [
+            (
+                "copilot",
+                "You are already logged in to GitHub Copilot.\nUse --force to re-authenticate.",
+            ),
+            (
+                "openai",
+                "You are already logged in to OpenAI with a ChatGPT account.\nUse --force to re-authenticate.",
+            ),
+            (
+                "grok",
+                "You are already logged in to xAI with a Grok account.\nUse --force to re-authenticate.",
+            ),
+        ];
+        for (provider, message) in cases {
+            let (status, body) = login_http(
+                "POST",
+                &format!(
+                    "{}/v1/workspaces/{}/login/{}",
+                    h.base, h.workspace_id, provider
+                ),
+                Some(serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {body}");
+            assert_eq!(body["status"], "already_logged_in", "{provider}: {body}");
+            assert_eq!(body["message"], message, "{provider}");
+        }
+        assert_eq!(mock.paths().len(), 0, "no upstream calls when logged in");
+    }
+
+    #[tokio::test]
+    async fn login_force_replaces_existing_credential() {
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{"copilot":{"oauth":{
+                "access_token":"old-access","refresh_token":"old-gh","expires_in":3600,"expires_at":4102444800i64
+            }}}}),
+            vec![
+                (
+                    "/login/device/code",
+                    vec![(
+                        200,
+                        r#"{"device_code":"dc-2","user_code":"ZZZZ-1111","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#,
+                    )],
+                ),
+                (
+                    "/login/oauth/access_token",
+                    vec![(200, r#"{"access_token":"gho-new"}"#)],
+                ),
+                (
+                    "/copilot_internal/v2/token",
+                    vec![(200, r#"{"token":"cop-new","expires_at":4102444800}"#)],
+                ),
+            ],
+            &[],
+            Some(r#"{"providers":{"copilot":{"api_key":"old-access"}}}"#),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id),
+            Some(serde_json::json!({"force":true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "force initiate: {body}");
+        assert_eq!(
+            body["status"], "pending",
+            "force skips short-circuit: {body}"
+        );
+        assert!(
+            mock.count_path("/login/device/code") >= 1,
+            "device flow ran"
+        );
+        let final_body = login_poll_status(&h, "copilot").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        let global = h.global_json();
+        assert_eq!(
+            global["providers"]["copilot"]["oauth"]["access_token"], "cop-new",
+            "replaced: {global}"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_concurrent_initiation_single_flight() {
+        let (h, _mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![
+                (
+                    "/login/device/code",
+                    vec![(
+                        200,
+                        r#"{"device_code":"dc-3","user_code":"CCCC-2222","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#,
+                    )],
+                ),
+                (
+                    "/login/oauth/access_token",
+                    vec![(200, r#"{"error":"authorization_pending"}"#)],
+                ),
+            ],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let url = format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id);
+        let (status, body) = login_http("POST", &url, Some(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "first: {body}");
+        assert_eq!(body["status"], "pending");
+        let (status, body) = login_http("POST", &url, Some(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "second single-flight: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("login already in progress"),
+            "single-flight text: {body}"
+        );
+        let (status, body) = login_http(
+            "POST",
+            &format!("{url}/cancel"),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cleanup cancel: {body}");
+    }
+
+    #[tokio::test]
+    async fn login_cancel_abandons_and_file_untouched() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, _mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![("/oauth2/token", vec![(200, "{}")])],
+            &[],
+            Some(sentinel),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let (status, body) = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/cancel",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cancel: {body}");
+        assert_eq!(body["status"], "cancelled");
+        let (status, body) = login_http(
+            "GET",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "pending cleaned: {body}");
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "config file untouched on abandon");
+        // A fresh initiation succeeds after abandon.
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "re-initiate: {body}");
+        assert_eq!(body["status"], "pending");
+        let _ = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/cancel",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({})),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn login_denied_cleans_pending_and_file_untouched() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, _mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![
+                (
+                    "/login/device/code",
+                    vec![(
+                        200,
+                        r#"{"device_code":"dc-4","user_code":"DDDD-3333","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#,
+                    )],
+                ),
+                (
+                    "/login/oauth/access_token",
+                    vec![(200, r#"{"error":"access_denied"}"#)],
+                ),
+            ],
+            &[],
+            Some(sentinel),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let final_body = login_poll_status(&h, "copilot").await;
+        assert_eq!(final_body["status"], "failed", "final: {final_body}");
+        assert!(
+            final_body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("authorization failed: access_denied"),
+            "deny text: {final_body}"
+        );
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "config file untouched on deny");
+        // Terminal state does not block a fresh initiation.
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/copilot", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "re-initiate: {body}");
+        assert_eq!(body["status"], "pending");
+        let _ = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/copilot/cancel",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({})),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn login_timeout_cleans_pending_and_file_untouched() {
+        let sentinel = r#"{"providers":{}}"#;
+        let (h, _mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![("/oauth2/token", vec![(200, "{}")])],
+            &[("CRUSH_LOGIN_FLOW_TIMEOUT_MS", "300")],
+            Some(sentinel),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        assert_eq!(body["status"], "pending");
+        let final_body = login_poll_status(&h, "grok").await;
+        assert_eq!(final_body["status"], "failed", "final: {final_body}");
+        assert!(
+            final_body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "timeout text: {final_body}"
+        );
+        let on_disk = std::fs::read_to_string(h.global_file()).unwrap();
+        assert_eq!(on_disk, sentinel, "config file untouched on timeout");
+    }
+
+    #[tokio::test]
+    async fn login_grok_pasted_code_completes() {
+        let (h, mock) = login_harness(
+            serde_json::json!({"providers":{}}),
+            vec![(
+                "/oauth2/token",
+                vec![(
+                    200,
+                    r#"{"access_token":"xai-paste-access","refresh_token":"xai-paste-refresh","id_token":"","expires_in":3600}"#,
+                )],
+            )],
+            &[],
+            Some("{}"),
+        )
+        .await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/grok", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "initiate: {body}");
+        let auth_url = body["auth_url"].as_str().unwrap_or_default().to_string();
+        let state = login_query_param(&auth_url, "state");
+        // State mismatch paste is rejected and the flow keeps waiting.
+        let (status, body) = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/code",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({
+                "code": format!("http://127.0.0.1/callback?code=pasted&state=wrong-{state}")
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad state: {body}");
+        // Full callback URL paste completes (Go CompleteWithCode).
+        let (status, body) = login_http(
+            "POST",
+            &format!(
+                "{}/v1/workspaces/{}/login/grok/code",
+                h.base, h.workspace_id
+            ),
+            Some(serde_json::json!({
+                "code": format!("http://127.0.0.1/callback?code=pasted-code&state={state}")
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "code complete: {body}");
+        assert_eq!(body["status"], "complete", "code complete: {body}");
+        let final_body = login_poll_status(&h, "grok").await;
+        assert_eq!(final_body["status"], "complete", "final: {final_body}");
+        assert_eq!(mock.count_path("/oauth2/token"), 1);
+        let global = h.global_json();
+        assert_eq!(
+            global["providers"]["xai"]["oauth"]["access_token"], "xai-paste-access",
+            "persisted: {global}"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_hyper_unsupported_and_unknown_platform() {
+        let (h, _mock) =
+            login_harness(serde_json::json!({"providers":{}}), vec![], &[], Some("{}")).await;
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/hyper", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "hyper: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not supported"),
+            "hyper text: {body}"
+        );
+        let (status, body) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/{}/login/bogus", h.base, h.workspace_id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bogus: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown platform: bogus"),
+            "unknown text: {body}"
+        );
+        let (status, _) = login_http(
+            "POST",
+            &format!("{}/v1/workspaces/nope/login/copilot", h.base),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unknown workspace 404s");
     }
 }

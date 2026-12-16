@@ -737,6 +737,18 @@ pub fn config_file_mode_enabled_for_value(value: Option<&str>) -> bool {
     }
 }
 
+/// Removes `dotted_key` from the JSON config file at `path`
+/// atomically (same temp-file-plus-rename discipline and 0o600
+/// mode as [`write_config_field`]). Mirrors Go's
+/// `ConfigStore.RemoveConfigField` file mutation, used by the
+/// Task 4 login flow to retire `providers.openai.api_key` when an
+/// OpenAI OAuth login lands (Go `store.go:678`).
+pub fn remove_config_field(path: &Path, dotted_key: &str) -> Result<(), ConfigError> {
+    mutate_config_file_with_writer(path, dotted_key, None, &|p, b| {
+        write_temp_file_create_new(p, b)
+    })
+}
+
 /// [`write_config_field`] with an injectable temp-file writer
 /// (the fault-injection seam for tests; production passes
 /// [`write_temp_file_create_new`] via [`write_config_field`]).
@@ -744,6 +756,17 @@ pub(crate) fn write_config_field_with_writer(
     path: &Path,
     dotted_key: &str,
     value: &Value,
+    writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    mutate_config_file_with_writer(path, dotted_key, Some(value), writer)
+}
+
+/// Shared set/remove mutation for [`write_config_field`] and
+/// [`remove_config_field`]: `Some(value)` sets, `None` removes.
+fn mutate_config_file_with_writer(
+    path: &Path,
+    dotted_key: &str,
+    value: Option<&Value>,
     writer: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), ConfigError> {
     if !dotted_key.split('.').any(|p| !p.is_empty()) {
@@ -779,7 +802,14 @@ pub(crate) fn write_config_field_with_writer(
             message: "config root is not a JSON object".to_string(),
         });
     }
-    crate::config_sync::apply_set(&mut root, dotted_key, value.clone());
+    match value {
+        Some(v) => {
+            crate::config_sync::apply_set(&mut root, dotted_key, v.clone());
+        }
+        None => {
+            crate::config_sync::apply_remove(&mut root, dotted_key);
+        }
+    }
     let data = serde_json::to_vec(&root).map_err(|e| ConfigError::Write {
         path: path.to_path_buf(),
         message: e.to_string(),

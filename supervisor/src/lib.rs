@@ -12,6 +12,7 @@ pub mod db;
 pub mod events;
 pub mod gate;
 pub mod google_provider;
+pub mod login_flow;
 pub mod mcp;
 pub mod oauth_exchange;
 pub mod openai_provider;
