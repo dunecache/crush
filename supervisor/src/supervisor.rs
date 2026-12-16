@@ -2185,11 +2185,11 @@ impl Supervisor {
         self.config_snapshot_value()
     }
 
-    /// The workspace-create `agents` map (Go sends the agent
-    /// definitions as the separate `Workspace.Agents` field, never
-    /// inside `config`), serialized to a `Value` object. Used as
-    /// the snapshot agents base when the config snapshot itself
-    /// carries no `agents` object (existing tests seed it there).
+    /// The workspace's loaded agent definitions (the workspace
+    /// proto's `agents` field, populated from config files at
+    /// workspace create), serialized to a `Value` object. Used as
+    /// the config agents base when the config itself carries no
+    /// `agents` object (existing tests seed it there).
     fn registry_agent_defs_value(&self) -> Option<Value> {
         let agents = self
             .inner
@@ -2209,9 +2209,9 @@ impl Supervisor {
     /// Live-refreshes custom agents from disk for one subagent
     /// dispatch and returns the effective snapshot to resolve the
     /// variant against. Directory list, computed fresh per
-    /// dispatch: the snapshot's `options.agents_paths` verbatim
-    /// when present/non-empty (a Go-loaded snapshot already
-    /// carries the fully-defaulted list), else
+    /// dispatch: the loaded config's `options.agents_paths`
+    /// verbatim when present/non-empty (the loader already carries
+    /// the fully-defaulted list), else
     /// [`crate::agents::default_agents_dirs`]. Relative entries
     /// anchor at the workspace path (Go resolves them against the
     /// client cwd, which is the workspace path; the supervisor

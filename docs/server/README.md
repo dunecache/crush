@@ -158,11 +158,9 @@ that environment once. Everything that runs inside the server uses it: your
 config (`$VARIABLES` in `crush.json` provider keys, headers, and endpoints
 expand against it), MCP servers, and the commands the agent runs.
 
-By default the Rust supervisor loads `crush.json` itself (file mode) and
-watches it for edits. Set `CRUSH_SUPERVISOR_CONFIG_FILE=0` to roll back to the
-legacy behavior where the client sends a config snapshot instead. The Rust
-supervisor reads `crush.json` only and ignores `crushrc`; the Go client still
-evaluates `crushrc` when it loads that legacy snapshot.
+The Rust supervisor loads `crush.json` itself (file mode) and watches it for
+edits. Legacy `crushrc` files are ignored with a warning; the loader reads
+`crush.json` only.
 
 That has a catch. Say you start Crush in one terminal, then open a second
 terminal, activate a Python virtualenv, and start Crush there too. The agent in
@@ -244,8 +242,8 @@ echo "$sock"
 
 ## Options
 
-Client/server mode has no `crushrc` options. You set it up with flags and
-environment variables.
+Client/server mode is configured with flags and environment variables, plus the
+usual `crush.json` options where applicable.
 
 ### Flags
 

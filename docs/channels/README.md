@@ -53,11 +53,8 @@ server's `mcp` entry instead:
 }
 ```
 
-In `crushrc` it's `--channel true`:
-
-```bash
-mcp add webhook --type http --url "https://example.com/mcp" --channel true
-```
+That `channel_enabled` field opts the server in without passing `--channels`
+every time.
 
 Once a server is enabled, you'll see a Channels section on the landing page and
 in the sidebar showing its state. The Channels command lists every enabled
@@ -143,18 +140,8 @@ sender for direct messages, or to the group for group messages.
 }
 ```
 
-In `crushrc`, pass the same object to `--channel-reply`:
-
-```bash
-mcp add messaging --command /path/to/your-messaging-mcp \
-  --args --channel \
-  --channel true \
-  --channel-reply '{
-    "user": {"tool": "send_message_to_user", "target_param": "user_id"},
-    "group": {"tool": "send_message_to_group", "target_param": "group_id"},
-    "suppress_tools": ["send"]
-  }'
-```
+The same object goes in the `channel_reply` field of the server's `mcp` entry,
+as shown above.
 
 A few details on how routing works:
 

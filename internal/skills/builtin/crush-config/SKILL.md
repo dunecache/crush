@@ -1,221 +1,391 @@
 ---
 name: crush-config
-description: Use when the user needs help configuring Crush — writing crushrc (the Bash config format) or crush.json, setting up providers, models, MCP servers, hooks, skills, permissions, or changing Crush behavior.
+description: Use when the user needs help configuring Crush — writing crush.json, setting up providers, models, MCP servers, hooks, skills, permissions, or changing Crush behavior.
 ---
 
 # Crush Configuration
 
-Crush supports two config formats:
+Crush is configured with JSON in `crush.json` (or `.crush.json`). The old Bash
+`crushrc` format is not supported: a `crushrc` is ignored with a warning and
+never executed.
 
-- **`crushrc`** — a Bash script that builds config by calling Crush builtins.
-  **Preferred.** Because it is real Bash you get includes, secrets,
-  conditionals, and variables for free.
-- **`crush.json`** — static JSON. Fully supported; see
-  [Legacy JSON format](#legacy-json-format).
+Config files are discovered and deep-merged. Priority (highest to lowest):
 
-Both are discovered together and deep-merged. Priority (highest to lowest):
+1. `.crush.json` / `crush.json` (project-local; closer-to-cwd wins; Windows
+   uses `.\.crush.json` / `.\crush.json`)
+2. `$XDG_CONFIG_HOME/crush/crush.json` or `~/.config/crush/crush.json`
+   (`%USERPROFILE%\.config\crush\crush.json` on Windows)
 
-1. `.crushrc` / `crushrc` / `.crush.json` / `crush.json` (project-local,
-   closer-to-cwd wins; Windows uses `.\.crushrc` / `.\crushrc`)
-2. `$XDG_CONFIG_HOME/crush/crushrc` or `~/.config/crush/crushrc`
-   (`%XDG_CONFIG_HOME%\crush\crushrc` or
-   `%USERPROFILE%\.config\crush\crushrc` on Windows)
+On Unix-like systems `/etc/crush/crush.json` is also read as a system-wide
+base config when present. Data directories (`~/.local/share/crush` and
+`%LOCALAPPDATA%\crush`) contain machine-owned JSON state and are not config
+locations.
 
-Data directories (`~/.local/share/crush` and `%LOCALAPPDATA%\crush`) contain
-machine-owned JSON state only; Crush does not discover or execute a `crushrc`
-from those locations.
+If a directory has both `.crush.json` and `crush.json`, they merge and
+`.crush.json` wins on conflicts.
 
-If a directory has both `crushrc` and `crush.json`, they merge (`crushrc` wins
-on conflicts) and Crush logs a warning.
+## JSON at a glance
 
-## crushrc at a glance
-
-A `crushrc` is a plain Bash script executed at load time with the same embedded
-shell the `shell` tool uses. It builds config by calling builtins (`provider`,
-`model`, `mcp`, `hook`, `permissions`, `option`). Statements run top to
-bottom; later statements win, and `remove`/`reset` operate on anything defined
-earlier or pulled in via `source`.
-
-```bash
-#!/usr/bin/env bash
-# Includes and secrets are just Bash.
-source ~/.config/crush/shared.sh
-
-provider add anthropic --api-key "$ANTHROPIC_API_KEY"
-
-model large anthropic/claude-sonnet-4-20250514 --max-tokens 16384
-model small anthropic/claude-haiku-4-20250514
-
-option skill-path ./skills
-permissions allow read glob grep edit
+```json
+{
+  "$schema": "https://charm.land/crush.json",
+  "providers": {},
+  "models": {},
+  "mcp": {},
+  "hooks": {},
+  "options": {},
+  "permissions": {},
+  "tools": {},
+  "env": {}
+}
 ```
 
-Values are ordinary Bash — quote and expand normally (`"$VAR"`, `$(cmd)`,
-`${VAR:?required}`). A failing `$(command)` aborts the load.
+The `$schema` property enables IDE autocomplete but is optional. The full
+schema is `schema.json` in the Crush repository (`https://charm.land/crush.json`).
 
-`CRUSH_VERSION` is exported into the script so you can feature-detect the
-running Crush (it is the literal `devel` for local builds):
+Values in selected string fields are shell-expanded at load time (`$VAR`,
+`${VAR}`, `${VAR:-default}`, `${VAR:?message}`, `$(command)`). A failing
+`$(command)` aborts the load. A header that resolves to empty is dropped.
 
-```bash
-[[ "$CRUSH_VERSION" != devel ]] && option auto-summarize false
+## providers
+
+`providers` is an object keyed by provider id.
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "name": "Deepseek",
+      "type": "completions",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "$DEEPSEEK_API_KEY",
+      "models": []
+    }
+  }
+}
 ```
 
-## Commands
+Fields:
 
-All entity commands are verb-first. `remove` accepts `rm` as an alias. Booleans
-accept `true/false/1/0/yes/no`, case-insensitive.
+- `type`: `completions`, `responses`, `messages`, or a local type (`ollama`,
+  `llamacpp`, `lmstudio`, `litellm`, `omlx`). Legacy values (`openai`,
+  `openai-compat`, `anthropic`) are migrated automatically.
+- `name`, `api_key`, `base_url`, `disable`, `flat_rate`.
+- `system_prompt_prefix`: text prepended to the system prompt.
+- `extra_headers`: string map, shell-expanded; empty values are dropped.
+- `extra_body`: JSON object merged into OpenAI-compatible request bodies (not
+  shell-expanded).
+- `provider_options`: provider-specific JSON object.
+- `aws_auth_refresh`: shell command run when Bedrock credentials expire.
+- `discover_models`: auto-discover and merge models (default `true`).
+- `default_capabilities`: `{ "vision": bool, "audio": bool }` forced on
+  discovered models.
+- `tool_aliases`: map of alias name to existing tool name, scoped to this
+  provider.
+- `tool_param_aliases`: map of alias name to `{ sent_param: real_param }`.
+- `models`: array of custom models (see below).
 
-### providers
+For local providers, leave out `models` to auto-discover. Explicit models merge
+with discovered ones; explicit fields win on conflicts.
 
-```bash
-provider add <id> [flags]    # define/update; repeated calls merge
-provider remove <id>         # alias: rm — removes the provider and its models
+```json
+{
+  "providers": {
+    "ollama": {
+      "name": "Ollama",
+      "type": "ollama",
+      "base_url": "http://localhost:11434/v1/"
+    }
+  }
+}
 ```
 
-Flags: `--name`, `--type` (`completions`, `responses`, `messages`, or a local
-type like `ollama`, `lmstudio`, `llamacpp`; legacy values `openai`, `openai-compat`,
-`anthropic` are migrated automatically), `--api-key`, `--base-url`,
-`--disable BOOL`, `--flat-rate BOOL`, `--discover-models BOOL`,
-`--system-prompt-prefix TEXT`, `--extra-header KEY VALUE` (repeatable),
-`--extra-body JSON`, `--provider-options JSON`, `--aws-auth-refresh CMD`
-(Bedrock only: command run when AWS credentials expire).
+## models
 
-```bash
-provider add deepseek \
-  --type completions \
-  --base-url "https://api.deepseek.com/v1" \
-  --api-key "${DEEPSEEK_API_KEY:?set DEEPSEEK_API_KEY}"
+`models.large` is the primary coding model; `models.small` is used for
+summarization. `provider` and `model` are required.
+
+```json
+{
+  "models": {
+    "large": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-20250514",
+      "max_tokens": 16384
+    },
+    "small": {
+      "provider": "anthropic",
+      "model": "claude-haiku-4-20250514"
+    }
+  }
+}
 ```
 
-### models
+Selected-model fields: `provider`, `model`, `reasoning_effort`
+(`low`/`medium`/`high`), `think`, `max_tokens`, `temperature`, `top_p`,
+`top_k`, `frequency_penalty`, `presence_penalty`, `provider_options`.
 
-```bash
-model add <provider>/<id> [flags]      # register a custom model (provider must exist)
-model remove <provider>/<id>           # alias: rm
-model large [<provider>/<id>] [flags]  # set the large slot; no arg prints it
-model small [<provider>/<id>] [flags]  # set the small slot; no arg prints it
+Custom models live in `providers.<id>.models[]`:
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "type": "completions",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "$DEEPSEEK_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "name": "Deepseek V3",
+          "context_window": 64000,
+          "default_max_tokens": 5000,
+          "pricing": {
+            "input": 0.27,
+            "output": 1.1,
+            "cache_create": 1.1,
+            "cache_hit": 0.07
+          },
+          "reasoning": { "thinking": "never" },
+          "capabilities": { "vision": false, "audio": false }
+        }
+      ]
+    }
+  }
+}
 ```
 
-- `<provider>/<id>` is the same form `crush models` prints. A missing slash is
-  an error. `model add` requires the provider to already exist.
-- `model add` flags: `--name`, `--context-window N`, `--default-max-tokens N`,
-  `--thinking always|never|toggleable`, `--supports-images BOOL`,
-  `--price-input F`, `--price-output F`, `--price-cache-create F`,
-  `--price-cache-hit F`, `--reasoning-effort low|medium|high`,
-  `--max-attachments N`.
-- `model large`/`model small` flags: `--think`, `--reasoning-effort`,
-  `--max-tokens N`, `--temperature F`, `--top-p F`, `--top-k N`,
-  `--frequency-penalty F`, `--presence-penalty F`, `--provider-options JSON`.
-- `model large` with no argument prints the current selection as `provider/id`,
-  usable in `$(model large)`.
+Model fields: `id`, `name`, `pricing` (`input`, `output`, optional
+`cache_create`, `cache_hit`), `context_window`, `default_max_tokens`,
+`reasoning` (`thinking`: `always`, `never`, or `toggleable`), `capabilities`
+(`vision`, `audio`), optional `type`, `max_attachments`, `options`.
 
-`large` is the primary coding model; `small` is used for summarization.
+## mcp
 
-### mcp
+`mcp` is an object keyed by server name. `type` is required: `stdio`, `sse`,
+or `http` (default `stdio`).
 
-```bash
-mcp add <name> --type stdio|sse|http [flags]   # default type is stdio
-mcp remove <name>                              # alias: rm
+```json
+{
+  "mcp": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer $GH_PAT"
+      }
+    },
+    "filesystem": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/mcp-server.js"],
+      "env": { "NODE_ENV": "production" }
+    }
+  }
+}
 ```
 
-Flags: `--command CMD`, `--args ARG` (repeatable), `--env KEY VALUE`
-(repeatable), `--url URL`, `--header KEY VALUE` (repeatable), `--timeout N`,
-`--disabled BOOL`, `--disabled-tools TOOL` (repeatable), `--enabled-tools TOOL`
-(repeatable), `--oauth BOOL`, `--oauth-client-id ID`, `--oauth-client-secret SECRET`,
-`--oauth-callback-port PORT`, `--channel BOOL` (opt the server in as a
-channel, like `--channels` on the CLI), `--channel-reply JSON` (the
-`channel_reply` routing object).
+Fields: `type`, `command`, `args`, `env`, `url`, `headers`, `timeout`
+(seconds, default 10), `disabled`, `disabled_tools`, `enabled_tools`,
+`sessionless` (auto-detects known sessionless servers when unset), `oauth`
+(HTTP only), `oauth_client_id`, `oauth_client_secret`, `oauth_callback_port`,
+`channel_enabled`, `channel_reply` (see channels docs).
 
-```bash
-mcp add github --type http \
-  --url "https://api.githubcopilot.com/mcp/" \
-  --header Authorization "Bearer $GH_PAT"
+Headers that resolve to empty are dropped from the outgoing request.
 
-mcp add filesystem --command node --args /path/to/mcp-server.js
+## hooks
+
+`hooks` maps an event name to an array of hook objects:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "name": "no-haskell",
+        "matcher": "^shell$",
+        "command": ".crush/hooks/no-haskell.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}
 ```
 
-### hooks
+Fields: `command` (required), `name`, `matcher` (regex tested against the tool
+name; omit to match all tools), `timeout` (seconds, default 30). The `command`
+is resolved relative to the current working directory, not the config file, so
+global hooks need an absolute path or inline command.
 
-```bash
-hook add <event> --command CMD [--name NAME] [--matcher REGEX] [--timeout N]
-hook remove <event> [--name NAME]    # alias: rm; without --name clears the event
+Supported events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
+`PermissionRequest`, `PermissionResult`, `SessionStart`, `SessionEnd`,
+`TurnStart`, `TurnEnd`, `StopFailure`, `Interrupt`, `PreCompact`,
+`PostCompact`. Names are case-insensitive and accept snake_case. `matcher` is
+only accepted on the first five (the events that carry a tool name).
+
+See [Hooks runtime](#hooks-runtime) below for execution and output.
+
+## permissions
+
+```json
+{
+  "permissions": {
+    "allowed_tools": ["read", "glob", "grep", "edit"],
+    "blocked_commands": ["kubectl"],
+    "allowed_commands": ["curl"],
+    "safe_commands": ["go build", "cargo check"]
+  }
+}
 ```
 
-Only named hooks can be removed individually — give a hook `--name` if you
-intend to remove it later. See [Hooks runtime](#hooks-runtime) for how hooks
-execute (stdin payload, env vars, decisions).
+- `allowed_tools`: tools that skip permission prompts.
+- `blocked_commands`: extra shell commands treated as dangerous (prompted).
+- `allowed_commands`: commands dropped from the dangerous list.
+- `safe_commands`: exact command lines that skip the prompt (no extra args).
 
-```bash
-hook add PreToolUse --matcher "^bash$" --command ".crush/hooks/no-haskell.sh" --name no-haskell
+To hide a built-in tool from the agent entirely, put it in
+`options.disabled_tools`:
+
+```json
+{
+  "options": {
+    "disabled_tools": ["shell"]
+  }
+}
 ```
 
-### permissions
+## options
 
-```bash
-permissions allow <tool> [<tool> ...]   # tools that skip permission prompts
-permissions deny <tool> [<tool> ...]    # hide tools from the agent entirely
+Frequently used keys:
+
+```json
+{
+  "options": {
+    "debug": false,
+    "progress": true,
+    "notifications": "auto",
+    "coreutils": "auto",
+    "data_directory": ".crush",
+    "initialize_as": "AGENTS.md",
+    "skills_paths": ["./skills"],
+    "disabled_skills": ["crush-config"],
+    "agents_paths": ["~/.config/crush/agents"],
+    "global_context_paths": ["~/path/to/context.md"],
+    "disabled_tools": [],
+    "disable_provider_auto_update": false,
+    "disable_auto_summarize": false,
+    "disable_subagents": false,
+    "disable_default_providers": false,
+    "disable_metrics": false,
+    "request_timeout": 60,
+    "retry_max_attempts": 0,
+    "retry_initial_delay": 2,
+    "retry_max_delay": 8,
+    "max_background_jobs": 50,
+    "pinentry_integrated": true,
+    "pinentry_cache_timeout": 0,
+    "attribution": {
+      "trailer_style": "assisted-by",
+      "generated_with": true
+    },
+    "tui": {
+      "compact_mode": false,
+      "diff_mode": "unified",
+      "active_theme": "murasaki-ink",
+      "transparent": false,
+      "mouse": true,
+      "nerd_fonts": true,
+      "reduce_motion": false,
+      "scrollbar": "default",
+      "exit_banner": "default",
+      "hide_thinking": true,
+      "leader": "ctrl+x",
+      "keybindings": {},
+      "completions": { "max_depth": 10, "max_items": 100 }
+    },
+    "prompts": {
+      "coder": "~/.config/crush/prompts/coder.md.tpl"
+    },
+    "experimental": {
+      "client_server": true,
+      "server_ready_timeout": 30,
+      "server_idle_timeout": 60,
+      "server_detach_grace": 10,
+      "delegation_tree": false
+    }
+  }
+}
 ```
 
-`deny` is the inverse of `allow`: it writes `options.disabled_tools`. A denied
-tool is hidden from the agent, not merely prompted for.
+Notes:
 
-### options
+- `notifications`: `auto`, `native`, `osc`, `bell`, or `disabled`.
+- `coreutils`: `turtle`, `system`, `auto`, or `off`; applies to the shell tool,
+  `!` commands, and hooks.
+- `attribution.trailer_style`: `none`, `co-authored-by`, or `assisted-by`;
+  `generated_with` controls the "Generated with Crush" line.
+- `options.prompts` replaces built-in prompts by name (`coder`, `task`, `plan`,
+  `summary`, `title`, `initialize`). Relative paths resolve against the config
+  file that sets them. A replacement is used verbatim, so a `coder` replacement
+  must include `{{.AvailSkillXML}}` and the `ContextFiles` loop to keep them.
+  For one run, use `crush --prompt coder=./file.md.tpl`.
+- `options.experimental.client_server` and friends are overridden by the
+  matching `CRUSH_*` environment variables.
+- `options.working_dir` is no longer honored; Crush warns and ignores it.
 
-```bash
-option <key> [value]
-option reset <list-key>    # clear a list option back to empty
+> [!IMPORTANT] These skill paths load by default and do NOT need `skills_paths`:
+> `.agents/skills`, `.crush/skills`, `.claude/skills`, `.cursor/skills`.
+
+## env
+
+The top-level `env` object sets environment variables at startup, before
+providers are configured. Values support shell expansion.
+
+```json
+{
+  "env": {
+    "AWS_PROFILE": "work"
+  }
+}
 ```
 
-- **Boolean keys** (value optional, defaults `true`): `debug`, `progress`.
-- **Boolean keys phrased positively** (stored as the negated field): `metrics`,
-  `auto-summarize`, `provider-auto-update`,
-  `default-providers`, `subagents`. Example: `option metrics false` disables
-  metrics; `option subagents false` stops agents from starting subagents.
-- **String keys**: `data-directory`, `initialize-as`, `notifications`.
-- **Attribution keys**: `attribution-trailer-style` (`none`, `co-authored-by`,
-  `assisted-by`) and `attribution-generated-with` (boolean).
-- **UI settings**: `option ui compact BOOL`, `option ui diff unified|split`,
-  `option ui transparent BOOL`, `option ui mouse BOOL` (default `true`;
-  disable to let the terminal/tmux handle selection, copy/paste, and
-  scrolling), `option ui scrollbar default|always|never`,
-  `option ui exit-banner default|compact|none`,
-  `option ui completions-max-depth N`, `option ui completions-max-items N`.
-- **Environment**: `export FOO=bar` in a `crushrc` sets `FOO` in Crush's
-  environment on startup (the top-level `env` object in JSON). Only vars
-  the script exports or changes count.
-- **Prompt overrides**: `option prompt <name> <path>` replaces a built-in
-  prompt (`coder`, `task`, `plan`, `summary`, `title`, `initialize`) with a
-  file. Relative paths resolve against the directory of the config file
-  that sets them. The file replaces the built-in whole, so a `coder`
-  replacement must include `{{.AvailSkillXML}}` and a
-  `{{range .ContextFiles}}<file path="{{.Path}}">{{.Content}}</file>{{end}}`
-  loop (copy the blocks from the built-in `coder.md.tpl`) to keep them. For
-  one run, use `crush --prompt coder=./file.md.tpl` instead.
-- **Experimental** (unfinished, may change or disappear in any release):
-  `option experimental client-server BOOL` runs the agent in a background
-  server the TUI attaches to; `option experimental server-ready-timeout N`,
-  `server-idle-timeout N` (default 60), and `server-detach-grace N` (default
-  10) are in seconds. The env vars `CRUSH_CLIENT_SERVER`,
-  `CRUSH_SERVER_READY_TIMEOUT`, `CRUSH_SERVER_IDLE_TIMEOUT`, and
-  `CRUSH_SERVER_DETACH_GRACE` take priority when set.
-- **List keys** (singular, one value per call, repeatable): `context-path`,
-  `global-context-path`, `skill-path`, `disable-skill`. Use `option reset <key>`
-  to wipe inherited values (e.g. after `source`).
+## tools
 
-```bash
-option progress false
-option skill-path ./skills
-option disable-skill crush-config
-option attribution-trailer-style assisted-by
-option attribution-generated-with true
-option ui compact true
-option ui diff unified
-option ui exit-banner compact
+Per-tool settings for `grep` and `glob`, both accepting `timeout` in seconds:
+
+```json
+{
+  "tools": {
+    "grep": { "timeout": 30 },
+    "glob": { "timeout": 30 }
+  }
+}
 ```
 
-> [!IMPORTANT] These skill paths are loaded by default and do NOT need
-> `skill-path`: `.agents/skills`, `.crush/skills`, `.claude/skills`,
-> `.cursor/skills`.
+## Custom agents
+
+Custom agents are Markdown files with YAML frontmatter discovered from
+`options.agents_paths` (plus `$CRUSH_AGENTS_DIR`, `~/.config/crush/agents`,
+and `.crush/agents` in the project chain). The ids `coder`, `task`, `plan`,
+`read`, and `write` are reserved.
+
+```markdown
+---
+name: reviewer
+description: Reviews code changes for correctness and style
+base: coder
+model: anthropic/claude#high
+mode: subagent
+tools: [read, grep, glob]
+disabled: false
+---
+You are a meticulous code reviewer.
+```
+
+- `mode`: `subagent` (default), `primary`, or `all`.
+- `tools`: explicit allow-list; omit to inherit the base agent's tools.
+- `model`: `provider/model` optionally followed by `#effort`.
+- Editing an agent file triggers a hot reload within a couple of seconds.
 
 ## Hooks runtime
 
@@ -223,8 +393,7 @@ Hooks are user-defined shell commands that fire on agent events. Crush supports
 13 events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
 `PermissionRequest`, `PermissionResult`, `SessionStart`, `SessionEnd`,
 `TurnStart`, `TurnEnd`, `StopFailure`, `Interrupt`, `PreCompact`, and
-`PostCompact`. `--matcher` is only accepted on the first five. This behavior
-is the same however the hook is defined (`hook add` or JSON).
+`PostCompact`.
 
 ### How hooks work
 
@@ -245,7 +414,7 @@ Event names are case-insensitive and accept snake_case: `PreToolUse`,
   "hook_event_name": "PreToolUse",
   "session_id": "abc-123",
   "cwd": "/path/to/project",
-  "tool_name": "bash",
+  "tool_name": "shell",
   "tool_input": { "command": "ls -la" },
   "tool_use_id": "call_01"
 }
@@ -337,71 +506,14 @@ user-invocable: true
 
 ## Environment variables
 
-- `CRUSH_VERSION` — exported into `crushrc` at load; the running version (or
-  `devel` for local builds).
 - `CRUSH_GLOBAL_CONFIG` — override global config location.
 - `CRUSH_GLOBAL_DATA` — override data directory location.
 - `CRUSH_SKILLS_DIR` — override default skills directory.
+- `CRUSH_DATA_DIR` — override per-project data directory.
+- `CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1` — disable provider auto-updates.
 
-## Legacy JSON format
+## Security note
 
-`crush.json` is the original static format. It still works and merges with
-`crushrc`. Basic structure:
-
-```json
-{
-  "$schema": "https://charm.land/crush.json",
-  "models": {},
-  "providers": {},
-  "mcp": {},
-  "hooks": {},
-  "options": {},
-  "permissions": {}
-}
-```
-
-The `$schema` property enables IDE autocomplete but is optional.
-
-### crushrc ↔ crush.json mapping
-
-| crushrc                             | crush.json                                             |
-| ------------------------------------ | ------------------------------------------------------ |
-| `provider add openai --api-key "$K"` | `providers.openai = {"api_key": "$K"}`                 |
-| `model add openai/gpt-x --name X`    | append to `providers.openai.models[]`                  |
-| `model large openai/gpt-x`           | `models.large = {"provider":"openai","model":"gpt-x"}` |
-| `mcp add gh --type http --url U`     | `mcp.gh = {"type":"http","url":"U"}`                   |
-| `hook add PreToolUse --command C`    | append to `hooks.PreToolUse[]`                         |
-| `permissions allow read glob`        | `permissions.allowed_tools = ["read","glob"]`          |
-| `permissions deny shell`             | `options.disabled_tools = ["shell"]`                   |
-| `option skill-path ./skills`         | `options.skills_paths = ["./skills"]`                  |
-| `option metrics false`               | `options.disable_metrics = true`                       |
-| `option request-timeout 300`          | `options.request_timeout = 300`                        |
-| `option max-background-jobs 200`     | `options.max_background_jobs = 200`                    |
-| `export AWS_PROFILE=work`            | `env.AWS_PROFILE = "work"`                             |
-| `option prompt coder ./coder.md.tpl` | `options.prompts.coder = "./coder.md.tpl"`             |
-| `option attribution-trailer-style none` | `options.attribution.trailer_style = "none"`        |
-| `option attribution-generated-with false` | `options.attribution.generated_with = false`       |
-
-### Shell expansion in crush.json
-
-In JSON, only selected string fields are run through the embedded shell at load
-time (in `crushrc`, everything is native Bash so this table does not apply):
-
-| Surface                                                         | Expansion                          |
-| --------------------------------------------------------------- | ---------------------------------- |
-| Provider `api_key`, `base_url`, `api_endpoint`, `extra_headers` | yes                                |
-| Provider `extra_body`                                           | **no** (JSON passthrough)          |
-| MCP `command`, `args`, `env`, `headers`, `url`                  | yes                                |
-| Hook `command`                                                  | runs via `sh -c`, not the resolver |
-
-Supported constructs: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`,
-`${VAR:?message}`, `$(command)`. An unset variable expands to empty; a failing
-`$(command)` is a hard error. A header that resolves to empty is dropped from
-the request.
-
-### Security note
-
-Both formats are trusted code. `crushrc` runs entirely, and any `$(...)` in
-`crush.json` runs at load time, with the invoking user's shell privileges,
-before the UI appears. Don't launch Crush in a directory whose config you
-haven't reviewed.
+Config files are trusted code: shell-expanded fields run at load time with the
+invoking user's shell privileges, before the UI appears. Don't launch Crush in
+a directory whose config you haven't reviewed.

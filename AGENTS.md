@@ -19,9 +19,8 @@ internal/
   cmd/                             CLI commands (root, run, login, logout, models, sessions, logs, projects, server, schema, stats)
   config/
     config.go                      Config struct, context file paths, agent definitions
-    load.go                        crushrc and crush.json loading and validation
+    load.go                        crush.json loading and validation
     provider.go                    Provider configuration and model resolution
-  shellconfig/                      Bash-powered config format (crushrc builtins)
   agent/
     agent.go                       SessionAgent: runs LLM conversations per session
     coordinator.go                 Coordinator: manages named agents ("coder", "task", "plan")
@@ -84,21 +83,19 @@ internal/
   detailed plans are individual files there. Do not add root
   `TODO.md`/`NOTES.md` or per-topic `FUTURE.md` scratchpads — put details in
   the relevant plan and register it on the board.
-- **Bash config format**: Crush's primary config format is `crushrc` — a
-  Bash script using builtins (`provider`, `model`, `mcp`,
-  `permissions`, `hook`, `options`) to define config. `crush.json` is still
-  supported but is deprecated in favor of `crushrc` and may be removed in a
-  future release. Shell config files are discovered alongside JSON configs
-  and deep-merged through the same pipeline. Builtins are registered via
-  `shell.RegisterBuiltin` and gated by a `ConfigBuilder` on the context —
-  they are no-ops during normal shell tool execution. See
-  `internal/shellconfig/`.
+- **JSON config format**: Crush is configured with JSON in `crush.json` (or
+  `.crush.json`), validated against `schema.json`. Config files are discovered
+  from the system, user, and project locations and deep-merged with project
+  settings winning; `.crush.json` beats `crush.json` in the same directory. The
+  old Bash-based `crushrc` format is no longer supported: legacy `crushrc`/`.crushrc`
+  files are ignored with a warning and never executed. The Rust supervisor's
+  `supervisor/src/config_file.rs` mirrors this discovery/merge pipeline.
 - **Persistence**: SQLite + sqlc. All queries live in `internal/db/sql/`,
   generated code in `internal/db/`. Migrations in `internal/db/migrations/`.
 - **Pub/sub**: `internal/pubsub` for decoupled communication between agent,
   UI, and services.
-- **Hooks**: User-defined shell commands in `crushrc` (or `crush.json`)
-  that fire before tool execution. The engine (`internal/hooks/`) is
+- **Hooks**: User-defined shell commands in `crush.json` that fire before tool
+  execution. The engine (`internal/hooks/`) is
   independent of fantasy and agent — it takes inputs, runs commands,
   returns decisions. The `hookedTool` decorator in
   `internal/agent/hooked_tool.go` wraps tools at the coordinator level.

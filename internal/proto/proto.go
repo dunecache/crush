@@ -49,9 +49,8 @@ type Workspace struct {
 	// stream.
 	Skills []SkillState `json:"skills,omitempty"`
 	// Agents carries agent definitions at workspace creation time.
-	// The Go server ignores this field (it loads config itself); the
-	// Rust supervisor consumes it because Config.Agents is json:"-"
-	// and would otherwise never cross the wire.
+	// Accepted for wire compatibility and ignored: both servers load
+	// agents from crush.json (Config.Agents is json:"-").
 	Agents map[string]config.Agent `json:"agents,omitempty"`
 }
 

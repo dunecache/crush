@@ -35,7 +35,7 @@ developers, not end users.
 | `/` on the home screen | Opens the commands palette (`ui.go` → `openCommandsDialog`) |
 | `/name` then Enter (`editor`) | Runs a known no-argument command; unknown names are sent as prompts |
 | `ctrl+p` anywhere (including a non-empty editor) | Opens/brings the palette to front |
-| `keybind` / `options.tui.keybindings` (crushrc/JSON) | Rebinds TUI keys; `leader <key>` moves an action behind the leader key (default `ctrl+x`, e.g. `keybind models leader m`) |
+| `options.tui.keybindings` (JSON) | Rebinds TUI keys; `leader <key>` moves an action behind the leader key (default `ctrl+x`, e.g. `"models": "leader m"`) |
 | Type in the palette | Filters the current tab's items (`list.SetFilter`) |
 | `↑`/`↓` (wrapping) | Move selection |
 | `enter` / `ctrl+y` | Run the selected command |

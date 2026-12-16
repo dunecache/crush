@@ -10,8 +10,9 @@
 //! Two deliberate extensions over today's Go wire:
 //! - [`VersionInfo::supervisor`] carries the Rust supervisor identity so a
 //!   compatible supervisor is never mistaken for a stale Go server (Task 7).
-//! - [`Workspace::agents`] serializes `config.Agent` definitions; Go's
-//!   `Config.Agents` is `json:"-"` today, and the supervisor needs them.
+//! - [`Workspace::agents`] serializes `config.Agent` definitions for wire
+//!   compatibility; workspace create loads agents from disk and ignores
+//!   any carried map.
 
 use std::collections::BTreeMap;
 
@@ -810,9 +811,9 @@ pub struct Workspace {
     pub prompts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillState>,
-    /// Agent definitions keyed by agent id, as sent by Go at
-    /// workspace creation (`internal/cmd/root.go` sends
-    /// `cfgSnapshot.Agents` here); omitted when absent.
+    /// Agent definitions keyed by agent id. Accepted for wire
+    /// compatibility and ignored on workspace create: agents are
+    /// loaded from config files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<BTreeMap<String, AgentDef>>,
 }

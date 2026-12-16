@@ -47,22 +47,29 @@ disallow the use of Haskell (but we love you, Simon Peyton Jones).
 ### Config
 
 The first thing we need to do is set up our hook. Let's add the following to
-our **project-level** `crushrc`. Relative paths like `./no-haskell.sh` work
+our **project-level** `crush.json`. Relative paths like `./no-haskell.sh` work
 here because the project root is your working directory. If you're configuring
-a global hook (`~/.config/crush/crushrc`), use an absolute path instead.
+a global hook (`~/.config/crush/crush.json`), use an absolute path instead.
 
-```bash
-# PreToolUse is a hook that fires before a tool is used
-# Matcher sets the tool we want to hook into
-# Command holds the path to the actual hook script
-# Name provides a friendly name to show in the TUI
-# Timeout ensures a reasonable cancellation window in case something goes wrong
-hook add PreToolUse \
-  --matcher '^shell$' \
-  --command "./no-haskell.sh" \
-  --name "no-haskell" \
-  --timeout 30
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "name": "no-haskell",
+        "matcher": "^shell$",
+        "command": "./no-haskell.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}
 ```
+
+`PreToolUse` fires before a tool is used, `matcher` sets the tool we want to
+hook into, `command` holds the path to the actual hook script, `name` provides a
+friendly name to show in the TUI, and `timeout` ensures a reasonable
+cancellation window in case something goes wrong.
 
 Now, let's make our `no-haskell.sh` hook script.
 
@@ -128,38 +135,57 @@ What this means in practice:
 
 ## Configuration
 
-Hooks can be added to your `crushrc` (or `.crushrc`) at both the global and
-project level, with project level hooks taking precedence. Each hook is one
-`hook add` line:
+Hooks can be added to your `crush.json` (or `.crush.json`) at both the global
+and project level, with project level hooks taking precedence. Each hook is one
+object in the event's array:
 
-```bash
-# name: friendly name shown in the TUI; matcher: regex tested against the
-# tool name; timeout: seconds, default 30.
-hook add PreToolUse \
-  --name "no-rm-rf" \
-  --matcher '^shell$' \
-  --command "./hooks/my-hot-hook.sh" \
-  --timeout 10
-hook add TurnEnd \
-  --name "ding" \
-  --command 'afplay /System/Library/Sounds/Glass.aiff'
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "name": "no-rm-rf",
+        "matcher": "^shell$",
+        "command": "./hooks/my-hot-hook.sh",
+        "timeout": 10
+      }
+    ],
+    "TurnEnd": [
+      {
+        "name": "ding",
+        "command": "afplay /System/Library/Sounds/Glass.aiff"
+      }
+    ]
+  }
+}
 ```
+
+>`name` is the friendly name shown in the TUI, `matcher` is a regex tested
+> against the tool name, `command` is the shell command to run, and `timeout` is
+> in seconds (default 30).
 
 > [!IMPORTANT]
 > The `command` is resolved relative to your **current working directory** —
 > not relative to the config file. Relative paths like `./hooks/whatever.sh`
-> work fine in project-level `.crushrc` because the project root is also
+> work fine in project-level `.crush.json` because the project root is also
 > your working directory. For **global** config (`~/.config/crush/`),
 > however, you must use either an absolute path or an inline command:
 >
-> ```bash
-> # Global ~/.config/crush/crushrc with absolute path
-> hook add PreToolUse \
->   --command "/home/you/.config/crush/hooks/no-haskell.sh"
->
-> # Or use an inline command:
-> # hook add PreToolUse \
-> #   --command "echo '{\"decision\":\"allow\"}'"
+> ```json
+> {
+>   "hooks": {
+>     "PreToolUse": [
+>       {
+>         "name": "global-no-haskell",
+>         "command": "/home/you/.config/crush/hooks/no-haskell.sh"
+>       },
+>       {
+>         "name": "inline-allow",
+>         "command": "echo '{\"decision\":\"allow\"}'"
+>       }
+>     ]
+>   }
+> }
 > ```
 
 Remember, hooks will run in parallel but resolve in config order. Last hook
@@ -508,7 +534,7 @@ EOF
 
 Hooks run in parallel, but their results compose in config order. Whichever hook
 finishes first doesn't get to "win" by virtue of timing; composition is
-deterministic based on the order hooks appear in `crushrc`.
+deterministic based on the order hooks appear in the config.
 
 When multiple hooks match the same tool call:
 
@@ -538,10 +564,18 @@ should honor context cancellation or run out-of-process via a shebang.
 
 Prevent the agent from running `rm -rf` in bash:
 
-```bash
-hook add PreToolUse \
-  --matcher '^shell$' \
-  --command "./hooks/no-rm-rf.sh"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "name": "no-rm-rf",
+        "matcher": "^shell$",
+        "command": "./hooks/no-rm-rf.sh"
+      }
+    ]
+  }
+}
 ```
 
 `hooks/no-rm-rf.sh`:
@@ -564,10 +598,17 @@ exit 0
 Skip the permission prompt for tools that can't change anything. The hook
 returns `decision: "allow"`, which tells Crush to pre-approve the call:
 
-```bash
-hook add PreToolUse \
-  --matcher '^(read|glob|grep)$' \
-  --command "echo '{\"decision\":\"allow\"}'"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(read|glob|grep)$",
+        "command": "echo '{\"decision\":\"allow\"}'"
+      }
+    ]
+  }
+}
 ```
 
 No script file needed — the command is inline. Every `read`/`glob`/`grep`
@@ -593,10 +634,17 @@ esac
 
 Add a reminder to the model whenever it writes a Go file:
 
-```bash
-hook add PreToolUse \
-  --matcher '^(edit|write)$' \
-  --command "./hooks/go-context.sh"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(edit|write)$",
+        "command": "./hooks/go-context.sh"
+      }
+    ]
+  }
+}
 ```
 
 `hooks/go-context.sh`:
@@ -619,10 +667,17 @@ fi
 The `command` can be inline. This one-liner matches all MCP tools and blocks
 them:
 
-```bash
-hook add PreToolUse \
-  --matcher '^mcp_' \
-  --command "echo 'MCP tools are disabled' >&2; exit 2"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^mcp_",
+        "command": "echo 'MCP tools are disabled' >&2; exit 2"
+      }
+    ]
+  }
+}
 ```
 
 ### Log every tool call
@@ -630,9 +685,16 @@ hook add PreToolUse \
 With no `matcher` this fires for every tool. It exits 0 with no stdout so the
 tool call always proceeds.
 
-```bash
-hook add PreToolUse \
-  --command "echo \"$(date -Iseconds) $CRUSH_TOOL_NAME\" >> ./tools.log"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "command": "echo \"$(date -Iseconds) $CRUSH_TOOL_NAME\" >> ./tools.log"
+      }
+    ]
+  }
+}
 ```
 
 ### A real-world Example
@@ -648,10 +710,17 @@ Hooks aren't limited to shell scripts: any executable works. Here's the same
 
 #### Lua
 
-```bash
-hook add PreToolUse \
-  --matcher '^shell$' \
-  --command "lua ./hooks/no-rm-rf.lua"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^shell$",
+        "command": "lua ./hooks/no-rm-rf.lua"
+      }
+    ]
+  }
+}
 ```
 
 ```lua
@@ -666,10 +735,17 @@ end
 
 #### JavaScript
 
-```bash
-hook add PreToolUse \
-  --matcher '^shell$' \
-  --command "node ./hooks/no-rm-rf.js"
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^shell$",
+        "command": "node ./hooks/no-rm-rf.js"
+      }
+    ]
+  }
+}
 ```
 
 ```js

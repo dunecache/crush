@@ -252,55 +252,73 @@ Crush’s default model listing is managed in [Catwalk](https://github.com/charm
 > you can just tell what you want it to configure and it will get the job done.
 
 Crush runs great with no configuration. That said, if you do need or want to
-customize Crush, you can, with a `crushrc`.
+customize Crush, you can, with a `crush.json` file.
 
-A `crushrc` is just Bash with some Crush-specific builtins. It’s a lot like
-a `.bashrc`, just for your Crush. Because Crush has a native, built-in Bash
-interpreter, Bash-based config works identically across all platforms, including
-Windows.
+Crush is configured with JSON, validated against the
+[JSON schema](https://charm.land/crush.json). Global config lives at
+`~/.config/crush/crush.json` on Unix-like systems and
+`%USERPROFILE%\.config\crush\crush.json` on Windows.
 
 For example:
 
-```bash
-# Add Ollama.
-provider add ollama --type ollama --base-url "http://localhost:11434/v1"
-
-# Register a model on Ollama.
-model add ollama/llama3.3 --name "Llama 3.3" --context-window 128000
-
-# Auto-approve some tools.
-permissions allow read edit
-
-# Include some other file on a specific machine.
-if [[ $HOSTNAME == "babysquid" ]]; then
-    source ~/my-stuff/babysquid.sh
-fi
-
-# Add an MCP server, with a GitHub API token stored in 1Password.
-mcp add github \
-  --type http \
-  --url "https://api.github.com/mcp/" \
-  --header Authorization "Bearer $(op read 'op://my-secret-key')"
+```json
+{
+  "$schema": "https://charm.land/crush.json",
+  "providers": {
+    "ollama": {
+      "name": "Ollama",
+      "type": "ollama",
+      "base_url": "http://localhost:11434/v1",
+      "models": [
+        {
+          "id": "llama3.3",
+          "name": "Llama 3.3",
+          "context_window": 128000,
+          "default_max_tokens": 8192,
+          "pricing": { "input": 0, "output": 0 },
+          "reasoning": { "thinking": "never" },
+          "capabilities": { "vision": false, "audio": false }
+        }
+      ]
+    }
+  },
+  "models": {
+    "large": { "provider": "ollama", "model": "llama3.3" }
+  },
+  "permissions": {
+    "allowed_tools": ["read", "edit"]
+  },
+  "mcp": {
+    "github": {
+      "type": "http",
+      "url": "https://api.github.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer $(op read 'op://my-secret-key')"
+      }
+    }
+  }
+}
 ```
 
 Configuration can be added either local to the project itself, or globally,
 with the following priority:
 
-| Priority | Unix-like                 | Windows                               |
-| -------- | ------------------------- | ------------------------------------- |
-| 1        | `./.crushrc`              | `.\.crushrc`                          |
-| 2        | `./crushrc`               | `.\crushrc`                           |
-| 3        | `~/.config/crush/crushrc` | `%USERPROFILE%\.config\crush\crushrc` |
+| Priority | Unix-like                    | Windows                                  |
+| -------- | ---------------------------- | ---------------------------------------- |
+| 1        | `./.crush.json`              | `.\.crush.json`                          |
+| 2        | `./crush.json`               | `.\crush.json`                           |
+| 3        | `~/.config/crush/crush.json` | `%USERPROFILE%\.config\crush\crush.json` |
 
 (Crush respects the [XDG Base Directory Specification][xdg], so your paths
 may differ depending on your `XDG_CONFIG_HOME` value. Data directories such as
-`~/.local/share/crush` and `%LOCALAPPDATA%\crush` contain JSON state only; Crush
-does not execute a `crushrc` from them.)
+`~/.local/share/crush` and `%LOCALAPPDATA%\crush` contain machine-owned JSON
+state only and are not configuration locations.)
 
 [xdg]: https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html
 
-What about the old JSON format? It’s still supported, but it should be
-considered deprecated. See: [the config docs](./docs/config/) for details.
+The old Bash-based `crushrc` format is no longer supported: a `crushrc` (or
+`.crushrc`) is ignored with a warning and is never executed. See:
+[the config docs](./docs/config/) for the full reference.
 
 > [!TIP]
 > You can override the user and data config locations by setting:
@@ -323,10 +341,9 @@ $HOME/.local/share/crush/crush.json
 
 #### A note on security
 
-Both `crushrc` and `crush.json` are trusted code; `crushrc` runs in a full
-shell, and any `$(...)` in `crush.json` runs at load time. Don't launch Crush
-in a directory whose config you haven't reviewed, and don't randomly `source`
-files from the internet into your config.
+`crush.json` is trusted code: values in shell-expanded fields, including any
+`$(...)`, run at load time. Don't launch Crush in a directory whose config you
+haven't reviewed.
 
 ### Environment Variables
 
@@ -414,21 +431,32 @@ Crush also supports Model Context Protocol (MCP) servers through three transport
 types: `stdio` for command-line servers, `http` for HTTP endpoints, and `sse`
 for Server-Sent Events.
 
-```bash
-# crushrc
-
-# Add a local MCP server that runs a Node.js script.
-mcp add filesystem --command node --args /path/to/mcp-server.js \
-  --timeout 10 --disabled-tools some-tool-name --env NODE_ENV production
-
-# Add a GitHub MCP server that uses an API token.
-mcp add github --type http --url https://api.github.com/mcp/ \
-  --timeout 10 --header Authorization "Bearer $GH_PAT" \
-  --disabled-tools create_issue --disabled-tools create_pull_request
-
-# Add a streaming MCP server that uses SSE.
-mcp add streaming-service --type sse --url "https://example.com/mcp/sse" \
-  --timeout 10 --header API-Key "$API_KEY"
+```json
+{
+  "mcp": {
+    "filesystem": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/mcp-server.js"],
+      "timeout": 10,
+      "disabled_tools": ["some-tool-name"],
+      "env": { "NODE_ENV": "production" }
+    },
+    "github": {
+      "type": "http",
+      "url": "https://api.github.com/mcp/",
+      "timeout": 10,
+      "headers": { "Authorization": "Bearer $GH_PAT" },
+      "disabled_tools": ["create_issue", "create_pull_request"]
+    },
+    "streaming-service": {
+      "type": "sse",
+      "url": "https://example.com/mcp/sse",
+      "timeout": 10,
+      "headers": { "API-Key": "$API_KEY" }
+    }
+  }
+}
 ```
 
 #### MCP OAuth
@@ -484,9 +512,8 @@ connection. Crush auto-detects known sessionless servers (GitHub MCP,
 `api.githubcopilot.com/mcp`), so those need no extra configuration.
 
 For other sessionless servers, mark them explicitly with
-`"sessionless": true` (or `--sessionless true` in `crushrc`); set it to
-`false` to force the default behavior for an auto-detected URL. The
-tradeoff is that a sessionless server won't push live
+`"sessionless": true`; set it to `false` to force the default behavior for an
+auto-detected URL. The tradeoff is that a sessionless server won't push live
 tool/prompt/resource list-changed notifications.
 
 #### Channels (experimental)
@@ -547,16 +574,21 @@ these are personal additions to the system prompt.
   probably only care about this if you use multiple agentic coding tools and
   want to share instructions between them.
 
-You can customize these paths with `option global-context-path`. Repeat the
-command to add multiple paths:
+You can customize these paths with `options.global_context_paths`. Add
+multiple paths to load them all:
 
-```bash
-# Load a single markdown file.
-option global-context-path "~/path/to/custom/context/file.md"
-
-# Recursively load all Markdown files in the folder.
-option global-context-path "/full/path/to/folder/of/files/"
+```json
+{
+  "options": {
+    "global_context_paths": [
+      "~/path/to/custom/context/file.md",
+      "/full/path/to/folder/of/files/"
+    ]
+  }
+}
 ```
+
+A folder path recursively loads all Markdown files inside it.
 
 ### Ignoring Files
 
@@ -574,8 +606,12 @@ By default, Crush will ask you for permission before running tool calls. If
 you'd like, you can allow tools to be executed without prompting you for
 permissions. Use this with care.
 
-```bash
-permissions allow read glob grep edit mcp_context7_get-library-doc
+```json
+{
+  "permissions": {
+    "allowed_tools": ["read", "glob", "grep", "edit", "mcp_context7_get-library-doc"]
+  }
+}
 ```
 
 The `shell` tool additionally runs a small set of read-only commands (`ls`,
@@ -589,8 +625,12 @@ back to the normal permission prompt.
 
 You can also deny tools, hiding then from the agent entirely:
 
-```bash
-permissions deny shell
+```json
+{
+  "options": {
+    "disabled_tools": ["shell"]
+  }
+}
 ```
 
 To disable tools from MCP servers, see the [MCP config section](#mcps).
@@ -606,8 +646,12 @@ You can prevent Crush from using certain skills entirely. Disabled skills are
 hidden from the agent, including builtin skills and skills discovered from
 disk.
 
-```bash
-option disable-skill crush-config
+```json
+{
+  "options": {
+    "disabled_skills": ["crush-config"]
+  }
+}
 ```
 
 ### Agent Skills
@@ -639,8 +683,12 @@ relative paths:
 
 Or load directories of skills specifically in your config:
 
-```bash
-option skill-path "$HOME/squid-skills" "./other-skills"
+```json
+{
+  "options": {
+    "skills_paths": ["$HOME/squid-skills", "./other-skills"]
+  }
+}
 ```
 
 You can get started with example skills from [anthropics/skills](https://github.com/anthropics/skills):
@@ -701,9 +749,12 @@ Crush sends desktop notifications when a tool call requires permission and when
 the agent finishes its turn. They're only sent when the terminal window isn't
 focused _and_ your terminal supports reporting the focus state.
 
-```bash
-# Choose auto, native, osc, bell, or disabled.
-option notifications disabled
+```json
+{
+  "options": {
+    "notifications": "disabled"
+  }
+}
 ```
 
 `auto` uses native notifications locally and OSC notifications over SSH when
@@ -716,9 +767,12 @@ a context file that helps it work more effectively in future sessions. By
 default, this file is named `AGENTS.md`, but you can customize the name and
 location with the `initialize-as` option:
 
-```bash
-# crushrc
-option initialize-as AGENTS.md
+```json
+{
+  "options": {
+    "initialize_as": "AGENTS.md"
+  }
+}
 ```
 
 This is useful if you prefer a different naming convention or want to place the
@@ -731,9 +785,15 @@ and conventions it discovered during initialization.
 By default, Crush adds attribution information to Git commits and pull requests
 it creates. You can customize this behavior with `option` commands:
 
-```bash
-option attribution-trailer-style co-authored-by
-option attribution-generated-with true
+```json
+{
+  "options": {
+    "attribution": {
+      "trailer_style": "co-authored-by",
+      "generated_with": true
+    }
+  }
+}
 ```
 
 - `trailer_style`: Controls the attribution trailer added to commit messages
@@ -765,42 +825,67 @@ Anthropic-compatible APIs.
 Here’s an example configuration for Deepseek, which uses an OpenAI-compatible
 API. Don't forget to set `DEEPSEEK_API_KEY` in your environment.
 
-```bash
-provider add deepseek --type completions \
-  --base-url "https://api.deepseek.com/v1" \
-  --api-key "$DEEPSEEK_API_KEY"
-
-model add deepseek/deepseek-chat \
-  --name "Deepseek V3" \
-  --context-window 64000 \
-  --default-max-tokens 5000 \
-  --price-input 0.27 \
-  --price-output 1.1 \
-  --price-cache-create 1.1 \
-  --price-cache-hit 0.07
+```json
+{
+  "providers": {
+    "deepseek": {
+      "type": "completions",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "$DEEPSEEK_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "name": "Deepseek V3",
+          "context_window": 64000,
+          "default_max_tokens": 5000,
+          "pricing": {
+            "input": 0.27,
+            "output": 1.1,
+            "cache_create": 1.1,
+            "cache_hit": 0.07
+          },
+          "reasoning": { "thinking": "never" },
+          "capabilities": { "vision": false, "audio": false }
+        }
+      ]
+    }
+  }
+}
 ```
 
 #### Anthropic-Compatible APIs
 
 Custom Anthropic-compatible providers follow this format:
 
-```bash
-provider add custom-anthropic \
-  --type messages \
-  --base-url "https://api.anthropic.com/v1" \
-  --api-key "$ANTHROPIC_API_KEY" \
-  --extra-header anthropic-version 2023-06-01
-
-model add custom-anthropic/claude-sonnet-4-20250514 \
-  --name "Claude Sonnet 4" \
-  --context-window 200000 \
-  --default-max-tokens 50000 \
-  --thinking toggleable \
-  --supports-images true \
-  --price-input 3 \
-  --price-output 15 \
-  --price-cache-create 3.75 \
-  --price-cache-hit 0.3
+```json
+{
+  "providers": {
+    "custom-anthropic": {
+      "type": "messages",
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "$ANTHROPIC_API_KEY",
+      "extra_headers": {
+        "anthropic-version": "2023-06-01"
+      },
+      "models": [
+        {
+          "id": "claude-sonnet-4-20250514",
+          "name": "Claude Sonnet 4",
+          "context_window": 200000,
+          "default_max_tokens": 50000,
+          "pricing": {
+            "input": 3,
+            "output": 15,
+            "cache_create": 3.75,
+            "cache_hit": 0.3
+          },
+          "reasoning": { "thinking": "toggleable" },
+          "capabilities": { "vision": true, "audio": false }
+        }
+      ]
+    }
+  }
+}
 ```
 
 ### Amazon Bedrock
@@ -854,20 +939,32 @@ $ gcloud auth application-default login
 
 To add specific models to the configuration, configure as such:
 
-```bash
-# crushrc — authentication still comes from gcloud and the VERTEXAI_* env vars.
-provider add vertexai
+To add specific models to the configuration, configure as such
+(authentication still comes from gcloud and the `VERTEXAI_*` env vars):
 
-model add vertexai/claude-sonnet-4@20250514 \
-  --name "VertexAI Sonnet 4" \
-  --context-window 200000 \
-  --default-max-tokens 50000 \
-  --thinking toggleable \
-  --supports-images true \
-  --price-input 3 \
-  --price-output 15 \
-  --price-cache-create 3.75 \
-  --price-cache-hit 0.3
+```json
+{
+  "providers": {
+    "vertexai": {
+      "models": [
+        {
+          "id": "claude-sonnet-4@20250514",
+          "name": "VertexAI Sonnet 4",
+          "context_window": 200000,
+          "default_max_tokens": 50000,
+          "pricing": {
+            "input": 3,
+            "output": 15,
+            "cache_create": 3.75,
+            "cache_hit": 0.3
+          },
+          "reasoning": { "thinking": "toggleable" },
+          "capabilities": { "vision": true, "audio": false }
+        }
+      ]
+    }
+  }
+}
 ```
 
 ### Local Models
@@ -877,21 +974,30 @@ with `type` set to `llamacpp`, `omlx`, `lmstudio`, `litellm`, or `ollama`
 and leave out the models list. Crush will populate the model list
 automatically.
 
-```bash
-# Piece of cake.
-provider add ollama \
-  --name Ollama \
-  --type ollama \
-  --base-url "http://localhost:11434/v1/"
+```json
+{
+  "providers": {
+    "ollama": {
+      "name": "Ollama",
+      "type": "ollama",
+      "base_url": "http://localhost:11434/v1/"
+    }
+  }
+}
 ```
 
 For llama.cpp (`llama-server`), point at the server's base URL:
 
-```bash
-provider add llamacpp \
-  --name "llama.cpp" \
-  --type llamacpp \
-  --base-url "http://localhost:2222"
+```json
+{
+  "providers": {
+    "llamacpp": {
+      "name": "llama.cpp",
+      "type": "llamacpp",
+      "base_url": "http://localhost:2222"
+    }
+  }
+}
 ```
 
 Discovered models are not bare IDs: Crush reads the context window, display
@@ -903,39 +1009,64 @@ capabilities are inferred from the modalities a model lists (`image` and
 `context_length`, or `max_context_length`. Endpoints that publish nothing
 about themselves simply yield IDs, as before.
 
-```bash
-# This gateway reports modalities itself: no model add needed, and images work.
-provider add mygw --base-url http://192.168.1.4:8080/v1 --api-key sk-local
-model large mygw/deepseek-v4.1-flash-free
+```json
+{
+  "providers": {
+    "mygw": {
+      "base_url": "http://192.168.1.4:8080/v1",
+      "api_key": "sk-local"
+    }
+  },
+  "models": {
+    "large": { "provider": "mygw", "model": "deepseek-v4.1-flash-free" }
+  }
+}
 ```
 
 If an endpoint under-reports (a vision-capable model that lists no modalities)
 force it for every model it discovers:
 
-```bash
-provider add mygw --base-url http://192.168.1.4:8080/v1 \
-  --api-key sk-local --default-vision true
+```json
+{
+  "providers": {
+    "mygw": {
+      "base_url": "http://192.168.1.4:8080/v1",
+      "api_key": "sk-local",
+      "default_capabilities": { "vision": true }
+    }
+  }
+}
 ```
 
-`--default-vision`/`--default-audio` only affect discovered models. Use
-`model add ... --supports-images true` to set capabilities on a model you
-listed yourself.
+`default_capabilities.vision`/`default_capabilities.audio` only affect discovered
+models. Use `"capabilities": { "vision": true }` on a model you listed yourself
+to set capabilities on that model.
 
-```bash
-# crushrc
-provider add ollama \
-  --name Ollama \
-  --type ollama \
-  --base-url "http://localhost:11434/v1/" \
-  --discover-models true
-
-model add ollama/qwen3:30b \
-  --name "Qwen 3 30B" \
-  --context-window 256000 \
-  --default-max-tokens 20000
+```json
+{
+  "providers": {
+    "ollama": {
+      "name": "Ollama",
+      "type": "ollama",
+      "base_url": "http://localhost:11434/v1/",
+      "discover_models": true,
+      "models": [
+        {
+          "id": "qwen3:30b",
+          "name": "Qwen 3 30B",
+          "context_window": 256000,
+          "default_max_tokens": 20000,
+          "pricing": { "input": 0, "output": 0 },
+          "reasoning": { "thinking": "never" },
+          "capabilities": { "vision": false, "audio": false }
+        }
+      ]
+    }
+  }
+}
 ```
 
-The `--discover-models true` flag merges discovered models with the one above;
+The `discover_models: true` field merges discovered models with the one above;
 your explicit model fields win on conflicts.
 
 ## Logging
@@ -957,11 +1088,14 @@ crush logs --follow
 ```
 
 Want more logging? Run `crush` with the `--debug` flag, or enable it in your
-`crushrc`:
+`crush.json`:
 
-```bash
-# crushrc
-option debug true
+```json
+{
+  "options": {
+    "debug": true
+  }
+}
 ```
 
 ## Provider Auto-Updates
@@ -984,10 +1118,14 @@ For those with restricted internet access, or those who prefer to work in
 air-gapped environments, this might not be what you want, and this feature can
 be disabled.
 
-To disable automatic provider updates in your `crushrc`:
+To disable automatic provider updates in your `crush.json`:
 
-```bash
-option provider-auto-update false
+```json
+{
+  "options": {
+    "disable_provider_auto_update": true
+  }
+}
 ```
 
 Or set the `CRUSH_DISABLE_PROVIDER_AUTO_UPDATE` environment variable:

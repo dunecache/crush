@@ -6,21 +6,32 @@ remapping**. This makes it possible to present Crush's tools using the names
 and argument names used by OpenCode (and by Code Mode tool sets) without
 changing the tools themselves.
 
-Aliases are configured as part of `provider add` in `crushrc`:
+Aliases are configured on the provider in `crush.json`:
 
-```sh
-provider add <id> \
-  --tool-alias NAME TOOL \
-  --tool-param-alias NAME PARAM TOOL_PARAM
+```json
+{
+  "providers": {
+    "my-provider": {
+      "tool_aliases": {
+        "NAME": "TOOL"
+      },
+      "tool_param_aliases": {
+        "NAME": {
+          "PARAM": "TOOL_PARAM"
+        }
+      }
+    }
+  }
+}
 ```
 
-- `--tool-alias NAME TOOL` presents the existing tool `TOOL` to the model as
+- `tool_aliases.NAME = "TOOL"` presents the existing tool `TOOL` to the model as
   `NAME`. The original tool and its name remain available.
-- `--tool-param-alias NAME PARAM TOOL_PARAM` maps a parameter the model sends
-  for alias `NAME` to the parameter name the real tool expects. Repeat it for
-  every parameter you want to rename.
-- Both flags are repeatable and scoped to the provider where they are defined.
-  They do not affect any other provider and never rename a tool globally.
+- `tool_param_aliases.NAME.PARAM = "TOOL_PARAM"` maps a parameter the model
+  sends for alias `NAME` to the parameter name the real tool expects. Add every
+  parameter you want to rename.
+- Both are scoped to the provider where they are defined. They do not affect
+  any other provider and never rename a tool globally.
 - When exactly one of the two names is an existing tool (or an existing
   parameter in the tool's schema), either argument order is accepted. Invalid,
   ambiguous, duplicate and conflicting mappings are ignored with a warning,
@@ -41,9 +52,10 @@ no configuration is required:
 | `subagent` | built in (was `agent_dispatch`) |
 | `question` with `options` | built in (was `choices`) |
 
-Old configs that alias these names (`--tool-alias read view`) now resolve to a
-tool that no longer exists; the alias is dropped with a warning and the built-in
-name is used. See the migration plan for the one-release compatibility seeding.
+Old configs that alias these names (`"tool_aliases": {"view": "read"}`) now
+resolve to a tool that no longer exists; the alias is dropped with a warning and
+the built-in name is used. See the migration plan for the one-release
+compatibility seeding.
 
 Aliases remain useful for the cases below.
 

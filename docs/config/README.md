@@ -6,600 +6,475 @@
 > [!TIP]
 >
 > Crush can configure itself via a builtin config skill. That is to say,
-> can generally just tell Crush want you want to configure using natural
+> you can generally just tell Crush what you want to configure using natural
 > language.
->
-> If you're migrating from the old JSON format, you can also ask Crush to
-> convert the config for you.
 
-Crush is configured with Bash via a set of Crush-specific builtin commands. By
-default, global config lives at `~/.config/crush/crushrc` on Unix-like systems
-and `%USERPROFILE%\.config\crush\crushrc` on Windows. It works like a `.bashrc`:
-it runs when Crush starts and configures the agent.
+Crush is configured with JSON in `crush.json` (or `.crush.json`). By default,
+global config lives at `~/.config/crush/crush.json` on Unix-like systems and
+`%USERPROFILE%\.config\crush\crush.json` on Windows.
 
-```bash
-# Add Ollama.
-provider add ollama --type ollama --base-url "http://localhost:11434/v1"
-
-# Register a model on Ollama.
-model add ollama/llama3.3 --name "Llama 3.3" --context-window 128000
-
-# Auto-approve some tools.
-permissions allow read edit
-
-# Add an MCP server
-mcp add github \
-  --type http \
-  --url "https://api.githubcopilot.com/mcp/" \
-  --header Authorization "Bearer $GITHUB_TOKEN"
+```json
+{
+  "$schema": "https://charm.land/crush.json",
+  "providers": {
+    "ollama": {
+      "type": "ollama",
+      "base_url": "http://localhost:11434/v1"
+    }
+  },
+  "mcp": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer $GITHUB_TOKEN"
+      }
+    }
+  },
+  "permissions": {
+    "allowed_tools": ["read", "edit"]
+  }
+}
 ```
 
-Since it’s Bash, so you can use logic, `source` other files, and so on. It’s
-really handy.
+The `$schema` property enables IDE autocomplete and validation. For the full
+reference, see the [JSON schema](../../schema.json).
 
-```bash
-# Change config based on the machine you're on.
-if [[ $HOSTNAME == "babysquid" ]]; then
-    option skill-path "$HOME/squid-skills"
-fi
-
-# Load some extra config
-source "$XDG_CONFIG_HOME/squid-config.sh"
-
-# Get API keys from your password manager.
-provider add my-secret-provider \
-  --type completions \
-  --base-url "https://api.example.com/v1" \
-  --api-key "$(op read my-secret-key)"
-```
-
-## Why Bash?
-
-Two reasons:
-
-1. Crush ships with a first-class Bash interpreter, so we get the logic for
-   free.
-2. Ultimately, Crush needs to be able to configure itself, and command-based
-   config allows both users and the agent to use the same tools.
-
-## What about JSON?
-
-JSON is still supported but is deprecated and, while it's supported, it won't
-be receiving new features. For more see [Legacy JSON](#legacy-json).
-
-## Config versioning
-
-Not breaking the config API is really important to us! That said, you can
-target specific Crush versions with `$CRUSH_VERSION`:
-
-```bash
-if [[ $CRUSH_VERSION == "0.85.*" ]]; then
-    option debug true
-fi
-```
-
-## Security
-
-Just like `crush.json`, `crushrc` is a trusted file. Guard it carefully and
-don't download random configs without reading them first.
+> [!NOTE]
+> The old Bash-based `crushrc` format is no longer supported. A `crushrc` (or
+> `.crushrc`) in any config location is ignored with a warning and never
+> executed.
 
 ## Where config lives
 
 Crush looks for config in the following places, with lower numbers taking
 precedence:
 
-| Priority | Unix-like                        | Windows                           |
-| -------- | -------------------------------- | --------------------------------- |
-| 1        | `./.crushrc`                     | `.\.crushrc`                      |
-| 2        | `./crushrc`                      | `.\crushrc`                       |
-| 3        | `$XDG_CONFIG_HOME/crush/crushrc` | `%XDG_CONFIG_HOME%\crush\crushrc` |
+| Priority | Unix-like                         | Windows                                  |
+| -------- | --------------------------------- | ---------------------------------------- |
+| 1        | `./.crush.json`                   | `.\.crush.json`                          |
+| 2        | `./crush.json`                    | `.\crush.json`                           |
+| 3        | `$XDG_CONFIG_HOME/crush/crush.json` | `%USERPROFILE%\.config\crush\crush.json` |
 
-Legacy JSON uses `.crush.json` / `crush.json` in the same directories as the
-above. Everything found is merged, with project settings overriding global ones
-and `crushrc` overriding JSON in the same directory. If a folder has both, they
-merge and Crush logs a warning.
+The upward search walks from the working directory to the project root (the
+git worktree root when detected) and never climbs into an unrelated parent
+project. On Unix-like systems `/etc/crush/crush.json` is also read as a
+system-wide base config when present.
+
+Everything found is deep-merged, with project settings overriding global ones
+and `.crush.json` overriding `crush.json` in the same directory.
 
 Data directories (`~/.local/share/crush` on Unix-like systems and
-`%LOCALAPPDATA%\crush` on Windows) contain machine-owned JSON state. Crush does
-not discover or execute a `crushrc` from those locations.
+`%LOCALAPPDATA%\crush` on Windows) contain machine-owned JSON state and are
+not configuration locations.
 
 > [!NOTE]
 > Crush also stores state data in `$XDG_DATA_HOME/crush`
 > (`%LOCALAPPDATA%\crush` on Windows). This is application state, and should
 > not be edited by hand.
 
-## Command Reference
+## Top-level structure
 
-The sections below read like CLI help. Entity commands use `add` to create or
-update something and `remove` (or `rm`) to delete it. Booleans accept
-`true/false/1/0/yes/no`, in any case.
-
-```text
-Available Commands:
-  provider      Manage model providers
-  model         Manage models and model selection
-  mcp           Manage MCP servers
-  hook          Manage hooks
-  permissions   Configure tool permissions
-  option        Configure general Crush behavior
+```json
+{
+  "$schema": "https://charm.land/crush.json",
+  "models": {},
+  "providers": {},
+  "mcp": {},
+  "options": {},
+  "permissions": {},
+  "tools": {},
+  "hooks": {},
+  "env": {}
+}
 ```
 
-### provider
+### `providers`
 
-Manage model providers.
+Providers are keyed by id. Fields:
 
-```text
-Usage:
-  provider [command]
+| Field                    | Description                                                                                     |
+| ------------------------ | ----------------------------------------------------------------------------------------------- |
+| `type`                   | API format: `completions`, `responses`, `messages`, or a local type (`ollama`, `llamacpp`, `lmstudio`, `litellm`, `omlx`). Legacy values (`openai`, `openai-compat`, `anthropic`, …) are migrated at load. |
+| `name`                   | Display name.                                                                                    |
+| `api_key`                | API key. Shell-expanded.                                                                         |
+| `base_url`               | API base URL. Shell-expanded.                                                                    |
+| `disable`                | Disable this provider without removing it.                                                      |
+| `flat_rate`              | Skip cost accumulation (subscription or flat-rate billing).                                     |
+| `discover_models`        | Auto-discover models from `/v1/models` and merge them with configured models (default `true`).  |
+| `default_capabilities`   | `{ "vision": bool, "audio": bool }` forced on discovered models.                                |
+| `system_prompt_prefix`   | Text prepended to the system prompt for this provider.                                          |
+| `extra_headers`          | String map of additional HTTP headers. Shell-expanded; headers resolving to empty are dropped.  |
+| `extra_body`             | JSON object merged verbatim into OpenAI-compatible request bodies (not shell-expanded).         |
+| `provider_options`       | JSON object of provider-specific options.                                                       |
+| `aws_auth_refresh`       | Shell command run when AWS credentials expire (Bedrock only).                                   |
+| `tool_aliases`           | Map of `alias -> existing tool` shown to the model for this provider.                            |
+| `tool_param_aliases`     | Map of `alias -> { param model sends: real tool param }`.                                       |
+| `models`                 | Array of custom models registered on this provider.                                             |
 
-Available Commands:
-  add       Add or update a provider
-  remove    Remove a provider and its custom models
-  rm        Alias for remove
+The type describes the API format the provider speaks: `completions` (OpenAI
+chat completions), `responses` (OpenAI responses), or `messages` (Anthropic
+messages). Local providers with a registered enricher (ollama, litellm,
+lmstudio, …) keep their own type.
+
+Tool aliases are configured per provider and either argument order is accepted
+when exactly one name is a built-in tool. Aliases must not conflict with
+existing tool names; invalid or ambiguous pairs are ignored with a warning. The
+original tool name stays available. Parameter names can also be remapped per
+alias: both the schema shown to the model and the arguments passed to the tool
+are rewritten, and parameters you do not remap pass through unchanged. For a
+ready-made mapping of OpenCode / Code Mode tool names and parameters onto
+Crush's tools, see [OpenCode-style tool aliases](../opencode-aliases/).
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "type": "completions",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "${DEEPSEEK_API_KEY:?set DEEPSEEK_API_KEY}",
+      "tool_aliases": { "peek": "read" },
+      "tool_param_aliases": {
+        "peek": { "file_path": "path" }
+      }
+    }
+  }
+}
 ```
 
-#### `provider add`
+Headers whose value resolves to the empty string (an unset `$VAR`, a `$(...)`
+that prints nothing, or a literal `""`) are dropped from the outgoing request.
+This makes env-gated headers safe:
 
-Add a provider, or update an existing provider with the same ID.
-
-```text
-Usage:
-  provider add <id> [flags]
-
-Flags:
-      --name string                 display name
-      --type string                 provider type (completions, responses, messages, ollama, …)
-      --api-key string              API key
-      --base-url string             API base URL
-      --disable bool                disable without removing
-      --flat-rate bool              use flat-rate billing
-      --discover-models bool        auto-discover and merge provider models
-      --system-prompt-prefix string text prepended to the system prompt
-      --extra-header key value      add an HTTP header (repeatable)
-      --extra-body JSON             merge a JSON object into request bodies
-      --provider-options JSON       merge a provider-specific JSON object
-      --aws-auth-refresh string     command run when AWS credentials expire (Bedrock only)
-      --tool-alias NAME TOOL        expose TOOL to the model as NAME (repeatable, provider-scoped)
-      --tool-param-alias NAME PARAM TOOL_PARAM
-                                    map a parameter name the model sends for
-                                    NAME to TOOL_PARAM (repeatable)
-```
-
-Tool aliases are configured per provider. Either argument order is accepted
-when exactly one name is a built-in tool, so `--tool-alias bash shell` and
-`--tool-alias shell bash` both make the model call `shell` while the original
-`shell` tool and its arguments are used for execution. Aliases must not
-conflict with existing tool names; invalid or ambiguous pairs are ignored
-with a warning. The original tool name stays available.
-
-Parameter names can be remapped per alias with `--tool-param-alias`. Here
-`PARAM` is the name the model sends and `TOOL_PARAM` is the original tool's
-parameter; either order is accepted when only one name exists in the tool's
-schema. Both the schema shown to the model and the arguments passed to the
-tool are rewritten, and parameters you do not remap pass through unchanged.
-For a ready-made mapping of OpenCode / Code Mode tool names and parameters
-onto Crush's tools, see [OpenCode-style tool aliases](../opencode-aliases/).
-
-```bash
-provider add deepseek \
-  --type completions \
-  --base-url "https://api.deepseek.com/v1" \
-  --api-key "${DEEPSEEK_API_KEY:?set DEEPSEEK_API_KEY}"
-```
-
-The type describes the API format the provider speaks: `completions`
-(OpenAI chat completions), `responses` (OpenAI responses), or `messages`
-(Anthropic messages). Local providers with a registered enricher (ollama,
-litellm, lmstudio, …) keep their own type. Legacy values (`openai`,
-`openai-compat`, `anthropic`, …) are migrated automatically at load.
-
-Headers whose value resolves to the empty string (an unset `$VAR`, a
-`$(...)` that prints nothing, or a literal `""`) are dropped from the
-outgoing request. This makes env-gated headers safe:
-
-```bash
-provider add openai \
-  --extra-header OpenAI-Organization "$OPENAI_ORG_ID"
+```json
+{
+  "providers": {
+    "openai": {
+      "extra_headers": { "OpenAI-Organization": "$OPENAI_ORG_ID" }
+    }
+  }
+}
 ```
 
 If `OPENAI_ORG_ID` is unset, the header is simply not sent.
 
-#### `provider remove`
+### `models`
 
-Remove a provider and all custom models registered on it.
+`models.large` is the primary coding model; `models.small` is used for
+summarization. Model references use the same `<provider>/<id>` form printed by
+`crush models`, split into `provider` and `model` fields.
 
-```text
-Usage:
-  provider remove <id>
-  provider rm <id>
+```json
+{
+  "models": {
+    "large": {
+      "provider": "openai",
+      "model": "gpt-4o",
+      "think": true,
+      "reasoning_effort": "high",
+      "max_tokens": 8192
+    },
+    "small": {
+      "provider": "openai",
+      "model": "gpt-4o-mini"
+    }
+  }
+}
 ```
 
-### model
+Selected-model fields: `provider` and `model` (required), `reasoning_effort`
+(`low`, `medium`, `high`), `think`, `max_tokens`, `temperature`, `top_p`,
+`top_k`, `frequency_penalty`, `presence_penalty`, `provider_options`.
 
-Manage custom models and the large/small model slots. Model references use the
-same `<provider>/<id>` form printed by `crush models`.
+Custom models live in a provider's `models` array:
 
-```text
-Usage:
-  model [command]
-
-Available Commands:
-  add       Register a custom model on an existing provider
-  remove    Remove a custom model
-  rm        Alias for remove
-  large     Set or print the large model
-  small     Set or print the small model
+```json
+{
+  "providers": {
+    "deepseek": {
+      "type": "completions",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "$DEEPSEEK_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "name": "Deepseek V3",
+          "context_window": 64000,
+          "default_max_tokens": 5000,
+          "pricing": {
+            "input": 0.27,
+            "output": 1.1,
+            "cache_create": 1.1,
+            "cache_hit": 0.07
+          },
+          "reasoning": { "thinking": "never" },
+          "capabilities": { "vision": false, "audio": false }
+        }
+      ]
+    }
+  }
+}
 ```
 
-#### `model add`
+Required model fields are `id`, `name`, `pricing` (`input`, `output`, and
+optional `cache_create`, `cache_hit`), `context_window`, `default_max_tokens`,
+`reasoning` (`thinking`: `always`, `never`, or `toggleable`), and `capabilities`
+(`vision`, `audio`). Optional fields: `type`, `max_attachments`, and `options`
+(`temperature`, `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`,
+`provider_options`).
 
-Register a custom model on an existing provider.
+### `mcp`
 
-```text
-Usage:
-  model add <provider>/<id> [flags]
+MCP servers are keyed by name.
 
-Flags:
-      --name string                 display name
-      --context-window int          context window in tokens
-      --default-max-tokens int      default maximum output tokens
-      --thinking string             always, never, or toggleable
-      --supports-images bool        model accepts image input
-      --price-input float           input price per 1M tokens
-      --price-output float          output price per 1M tokens
-      --price-cache-create float    cache-creation price per 1M tokens
-      --price-cache-hit float       cache-hit price per 1M tokens
-      --reasoning-effort string     low, medium, or high
-      --max-attachments int         maximum attachments per request
+| Field                | Description                                                                                   |
+| -------------------- | --------------------------------------------------------------------------------------------- |
+| `type`               | Required: `stdio` (default), `sse`, or `http`.                                                |
+| `command`            | Executable for stdio servers. Shell-expanded.                                                 |
+| `args`               | Array of arguments for stdio servers. Shell-expanded.                                         |
+| `env`                | String map of environment variables for stdio servers. Shell-expanded.                        |
+| `url`                | URL for HTTP/SSE servers. Shell-expanded.                                                     |
+| `headers`            | String map of HTTP headers for HTTP/SSE servers. Shell-expanded; empty values are dropped.     |
+| `timeout`            | Startup timeout in seconds (default 10).                                                      |
+| `disabled`           | Disable without removing.                                                                     |
+| `disabled_tools`     | Array of server tools to hide.                                                                |
+| `enabled_tools`      | Allow list of server tools.                                                                   |
+| `sessionless`        | Mark a sessionless server (no `Mcp-Session-Id`) so Crush skips list-changed subscriptions. Unset auto-detects known servers. |
+| `oauth`              | Enable OAuth 2.1 for HTTP transport.                                                          |
+| `oauth_client_id`    | Pre-registered OAuth client ID. Shell-expanded.                                               |
+| `oauth_client_secret`| Pre-registered OAuth client secret. Shell-expanded.                                           |
+| `oauth_callback_port`| Fixed localhost port for the OAuth callback.                                                  |
+| `channel_enabled`    | Enable this server as a channel (equivalent to `--channels`).                                 |
+| `channel_reply`      | Automatic channel reply routing object. See [channels](../channels/).                         |
+
+```json
+{
+  "mcp": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer $GH_PAT"
+      }
+    },
+    "filesystem": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/mcp-server.js"]
+    }
+  }
+}
 ```
 
-#### `model remove`
+### `hooks`
 
-Remove a custom model from its provider.
+`hooks` maps an event name to an array of hook objects.
 
-```text
-Usage:
-  model remove <provider>/<id>
-  model rm <provider>/<id>
+| Field     | Description                                                             |
+| --------- | ----------------------------------------------------------------------- |
+| `command` | Required. Shell command to execute when the hook fires.                 |
+| `name`    | Friendly display name shown in the TUI.                                 |
+| `matcher` | Regex tested against the tool name. Omit to match every tool.           |
+| `timeout` | Timeout in seconds (default 30).                                        |
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "name": "no-haskell",
+        "matcher": "^shell$",
+        "command": "./hooks/no-haskell.sh",
+        "timeout": 30
+      }
+    ],
+    "TurnEnd": [
+      {
+        "name": "ding",
+        "command": "afplay /System/Library/Sounds/Glass.aiff"
+      }
+    ]
+  }
+}
 ```
 
-#### `model large`, `model small`
+Supported events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
+`PermissionRequest`, `PermissionResult`, `SessionStart`, `SessionEnd`,
+`TurnStart`, `TurnEnd`, `StopFailure`, `Interrupt`, `PreCompact`, and
+`PostCompact`. Event names are case-insensitive and accept snake_case. A
+`matcher` is only accepted on the events that carry a tool name: `PreToolUse`,
+`PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, and
+`PermissionResult`. Configuring one elsewhere is a config error.
 
-Set the large or small model slot. With no model argument, print the current
-selection.
+The `command` is resolved relative to your **current working directory**, not
+relative to the config file. Global config hooks must use an absolute path or an
+inline command. See the [hooks docs](../hooks/) for the full runtime contract.
 
-```text
-Usage:
-  model large [<provider>/<id>] [flags]
-  model small [<provider>/<id>] [flags]
+### `permissions`
 
-Flags:
-      --think                       enable thinking mode
-      --reasoning-effort string     low, medium, or high
-      --max-tokens int              maximum output tokens
-      --temperature float           sampling temperature
-      --top-p float                 top-p sampling (0–1)
-      --top-k int                   top-k sampling
-      --frequency-penalty float     frequency penalty
-      --presence-penalty float      presence penalty
-      --provider-options JSON       merge a provider-specific JSON object
+| Field              | Description                                                                 |
+| ------------------ | --------------------------------------------------------------------------- |
+| `allowed_tools`    | Array of tools that skip permission prompts.                                |
+| `blocked_commands` | Extra shell commands to treat as dangerous (prompted for in normal mode).   |
+| `allowed_commands` | Shell commands to drop from the dangerous list so they stop prompting.      |
+| `safe_commands`    | Exact shell command lines that skip the permission prompt (no extra args).  |
+
+```json
+{
+  "permissions": {
+    "allowed_tools": ["read", "glob", "grep", "edit"],
+    "safe_commands": ["go build", "cargo check"]
+  }
+}
 ```
 
-```bash
-model large openai/gpt-4o --think
-echo "coding with: $(model large)"   # prints: openai/gpt-4o
+To hide a built-in tool from the agent entirely, use `options.disabled_tools`.
+
+### `options`
+
+General Crush behavior, paths, attribution, and the terminal UI.
+
+| Key                            | Type / values                                                                                  |
+| ------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `context_paths`                | Array of project context file paths appended to defaults.                                     |
+| `global_context_paths`         | Array of global context file or folder paths.                                                  |
+| `skills_paths`                 | Array of additional Agent Skills directories.                                                  |
+| `agents_paths`                 | Array of custom agent directories.                                                             |
+| `tui`                          | Terminal UI options object (see below).                                                        |
+| `debug`                        | Enable debug logging (default `false`).                                                        |
+| `disable_auto_summarize`       | Disable automatic conversation summarization.                                                  |
+| `data_directory`               | Directory for per-project data (default `.crush`). Relative paths resolve against cwd.        |
+| `disabled_tools`               | Array of built-in tools to hide from the agent.                                                |
+| `disable_provider_auto_update` | Disable Catwalk provider/model auto-updates.                                                   |
+| `disable_subagents`            | Prevent agents from starting subagents; removes the `subagent` tool.                           |
+| `disable_default_providers`    | Ignore all default/embedded providers; providers must be fully specified.                     |
+| `attribution`                  | `{ "trailer_style": "none"\|"co-authored-by"\|"assisted-by", "generated_with": bool }`.        |
+| `disable_metrics`              | Disable sending anonymous usage metrics.                                                       |
+| `initialize_as`                | Context filename created by `crush init` (default `AGENTS.md`).                                |
+| `progress`                     | Show indeterminate progress updates (default `true`).                                          |
+| `notifications`                | `auto` (default), `native`, `osc`, `bell`, or `disabled`.                                      |
+| `disabled_skills`              | Array of skill names to hide from the agent.                                                   |
+| `request_timeout`              | Seconds per LLM request; `0` waits forever (default 60).                                       |
+| `retry_max_attempts`           | Total attempts per LLM request; `0` retries indefinitely while retryable (default 0).          |
+| `retry_initial_delay`          | Seconds before the first retry; later retries double (default 2).                             |
+| `retry_max_delay`              | Ceiling in seconds for retry waits; never exceeds 8 (default 8).                               |
+| `max_background_jobs`          | Background shell jobs allowed at once (default 50).                                            |
+| `pinentry_integrated`          | Render GPG passphrase prompts as a native dialog (default `true`).                             |
+| `pinentry_cache_timeout`       | Seconds an entered GPG passphrase stays in memory; `0` disables (default 0).                   |
+| `prompts`                      | Map of built-in prompt name to replacement file path.                                          |
+| `experimental`                 | Experimental options object (see below).                                                       |
+| `coreutils`                    | `turtle`, `system`, `auto` (default), or `off`.                                                |
+
+#### `options.tui`
+
+| Key             | Type / values                                                                                            |
+| --------------- | -------------------------------------------------------------------------------------------------------- |
+| `compact_mode`  | Use the compact chat layout (default `false`).                                                           |
+| `diff_mode`     | `unified` or `split`.                                                                                    |
+| `active_theme`  | Theme name (default `murasaki-ink`).                                                                     |
+| `transparent`   | Use the terminal background (default `false`).                                                           |
+| `mouse`         | Enable terminal mouse capture (default `true`); disable to let the terminal or tmux handle selection.    |
+| `nerd_fonts`    | Force glyphs on/off; unset keeps automatic detection.                                                    |
+| `reduce_motion` | Disable TUI animations, including spinners.                                                              |
+| `scrollbar`     | `default`, `always`, or `never`.                                                                         |
+| `exit_banner`   | `default`, `compact`, or `none`.                                                                         |
+| `hide_thinking` | Collapse assistant reasoning to a one-line header by default (default `true`).                           |
+| `leader`        | Leader key that arms chord keybindings (default `ctrl+x`).                                               |
+| `keybindings`   | Map of action to space-separated keys; `leader <key>` puts an action behind the leader key.              |
+| `completions`   | `{ "max_depth": int, "max_items": int }`.                                                                 |
+
+```json
+{
+  "options": {
+    "tui": {
+      "compact_mode": true,
+      "diff_mode": "unified",
+      "transparent": true,
+      "mouse": false,
+      "scrollbar": "always",
+      "exit_banner": "compact",
+      "leader": "ctrl+x",
+      "keybindings": {
+        "models": "leader m"
+      }
+    }
+  }
+}
 ```
 
-### mcp
+> [!IMPORTANT]
+> These skill paths load by default — you do NOT need `skills_paths` for them:
+> `.agents/skills`, `.crush/skills`, `.claude/skills`, `.cursor/skills`.
 
-Manage Model Context Protocol servers.
+#### `options.coreutils`
 
-```text
-Usage:
-  mcp [command]
-
-Available Commands:
-  add       Add or update an MCP server
-  remove    Remove an MCP server
-  rm        Alias for remove
-```
-
-#### `mcp add`
-
-Add an MCP server, or update an existing server with the same name.
-
-```text
-Usage:
-  mcp add <name> [flags]
-
-Flags:
-      --type string              stdio, sse, or http (default "stdio")
-      --command string           executable for stdio servers
-      --args string              command argument (repeatable)
-      --env key value            environment variable (repeatable)
-      --url string               URL for HTTP/SSE servers
-      --header key value         HTTP header (repeatable)
-      --timeout int              startup timeout in seconds
-      --disabled bool            disable without removing
-      --disabled-tools string       deny a server tool (repeatable)
-      --enabled-tools string        allow only these server tools (repeatable)
-      --oauth bool                  enable OAuth 2.1 flow (HTTP only)
-      --oauth-client-id string      pre-registered OAuth client ID
-      --oauth-client-secret string  pre-registered OAuth client secret
-      --oauth-callback-port int     fixed localhost port for the OAuth callback
-```
-
-```bash
-mcp add github --type http \
-  --url "https://api.githubcopilot.com/mcp/" \
-  --header Authorization "Bearer $GH_PAT"
-```
-
-As with providers, a header whose value resolves to the empty string is
-dropped from the outgoing request.
-
-#### `mcp remove`
-
-Remove an MCP server.
-
-```text
-Usage:
-  mcp remove <name>
-  mcp rm <name>
-```
-
-### hook
-
-Manage hooks. See the [hooks docs](../hooks/) for what they can do and how
-they run.
-
-```text
-Usage:
-  hook [command]
-
-Available Commands:
-  add       Add a hook to an event
-  remove    Remove a named hook, or clear an event
-  rm        Alias for remove
-```
-
-#### `hook add`
-
-Add a shell command that runs when the given hook event fires.
-
-```text
-Usage:
-  hook add <event> --command <command> [flags]
-
-Flags:
-      --command string           shell command to run (required)
-      --name string              name used for later removal
-      --matcher string           regex tested against the tool name
-      --timeout int              timeout in seconds (default 30)
-```
-
-```bash
-hook add PreToolUse --matcher "^shell$" \
-  --command "./hooks/no-haskell.sh" --name no-haskell
-```
-
-#### `hook remove`
-
-Remove hooks from an event. Without `--name`, remove every hook for the event.
-
-```text
-Usage:
-  hook remove <event> [--name <name>]
-  hook rm <event> [--name <name>]
-
-Flags:
-      --name string              remove hooks with this name
-```
-
-### permissions
-
-Configure tool permissions. `allow` skips approval prompts; `deny` hides tools
-from the agent entirely.
-
-```text
-Usage:
-  permissions [command]
-
-Available Commands:
-  allow     Allow tools without prompting
-  deny      Hide tools from the agent
-```
-
-#### `permissions allow`
-
-Allow one or more tools to run without prompting.
-
-```text
-Usage:
-  permissions allow <tool> [<tool> ...]
-```
-
-#### `permissions deny`
-
-Hide one or more tools from the agent so they cannot be called.
-
-```text
-Usage:
-  permissions deny <tool> [<tool> ...]
-```
-
-```bash
-permissions allow read glob grep edit
-permissions deny shell
-```
-
-### option
-
-Configure general Crush behavior, paths, attribution, and the terminal UI.
-Boolean values are optional and default to `true`.
-
-```text
-Usage:
-  option <key> [value]
-  option [command]
-
-Available Commands:
-  reset     Clear every value from a list option
-  ui        Configure terminal UI behavior
-
-Boolean Keys:
-  debug                          enable debug logging
-  progress                       show progress indicators
-  pinentry-integrated            render GPG passphrase prompts as a native
-                                 Crush dialog instead of an external
-                                 pinentry program; never modifies GPG or
-                                 git configuration (default true)
-  metrics                        send anonymous usage metrics
-  auto-summarize                 automatically summarize long conversations
-  provider-auto-update           update the provider catalog automatically
-  default-providers              include built-in providers
-  subagents                      let agents start subagents (agent,
-                                 subagent)
-  attribution-generated-with     add the Generated with Crush line
-
-String Keys:
-  data-directory string            directory for project data and state
-  initialize-as string             context filename created by crush init
-  notifications string             notification style: auto, native, osc, bell,
-                                   or disabled
-  coreutils string                 core utilities used by shell commands:
-                                   turtle, system, auto, or off (default auto)
-  attribution-trailer-style string attribution trailer: none, co-authored-by,
-                                   or assisted-by
-
-Integer Keys:
-  request-timeout int              seconds before an LLM request is aborted;
-                                   streaming responses are only aborted after
-                                   this much inactivity between tokens, while
-                                   the wait for the first token gets at least
-                                   five minutes; 0 waits forever
-                                   (default 60)
-  retry-max-attempts int           total attempts for one LLM request,
-                                   including the first; 0 or negative keeps
-                                   retrying while the error is retryable, so
-                                   set a limit to give up on a dead provider
-                                   (default 0)
-  retry-initial-delay int          seconds before the first retry; each later
-                                  retry doubles the wait (default 2)
-  retry-max-delay int             ceiling in seconds for retry waits, including
-                                  a provider Retry-After header; Crush never
-                                  waits longer than 8 seconds
-  max-background-jobs int          background shell jobs allowed to run at
-                                   once; finished jobs never count against it
-                                   (default 50)
-  pinentry-cache-timeout int       seconds Crush keeps an entered GPG
-                                   passphrase in memory so repeated signing
-                                   does not re-prompt; 0 disables it
-                                   (default 0)
-
-List Keys:
-  context-path string             append a project context path
-  global-context-path string      append a global context path
-  skill-path string               append a skill directory
-  agent-path string               append a custom agent directory
-  disable-skill string            hide a skill from the agent
-```
-
-```bash
-option progress false
-option skill-path ./skills
-option attribution-trailer-style assisted-by
-```
-
-#### `option coreutils`
-
-Select which implementation of the Unix core utilities Crush's shell runs
-for commands like `ls`, `find`, or `sed`.
+Select which implementation of the Unix core utilities Crush's shell runs for
+commands like `ls`, `find`, or `sed`.
 
 - `turtle`: always run
   [`charm.land/turtle`](https://github.com/charmbracelet/turtle)'s
   implementations.
-- `system`: prefer the system utilities found in PATH, falling back to
-  Turtle when one is missing.
+- `system`: prefer the system utilities found in PATH, falling back to Turtle
+  when one is missing.
 - `auto` (default): Turtle on Windows, the system utilities elsewhere.
-- `off`: skip the coreutils middleware entirely, so every core utility
-  resolves through the host system.
+- `off`: skip the coreutils middleware entirely, so every core utility resolves
+  through the host system.
 
-```bash
-option coreutils turtle
+```json
+{
+  "options": {
+    "coreutils": "turtle"
+  }
+}
 ```
 
-The setting applies to the agent's shell tool, `!` commands, and hooks. A
-`crushrc` itself always runs with Turtle while its own configuration is
-being read.
+The setting applies to the agent's shell tool, `!` commands, and hooks.
 
-#### `option reset`
+#### `options.experimental`
 
-Clear every value previously added to a list option. Values added after the
-reset are kept.
+Unfinished features that may change or disappear in any release. Environment
+variables win over the config value when set.
 
-```text
-Usage:
-  option reset <key>
+| Key                    | Description                                                                             |
+| ---------------------- | --------------------------------------------------------------------------------------- |
+| `client_server`        | Run the agent in a background server the TUI attaches to (on by default off Windows). Overridden by `CRUSH_CLIENT_SERVER`. |
+| `server_ready_timeout` | Seconds a client waits for the server to become ready. Overridden by `CRUSH_SERVER_READY_TIMEOUT`. |
+| `server_idle_timeout`  | Seconds the server stays alive after its last workspace closes (default 60).            |
+| `server_detach_grace`  | Seconds a workspace survives after a client disconnects (default 10).                   |
+| `delegation_tree`      | Render delegation as an inline subagent tree (default `false`).                          |
 
-Available Keys:
-  context-path          clear project context paths
-  global-context-path   clear global context paths
-  skill-path            clear additional skill directories
-  agent-path            clear additional custom agent directories
-  disable-skill         clear disabled skill names
+### `env`
+
+The top-level `env` object sets environment variables at startup, before
+providers are configured. Values support shell expansion.
+
+```json
+{
+  "env": {
+    "AWS_PROFILE": "work"
+  }
+}
 ```
 
-#### Environment variables
+### `tools`
 
-Variables you `export` in a `crushrc` are set in Crush's environment when it
-starts, the same as the `env` object in `crush.json`. Only variables the
-script exports or changes count; the environment Crush inherited is left
-alone.
+Per-tool settings: `grep.timeout` and `glob.timeout` in seconds.
 
-```bash
-export AWS_PROFILE=work
+```json
+{
+  "tools": {
+    "grep": { "timeout": 30 },
+    "glob": { "timeout": 30 }
+  }
+}
 ```
 
-Anything a sourced script exports comes along too. To override it, export
-again after the `source`; the last assignment wins, as in any shell.
+## `options.prompts`
 
-
-#### `option prompt`
-
-Replace one of Crush's built-in prompts with your own file.
-
-```text
-Usage:
-  option prompt <name> <path>
-
-Available Names:
-  coder        the main agent's system prompt
-  task         the sub-agent's system prompt
-  plan         the planning agent's system prompt
-  summary      the instructions used to compact a long conversation
-  title        the instructions used to name a session
-  initialize   the instructions used by crush init
-```
-
-```bash
-option prompt coder ~/.config/crush/prompts/coder.md.tpl
-option prompt summary ~/.config/crush/prompts/summary.md
-```
-
-Paths go through the shell, so `~` and `$VARS` work. A relative path is
-resolved against the directory of the config file that sets it. So
-`option prompt coder .crush/coder.md.tpl` in a project's `crushrc` finds the
-project's file, and `option prompt summary prompts/summary.md` in your global
-`~/.config/crush/crushrc` finds `~/.config/crush/prompts/summary.md` from every
-project. Both hold when Crush starts with `--cwd` or runs on a server.
-
-Overrides layer like every other option: one in your global
-`~/.config/crush/crushrc` applies everywhere, and a project config replaces
-it name by name. Overriding `coder` in a project leaves a global `summary`
-override in place.
-
-In `crush.json`, the same settings live under `options.prompts`:
+Replace one of Crush's built-in prompts with your own file. Available names:
+`coder` (main agent system prompt), `task` (sub-agent system prompt), `plan`
+(planning agent system prompt), `summary` (conversation compaction), `title`
+(session naming), and `initialize` (`crush init`).
 
 ```json
 {
@@ -612,9 +487,20 @@ In `crush.json`, the same settings live under `options.prompts`:
 }
 ```
 
-For a single run, pass `--prompt name=path`. It can be repeated, wins over
-any configured override, and resolves relative paths against the directory
-you ran the command from:
+Paths support `~` and `$VARS`. A relative path is resolved against the directory
+of the config file that sets it. So `"coder": ".crush/coder.md.tpl"` in a
+project's `crush.json` finds the project's file, and `"summary":
+"prompts/summary.md"` in your global `~/.config/crush/crush.json` finds
+`~/.config/crush/prompts/summary.md` from every project. Both hold when Crush
+starts with `--cwd` or runs on a server.
+
+Overrides layer like every other option: one in your global config applies
+everywhere, and a project config replaces it name by name. Overriding `coder`
+in a project leaves a global `summary` override in place.
+
+For a single run, pass `--prompt name=path`. It can be repeated, wins over any
+configured override, and resolves relative paths against the directory you ran
+the command from:
 
 ```bash
 crush --prompt coder=./terse-coder.md.tpl
@@ -649,10 +535,10 @@ unless you ask for it too. That includes the pieces you probably want:
 {{.GitStatus}}            branch, status, and recent commits
 ```
 
-Context files are a list rather than text, so pasting
-`{{.ContextFiles}}` as-is prints raw Go data. Use the
-blocks the built-in `coder` prompt uses instead. For AGENTS.md and friends from
-the project (use `.GlobalContextFiles` for the ones from your global config):
+Context files are a list rather than text, so pasting `{{.ContextFiles}}` as-is
+prints raw Go data. Use the blocks the built-in `coder` prompt uses instead.
+For AGENTS.md and friends from the project (use `.GlobalContextFiles` for the
+ones from your global config):
 
 ```text
 {{range .ContextFiles}}
@@ -662,81 +548,23 @@ the project (use `.GlobalContextFiles` for the ones from your global config):
 {{end}}
 ```
 
-A name that is not on the list above, a file that cannot be read, and a
-template Crush cannot parse all fail at startup rather than mid-conversation.
-
-#### `option ui`
-
-Configure terminal UI presentation and completion-list limits.
-
-```text
-Usage:
-  option ui <key> <value>
-
-Available Keys:
-  compact bool                  use the compact chat layout
-  diff unified|split            choose unified or side-by-side diffs
-  transparent bool              use the terminal background
-  mouse bool                    enable terminal mouse capture for clicks,
-                                selection, and scrolling in the TUI (default
-                                true); disable to let the terminal emulator
-                                or tmux handle text selection and copy/paste
-  nerd-fonts bool               override Nerd Font glyph detection: true
-                                forces glyphs on, false forces them off, and
-                                unset keeps automatic detection (the NERDFONT
-                                environment variable wins when both are set);
-                                detection checks fonts on this machine, so
-                                set it when running over SSH or when a Nerd
-                                Font is installed but not used by the terminal
-  reduce-motion bool            disable TUI animations, including spinners
-                                and the home prompt transitions
-  scrollbar string              control chat scrollbar visibility: default,
-                                always, or never
-  exit-banner default|compact|none
-                                control the post-session banner: default shows
-                                the Crush logo, compact shows only the resume
-                                hint, none hides it entirely
-  completions-max-depth int     maximum directory depth shown by completions
-  completions-max-items int     maximum items returned to completions
-```
-
-```bash
-option ui compact true
-option ui diff unified
-option ui transparent true
-option ui mouse false
-option ui nerd-fonts false
-option ui reduce-motion true
-option ui scrollbar always
-option ui exit-banner compact
-option ui completions-max-depth 4
-option ui completions-max-items 200
-```
-
-> [!IMPORTANT]
-> These skill paths load by default — you do NOT need `skill-path`
-> for them: `.agents/skills`, `.crush/skills`, `.claude/skills`,
-> `.cursor/skills`.
-
-> [!NOTE]
-> The command palette's "Disable Background Color" and "Disable Mouse"
-> toggles always write to the global config. If a project config
-> also sets `transparent` or `mouse`, project settings win on the next
-> launch (see [Where config lives](#where-config-lives)), so the toggle can
-> look like it silently reverted.
+A name that is not on the list above, a file that cannot be read, and a template
+Crush cannot parse all fail at startup rather than mid-conversation.
 
 ## Custom agents
 
 Custom agents are Markdown files with YAML frontmatter. Crush discovers them
-recursively from the directories listed in `agents_paths`, which you populate
-with `option agent-path`.
+recursively from the directories listed in `options.agents_paths`.
 
-```bash
-option agent-path ~/.config/crush/agents
-option agent-path ./.crush/agents
+```json
+{
+  "options": {
+    "agents_paths": ["~/.config/crush/agents", "./.crush/agents"]
+  }
+}
 ```
 
-These directories load by default, so you do not need `agent-path` for them:
+These directories load by default, so you do not need `agents_paths` for them:
 `$CRUSH_AGENTS_DIR` (when set), `~/.config/crush/agents`, and `.crush/agents`
 in the working directory and each ancestor up to the git root. User paths are
 searched first, then the global default, then the project directories; a later
@@ -779,58 +607,26 @@ config is reloaded, custom primary agents are reconciled, and open clients are
 notified. Hooks are not re-run with a dedicated event; they read the current
 config lazily on the next event.
 
-## Composing configs
+## `options.working_dir`
 
-Because it's Bash, a shared base config is just a `source`:
+`options.working_dir` is no longer honored. A working directory is now session
+state: use the `/worktree` command to create or switch the active session's
+worktree, or start a new session in the directory you want. An existing value
+is ignored with a warning and left in place for one release.
 
-```bash
-# Unix-like: ~/.config/crush/crushrc
-# Windows:   %USERPROFILE%\.config\crush\crushrc
-source ~/team/crush-base.sh    # sets up providers, a few skills
+## Shell expansion
 
-# …but on this machine, drop a skill path the base added and add my own.
-option reset skill-path
-option skill-path ~/my/skills
-```
+Only selected string fields (API keys, URLs, MCP commands and args, headers,
+prompt paths) are shell-expanded at load time. Supported constructs: `$VAR`,
+`${VAR}`, `${VAR:-default}`, `${VAR:+alt}`, `${VAR:?message}`, and `$(command)`.
+An unset variable expands to empty; a failing `$(command)` is a hard error. A
+header that resolves to empty is dropped from the request.
 
-`remove`, `rm`, and `option reset` all act on whatever was set earlier in the
-script or pulled in via `source`. Later lines win, just like a shell.
+## Security
 
-## Legacy JSON
-
-`crush.json` is the original format and is now deprecated. We plan to support
-it for the forseeable future, but new configuration options will only be added
-to Bash-based config.
-
-```jsonc
-{
-  "$schema": "https://charm.land/crush.json",
-  "providers": {
-    "anthropic": { "api_key": "$ANTHROPIC_API_KEY" },
-  },
-  "models": {
-    "large": { "provider": "anthropic", "model": "claude-sonnet-4-20250514" },
-  },
-  "permissions": { "allowed_tools": ["read", "glob", "grep"] },
-}
-```
-
-For a full reference, See the [JSON schema](../../schema.json).
-
-### `options.working_dir`
-
-`options.working_dir` is no longer honored. A working directory is now
-session state: use the `/worktree` command to create or switch the active
-session's worktree, or start a new session in the directory you want. An
-existing value is ignored with a warning and left in place for one release.
-
-In JSON, only selected string fields (API keys, URLs, MCP commands and args,
-headers) are shell-expanded at load time. In `crushrc` there's no such list —
-it's all just Bash, and values are expanded once, by Bash. A single-quoted
-`'$FOO'` stays the literal text `$FOO`.
-
-Both formats are trusted code: they run with your shell privileges before the UI
-appears. Don't launch Crush in a directory whose config you haven't read.
+Config files are trusted code: shell-expanded fields run with your shell
+privileges at load time, before the UI appears. Don't launch Crush in a
+directory whose config you haven't read.
 
 ---
 
@@ -849,7 +645,7 @@ find us on:
 
 Part of [Charm](https://charm.land).
 
-<a href="https://charm.land/"><img alt="The Charm logo" width="400" src="https://stuff.charm.sh/charm-banner-softy.jpg" /></a>
+<a href="https://charm.land/"><img width="400" alt="The Charm logo" src="https://stuff.charm.sh/charm-banner-softy.jpg" /></a>
 
 <!--prettier-ignore-->
 Charm热爱开源 • Charm loves open source

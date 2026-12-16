@@ -28,6 +28,14 @@ unexercised until the first `v*.*.*` tag push (darwin cross, ubuntu arm
 runner, and `gh release upload` unverified live); there is no Windows
 supervisor asset (Windows uses the Go server by design) — see the
 packaging bullet below.
+Go-side deletions (D1/D2 of `docs/superpowers/plans/2026-12-15-go-side-deletions.md`)
+landed: config snapshot mode (`CRUSH_SUPERVISOR_CONFIG_FILE`) is deleted on
+both sides (Rust always loads `crush.json`/`.crush.json` from disk at
+workspace create and watches it), and `crushrc`/`shellconfig` are deleted
+from the Go loader (JSON-only discovery and validation; legacy `crushrc`
+files are ignored with a warning). D3 (deleting the Go server fallback) is
+skipped: `CRUSH_SUPERVISOR=go` remains the supported fallback, including on
+Windows, and its docs stay.
 Approved design (topology/persistence/scope decisions below); supersedes
 the Approach-A sketch as amended by the builder check. Implementation
 detail lives in the writing-plans follow-up, not here.
@@ -40,7 +48,9 @@ Known limitations / follow-ons (honest status):
   events) plus Anthropic, OpenAI-compatible, Google AI Studio
   (API-key), Azure OpenAI, OpenAI Responses, and AWS Bedrock
   InvokeModel (SigV4/eventstream) streaming clients, resolved per
-  run from the synced workspace config snapshot.
+  run from the workspace config loaded from `crush.json` at create
+  (refreshed by the config watcher, plus in-memory `config/set`
+  mutations).
   OpenRouter/Vercel resolve through the OpenAI-compatible client
   with their gateway default bases (`https://openrouter.ai/api/v1`,
   `https://ai-gateway.vercel.sh/v1`) when no `base_url` is
@@ -93,7 +103,7 @@ Known limitations / follow-ons (honest status):
   degenerate empty-project delegation is not ported).
   **Bedrock credentials resolve through the
   local + remote AWS chain** (implemented legs in Go order):
-  snapshot `api_key` bearer (any non-empty string) >
+  config `api_key` bearer (any non-empty string) >
   `AWS_BEARER_TOKEN_BEDROCK` > env static keys > shared-profile
   static keys (credentials file wins credential fields; region
   from the merged profile, credentials side overriding) > SSO
@@ -131,7 +141,7 @@ Known limitations / follow-ons (honest status):
   string round-trip, no decode/re-encode). **Copilot serving and
   import landed** — the `copilot` id resolves through the
   OpenAI-compatible client at `https://api.githubcopilot.com`
-  (snapshot `api_key` bearer / oauth `access_token` mirror; the
+  (config `api_key` bearer / oauth `access_token` mirror; the
   stamped VS Code headers merge at resolution when an oauth token
   is present and `X-Initiator` is user/agent per built wire;
   minted Copilot tokens expire in ~30 min and are re-minted
@@ -307,8 +317,8 @@ Known limitations / follow-ons (honest status):
   is still deferred); no LSP
   diagnostics, filetracker, or history side effects are produced
   (in-memory read-tracking only enforces must-read-before-write/
-  edit); skill discovery comes from the creation-time config
-  snapshot (skills added/removed after workspace creation are not
+  edit); skill discovery comes from the workspace's file-loaded
+  config at creation (skills added/removed after workspace creation are not
   discovered), but a discovered skill's file content is re-read
   fresh at call time; builtin `crush://` skills are unavailable; the edit
   tool's whitespace fallback is a bounded port (exact-match paths
@@ -330,12 +340,12 @@ Known limitations / follow-ons (honest status):
   server as fallback for one release. Limitations: reasoning
   effort resolves by layer — the subagent `model` override's
   `#effort` segment first (strict enum validation — an unknown
-  effort fails the tool call), then the snapshot
+  effort fails the tool call), then the workspace config
   `provider_options` layers (model layer over provider layer,
   each read by the serving kind's own key: flat
   `effort`/`reasoning_effort`, or nested
   `thinking_config.thinking_level` / `reasoning.effort`), then
-  the selected model's snapshot `reasoning_effort` field
+  the selected model's config `reasoning_effort` field
   (lenient: unknown values dropped) — and is emitted per
   protocol per the Go liteprovider mappings; a present but
   invalid `provider_options` effort drops effort entirely and
@@ -344,7 +354,7 @@ Known limitations / follow-ons (honest status):
   `thinking_level` alone is accepted case-insensitively and
   normalized to the canonical union form; the Go
   catwalk-defaults layer beneath the provider layer is absent
-  from the Rust snapshot (residual), and the numeric Google
+  from the Rust loaded config (residual), and the numeric Google
   `thinking_budget` provider option remains unread
   (residual); a same-process resume without `params.model`
   retains the previous dispatch's provider/model/effort
@@ -373,13 +383,14 @@ Known limitations / follow-ons (honest status):
   Rust supervisor discovers custom agents from `agents_paths`
   itself and refreshes them at every `subagent` dispatch via a
   stat fingerprint (`(path, len, mtime)`; cache in-process only —
-  the directory list and a snapshot-agents content hash also key
-  the cache). The Go snapshot wire is unchanged (`mode`,
-  `source_path`, `system_prompt`, and `model_selection` still do
-  not cross it); discovery is supervisor-side. Directories: the
-  snapshot's `options.agents_paths` verbatim when present and
-  non-empty (relative entries anchored at the workspace path;
-  empty entries skipped), else the Go defaults — the
+  the directory list and an effective-agents content hash also key
+  the cache). Discovery is supervisor-side from the file-loaded
+  config (custom-agent fields `mode`, `source_path`,
+  `system_prompt`, and `model_selection` never cross the wire).
+  Directories: the loaded config's `options.agents_paths` verbatim
+  when present and non-empty (the loader already defaults the list;
+  relative entries anchored at the workspace path; empty entries
+  skipped), else the Go defaults — the
   `CRUSH_AGENTS_DIR` override or `<home.Config()>/crush/agents`,
   plus project `.crush/agents` directories walking from the
   workspace up to the git root (root-first, later wins). The walk
@@ -392,11 +403,11 @@ Known limitations / follow-ons (honest status):
   fall back to subagent), and base-chain inheritance of allowed
   tools/MCP/context paths (file `tools` overrides when present;
   cycles/unresolved bases skipped). Precedence: a discovered
-  definition wins same-id over the creation snapshot; an id
+  definition wins same-id over the creation-time config; an id
   discovered earlier in this process but now absent is removed
-  from the effective snapshot via a tombstone keyed by the hash
-  of the snapshot entry it was taken against (a genuinely
-  re-added entry with different content stands); snapshot-only
+  from the effective agent set via a tombstone keyed by the hash
+  of the config entry it was taken against (a genuinely
+  re-added entry with different content stands); config-only
   ids stand unchanged. A malformed file dispatched by its
   frontmatter id or filename stem errors naming the file and the
   parse failure; other dispatches are unaffected. An explicit
@@ -419,7 +430,7 @@ Known limitations / follow-ons (honest status):
   both mtime and size is missed until a later stat-visible
   change); and the deleted-before-first-discovery residual (an
   id deleted before this process ever discovered it has no
-  tombstone, so a stale creation-snapshot entry for it stands).
+  tombstone, so a stale creation-time config entry for it stands).
 - Retained subagent context on mid-generation stops landed
   (#120): a child stopped by a provider error (429/reset/timeout,
   provider-stopped `error`/`canceled` finishes), output-token
@@ -445,7 +456,9 @@ Known limitations / follow-ons (honest status):
   errors such as step-limit exhaustion and hook blocks settle at
   once).
 - `POST agent/update` is a no-op in Rust: provider/tool/permission
-  resolution happens fresh per run from the synced config snapshot,
+  resolution happens fresh per run from the workspace config
+  (file-loaded at create, watched for edits, plus in-memory
+  `config/set` mutations),
   so there is nothing to reload (the route landed with the P4 gate
   fix; unknown workspace 404s, pre-init 500s). Go's `UpdateModels`
   rebuild — including ChatGPT/Grok catalog refetch — has no Rust
@@ -479,14 +492,14 @@ Known limitations / follow-ons (honest status):
   guardrails for `config/set` exist yet, deliberately deferred.
 - Provider-key and refresh-oauth endpoints are implemented in the
   Rust supervisor with Go exclusivity/write-back semantics (both
-  scopes land in the single in-memory snapshot; refresh exchange is
+  scopes land in the single in-memory workspace config; refresh exchange is
   single-flighted in-process per workspace+scope+provider).
   Residuals: cross-process refresh adoption (Go's per-provider
   flock + disk-token adoption) is not ported — Go's lock path
   derives from the global config file, which the supervisor does
   not persist; refresh locks are in-process only.
 - Rust config writes are in-memory only: `config/set|remove|model`
-  mutate the synced snapshot and are not persisted to a config file.
+  mutate the workspace config and are not persisted to a config file.
 - Lifecycle timers landed in P5: workspace create/detach grace
   periods and idle self-shutdown are implemented in Rust.
 - `crush-supervisor` packaging gate
@@ -558,12 +571,14 @@ existing client/server seam so the Go TUI keeps working throughout.
 ## Non-goals / anti-goals
 
 - No Rust TUI in this project. The Go Bubble Tea TUI stays the only UI.
-- Config loading (`crushrc`/crush.json, Bash-builtin config format),
-  provider OAuth/login flows, and LSP host are
-  **not** reimplemented here (MCP host process management landed
-  under #115; its HTTP/SSE transports and MCP OAuth flow landed
-  under #11 — see the Channels gate below). Rust receives resolved config via the
-  wire (`proto.Workspace.Config` + live-sync events below) and owns
+- **Config loading** is file-based in the supervisor: Rust loads
+  `crush.json`/`.crush.json` itself at workspace create (discovery/merge
+  matching Go; legacy `crushrc` ignored with a warning) and watches them for
+  edits, while `config/set|remove|model` and provider-key/refresh-oauth
+  endpoints mutate the in-memory workspace config. Provider OAuth/login
+  flows and the LSP host are **not** reimplemented here (MCP host process
+  management landed under #115; its HTTP/SSE transports and MCP OAuth flow
+  landed under #11 — see the Channels gate below). Rust owns
   prompts via the existing SSE request/response pairs
   (permission/question/pinentry/sshaskpass). Note: with no Go server
   process remaining (Approach A1, decided below), there is no Go
@@ -688,10 +703,11 @@ the Go seams it replaces, so parity tests port 1:1:
    for orphaned tool calls, shutdown draining (no new runs accepted
    once closing; in-flight runs cancelled in tree order).
 
-Callbacks to Go (v1 only): resolved config snapshot, permission/
-question/pinentry/sshaskpass prompts, OAuth refresh, LSP/MCP host
-surfaces, hook execution. Each callback is a named proto extension or
-existing SSE request/response pair — no ad-hoc RPC.
+Callbacks to Go (v1 design; superseded by the landed Rust paths — config is
+loaded supervisor-side since D1): permission/question/pinentry/sshaskpass
+prompts, OAuth refresh, LSP/MCP host surfaces, hook execution. Each
+callback is a named proto extension or existing SSE request/response
+pair — no ad-hoc RPC.
 
 ## Phasing and parity gates
 
@@ -746,18 +762,20 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
    takes the same `{dataDir}/crush.lock` flock
    (`internal/db/datadirlock.go:23`), and runs Go-owned migrations
    (embedded copies; schema version must stay reopenable by the Go
-   fallback). Config arrives as the `proto.Workspace.Config` snapshot
-   at creation **plus** live-sync: existing `/config/set|remove|model|
-   provider-key|refresh-oauth` endpoints applied by Rust itself, and
-   `ConfigChanged` events for other clients. Secret resolution (env
-   templates, API keys, OAuth tokens) happens in Rust from the synced
-   config; tokens never transit the wire beyond what Go sends today.
-   `Config.Agents` (`json:"-"`, config.go:1016) is sent explicitly in
-   the workspace-creation payload as a new proto field; prompt
-   templates ship with the Rust binary (porter of `internal/agent/
-   templates/`) with per-workspace overrides via `proto.Workspace.
-   Prompts`. Model catalog: Catwalk snapshot at creation + refresh
-   events; per-provider discovery probing is deferred (catalog-only v1).
+   fallback). Config is loaded by Rust from `crush.json`/`.crush.json`
+   at workspace creation and watched for edits (D1/D2; the carried
+   `proto.Workspace.Config` snapshot is accepted-and-ignored); existing
+   `/config/set|remove|model|provider-key|refresh-oauth` endpoints
+   mutate the in-memory workspace config and emit `ConfigChanged`
+   events for other clients. Secret resolution (env templates, API
+   keys, OAuth tokens) happens in Rust from the loaded config; tokens
+   never transit the wire beyond what Go sends today. Custom agents
+   are discovered supervisor-side from the loaded config/agents
+   directories; prompt templates ship with the Rust binary (porter of
+   `internal/agent/templates/`) with per-workspace overrides via
+   `proto.Workspace.Prompts`. Model catalog: Catwalk snapshot at
+   creation + refresh events; per-provider discovery probing is
+   deferred (catalog-only v1).
 3. **Endpoint/version scope: execution subset + handshake fix.**
    Rust implements the execution subset: health, version, control
    (`shutdown`/`shutdown_if_idle`), clients retire, workspaces CRUD +
@@ -777,7 +795,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
 ## Builder-check residues settled as calls
 
 - **Tool matrix (v1):** native in Rust — shell, read, write, edit,
-  grep, glob, question, skill (reads discovery snapshot from sync).
+  grep, glob, question, skill (reads the workspace's skill discovery snapshot).
   `execute` landed after this matrix was drawn (JS sandbox on
   rquickjs with gated catalog calls and decision-B uncatchable
   stops; turtle/jq not ported — real OS shell via the shell tool
@@ -787,7 +805,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   production as in Go). Deferred with a clear tool
   error (never silent stub): LSP helpers (need live LSP
   manager). MCP tools/resources/prompts landed with #115. Hooks run
-  in Rust before permission checks using synced hook config; hook
+  in Rust before permission checks using the workspace hook config; hook
   *execution* is local (shell commands), no cross-process blocking.
 - **Platforms:** Unix-first (filesystem socket, abstract socket,
   process-group kills). Windows named pipes + Job-Object kills are a
@@ -797,7 +815,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
 - **401/auth:** retry never retries 401 (unchanged). On an
   auth-classified error the run fails with the existing
   `provider_id` agent-error event; token refresh is user-triggered
-  via the synced config endpoints. Subscription/OAuth providers
+  via the config endpoints. Subscription/OAuth providers
   (ChatGPT, Grok, Copilot catalogs) are in v1 only where their wire
   protocol is OpenAI/Anthropic-compatible HTTP+SSE; their interactive
   OAuth flows stay Go-client-side.
@@ -808,7 +826,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   `cw - (prompt + completion) <= threshold`, the threshold being a
   20_000-token buffer for `cw > 200_000` and `int64(cw * 0.2)`
   otherwise; `cw` is the RUN model's `context_window` from
-  the snapshot provider catalogs (`models`, then
+  the workspace config's provider catalogs (`models`, then
   `chatgpt_models`, then `grok_models`) — the workspace selected
   model's, or a subagent override model's own catalog window
   threaded through its run options (`Some(0)` for an unknown
@@ -834,7 +852,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   got too long, the initial user request was: `<prompt>`".
   Step-1 continuations are unchanged: no synthetic turn is
   created and the request rides `effective_prompt`, so the
-  prompt is never duplicated. Small-model titling uses synced
+  prompt is never duplicated. Small-model titling uses the workspace
   config. Retry's overflow exclusion depends on this existing.
 - **Unsupported providers/transports:** per-workspace routing, not
   per-run. A workspace whose selected provider has no Rust client
@@ -873,7 +891,7 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
   park in `needs auth` and surface via `pending-auth`; the auth
   endpoint runs the discovery/DCR/PKCE flight (browser suppressed
   server-side, URL via `auth-url`), persists the token to the
-  snapshot `mcp.<name>.oauth_token`, refreshes silently on expiry,
+  workspace config `mcp.<name>.oauth_token`, refreshes silently on expiry,
   and parks `needs auth` again on a revoked refresh instead of
   storming. Residuals: in-process refresh coordination only (no
   cross-process flock or disk token adoption), and SSE 401

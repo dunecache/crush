@@ -115,10 +115,10 @@ can verify.
    *Why:* OpenCode's `cli.json` remapping is the single biggest TUX advantage;
    Crush's keymap is compile-time only and `ctrl+`-saturated.
    *Files:* `internal/ui/model/keys.go`, `internal/config/config.go`,
-   `internal/shellconfig/` (add a `keybind` builtin alongside `provider`/`hook`),
-   `docs/crushrc/`, `docs/commands/`.
-   *Acceptance:* a `crushrc` snippet remaps "switch model" to a leader chord;
-   help hints in `ShortHelp`/`FullHelp` reflect the override.
+   `docs/config/`, `docs/commands/`.
+   *Acceptance:* a `crush.json` `options.tui.keybindings` entry remaps "switch
+   model" to a leader chord; help hints in `ShortHelp`/`FullHelp` reflect the
+   override.
 
 3. **Session tabs / quick-switch and in-session find.**
    *Why:* OpenCode's persistent tabs, unread indicators, slots and v2.4.3
