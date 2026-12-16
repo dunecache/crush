@@ -198,12 +198,25 @@ Known limitations / follow-ons (honest status):
   parity), then re-set from the live integrations when enabled
   (hooks included, via the same shell core); when disabled or a
   start fails, shells stay strip-only (warn and continue, as in
-  Go). Residuals: the `pinentry_cache_timeout` consumer is not
-  yet wired in production (cache semantics are ported and the
-  timeout is plumbed into the integration; #126); the
-  terminal-handover watcher and direct shell `gpg` interception
-  are not ported (only the git `gpg.program` wrapper route works;
-  plain fallback uses the agent's external pinentry); **D4**: the
+  Go). Landed since: the terminal-handover **watcher** (step 3a —
+  `/proc` polling gated on tracked shell/prompt activity, publishing
+  the Go `Event{active, touch_pending, ctrl_l_redraw}` shape over
+  SSE; the Go TUI does not consume the events yet); direct shell
+  **`gpg` interception** (step 3b — a `BASH_ENV` function shim in
+  supervisor-spawned shells implementing Go's `ShouldIntercept`
+  conditions: credential ops `exec` the `__pinentry-gpg` relay,
+  everything else runs plain gpg byte-identical; deviations:
+  absolute-path `gpg` and `sh`-resolved shells bypass the shim,
+  `command -v gpg` reports the function); and the
+  **`pinentry_cache_timeout` consumer** (#126 closed: the credential
+  cache lives server-side in the pinentry socket host with the
+  configured TTL — consulted pre-prompt, populated on answer,
+  forgotten on retry/rejection, cancelled never cached; the relay
+  keeps Go's zero-TTL wrapper parity). Queued next: the Go-side
+  deletions for steps 0–3 (Go config loader/enrichment, Go pinentry
+  watcher + in-process interception middleware, replaced by the
+  Rust supervisor paths above) and Go TUI consumption of the
+  watcher events. **D4**: the
   zero-subscriber `ErrNoPrompter` gate counts live SSE subscribers
   on the workspace broker, whereas Go counts fan-in subscribers
   (the app subscription in `app.go`, present whenever the app is
