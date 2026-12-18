@@ -1300,6 +1300,32 @@ pub struct AgentInfo {
     pub main_agent: String,
 }
 
+// --- Host theme ---------------------------------------------------------------
+
+/// A theme supplied by a host application. Mirrors Go `proto.HostTheme`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTheme {
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub palette: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub syntax: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
+}
+
+/// A workspace's current host theme. Mirrors Go `proto.HostThemeState`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostThemeState {
+    pub workspace_id: String,
+    pub theme: Option<HostTheme>,
+}
+
 // --- AgentEvent ------------------------------------------------------------------
 
 /// Event emitted by the agent. Mirrors Go `proto.AgentEvent`, including

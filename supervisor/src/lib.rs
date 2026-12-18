@@ -28,6 +28,7 @@ pub mod shell;
 pub mod sshaskpass;
 pub mod subagent;
 pub mod supervisor;
+pub mod theme;
 pub mod tools;
 pub mod transport;
 pub mod workspace;
