@@ -339,6 +339,9 @@ pub struct Workspace {
 /// Handle to one workspace's config-watch task.
 struct ConfigWatchHandle {
     cancel: crate::supervisor::CancellationToken,
+    /// Wakes the task for an immediate forced reload (SIGHUP parity
+    /// with Go's `ReloadConfig`).
+    reload: Arc<tokio::sync::Notify>,
     handle: tokio::task::JoinHandle<()>,
     /// Set when the task exits (test observability for leak checks).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1091,6 +1094,7 @@ impl Registry {
             return;
         };
         let token = crate::supervisor::CancellationToken::new();
+        let reload = Arc::new(tokio::sync::Notify::new());
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         struct FinishGuard(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for FinishGuard {
@@ -1101,6 +1105,7 @@ impl Registry {
         let registry = self.clone();
         let ws_id = workspace_id.to_string();
         let token2 = token.clone();
+        let reload2 = reload.clone();
         let finished2 = finished.clone();
         let join = handle.spawn(async move {
             let _guard = FinishGuard(finished2);
@@ -1110,6 +1115,12 @@ impl Registry {
                 tokio::select! {
                     biased;
                     _ = token2.cancelled() => break,
+                    // SIGHUP parity: force one immediate reload by
+                    // clearing the fingerprint, then fall through to
+                    // the poll below.
+                    _ = reload2.notified() => {
+                        fingerprint = Vec::new();
+                    }
                     _ = tokio::time::sleep(interval) => {}
                 }
                 if token2.is_cancelled() {
@@ -1184,6 +1195,7 @@ impl Registry {
         if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
             ws.config_watch = Some(ConfigWatchHandle {
                 cancel: token,
+                reload,
                 handle: join,
                 finished,
             });
@@ -1209,6 +1221,19 @@ impl Registry {
             // `resolveSelectedModels`); no post-hoc overlay here.
             ws.config = ConfigSnapshot::from_value(loaded.value);
             ws.proto.agents = loaded.agents.clone();
+        }
+    }
+
+    /// Forces every workspace's config watcher to reload immediately,
+    /// without waiting for the next poll (SIGHUP parity with Go's
+    /// `ReloadConfig`). Workspaces without a watcher (in-memory or
+    /// test workspaces) are skipped.
+    pub fn reload_configs(&self) {
+        let inner = self.lock();
+        for ws in inner.workspaces.values() {
+            if let Some(watch) = &ws.config_watch {
+                watch.reload.notify_one();
+            }
         }
     }
 
@@ -2858,6 +2883,103 @@ mod tests {
         assert!(stopped, "watch task must finish after teardown");
         // Let any in-flight blocking reload settle so the test runtime
         // drops cleanly (abort does not kill blocking work).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        for (key, old) in saved {
+            match old {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // `Registry::reload_configs` (SIGHUP parity) forces an immediate
+    // reload instead of waiting for the poll interval. The watcher
+    // interval is set to one hour so only the notify can produce the
+    // reload within the test's window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_configs_forces_immediate_reload_without_waiting_for_poll() {
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
+        let unique = format!("crush-sup-cfgreload-{}-{}", std::process::id(), new_uuid());
+        let root = std::env::temp_dir().join(&unique);
+        let project = root.join("project");
+        let home = root.join("home");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let cfg = project.join("crush.json");
+        std::fs::write(&cfg, r#"{"marker":"v1"}"#).expect("seed config");
+
+        let keys = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CRUSH_GLOBAL_CONFIG",
+            "CRUSH_GLOBAL_DATA",
+            "CRUSH_DATA_DIR",
+            "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let set = |k: &str, v: &Path| unsafe { std::env::set_var(k, v) };
+        set("HOME", &home);
+        set("XDG_CONFIG_HOME", &root.join("xdg-config"));
+        set("XDG_DATA_HOME", &root.join("xdg-data"));
+        set("CRUSH_GLOBAL_CONFIG", &root.join("global-cfg"));
+        set("CRUSH_GLOBAL_DATA", &root.join("global-data"));
+        unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
+        unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
+
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+        let registry = Registry::new(PathBuf::new());
+        registry.set_config_watch_interval(Duration::from_secs(3600));
+        let created = registry
+            .create(proto::Workspace {
+                path: project.display().to_string(),
+                client_id: client_id.to_string(),
+                ..Default::default()
+            })
+            .expect("file-mode create spawns watcher");
+        let ws_id = created.id.clone();
+        let marker_of = |id: &str| -> Option<String> {
+            registry
+                .get(id)
+                .ok()?
+                .config?
+                .get("marker")?
+                .as_str()
+                .map(str::to_string)
+        };
+        assert_eq!(marker_of(&ws_id).as_deref(), Some("v1"));
+
+        std::fs::write(&cfg, r#"{"marker":"v2"}"#).expect("edit v2");
+        // Well below the one-hour poll interval: no reload yet.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            marker_of(&ws_id).as_deref(),
+            Some("v1"),
+            "poll interval must not have fired"
+        );
+
+        registry.reload_configs();
+        let mut reloaded = None;
+        for _ in 0..200 {
+            if marker_of(&ws_id).as_deref() == Some("v2") {
+                reloaded = Some("v2");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            reloaded,
+            Some("v2"),
+            "reload_configs must force an immediate reload"
+        );
+
+        registry
+            .delete(&ws_id, client_id)
+            .expect("delete workspace");
+        // Let any in-flight blocking reload settle before restoring env.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         for (key, old) in saved {

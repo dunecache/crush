@@ -207,6 +207,24 @@ struct ActiveRun {
     turn_uid: u64,
 }
 
+/// Maximum hidden auto-continue nudges queued per logical run before
+/// the turn is allowed to stop on a short narration (Go
+/// `maxAutoContinues`).
+const MAX_AUTO_CONTINUES: u32 = 2;
+/// Output-token ceiling under which a narration is "short" (Go
+/// `autoContinueMaxOutputTokens`).
+const AUTO_CONTINUE_MAX_OUTPUT_TOKENS: i64 = 80;
+/// Visible-character ceiling used when a provider omits usage (Go
+/// `autoContinueMaxChars`).
+const AUTO_CONTINUE_MAX_CHARS: usize = 320;
+/// Prefix identifying the hidden auto-continue nudge prompt (Go
+/// `autoContinuePromptMarker`, matched case-insensitively after
+/// trimming).
+const AUTO_CONTINUE_PROMPT_MARKER: &str = "you ended the previous turn";
+/// The hidden nudge sent to re-drive a short narration (Go
+/// `autoContinuePrompt`).
+const AUTO_CONTINUE_PROMPT: &str = "You ended the previous turn before the task was complete: you described your next step but did not call a tool. Do not restate the plan. Continue the task now by calling the next tool in this same turn. Only stop when the task is genuinely complete.";
+
 /// A follow-up call queued behind a busy session. `seq` is the
 /// accept sequence preserved from its reservation (0 = untracked).
 struct QueuedCall {
@@ -216,6 +234,9 @@ struct QueuedCall {
     hidden_user_message: bool,
     attachments: Vec<proto::Attachment>,
     seq: u64,
+    /// Number of hidden auto-continue nudges already queued for this
+    /// logical run (Go `SessionAgentCall.autoContinueCount`).
+    auto_continue_count: u32,
     /// Set when this queued call is a detached subagent's report
     /// delivered while the parent session was busy (Go
     /// `SessionAgentCall.Report`): the call folds into the active
@@ -2600,6 +2621,7 @@ impl Supervisor {
                         hidden_user_message: true,
                         attachments: Vec::new(),
                         seq: accepted.seq(),
+                        auto_continue_count: 0,
                         report_part: report_part.clone(),
                         channel: None,
                     });
@@ -2649,6 +2671,7 @@ impl Supervisor {
                         turn_uid,
                         report_part,
                         None,
+                        0,
                     )
                     .await;
                 // An errored wake turn may have failed before the
@@ -4750,6 +4773,7 @@ impl Supervisor {
                 next.turn_uid,
                 next.call.report_part.clone(),
                 next.call.channel.clone(),
+                next.call.auto_continue_count,
             )
             .await;
     }
@@ -5528,6 +5552,7 @@ impl Supervisor {
                         hidden_user_message,
                         attachments: attachments.clone(),
                         seq: accepted.seq(),
+                        auto_continue_count: 0,
                         report_part: None,
                         channel: channel.clone(),
                     },
@@ -5638,6 +5663,7 @@ impl Supervisor {
                     turn_uid,
                     None,
                     channel,
+                    0,
                 )
                 .await
             }
@@ -5671,6 +5697,7 @@ impl Supervisor {
         turn_uid: u64,
         report_part: Option<proto::SubAgentReport>,
         channel: Option<ChannelTurnInput>,
+        auto_continue_count: u32,
     ) -> Option<proto::RunComplete> {
         let guard = TerminalGuard::new(self.clone(), session_id, run_id, turn_uid);
         let slot: Arc<Mutex<Option<PendingHandoff>>> = Arc::new(Mutex::new(None));
@@ -5687,6 +5714,7 @@ impl Supervisor {
             &run_token,
             report_part,
             channel,
+            auto_continue_count,
         ))
         .catch_unwind()
         .await;
@@ -5788,6 +5816,7 @@ impl Supervisor {
                 next.turn_uid,
                 next.call.report_part.clone(),
                 next.call.channel.clone(),
+                next.call.auto_continue_count,
             ))
             .await;
         }
@@ -5808,6 +5837,7 @@ impl Supervisor {
         run_token: &CancellationToken,
         report_part: Option<proto::SubAgentReport>,
         channel: Option<ChannelTurnInput>,
+        auto_continue_count: u32,
     ) -> Option<proto::RunComplete> {
         accepted.close();
         self.inner.sync_busy_flag(session_id);
@@ -5847,6 +5877,7 @@ impl Supervisor {
                 hidden_user_message,
                 &attachments,
                 &top_opts,
+                auto_continue_count,
             )
             .await;
         // Atomic handoff: unregister ours, register the next turn,
@@ -5898,6 +5929,7 @@ impl Supervisor {
                 next.turn_uid,
                 next.call.report_part.clone(),
                 next.call.channel.clone(),
+                next.call.auto_continue_count,
             ))
             .await;
         }
@@ -6045,6 +6077,7 @@ impl Supervisor {
         hidden_user_message: bool,
         attachments: &[proto::Attachment],
         opts: &RunOptions,
+        auto_continue_count: u32,
     ) -> proto::RunComplete {
         // Lazy-ensure the retained sweeper (issue #124): a
         // supervisor constructed outside a tokio runtime never
@@ -6064,6 +6097,7 @@ impl Supervisor {
                 hidden_user_message,
                 attachments,
                 opts,
+                auto_continue_count,
             )
             .await;
         if let Some(binding) = &opts.channel {
@@ -6082,6 +6116,7 @@ impl Supervisor {
         hidden_user_message: bool,
         attachments: &[proto::Attachment],
         opts: &RunOptions,
+        auto_continue_count: u32,
     ) -> proto::RunComplete {
         // Session must exist; mirror Go's early session-load error
         // (no messages are persisted on this path).
@@ -6379,6 +6414,11 @@ impl Supervisor {
         // (the two compact-success sites below).
         let mut last_prompt_tokens: i64 = 0;
         let mut last_completion_tokens: i64 = 0;
+        // Whether any step of this run called a tool (Go
+        // `turnHadToolCalls`): a one-step answer to a fresh
+        // question is genuine, while narration after real work
+        // is a mid-task stop.
+        let mut turn_had_tool_calls = false;
 
         'steps: loop {
             step_idx += 1;
@@ -6874,6 +6914,13 @@ impl Supervisor {
                     .await;
             };
             let mapped = map_finish_reason(&reason);
+            if assistant_msg
+                .parts
+                .iter()
+                .any(|part| matches!(part, proto::ContentPart::ToolCall(_)))
+            {
+                turn_had_tool_calls = true;
+            }
             if usage.input_tokens != 0 || usage.output_tokens != 0 || usage.total_tokens != 0 {
                 self.add_session_usage(session_id, &usage);
             }
@@ -7217,6 +7264,41 @@ impl Supervisor {
             );
             self.update_and_publish(&assistant_msg);
 
+            // The model stopped on a short narration instead of
+            // acting: re-drive the turn with a hidden nudge,
+            // bounded by `auto_continue_count` so a genuinely
+            // finished turn cannot loop (Go `shouldAutoContinue`).
+            // Enqueued with the same run_id so the handoff
+            // suppresses this terminal and the successor publishes
+            // the single one.
+            if should_auto_continue(
+                opts,
+                self.is_interactive(),
+                auto_continue_count,
+                prompt,
+                &mapped.reason,
+                &assistant_msg,
+                usage.output_tokens,
+                turn_had_tool_calls,
+            ) {
+                let nudge = QueuedCall {
+                    session_id: session_id.to_string(),
+                    prompt: AUTO_CONTINUE_PROMPT.to_string(),
+                    run_id: run_id.to_string(),
+                    hidden_user_message: true,
+                    attachments: Vec::new(),
+                    seq: 0,
+                    auto_continue_count: auto_continue_count.saturating_add(1),
+                    report_part: None,
+                    channel: None,
+                };
+                let mut state = self.inner.lock();
+                insert_queued(
+                    state.queues.entry(session_id.to_string()).or_default(),
+                    nudge,
+                );
+            }
+
             return proto::RunComplete {
                 session_id: session_id.to_string(),
                 run_id: run_id.to_string(),
@@ -7271,7 +7353,7 @@ impl Supervisor {
         }
         self.inner.sync_busy_flag(session_id);
         let rc = self
-            .run_active(&run_token, session_id, prompt, "", false, &[], opts)
+            .run_active(&run_token, session_id, prompt, "", false, &[], opts, 0)
             .await;
         {
             let mut state = self.inner.lock();
@@ -9558,6 +9640,67 @@ enum RetryWait {
 
 /// The persisted finish mapping for a provider finish reason,
 /// mirroring Go's `turnFinish`.
+/// Whether `prompt` is a user "continue" or the hidden
+/// auto-continue nudge, so a single-step reply to it can also be
+/// re-driven (Go `isContinuationPrompt`).
+fn is_continuation_prompt(prompt: &str) -> bool {
+    let p = prompt.trim().to_lowercase();
+    if p.starts_with(AUTO_CONTINUE_PROMPT_MARKER) {
+        return true;
+    }
+    matches!(
+        p.as_str(),
+        "continue" | "continue." | "go on" | "go on." | "keep going" | "proceed" | "resume"
+    )
+}
+
+/// Returns whether a finished turn looks like the model stopped
+/// on a short narration instead of acting (Go
+/// `shouldAutoContinue`). Only interactive, non-subagent,
+/// non-channel turns that did tool work (or continue a prior
+/// nudge), ended on `end_turn` with no tool calls, and produced
+/// a short response qualify.
+#[allow(clippy::too_many_arguments)]
+fn should_auto_continue(
+    opts: &RunOptions,
+    interactive: bool,
+    auto_continue_count: u32,
+    prompt: &str,
+    finish_reason: &str,
+    assistant: &proto::Message,
+    output_tokens: i64,
+    turn_had_tool_calls: bool,
+) -> bool {
+    if opts.is_subagent {
+        return false;
+    }
+    if opts.channel.is_some() || !interactive {
+        return false;
+    }
+    if finish_reason != "end_turn" {
+        return false;
+    }
+    if assistant
+        .parts
+        .iter()
+        .any(|part| matches!(part, proto::ContentPart::ToolCall(_)))
+    {
+        return false;
+    }
+    if auto_continue_count >= MAX_AUTO_CONTINUES {
+        return false;
+    }
+    let short = if output_tokens > 0 {
+        output_tokens <= AUTO_CONTINUE_MAX_OUTPUT_TOKENS
+    } else {
+        message_text_content(assistant).chars().count() <= AUTO_CONTINUE_MAX_CHARS
+    };
+    if !short {
+        return false;
+    }
+    turn_had_tool_calls || is_continuation_prompt(prompt)
+}
+
 struct MappedFinish {
     reason: String,
     banner_message: String,
@@ -9867,6 +10010,204 @@ mod tests {
     }
 
     #[test]
+    fn continuation_prompt_matches_go_cases() {
+        for prompt in [
+            "continue",
+            "Continue.",
+            "continue ",
+            "go on",
+            "keep going",
+            "proceed",
+            "resume",
+            "CONTINUE",
+            super::AUTO_CONTINUE_PROMPT,
+        ] {
+            assert!(
+                super::is_continuation_prompt(prompt),
+                "expected continuation prompt for {prompt:?}"
+            );
+        }
+        for prompt in [
+            "",
+            "what is 2+2",
+            "continue building the whole thing",
+            "please stop",
+        ] {
+            assert!(
+                !super::is_continuation_prompt(prompt),
+                "did not expect continuation prompt for {prompt:?}"
+            );
+        }
+    }
+
+    fn narration(text: &str) -> proto::Message {
+        proto::Message {
+            role: "assistant".to_string(),
+            parts: vec![proto::ContentPart::Text(proto::TextContent {
+                text: text.to_string(),
+                hidden: false,
+            })],
+            ..Default::default()
+        }
+    }
+
+    fn auto_continue_opts() -> RunOptions {
+        RunOptions::default()
+    }
+
+    fn channel_opts() -> RunOptions {
+        RunOptions {
+            channel: Some(super::ChannelBinding::new(&super::ChannelTurnInput {
+                server: "signal".to_string(),
+                meta: Default::default(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_auto_continue(
+        opts: &RunOptions,
+        interactive: bool,
+        count: u32,
+        prompt: &str,
+        reason: &str,
+        assistant: &proto::Message,
+        output_tokens: i64,
+        had_tools: bool,
+    ) -> bool {
+        super::should_auto_continue(
+            opts,
+            interactive,
+            count,
+            prompt,
+            reason,
+            assistant,
+            output_tokens,
+            had_tools,
+        )
+    }
+
+    #[test]
+    fn should_auto_continue_mirrors_go_matrix() {
+        let short = narration("Root cause confirmed, now designing the fix.");
+        let default = auto_continue_opts();
+
+        // Mid-task narration after tool work.
+        assert!(check_auto_continue(
+            &default, true, 0, "fix it", "end_turn", &short, 15, true
+        ));
+        // Short answer to a fresh question.
+        assert!(!check_auto_continue(
+            &default,
+            true,
+            0,
+            "what is 2+2",
+            "end_turn",
+            &narration("4"),
+            15,
+            false
+        ));
+        // Short reply to a user "continue".
+        assert!(check_auto_continue(
+            &default,
+            true,
+            0,
+            "continue",
+            "end_turn",
+            &narration("Continuing, writing peek.go now."),
+            15,
+            false
+        ));
+        // Long answer is not continued.
+        assert!(!check_auto_continue(
+            &default,
+            true,
+            0,
+            "",
+            "end_turn",
+            &narration("a real long answer"),
+            500,
+            true
+        ));
+        // Missing usage falls back to visible character length.
+        assert!(check_auto_continue(
+            &default,
+            true,
+            0,
+            "",
+            "end_turn",
+            &narration("short narration"),
+            0,
+            true
+        ));
+        let long = "x".repeat(super::AUTO_CONTINUE_MAX_CHARS + 1);
+        assert!(!check_auto_continue(
+            &default,
+            true,
+            0,
+            "",
+            "end_turn",
+            &narration(&long),
+            0,
+            true
+        ));
+        // tool_use finish is not continued.
+        assert!(!check_auto_continue(
+            &default, true, 0, "", "tool_use", &short, 15, true
+        ));
+        // Channel turn is not continued.
+        assert!(!check_auto_continue(
+            &channel_opts(),
+            true,
+            0,
+            "",
+            "end_turn",
+            &short,
+            15,
+            true
+        ));
+        // Headless run is not continued.
+        assert!(!check_auto_continue(
+            &default, false, 0, "", "end_turn", &short, 15, true
+        ));
+        // Subagent is not continued.
+        let subagent = RunOptions {
+            is_subagent: true,
+            ..Default::default()
+        };
+        assert!(!check_auto_continue(
+            &subagent, true, 0, "", "end_turn", &short, 15, true
+        ));
+        // Budget exhausted is not continued.
+        assert!(!check_auto_continue(
+            &default,
+            true,
+            super::MAX_AUTO_CONTINUES,
+            "",
+            "end_turn",
+            &short,
+            15,
+            true
+        ));
+        // An assistant message that still carries a tool call is
+        // not continued even with an end_turn finish.
+        let with_call = proto::Message {
+            role: "assistant".to_string(),
+            parts: vec![proto::ContentPart::ToolCall(proto::ToolCall {
+                id: "call-1".to_string(),
+                name: "read".to_string(),
+                input: "{}".to_string(),
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        assert!(!check_auto_continue(
+            &default, true, 0, "", "end_turn", &with_call, 15, true
+        ));
+    }
+
+    #[test]
     fn token_tree_child_sees_ancestor_cancels_only() {
         let root = CancellationToken::new();
         let session_a = root.child();
@@ -9923,6 +10264,7 @@ mod tests {
                 hidden_user_message: false,
                 attachments: Vec::new(),
                 seq,
+                auto_continue_count: 0,
                 report_part: None,
                 channel: None,
             }
@@ -11846,6 +12188,7 @@ mod tests {
             false,
         );
         let h = harness_gated("executeok", provider.clone(), None, "sysadmin");
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         let rc = run_execute_turn(h.supervisor.clone(), "run-execute-ok").await;
         assert!(rc.error.is_empty(), "{rc:?}");
@@ -11917,6 +12260,7 @@ mod tests {
             Some(config),
             "sysadmin",
         );
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         let rc = run_execute_turn(h.supervisor.clone(), "run-execute-hookdeny").await;
         assert!(rc.error.is_empty(), "{rc:?}");
@@ -12069,6 +12413,7 @@ mod tests {
     async fn execute_tool_empty_code_is_error_result() {
         let provider = StepProvider::new(execute_scripts("   "), false);
         let h = harness_gated("executeempty", provider.clone(), None, "sysadmin");
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         let rc = run_execute_turn(h.supervisor.clone(), "run-execute-empty").await;
         assert!(rc.error.is_empty(), "{rc:?}");
@@ -12753,6 +13098,7 @@ mod tests {
             "permissions": {"allowed_tools": ["shell"]}
         });
         let h = harness_gated("gateallowed", provider.clone(), Some(config), "normal");
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         let mut sub = h.broker.subscribe(&h.ws_id);
         // Unsafe check metadata (safe=false): only the allowlist can
@@ -12989,6 +13335,7 @@ mod tests {
             None,
             "sysadmin",
         );
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         h.supervisor.set_main_agent("plan").expect("plan agent");
         let ws_path = h.registry.workspace_path(&h.ws_id).expect("ws path");
@@ -13054,6 +13401,7 @@ mod tests {
             None,
             "sysadmin",
         );
+        h.supervisor.set_interactive(false);
         seed_session(&h, "s1");
         let rc = tokio::time::timeout(
             Duration::from_secs(10),
@@ -13862,6 +14210,7 @@ mod tests {
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let provider_dyn: Arc<dyn Provider> = provider.clone();
         let h = harness("toolltwo", provider_dyn);
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -14201,6 +14550,7 @@ mod tests {
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let provider_dyn: Arc<dyn Provider> = provider.clone();
         let h = harness("toollfold", provider_dyn);
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -14349,6 +14699,7 @@ mod tests {
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let provider_dyn: Arc<dyn Provider> = provider.clone();
         let h = harness("toollretry2", provider_dyn);
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -15917,6 +16268,7 @@ mod tests {
             hidden_user_message: false,
             attachments: Vec::new(),
             seq: 0,
+            auto_continue_count: 0,
             report_part: None,
             channel: None,
         };
@@ -18357,6 +18709,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -18577,6 +18930,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -18657,6 +19011,7 @@ mod tests {
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let provider_dyn: Arc<dyn Provider> = provider.clone();
         let h = harness("overflowreinject3", provider_dyn);
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -18738,6 +19093,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -18849,6 +19205,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -18923,6 +19280,7 @@ mod tests {
             })),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -19082,6 +19440,7 @@ mod tests {
         let mut config = budget_config(300_000);
         config["options"]["disable_auto_summarize"] = serde_json::json!(true);
         let h = harness_with_config("budgetdisabled", provider_dyn, Some(config), true);
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -19342,6 +19701,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -19502,6 +19862,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -19974,6 +20335,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -20076,6 +20438,7 @@ mod tests {
             Some(budget_config(300_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -20223,6 +20586,7 @@ mod tests {
             Some(budget_config(100_000)),
             true,
         );
+        h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
             .clone()
@@ -21430,6 +21794,7 @@ mod tests {
                     false,
                     &[],
                     &opts,
+                    0,
                 ),
             )
             .await
@@ -22744,5 +23109,73 @@ mod tests {
             assert_eq!(send["params"]["arguments"]["message"], "reply-ok");
         }
         h.supervisor.cancel_all();
+    }
+
+    #[tokio::test]
+    async fn short_narration_after_tool_work_triggers_hidden_continuation() {
+        let long_answer = "x".repeat(super::AUTO_CONTINUE_MAX_CHARS + 1);
+        let provider = StepProvider::new(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+                vec![
+                    text("Root cause confirmed, now writing the fix."),
+                    ProviderPart::finish("end_turn"),
+                ],
+                vec![text(&long_answer), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated("autocontinue", provider.clone(), None, "sysadmin");
+        seed_session(&h, "s1");
+        let dispatcher = Arc::new(GatedDispatcher {
+            safe: true,
+            ..Default::default()
+        });
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_run(supervisor, "s1", "run-continue"),
+        )
+        .await
+        .expect("run completes")
+        .expect("task ok")
+        .expect("terminal");
+        assert!(rc.error.is_empty(), "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "tool step + narration + continuation"
+        );
+        let requests = provider.requests();
+        assert_eq!(requests[2].prompt, super::AUTO_CONTINUE_PROMPT);
+        let events = collect_until(&mut sub, Duration::from_secs(2), |e| {
+            !run_completes(e, "run-continue").is_empty()
+        })
+        .await;
+        assert_eq!(
+            run_completes(&events, "run-continue").len(),
+            1,
+            "continuation publishes a single terminal: {events:?}"
+        );
+        let msgs = messages(&h, "s1");
+        let user_texts: Vec<(String, bool)> = msgs
+            .iter()
+            .filter(|m| m.role == "user")
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|part| match part {
+                proto::ContentPart::Text(t) => Some((t.text.clone(), t.hidden)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts.len(), 2, "{user_texts:?}");
+        assert_eq!(user_texts[0].0, "run it");
+        assert!(!user_texts[0].1);
+        assert_eq!(user_texts[1].0, super::AUTO_CONTINUE_PROMPT);
+        assert!(user_texts[1].1, "continuation prompt is hidden");
+        assert_eq!(dispatcher.calls().len(), 1);
     }
 }

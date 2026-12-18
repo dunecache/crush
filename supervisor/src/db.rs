@@ -1049,6 +1049,71 @@ impl Db {
         Ok(out)
     }
 
+    /// User-role messages for one session, newest first, capped at
+    /// 200 (Go `ListUserMessagesBySession`, backs prompt history).
+    pub fn list_user_messages(&self, session_id: &str) -> Result<Vec<Message>, DbError> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 200"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Message::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// User-role messages across every root session, newest first,
+    /// capped at 200. Child sessions are excluded: a subagent's task
+    /// prompt is a user message the human never typed (Go
+    /// `ListAllUserMessages`).
+    pub fn list_all_user_messages(&self) -> Result<Vec<Message>, DbError> {
+        let sql = "SELECT m.* FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.role = 'user' AND s.parent_session_id IS NULL ORDER BY m.created_at DESC LIMIT 200";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Message::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Records (or refreshes) a file read for a session.
+    pub fn record_file_read(&self, session_id: &str, path: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO read_files (session_id, path, read_at) VALUES (?, ?, strftime('%s', 'now')) ON CONFLICT(path, session_id) DO UPDATE SET read_at = excluded.read_at",
+            params![session_id, path],
+        )?;
+        Ok(())
+    }
+
+    /// The Unix second a file was last read in a session, if ever.
+    pub fn get_file_read(&self, session_id: &str, path: &str) -> Result<Option<i64>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT read_at FROM read_files WHERE session_id = ? AND path = ? LIMIT 1")?;
+        let mut rows = stmt.query(params![session_id, path])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Paths read in a session, newest read first (Go
+    /// `ListSessionReadFiles`).
+    pub fn list_session_read_files(&self, session_id: &str) -> Result<Vec<String>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM read_files WHERE session_id = ? ORDER BY read_at DESC")?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get(0)?);
+        }
+        Ok(out)
+    }
+
     pub fn pragma(&self, name: &str) -> Result<Value, DbError> {
         let mut stmt = self.conn.prepare(&format!("PRAGMA {name}"))?;
         let v = stmt.query_row([], |r| r.get::<_, Value>(0))?;

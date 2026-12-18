@@ -3421,7 +3421,14 @@ mod tests {
             .push_back((
                 vec![
                     ProviderPart::Text("still working".to_string()),
-                    ProviderPart::finish("end_turn"),
+                    ProviderPart::Finish {
+                        reason: "end_turn".to_string(),
+                        usage: crate::provider::Usage {
+                            output_tokens: 500,
+                            total_tokens: 500,
+                            ..Default::default()
+                        },
+                    },
                 ],
                 Duration::from_secs(3),
             ));
@@ -3600,7 +3607,20 @@ mod tests {
         ];
         let provider = distinguishing(
             "parent-1",
-            vec![step],
+            vec![
+                step,
+                vec![
+                    ProviderPart::Text("parent done".to_string()),
+                    ProviderPart::Finish {
+                        reason: "end_turn".to_string(),
+                        usage: crate::provider::Usage {
+                            output_tokens: 500,
+                            total_tokens: 500,
+                            ..Default::default()
+                        },
+                    },
+                ],
+            ],
             ChildBehavior::DelayedEcho {
                 delay: Duration::from_millis(300),
             },

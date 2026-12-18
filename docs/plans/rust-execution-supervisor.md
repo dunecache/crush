@@ -314,17 +314,24 @@ Known limitations / follow-ons (honest status):
   directory (the DB session `directory`, falling back to the
   workspace base) with per-agent filtering (subagent tool sets
   landed in P5; the `question` non-interactive/subagent stripping
-  is still deferred); no LSP
-  diagnostics, filetracker, or history side effects are produced
-  (in-memory read-tracking only enforces must-read-before-write/
-  edit); skill discovery comes from the workspace's file-loaded
-  config at creation (skills added/removed after workspace creation are not
-  discovered), but a discovered skill's file content is re-read
-  fresh at call time; builtin `crush://` skills are unavailable; the edit
-  tool's whitespace fallback is a bounded port (exact-match paths
-  are faithful; the fallback does whole-line matching with Go's
+  is still deferred); no LSP diagnostics or history side effects are
+  produced; the filetracker HTTP surface (session read-file list,
+  read record, last-read time) is served from the `read_files`
+  table, while tool-side read tracking stays in-memory for the
+  must-read-before-write/edit rule (tool reads are not persisted to
+  the table); skill discovery comes from the create payload's skill
+  states (skills added or removed after workspace creation are not
+  discovered — Rust has no filesystem skill discovery yet), but a
+  discovered skill's file content is re-read fresh at call time;
+  builtin `crush://` skills are unavailable; the edit tool's
+  whitespace fallback is a bounded port (exact-match paths are
+  faithful; the fallback does whole-line matching with Go's
   indentation adaptation within bounded scans). Go's auto-continue
-  nudge for premature `end_turn` turns is not ported.
+  nudge for premature `end_turn` turns is ported: an interactive,
+  non-subagent, non-channel turn that ends on a short `end_turn`
+  narration after tool work (or in reply to a continue prompt) queues
+  itself a hidden nudge with the same run ID, bounded to two
+  continuations per logical run.
 - Subagents + lifecycle + compaction landed in P5: the native
   `subagent` tool (read default / write / custom variants, sync and
   detached dispatch with parent-wake reports, `sessionID` resume,
@@ -375,10 +382,11 @@ Known limitations / follow-ons (honest status):
   stay sequential. Signal drain: SIGINT/SIGTERM latch closing,
   tear down hosted workspaces (runs, detached subagents, shell
   jobs) with a bounded shell-kill wait, then exit gracefully;
-  SIGHUP is ignored/logged (Go reloads config on SIGHUP — not
-  ported). Summarization divergence: Rust summarizes with the
-  configured small model (else large); Go summarizes with the
-  large model.
+  SIGHUP forces an immediate config reload for every hosted
+  workspace (watcher fingerprints cleared, pinned models re-applied,
+  matching Go's `ReloadConfig`). Summarization divergence: Rust
+  summarizes with the configured small model (else large); Go
+  summarizes with the large model.
 - Custom subagent discovery + live refresh landed (#121): the
   Rust supervisor discovers custom agents from `agents_paths`
   itself and refreshes them at every `subagent` dispatch via a
@@ -537,6 +545,20 @@ Known limitations / follow-ons (honest status):
   (`.github/workflows/supervisor.yml`: `cargo test`, clippy
   `-D warnings`, migration-drift `diff`, release-build smoke,
   windows `embedsupervisor` cross-vet).
+- Small 501 follow-ups landed: `GET /v1/config` (returns `{}`),
+  `POST .../config/compact` (`options.tui.compact_mode`, scope 0|1,
+  publishes `config_changed`), session and workspace user-message
+  lists, and the filetracker endpoints (`files`, `read`, `lastread`
+  over the `read_files` table). Remaining 501 routes and residuals:
+  theme endpoints need the `styles.ValidateHostTheme` port (palette/
+  syntax keys, CharmTone/ANSI parsing, user-theme base resolution);
+  the providers list needs the catwalk catalog shape
+  (`config.Providers`); docs routes need the `internal/apigen` port;
+  project init routes (`needs-init`, `init`, `init-prompt`) need
+  context-file/ignore checks and initialize prompt template rendering;
+  skill discovery (filesystem walk of `skills_paths` including builtin
+  skills, with post-create refresh) is not ported, and tool-side
+  filetracker reads are not persisted to the table yet.
 Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
 UI/phase naming; this plan owns execution-supervisor scope and status only.
 
@@ -783,9 +805,11 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
    events SSE, sessions CRUD + messages/history, agent init/set-main/
    run/cancel/background-shell/queues/notes, shell-command, permissions
    & questions & pinentry & ssh SSE pairs, summaries. Everything else
-   (themes, worktrees, git, filetracker, projects, skills/MCP mgmt,
+   (themes, worktrees, git, projects, skills/MCP mgmt,
    providers list mutations) returns **501** in Rust mode until a later
-   phase; the TUI must degrade visibly, not silently. Client handshake
+   phase; filetracker endpoints, `config/compact`, user-message lists,
+   and global `GET /v1/config` have since landed. The TUI must degrade
+   visibly, not silently. Client handshake
    fix (in scope, P0): `/v1/version` reports supervisor identity
    (name/version/build); `internal/cmd/root.go:1172` learns to accept a
    compatible Rust supervisor instead of treating Version+BuildID

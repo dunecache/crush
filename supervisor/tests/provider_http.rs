@@ -3817,6 +3817,7 @@ async fn run_parent_delegation(
     // snapshot; the injected provider fails fast if it is ever used.
     let injected: Arc<dyn Provider> = Arc::new(NotConfiguredProvider);
     let supervisor = Supervisor::new(ws.id.clone(), registry, Broker::new(), injected);
+    supervisor.set_interactive(false);
     let token = supervisor.workspace_token();
     let rc = tokio::time::timeout(
         Duration::from_secs(20),

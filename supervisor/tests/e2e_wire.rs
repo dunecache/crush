@@ -913,6 +913,145 @@ fn workspace_config_set_get_remove_and_model() {
     server.shutdown_and_wait();
 }
 
+#[test]
+fn global_config_compact_user_messages_and_filetracker() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Global server config marshals as `{}` (Go's ConfigStore has no
+    // exported fields).
+    let (status, body) = http(&server, "GET", "/v1/config", None).expect("global config");
+    assert_eq!(status, 200);
+    assert_eq!(json(&body), serde_json::json!({}), "global config: {body}");
+
+    // Compact mode writes options.tui.compact_mode and publishes
+    // config_changed.
+    let compact_path = format!("/v1/workspaces/{ws_id}/config/compact");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &compact_path,
+        Some(r#"{"scope":0,"enabled":true}"#),
+    )
+    .expect("compact on");
+    assert_eq!(status, 200, "compact on: {status} {body}");
+    assert!(body.is_empty(), "compact answers empty 200: {body:?}");
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["options"]["tui"]["compact_mode"], true,
+        "compact enabled: {cfg}"
+    );
+    let (status, _) = http(
+        &server,
+        "POST",
+        &compact_path,
+        Some(r#"{"scope":0,"enabled":false}"#),
+    )
+    .expect("compact off");
+    assert_eq!(status, 200);
+    let cfg = get_workspace_config(&server, &ws_id);
+    assert_eq!(
+        cfg["options"]["tui"]["compact_mode"], false,
+        "compact disabled: {cfg}"
+    );
+    let (status, _) = http(
+        &server,
+        "POST",
+        &compact_path,
+        Some(r#"{"scope":9,"enabled":true}"#),
+    )
+    .expect("compact bad scope");
+    assert_eq!(status, 400, "bad scope rejected");
+
+    // Session and workspace user-message listings filter role=user.
+    let sessions_path = format!("/v1/workspaces/{ws_id}/sessions");
+    let (status, body) =
+        http(&server, "POST", &sessions_path, Some(r#"{"title":"One"}"#)).expect("create session");
+    assert_eq!(status, 200, "create session: {status} {body}");
+    let sid = json(&body)["id"].as_str().expect("session id").to_string();
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+    for role in ["user", "assistant", "user"] {
+        let body =
+            format!(r#"{{"role":"{role}","parts":[{{"text":"hi"}}],"model":"","provider":""}}"#);
+        let (status, resp) =
+            http(&server, "POST", &msgs_path, Some(&body)).expect("create message");
+        assert_eq!(status, 200, "create {role} message: {status} {resp}");
+    }
+    let user_msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages/user");
+    let (status, body) = http(&server, "GET", &user_msgs_path, None).expect("session user msgs");
+    assert_eq!(status, 200);
+    let arr = json(&body);
+    let arr = arr.as_array().expect("message array");
+    assert_eq!(arr.len(), 2, "two user messages: {body}");
+    assert!(arr.iter().all(|m| m["role"] == "user"), "only user: {body}");
+
+    let all_user_path = format!("/v1/workspaces/{ws_id}/messages/user");
+    let (status, body) = http(&server, "GET", &all_user_path, None).expect("all user msgs");
+    assert_eq!(status, 200);
+    let arr = json(&body);
+    let arr = arr.as_array().expect("message array");
+    assert_eq!(arr.len(), 2, "two user messages across sessions: {body}");
+    assert!(arr.iter().all(|m| m["role"] == "user"), "only user: {body}");
+
+    // Filetracker stores paths relative to the session directory,
+    // lists them joined back to that directory, and reports the last
+    // read time (zero time when never read).
+    let subdir = server.data_dir.join("sub");
+    std::fs::create_dir_all(&subdir).expect("create session subdir");
+    let subdir_s = subdir.display().to_string();
+    let body = format!(r#"{{"title":"Dir","directory":{subdir_s:?}}}"#);
+    let (status, body) = http(&server, "POST", &sessions_path, Some(&body)).expect("dir session");
+    assert_eq!(status, 200, "create dir session: {status} {body}");
+    let dir_sid = json(&body)["id"]
+        .as_str()
+        .expect("dir session id")
+        .to_string();
+
+    let file_path = format!("{subdir_s}/nested/a.txt");
+    let read_path = format!("/v1/workspaces/{ws_id}/filetracker/read");
+    let body = format!(r#"{{"session_id":{dir_sid:?},"path":{file_path:?}}}"#);
+    let (status, resp) = http(&server, "POST", &read_path, Some(&body)).expect("record read");
+    assert_eq!(status, 200, "record read: {status} {resp}");
+    assert!(resp.is_empty(), "record read empty 200: {resp:?}");
+
+    let files_path = format!("/v1/workspaces/{ws_id}/sessions/{dir_sid}/filetracker/files");
+    let (status, body) = http(&server, "GET", &files_path, None).expect("list files");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body),
+        serde_json::json!([file_path]),
+        "files joined with session dir: {body}"
+    );
+
+    let lastread = format!(
+        "/v1/workspaces/{ws_id}/filetracker/lastread?session_id={dir_sid}&path={file_path}"
+    );
+    let (status, body) = http(&server, "GET", &lastread, None).expect("lastread");
+    assert_eq!(status, 200);
+    let ts = json(&body);
+    let ts = ts.as_str().expect("timestamp string");
+    assert!(
+        ts.ends_with('Z') && ts.starts_with("20"),
+        "recorded read timestamp: {ts}"
+    );
+
+    let never = format!(
+        "/v1/workspaces/{ws_id}/filetracker/lastread?session_id={dir_sid}&path={subdir_s}/never.txt"
+    );
+    let (status, body) = http(&server, "GET", &never, None).expect("never lastread");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body),
+        "0001-01-01T00:00:00Z",
+        "never-read file yields Go zero time: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
 fn post_provider_key(server: &Server, ws_id: &str, body: &str) -> (u16, String) {
     http(
         server,
@@ -6311,8 +6450,8 @@ fn send_signal(pid: i32, signal: i32) {
 /// hosted workspaces tear down (detached subagent cancelled via
 /// the workspace token, shell jobs token-cancelled and reaped
 /// within the bounded kill wait), the process exits gracefully
-/// within bound, and the socket file is cleaned up. SIGHUP is
-/// logged and ignored (Go reloads config there; not ported).
+/// within bound, and the socket file is cleaned up. SIGHUP forces a
+/// config reload but keeps the server serving (Go `ReloadConfig`).
 #[test]
 fn sigterm_drains_binary_killing_shell_job_and_cleaning_socket() {
     let pidfile =
@@ -6372,7 +6511,8 @@ fn sigterm_drains_binary_killing_shell_job_and_cleaning_socket() {
 
     let supervisor_pid = i32::try_from(server.child.id()).expect("supervisor pid fits i32");
 
-    // SIGHUP is ignored: the server keeps serving.
+    // SIGHUP forces a config reload (no watcher here, so it is a
+    // no-op): the server keeps serving.
     send_signal(supervisor_pid, libc::SIGHUP);
     std::thread::sleep(Duration::from_millis(200));
     assert!(

@@ -678,6 +678,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/health", get(handle_health))
         .route("/v1/version", get(handle_version))
         .route("/v1/control", post(handle_control))
+        .route("/v1/config", get(get_global_config))
         .route(
             "/v1/workspaces",
             get(list_workspaces).post(create_workspace),
@@ -701,6 +702,10 @@ pub fn router(state: AppState) -> Router {
             post(post_config_remove),
         )
         .route("/v1/workspaces/{id}/config/model", post(post_config_model))
+        .route(
+            "/v1/workspaces/{id}/config/compact",
+            post(post_config_compact),
+        )
         .route(
             "/v1/workspaces/{id}/config/provider-key",
             post(post_config_provider_key),
@@ -740,6 +745,14 @@ pub fn router(state: AppState) -> Router {
             get(list_messages).post(create_message_handler),
         )
         .route(
+            "/v1/workspaces/{id}/sessions/{session_id}/messages/user",
+            get(list_user_messages),
+        )
+        .route(
+            "/v1/workspaces/{id}/messages/user",
+            get(list_all_user_messages),
+        )
+        .route(
             "/v1/workspaces/{id}/sessions/{session_id}/auto-approve",
             post(post_session_auto_approve),
         )
@@ -772,6 +785,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{id}/sessions/{session_id}/history",
             get(list_session_history),
+        )
+        .route(
+            "/v1/workspaces/{id}/sessions/{session_id}/filetracker/files",
+            get(list_filetracker_files),
+        )
+        .route(
+            "/v1/workspaces/{id}/filetracker/read",
+            post(post_filetracker_read),
+        )
+        .route(
+            "/v1/workspaces/{id}/filetracker/lastread",
+            get(get_filetracker_lastread),
         )
         .route("/v1/workspaces/{id}/events", get(handle_workspace_events))
         .route(
@@ -1161,6 +1186,24 @@ struct ConfigRemoveRequest {
     key: String,
 }
 
+/// `proto.ConfigCompactRequest` body.
+#[derive(Debug, Deserialize)]
+struct ConfigCompactRequest {
+    #[serde(default)]
+    scope: i64,
+    #[serde(default)]
+    enabled: bool,
+}
+
+/// `proto.FileTrackerReadRequest` body.
+#[derive(Debug, Deserialize)]
+struct FileTrackerReadRequest {
+    #[serde(default, rename = "session_id")]
+    session_id: String,
+    #[serde(default)]
+    path: String,
+}
+
 /// `proto.AgentInitRequest`: whether the attaching client is
 /// interactive. Recorded on the workspace supervisor at init
 /// (first init wins, as in Go): a non-interactive client's
@@ -1534,6 +1577,288 @@ async fn get_config(State(state): State<AppState>, AxumPath(id): AxumPath<String
                 .config
                 .unwrap_or_else(|| Value::Object(Default::default()));
             json_response(StatusCode::OK, &cfg)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET /v1/config`: Go marshals `*config.ConfigStore`, which has no
+/// exported fields, so the global server config is always `{}`.
+async fn get_global_config(State(_state): State<AppState>) -> Response {
+    json_response(StatusCode::OK, &serde_json::json!({}))
+}
+
+async fn post_config_compact(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: ConfigCompactRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !valid_scope(body.scope) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid scope");
+    }
+    match state.registry.config_apply_set(
+        &id,
+        "options.tui.compact_mode",
+        Value::Bool(body.enabled),
+    ) {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn list_user_messages(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let result = state.registry.with_db(&id, |db| {
+        db.list_user_messages(&session_id)
+            .map_err(|e| RegistryError::Db(e.to_string()))
+    });
+    match result {
+        Ok(rows) => {
+            let out: Vec<proto::Message> = rows.into_iter().map(db_message_to_proto).collect();
+            json_response(StatusCode::OK, &out)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn list_all_user_messages(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    let result = state.registry.with_db(&id, |db| {
+        db.list_all_user_messages()
+            .map_err(|e| RegistryError::Db(e.to_string()))
+    });
+    match result {
+        Ok(rows) => {
+            let out: Vec<proto::Message> = rows.into_iter().map(db_message_to_proto).collect();
+            json_response(StatusCode::OK, &out)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// Zero `time.Time` JSON (`0001-01-01T00:00:00Z`), emitted when a
+/// file was never read.
+const GO_ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
+fn civil_from_days(z_since_epoch: i64) -> (i64, u32, u32) {
+    let z = z_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100 + yoe / 400);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+fn format_unix_rfc3339(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// Lexical `filepath.Clean` (POSIX) parity: collapses repeated
+/// separators, drops `.` elements, and resolves `..` lexically.
+fn go_clean(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_string();
+    }
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last() {
+                    if *last != ".." {
+                        parts.pop();
+                    } else if !absolute {
+                        parts.push("..");
+                    }
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    let mut out = String::new();
+    if absolute {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if out.is_empty() { ".".to_string() } else { out }
+}
+
+/// `filepath.Abs` parity: absolute paths are cleaned, relative ones
+/// resolve against the process working directory.
+fn go_abs(path: &str) -> String {
+    if path.starts_with('/') {
+        return go_clean(path);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    go_clean(&format!("{}/{}", cwd.display(), path))
+}
+
+/// `filepath.Rel` parity (POSIX): `None` when one side is absolute
+/// and the other relative.
+fn go_rel(base: &str, target: &str) -> Option<String> {
+    if base.starts_with('/') != target.starts_with('/') {
+        return None;
+    }
+    let split = |p: &str| -> Vec<String> {
+        let cleaned = go_clean(p);
+        let trimmed = cleaned.trim_start_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            Vec::new()
+        } else {
+            trimmed.split('/').map(str::to_string).collect()
+        }
+    };
+    let b = split(base);
+    let t = split(target);
+    let mut i = 0;
+    while i < b.len() && i < t.len() && b[i] == t[i] {
+        i += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for _ in i..b.len() {
+        out.push("..".to_string());
+    }
+    out.extend(t[i..].iter().cloned());
+    if out.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(out.join("/"))
+    }
+}
+
+/// The directory a session's filetracker paths are relative to: the
+/// session's own directory when set, else the workspace base, made
+/// absolute (Go `App.SessionDir` + `filetracker` service).
+fn filetracker_dir(
+    state: &AppState,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<String, RegistryError> {
+    let base = state.registry.workspace_path(workspace_id)?;
+    let base_str = base.to_string_lossy().to_string();
+    let session_dir = if session_id.is_empty() {
+        None
+    } else {
+        state
+            .registry
+            .with_db(workspace_id, |db| {
+                db.get_session(session_id)
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            })?
+            .and_then(|s| s.directory)
+            .filter(|d| !d.is_empty())
+    };
+    Ok(go_abs(session_dir.as_deref().unwrap_or(&base_str)))
+}
+
+fn filetracker_relpath(dir: &str, path: &str) -> String {
+    let cleaned = go_clean(path);
+    go_rel(dir, &cleaned).unwrap_or(cleaned)
+}
+
+async fn list_filetracker_files(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Response {
+    let dir = match filetracker_dir(&state, &id, &session_id) {
+        Ok(d) => d,
+        Err(e) => return registry_err_response(e),
+    };
+    let result = state.registry.with_db(&id, |db| {
+        db.list_session_read_files(&session_id)
+            .map_err(|e| RegistryError::Db(e.to_string()))
+    });
+    match result {
+        Ok(rels) => {
+            let out: Vec<String> = rels
+                .into_iter()
+                .map(|rel| go_clean(&format!("{dir}/{rel}")))
+                .collect();
+            json_response(StatusCode::OK, &out)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn post_filetracker_read(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: FileTrackerReadRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let dir = match filetracker_dir(&state, &id, &body.session_id) {
+        Ok(d) => d,
+        Err(e) => return registry_err_response(e),
+    };
+    let rel = filetracker_relpath(&dir, &body.path);
+    let result = state.registry.with_db(&id, |db| {
+        db.record_file_read(&body.session_id, &rel)
+            .map_err(|e| RegistryError::Db(e.to_string()))
+    });
+    match result {
+        Ok(()) => Response::new(Body::empty()),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn get_filetracker_lastread(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let session_id = query.get("session_id").cloned().unwrap_or_default();
+    let path = query.get("path").cloned().unwrap_or_default();
+    let dir = match filetracker_dir(&state, &id, &session_id) {
+        Ok(d) => d,
+        Err(e) => return registry_err_response(e),
+    };
+    let rel = filetracker_relpath(&dir, &path);
+    let result = state.registry.with_db(&id, |db| {
+        db.get_file_read(&session_id, &rel)
+            .map_err(|e| RegistryError::Db(e.to_string()))
+    });
+    match result {
+        Ok(found) => {
+            let text = match found {
+                Some(secs) => format_unix_rfc3339(secs),
+                None => GO_ZERO_TIME.to_string(),
+            };
+            json_response(StatusCode::OK, &Value::String(text))
         }
         Err(e) => registry_err_response(e),
     }
@@ -3723,10 +4048,10 @@ async fn drain_on_signal(state: &AppState, signal_name: &str) {
 }
 
 /// Spawns the process signal task: SIGINT/SIGTERM drain via
-/// [`drain_on_signal`]; SIGHUP is logged and ignored (Go's server
-/// reloads its config on SIGHUP — config reload is not ported to
-/// the Rust supervisor, whose config arrives synced over the
-/// wire, so there is nothing to reload into).
+/// [`drain_on_signal`]; SIGHUP forces every hosted workspace's config
+/// watcher to reload from disk immediately (Go's server reloads its
+/// config on SIGHUP — `ReloadConfig` parity). Workspaces without a
+/// config watcher are unaffected.
 fn spawn_signal_drain(state: AppState) {
     use tokio::signal::unix::{SignalKind, signal};
     let int = match signal(SignalKind::interrupt()) {
@@ -3764,7 +4089,7 @@ fn spawn_signal_drain(state: AppState) {
                     return;
                 }
                 _ = hup.recv() => {
-                    eprintln!("Received SIGHUP; ignoring (config reload is not ported to the Rust supervisor)");
+                    state.registry.reload_configs();
                 }
             }
         }
