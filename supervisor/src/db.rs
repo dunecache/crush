@@ -779,6 +779,27 @@ impl SessionFile {
     }
 }
 
+/// One row of the `worktrees` table: a managed Git worktree recorded
+/// for a workspace (Go `db.Worktree`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub directory: String,
+    pub strategy: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl WorktreeRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(WorktreeRow {
+            directory: row.get("directory")?,
+            strategy: row.get("strategy")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+}
+
 const FILE_COLUMNS: &str = "id, session_id, path, content, version, created_at, updated_at";
 
 impl Db {
@@ -1112,6 +1133,39 @@ impl Db {
             out.push(row.get(0)?);
         }
         Ok(out)
+    }
+
+    /// Lists stored worktree rows newest first, then by directory
+    /// (Go `ListWorktrees`).
+    pub fn list_worktrees(&self) -> Result<Vec<WorktreeRow>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM worktrees ORDER BY created_at DESC, directory ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(WorktreeRow::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Records or refreshes a managed worktree row (Go
+    /// `UpsertWorktree`).
+    pub fn upsert_worktree(&self, directory: &str, strategy: &str) -> Result<WorktreeRow, DbError> {
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO worktrees (directory, strategy, created_at, updated_at) VALUES (?, ?, strftime('%s', 'now'), strftime('%s', 'now')) ON CONFLICT(directory) DO UPDATE SET strategy = excluded.strategy, updated_at = strftime('%s', 'now') RETURNING directory, strategy, created_at, updated_at",
+        )?;
+        Ok(stmt.query_row(params![directory, strategy], WorktreeRow::from_row)?)
+    }
+
+    /// Deletes a stored worktree row by directory (Go
+    /// `DeleteWorktree`).
+    pub fn delete_worktree(&self, directory: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM worktrees WHERE directory = ?",
+            params![directory],
+        )?;
+        Ok(())
     }
 
     pub fn pragma(&self, name: &str) -> Result<Value, DbError> {

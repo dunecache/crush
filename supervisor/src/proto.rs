@@ -1336,6 +1336,43 @@ pub struct GitBranchResponse {
     pub branch: String,
 }
 
+/// One entry of a repository's worktree list. Mirrors Go
+/// `proto.Worktree` with the same `omitempty` presence rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub head: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub bare: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub prunable: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub main: bool,
+}
+
+/// Request body for creating a worktree. Mirrors Go
+/// `proto.WorktreeCreateRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreateRequest {
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Response carrying a newly created worktree's directory. Mirrors Go
+/// `proto.WorktreeCreateResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreateResponse {
+    pub directory: String,
+}
+
 /// Event emitted by the agent. Mirrors Go `proto.AgentEvent`, including
 /// the retry fields (`retry_attempt`/`retry_next`) and the `error`
 /// string carried by Go's custom marshaler (`None` omits the key).

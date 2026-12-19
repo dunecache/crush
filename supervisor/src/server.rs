@@ -703,6 +703,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}/git/branch",
             get(get_workspace_git_branch),
         )
+        .route(
+            "/v1/workspaces/{id}/worktrees",
+            get(get_workspace_worktrees)
+                .post(post_workspace_worktrees)
+                .delete(delete_workspace_worktrees),
+        )
         .route("/v1/workspaces/{id}/config", get(get_config))
         .route("/v1/workspaces/{id}/config/set", post(post_config_set))
         .route(
@@ -1572,6 +1578,92 @@ async fn get_workspace_git_branch(
         .unwrap_or(base);
     let branch = crush_supervisor::gitutil::current_branch(&dir);
     json_response(StatusCode::OK, &proto::GitBranchResponse { branch })
+}
+
+/// `GET /v1/workspaces/{id}/worktrees`: lists the workspace
+/// repository's Git worktrees, reconciling the stored inventory.
+async fn get_workspace_worktrees(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path,
+        Err(e) => return registry_err_response(e),
+    };
+    let result = state.registry.with_db(&id, |db| {
+        crush_supervisor::worktree::list(db, &base).map_err(RegistryError::Db)
+    });
+    match result {
+        Ok(entries) if entries.is_empty() => json_response(StatusCode::OK, &Value::Null),
+        Ok(entries) => {
+            let out: Vec<proto::Worktree> = entries
+                .into_iter()
+                .map(|entry| proto::Worktree {
+                    path: entry.path,
+                    head: entry.head,
+                    branch: entry.branch,
+                    bare: entry.bare,
+                    detached: entry.detached,
+                    locked: entry.locked,
+                    prunable: entry.prunable,
+                    main: entry.main,
+                })
+                .collect();
+            json_response(StatusCode::OK, &out)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/worktrees`: creates a worktree for a
+/// branch name and returns its directory.
+async fn post_workspace_worktrees(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::WorktreeCreateRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path,
+        Err(e) => return registry_err_response(e),
+    };
+    let result = state.registry.with_db(&id, |db| {
+        crush_supervisor::worktree::create(db, &base, &body.name).map_err(RegistryError::Db)
+    });
+    match result {
+        Ok(directory) => {
+            json_response(StatusCode::OK, &proto::WorktreeCreateResponse { directory })
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `DELETE /v1/workspaces/{id}/worktrees`: removes a worktree selected
+/// by the required `path` query parameter.
+async fn delete_workspace_worktrees(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let directory = query.get("path").cloned().unwrap_or_default();
+    if directory.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing worktree path");
+    }
+    let force = query.get("force").is_some_and(|value| value == "true");
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path,
+        Err(e) => return registry_err_response(e),
+    };
+    let result = state.registry.with_db(&id, |db| {
+        crush_supervisor::worktree::remove(db, &base, &directory, force).map_err(RegistryError::Db)
+    });
+    match result {
+        Ok(()) => Response::new(Body::empty()),
+        Err(e) => registry_err_response(e),
+    }
 }
 
 async fn get_host_context(

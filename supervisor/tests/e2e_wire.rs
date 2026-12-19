@@ -7486,3 +7486,191 @@ fn git_branch_endpoint_wire() {
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&plain);
 }
+
+// --- worktrees ---
+
+#[test]
+fn worktrees_endpoints_wire() {
+    let repo = wire_temp_dir("worktrees-repo");
+    init_wire_git_repo(&repo);
+    let plain = wire_temp_dir("worktrees-plain");
+
+    let mut server = Server::spawn();
+    let (status, ws) = create_workspace(&server, &repo.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create repo workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let base = format!("/v1/workspaces/{ws_id}/worktrees");
+
+    let (status, body) = http(&server, "GET", &base, None).expect("list worktrees");
+    assert_eq!(status, 200, "list worktrees: {body}");
+    let list = json(&body);
+    let entries = list.as_array().expect("worktree array");
+    assert_eq!(entries.len(), 1, "initial worktrees: {body}");
+    let main_entry = &entries[0];
+    assert_eq!(
+        main_entry["main"],
+        serde_json::Value::Bool(true),
+        "main worktree: {body}"
+    );
+    assert_eq!(main_entry["branch"], "main", "main branch: {body}");
+    assert!(
+        main_entry["head"]
+            .as_str()
+            .is_some_and(|head| !head.is_empty()),
+        "main head: {body}"
+    );
+    let main_path = main_entry["path"].as_str().expect("main path");
+    assert_eq!(
+        std::fs::canonicalize(main_path).expect("canonicalize main path"),
+        std::fs::canonicalize(&repo).expect("canonicalize repo"),
+    );
+
+    let main_path = std::path::Path::new(main_path);
+    let worktrees_root = main_path.parent().expect("repo parent").join(format!(
+        "{}-worktrees",
+        main_path.file_name().expect("repo name").to_string_lossy()
+    ));
+    let expected_dir = worktrees_root.join("feat-x");
+    let expected = expected_dir.to_string_lossy().into_owned();
+
+    let (status, body) =
+        http(&server, "POST", &base, Some(r#"{"name":"feat-x"}"#)).expect("create worktree");
+    assert_eq!(status, 200, "create worktree: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"directory": expected}),
+        "create body: {body}"
+    );
+    assert!(expected_dir.exists(), "worktree directory created");
+
+    let (status, body) = http(&server, "GET", &base, None).expect("list worktrees after create");
+    assert_eq!(status, 200, "list after create: {body}");
+    let list = json(&body);
+    let entries = list.as_array().expect("worktree array");
+    assert_eq!(entries.len(), 2, "worktrees after create: {body}");
+    let created = entries
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(expected.as_str()))
+        .unwrap_or_else(|| panic!("created worktree listed: {body}"));
+    assert_eq!(created["branch"], "feat-x", "created branch: {body}");
+    assert!(
+        !created["main"].as_bool().unwrap_or(false),
+        "created worktree is not main: {body}"
+    );
+
+    let (status, body) =
+        http(&server, "POST", &base, Some(r#"{"name":"feat-x"}"#)).expect("duplicate worktree");
+    assert_eq!(status, 500, "duplicate worktree: {body}");
+    assert!(
+        json(&body)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already has a worktree")),
+        "duplicate message: {body}"
+    );
+
+    let (status, body) = http(&server, "POST", &base, Some(r#"{"name":"bad name"}"#))
+        .expect("invalid worktree name");
+    assert_eq!(status, 500, "invalid branch name: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "invalid branch name",
+        "invalid branch body: {body}"
+    );
+
+    let (status, body) = http(&server, "POST", &base, Some("{")).expect("malformed create");
+    assert_eq!(status, 400, "malformed create: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to decode request",
+        "malformed create body: {body}"
+    );
+
+    let (status, body) = http(&server, "DELETE", &base, None).expect("delete without path");
+    assert_eq!(status, 400, "delete without path: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "missing worktree path",
+        "missing path body: {body}"
+    );
+
+    std::fs::write(expected_dir.join("dirty.txt"), "dirty\n").expect("make worktree dirty");
+    let delete_url = format!("{base}?path={expected}");
+    let (status, body) = http(&server, "DELETE", &delete_url, None).expect("dirty delete");
+    assert_eq!(status, 500, "dirty delete without force: {body}");
+    let (status, body) = http(&server, "GET", &base, None).expect("list after failed delete");
+    assert_eq!(status, 200, "list after failed delete: {body}");
+    assert!(
+        json(&body)
+            .as_array()
+            .is_some_and(|entries| entries.len() == 2),
+        "failed delete keeps worktree: {body}"
+    );
+
+    let force_url = format!("{base}?path={expected}&force=true");
+    let (status, body) = http(&server, "DELETE", &force_url, None).expect("forced delete");
+    assert_eq!(status, 200, "forced delete: {body}");
+    assert_eq!(body, "", "forced delete body empty: {body:?}");
+    assert!(!expected_dir.exists(), "forced delete removed directory");
+    let (status, body) = http(&server, "GET", &base, None).expect("list after delete");
+    assert_eq!(status, 200, "list after delete: {body}");
+    let list = json(&body);
+    let entries = list.as_array().expect("worktree array");
+    assert_eq!(entries.len(), 1, "worktrees after delete: {body}");
+    assert_eq!(
+        entries[0]["path"].as_str(),
+        main_path.to_str(),
+        "only main remains: {body}"
+    );
+
+    let (status, plain_ws) = create_workspace(&server, &plain.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create plain workspace: {plain_ws}");
+    let plain_id = plain_ws["id"].as_str().expect("plain ws id");
+    let plain_base = format!("/v1/workspaces/{plain_id}/worktrees");
+    let (status, body) = http(&server, "GET", &plain_base, None).expect("plain list");
+    assert_eq!(status, 500, "non-git list: {body}");
+    assert!(
+        json(&body)["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("not a git repository:")),
+        "non-git list message: {body}"
+    );
+    let (status, body) =
+        http(&server, "POST", &plain_base, Some(r#"{"name":"x"}"#)).expect("plain create");
+    assert_eq!(status, 500, "non-git create: {body}");
+    assert!(
+        json(&body)["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("not a git repository:")),
+        "non-git create message: {body}"
+    );
+
+    let (status, body) = http(
+        &server,
+        "GET",
+        "/v1/workspaces/missing-workspace-id/worktrees",
+        None,
+    )
+    .expect("unknown get");
+    assert_eq!(status, 404, "unknown get: {body}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/missing-workspace-id/worktrees",
+        Some(r#"{"name":"x"}"#),
+    )
+    .expect("unknown post");
+    assert_eq!(status, 404, "unknown post: {body}");
+    let (status, body) = http(
+        &server,
+        "DELETE",
+        "/v1/workspaces/missing-workspace-id/worktrees?path=/tmp/x",
+        None,
+    )
+    .expect("unknown delete");
+    assert_eq!(status, 404, "unknown delete: {body}");
+
+    server.shutdown_and_wait();
+    let _ = std::fs::remove_dir_all(&worktrees_root);
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&plain);
+}

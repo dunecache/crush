@@ -33,3 +33,4 @@ pub mod theme;
 pub mod tools;
 pub mod transport;
 pub mod workspace;
+pub mod worktree;
