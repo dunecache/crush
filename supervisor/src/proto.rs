@@ -1328,6 +1328,14 @@ pub struct HostThemeState {
 
 // --- AgentEvent ------------------------------------------------------------------
 
+/// Current Git branch of a workspace directory. Mirrors Go
+/// `proto.GitBranchResponse`: `branch` is always emitted, empty when the
+/// directory is not a repository or HEAD is detached.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchResponse {
+    pub branch: String,
+}
+
 /// Event emitted by the agent. Mirrors Go `proto.AgentEvent`, including
 /// the retry fields (`retry_attempt`/`retry_next`) and the `error`
 /// string carried by Go's custom marshaler (`None` omits the key).

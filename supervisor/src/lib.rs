@@ -11,6 +11,7 @@ pub mod config_sync;
 pub mod db;
 pub mod events;
 pub mod gate;
+pub mod gitutil;
 pub mod google_provider;
 pub mod login_flow;
 pub mod mcp;

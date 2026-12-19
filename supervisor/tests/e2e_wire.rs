@@ -7376,3 +7376,113 @@ fn mcp_toggles_config_start_and_repository_disabled() {
 
     server.shutdown_and_wait();
 }
+
+// --- git branch ---
+
+fn wire_temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("crush-sup-e2e-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create wire temp dir");
+    dir
+}
+
+fn run_wire_git(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_wire_git_repo(dir: &std::path::Path) {
+    run_wire_git(dir, &["init", "-q"]);
+    run_wire_git(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::write(dir.join("tracked.txt"), "hello\n").expect("write tracked file");
+    run_wire_git(dir, &["add", "tracked.txt"]);
+    run_wire_git(
+        dir,
+        &[
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=a",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+}
+
+#[test]
+fn git_branch_endpoint_wire() {
+    let repo = wire_temp_dir("git-branch-repo");
+    init_wire_git_repo(&repo);
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).expect("create repo subdir");
+    let plain = wire_temp_dir("git-branch-plain");
+
+    let mut server = Server::spawn();
+    let (status, ws) = create_workspace(&server, &repo.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create repo workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let path = format!("/v1/workspaces/{ws_id}/git/branch");
+
+    let (status, body) = http(&server, "GET", &path, None).expect("get git branch");
+    assert_eq!(status, 200, "get git branch: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"branch": "main"}),
+        "branch body: {body}"
+    );
+
+    let sub_url = format!("{path}?dir={}", sub.display());
+    let (status, body) = http(&server, "GET", &sub_url, None).expect("get git branch subdir");
+    assert_eq!(status, 200, "get git branch subdir: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"branch": "main"}),
+        "subdir branch body: {body}"
+    );
+
+    let (status, plain_ws) = create_workspace(&server, &plain.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create plain workspace: {plain_ws}");
+    let plain_id = plain_ws["id"].as_str().expect("plain ws id");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{plain_id}/git/branch"),
+        None,
+    )
+    .expect("get plain branch");
+    assert_eq!(status, 200, "get plain branch: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"branch": ""}),
+        "plain branch body: {body}"
+    );
+
+    let (status, body) = http(
+        &server,
+        "GET",
+        "/v1/workspaces/missing-workspace-id/git/branch",
+        None,
+    )
+    .expect("get unknown branch");
+    assert_eq!(status, 404, "unknown workspace must be 404: {body}");
+
+    server.shutdown_and_wait();
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&plain);
+}

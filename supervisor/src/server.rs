@@ -699,6 +699,10 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}/theme",
             get(get_workspace_theme).post(post_workspace_theme),
         )
+        .route(
+            "/v1/workspaces/{id}/git/branch",
+            get(get_workspace_git_branch),
+        )
         .route("/v1/workspaces/{id}/config", get(get_config))
         .route("/v1/workspaces/{id}/config/set", post(post_config_set))
         .route(
@@ -1547,6 +1551,27 @@ async fn set_current_session_handler(
         }
         Err(e) => registry_err_response(e),
     }
+}
+
+/// `GET /v1/workspaces/{id}/git/branch`: the current branch of `dir`,
+/// or of the workspace's base directory when the query parameter is
+/// empty or absent.
+async fn get_workspace_git_branch(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path,
+        Err(e) => return registry_err_response(e),
+    };
+    let dir = query
+        .get("dir")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(base);
+    let branch = crush_supervisor::gitutil::current_branch(&dir);
+    json_response(StatusCode::OK, &proto::GitBranchResponse { branch })
 }
 
 async fn get_host_context(
