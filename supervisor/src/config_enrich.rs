@@ -677,7 +677,10 @@ fn sanitize_tool_aliases(value: &mut Value, warnings: &mut Vec<String>) {
 /// `shellVariableResolver.ResolveValue`): lone `$` is an error, unset
 /// vars expand empty, `${VAR:?msg}` errors. `$(...)` is not executed
 /// (deliberate divergence, matching the existing Rust expanders).
-fn resolve_template(vars: &HashMap<String, String>, template: &str) -> Result<String, String> {
+pub(crate) fn resolve_template(
+    vars: &HashMap<String, String>,
+    template: &str,
+) -> Result<String, String> {
     if template == "$" {
         return Err("invalid value format: $".to_string());
     }

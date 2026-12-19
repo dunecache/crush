@@ -27,6 +27,7 @@ pub mod responses_provider;
 pub mod retry;
 pub mod search;
 pub mod shell;
+pub mod skills;
 pub mod sshaskpass;
 pub mod subagent;
 pub mod supervisor;

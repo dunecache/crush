@@ -721,6 +721,11 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}/project/init-prompt",
             get(get_workspace_project_init_prompt),
         )
+        .route("/v1/workspaces/{id}/skills", get(get_workspace_skills))
+        .route(
+            "/v1/workspaces/{id}/skills/read",
+            post(post_workspace_skill_read),
+        )
         .route("/v1/workspaces/{id}/config", get(get_config))
         .route("/v1/workspaces/{id}/config/set", post(post_config_set))
         .route(
@@ -1751,6 +1756,64 @@ async fn get_workspace_project_init_prompt(
     };
     match crush_supervisor::project_init::init_prompt(&base, &config) {
         Ok(prompt) => json_response(StatusCode::OK, &proto::ProjectInitPromptResponse { prompt }),
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+/// `GET /v1/workspaces/{id}/skills`: the visible skill catalog.
+async fn get_workspace_skills(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let catalog = match state.registry.skills_catalog(&id) {
+        Ok(catalog) => catalog,
+        Err(e) => return registry_err_response(e),
+    };
+    let entries: Vec<proto::SkillInfo> = catalog
+        .catalog()
+        .into_iter()
+        .map(|entry| proto::SkillInfo {
+            id: entry.id,
+            name: entry.name,
+            description: entry.description,
+            label: entry.label,
+            source: entry.source,
+            user_invocable: entry.user_invocable,
+        })
+        .collect();
+    json_response(StatusCode::OK, &entries)
+}
+
+/// `POST /v1/workspaces/{id}/skills/read`: a skill's base64 content and
+/// metadata by ID.
+async fn post_workspace_skill_read(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    use base64::Engine as _;
+
+    let body: proto::ReadSkillRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let catalog = match state.registry.skills_catalog(&id) {
+        Ok(catalog) => catalog,
+        Err(e) => return registry_err_response(e),
+    };
+    match catalog.read_content(&body.skill_id) {
+        Ok((content, result)) => json_response(
+            StatusCode::OK,
+            &proto::ReadSkillResponse {
+                content: base64::engine::general_purpose::STANDARD.encode(content),
+                result: proto::SkillReadResult {
+                    name: result.name,
+                    description: result.description,
+                    source: result.source,
+                    builtin: result.builtin,
+                },
+            },
+        ),
         Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
     }
 }

@@ -748,6 +748,44 @@ pub struct SkillState {
     pub error: String,
 }
 
+/// A visible skill exposed to a frontend. Mirrors Go
+/// `proto.SkillInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub label: String,
+    pub source: String,
+    pub user_invocable: bool,
+}
+
+/// Request body for reading a skill's content. Mirrors Go
+/// `proto.ReadSkillRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSkillRequest {
+    #[serde(default)]
+    pub skill_id: String,
+}
+
+/// Response for reading a skill's content (`content` is Go `[]byte`
+/// JSON base64). Mirrors Go `proto.ReadSkillResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSkillResponse {
+    pub content: String,
+    pub result: SkillReadResult,
+}
+
+/// Metadata about a skill returned alongside its content. Mirrors Go
+/// `proto.SkillReadResult`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadResult {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub builtin: bool,
+}
+
 // --- AgentDef (config.Agent public JSON fields) ------------------------------
 
 /// One agent definition, mirroring the public JSON fields of Go

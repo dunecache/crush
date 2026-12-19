@@ -5891,8 +5891,12 @@ fn skill_tool_e2e_loads_skill_content() {
     let script = r#"[{"tool_call":{"id":"c1","name":"skill","input":"{\"id\":\"demo-skill\"}"}},{"finish":"tool_use"}]"#;
     let mut server = Server::spawn_stub(script, 0);
 
-    // Temp skill fixture: <data_dir>/skills/demo-skill/SKILL.md.
-    let skill_dir = server.data_dir.join("skills").join("demo-skill");
+    // Temp skill fixture: <workspace>/.agents/skills/demo-skill/SKILL.md.
+    let skill_dir = server
+        .data_dir
+        .join(".agents")
+        .join("skills")
+        .join("demo-skill");
     std::fs::create_dir_all(&skill_dir).expect("skill dir fixture");
     let skill_file = skill_dir.join("SKILL.md");
     std::fs::write(
@@ -5902,7 +5906,7 @@ fn skill_tool_e2e_loads_skill_content() {
     .expect("skill fixture");
     let ws_path = server.data_dir.display().to_string();
     let body = format!(
-        r#"{{"path":{ws_path:?},"client_id":"{CLIENT_ID}","skills":[{{"name":"demo-skill","path":{skill_file:?},"state":0}}],"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
+        r#"{{"path":{ws_path:?},"client_id":"{CLIENT_ID}","agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
     );
     let (status, resp) = http(&server, "POST", "/v1/workspaces", Some(&body)).expect("create ws");
     assert_eq!(status, 200, "create workspace: {resp}");
@@ -7810,4 +7814,323 @@ fn project_init_endpoints_wire() {
     let _ = std::fs::remove_dir_all(&visible);
     let _ = std::fs::remove_dir_all(&only_ctx);
     let _ = std::fs::remove_dir_all(&empty);
+}
+
+// --- skills ---
+
+#[test]
+fn skills_endpoints_wire() {
+    use base64::Engine as _;
+
+    let fresh = wire_temp_dir("skills-fresh");
+    let project = wire_temp_dir("skills-project");
+    let project_skill_file = project
+        .join(".agents")
+        .join("skills")
+        .join("my-skill")
+        .join("SKILL.md");
+    std::fs::create_dir_all(project_skill_file.parent().unwrap()).expect("project skill dir");
+    let project_skill_text = "---\nname: my-skill\ndescription: Project skill for tests.\nuser-invocable: true\n---\nProject body.\n";
+    std::fs::write(&project_skill_file, project_skill_text).expect("project skill");
+    let bad_skill_file = project
+        .join(".agents")
+        .join("skills")
+        .join("bad-skill")
+        .join("SKILL.md");
+    std::fs::create_dir_all(bad_skill_file.parent().unwrap()).expect("bad skill dir");
+    std::fs::write(&bad_skill_file, "---\nname: bad-skill\n---\nBad body.\n").expect("bad skill");
+
+    let collision = wire_temp_dir("skills-collision");
+    let collision_file = collision
+        .join(".agents")
+        .join("skills")
+        .join("crush-config")
+        .join("SKILL.md");
+    std::fs::create_dir_all(collision_file.parent().unwrap()).expect("collision skill dir");
+    std::fs::write(
+        &collision_file,
+        "---\nname: crush-config\ndescription: Project override.\n---\nOverride body.\n",
+    )
+    .expect("collision skill");
+
+    let user_work = wire_temp_dir("skills-user-work");
+    let user_root = wire_temp_dir("skills-user-root");
+    let user_skill_file = user_root.join("extra-skill").join("SKILL.md");
+    std::fs::create_dir_all(user_skill_file.parent().unwrap()).expect("user skill dir");
+    let user_skill_text =
+        "---\nname: extra-skill\ndescription: User skill for tests.\n---\nUser body.\n";
+    std::fs::write(&user_skill_file, user_skill_text).expect("user skill");
+    std::fs::write(
+        user_work.join("crush.json"),
+        serde_json::json!({"options": {"skills_paths": [user_root.to_string_lossy()]}}).to_string(),
+    )
+    .expect("user workspace config");
+
+    let mut server = Server::spawn();
+
+    let read_skill = |server: &Server, ws_id: &str, skill_id: &str| -> (u16, serde_json::Value) {
+        let body = serde_json::json!({"skill_id": skill_id}).to_string();
+        let (status, body) = http(
+            server,
+            "POST",
+            &format!("/v1/workspaces/{ws_id}/skills/read"),
+            Some(&body),
+        )
+        .expect("read skill");
+        (status, json(&body))
+    };
+
+    // Fresh workspace: exactly the three builtins, in order.
+    let (status, fresh_ws) = create_workspace(&server, &fresh.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create fresh workspace: {fresh_ws}");
+    let fresh_id = fresh_ws["id"].as_str().expect("fresh id").to_string();
+    let fresh_skills = fresh_ws["skills"].as_array().expect("create skills states");
+    assert_eq!(fresh_skills.len(), 3, "create states: {fresh_ws}");
+    for (name, entry) in fresh_skills
+        .iter()
+        .zip(["crush-config", "crush-hooks", "jq"])
+    {
+        assert_eq!(name["name"], entry, "create state name/order: {fresh_ws}");
+        assert_eq!(name["state"], 0, "create state normal: {fresh_ws}");
+        assert_eq!(
+            name["path"],
+            format!("crush://skills/{entry}/SKILL.md"),
+            "create state path: {fresh_ws}"
+        );
+    }
+
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{fresh_id}/skills"),
+        None,
+    )
+    .expect("list fresh skills");
+    assert_eq!(status, 200, "list fresh skills: {body}");
+    let fresh_list = json(&body);
+    let fresh_entries = fresh_list.as_array().expect("fresh skills array");
+    assert_eq!(fresh_entries.len(), 3, "fresh list: {body}");
+    for (entry, name) in fresh_entries
+        .iter()
+        .zip(["crush-config", "crush-hooks", "jq"])
+    {
+        assert_eq!(
+            entry["id"],
+            format!("crush://skills/{name}/SKILL.md"),
+            "{body}"
+        );
+        assert_eq!(entry["name"], name, "{body}");
+        assert_eq!(entry["label"], format!("system:{name}"), "{body}");
+        assert_eq!(entry["source"], "system", "{body}");
+        assert_eq!(entry["user_invocable"], false, "{body}");
+        assert!(
+            entry["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "{body}"
+        );
+    }
+
+    // Read a builtin: base64 decodes to the embedded file bytes.
+    let (status, read_builtin) =
+        read_skill(&server, &fresh_id, "crush://skills/crush-config/SKILL.md");
+    assert_eq!(status, 200, "read builtin: {read_builtin}");
+    let encoded = read_builtin["content"].as_str().expect("base64 content");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("base64 decode");
+    let expected_builtin = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("builtin_skills")
+            .join("crush-config")
+            .join("SKILL.md"),
+    )
+    .expect("builtin fixture");
+    assert_eq!(decoded, expected_builtin, "builtin bytes");
+    assert_eq!(read_builtin["result"]["name"], "crush-config");
+    assert_eq!(read_builtin["result"]["source"], "system");
+    assert_eq!(read_builtin["result"]["builtin"], true);
+
+    // Read errors: unknown ID is 500, malformed body 400, unknown
+    // workspace 404.
+    let (status, body) = read_skill(&server, &fresh_id, "nope");
+    assert_eq!(status, 500, "unknown skill: {body}");
+    assert_eq!(body["message"], "skill not found: nope", "{body}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{fresh_id}/skills/read"),
+        Some("{"),
+    )
+    .expect("malformed read");
+    assert_eq!(status, 400, "malformed read: {body}");
+    assert_eq!(json(&body)["message"], "failed to decode request");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{fresh_id}/skills/read"),
+        Some(r#"{"skill_id":1}"#),
+    )
+    .expect("typed read");
+    assert_eq!(status, 400, "typed read: {body}");
+    let (status, body) = http(
+        &server,
+        "GET",
+        "/v1/workspaces/missing-workspace-id/skills",
+        None,
+    )
+    .expect("unknown workspace skills");
+    assert_eq!(status, 404, "unknown workspace skills: {body}");
+    let (status, body) = read_skill(&server, "missing-workspace-id", "nope");
+    assert_eq!(status, 404, "unknown workspace read: {body}");
+
+    // Project skills: listed, read from disk; invalid skill state appears
+    // on create but is not listed.
+    let (status, project_ws) = create_workspace(&server, &project.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create project workspace: {project_ws}");
+    let project_id = project_ws["id"].as_str().expect("project id").to_string();
+    let project_states = project_ws["skills"].as_array().expect("project states");
+    let bad_state = project_states
+        .iter()
+        .find(|state| {
+            state["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("bad-skill/SKILL.md"))
+        })
+        .unwrap_or_else(|| panic!("bad skill state missing: {project_ws}"));
+    assert_eq!(bad_state["name"], "bad-skill", "{bad_state}");
+    assert_eq!(bad_state["state"], 1, "{bad_state}");
+    assert!(
+        bad_state["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("description is required")),
+        "{bad_state}"
+    );
+    assert!(
+        project_states
+            .iter()
+            .any(|state| state["name"] == "my-skill" && state["state"] == 0),
+        "{project_ws}"
+    );
+
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{project_id}/skills"),
+        None,
+    )
+    .expect("list project skills");
+    assert_eq!(status, 200, "list project skills: {body}");
+    let project_list = json(&body);
+    let project_entries = project_list.as_array().expect("project entries");
+    assert_eq!(project_entries.len(), 4, "project list: {body}");
+    assert!(
+        !project_entries.iter().any(|e| e["name"] == "bad-skill"),
+        "invalid skill must not be listed: {body}"
+    );
+    let my_skill = project_entries
+        .iter()
+        .find(|e| e["name"] == "my-skill")
+        .unwrap_or_else(|| panic!("my-skill missing: {body}"));
+    let my_skill_id = my_skill["id"].as_str().expect("my-skill id");
+    assert!(
+        std::path::Path::new(my_skill_id).is_absolute(),
+        "project skill id absolute: {my_skill_id}"
+    );
+    assert!(
+        my_skill_id.ends_with(".agents/skills/my-skill/SKILL.md"),
+        "project skill id path: {my_skill_id}"
+    );
+    assert_eq!(my_skill["label"], "project:my-skill", "{my_skill}");
+    assert_eq!(my_skill["source"], "project", "{my_skill}");
+    assert_eq!(my_skill["user_invocable"], true, "{my_skill}");
+
+    let (status, read_project) = read_skill(&server, &project_id, my_skill_id);
+    assert_eq!(status, 200, "read project skill: {read_project}");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(read_project["content"].as_str().expect("project content"))
+        .expect("project base64");
+    assert_eq!(decoded, project_skill_text.as_bytes(), "project bytes");
+    assert_eq!(read_project["result"]["name"], "my-skill");
+    assert_eq!(
+        read_project["result"]["description"],
+        "Project skill for tests."
+    );
+    assert_eq!(read_project["result"]["source"], "project");
+    assert_eq!(read_project["result"]["builtin"], false);
+
+    // Project skill named crush-config overrides the builtin (single entry).
+    let (status, collision_ws) =
+        create_workspace(&server, &collision.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create collision workspace: {collision_ws}");
+    let collision_id = collision_ws["id"].as_str().expect("collision id");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{collision_id}/skills"),
+        None,
+    )
+    .expect("list collision skills");
+    assert_eq!(status, 200, "list collision skills: {body}");
+    let collision_entries = json(&body);
+    let collision_list = collision_entries.as_array().expect("collision entries");
+    assert_eq!(collision_list.len(), 3, "collision dedup: {body}");
+    let config_entries: Vec<&serde_json::Value> = collision_list
+        .iter()
+        .filter(|e| e["name"] == "crush-config")
+        .collect();
+    assert_eq!(config_entries.len(), 1, "single crush-config: {body}");
+    assert_eq!(config_entries[0]["source"], "project", "{body}");
+    assert_eq!(config_entries[0]["label"], "project:crush-config", "{body}");
+    assert_eq!(
+        config_entries[0]["id"].as_str().expect("override id"),
+        collision_file
+            .parent()
+            .unwrap()
+            .join("SKILL.md")
+            .to_string_lossy()
+            .as_ref(),
+        "override id: {body}"
+    );
+
+    // User-configured skill path: labelled user:<dir>.
+    let (status, user_ws) = create_workspace(&server, &user_work.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create user workspace: {user_ws}");
+    let user_ws_id = user_ws["id"].as_str().expect("user ws id");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{user_ws_id}/skills"),
+        None,
+    )
+    .expect("list user skills");
+    assert_eq!(status, 200, "list user skills: {body}");
+    let user_body = json(&body);
+    let user_entries = user_body.as_array().expect("user entries");
+    let extra = user_entries
+        .iter()
+        .find(|e| e["name"] == "extra-skill")
+        .unwrap_or_else(|| panic!("extra-skill missing: {body}"));
+    assert_eq!(extra["label"], "user:extra-skill", "{extra}");
+    assert_eq!(extra["source"], "user", "{extra}");
+    let extra_id = extra["id"].as_str().expect("extra id").to_string();
+    assert_eq!(
+        extra_id,
+        user_skill_file.to_string_lossy(),
+        "user skill id: {extra}"
+    );
+    let (status, read_user) = read_skill(&server, user_ws_id, &extra_id);
+    assert_eq!(status, 200, "read user skill: {read_user}");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(read_user["content"].as_str().expect("user content"))
+        .expect("user base64");
+    assert_eq!(decoded, user_skill_text.as_bytes(), "user bytes");
+    assert_eq!(read_user["result"]["source"], "user");
+    assert_eq!(read_user["result"]["builtin"], false);
+
+    server.shutdown_and_wait();
+    let _ = std::fs::remove_dir_all(&fresh);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&collision);
+    let _ = std::fs::remove_dir_all(&user_work);
+    let _ = std::fs::remove_dir_all(&user_root);
 }

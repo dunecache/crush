@@ -312,6 +312,8 @@ pub struct Workspace {
     /// Host theme supplied by the hosting application. Never persisted;
     /// lives with the workspace until cleared or torn down.
     theme: Mutex<Option<proto::HostTheme>>,
+    /// Discovered skill catalog for this workspace (Go `Workspace.Skills`).
+    skills: crate::skills::Catalog,
     /// Pool key of this workspace's resolved data directory; the
     /// shared pooled connection is released (last ref closes it
     /// and drops the directory lock) when the workspace shuts down.
@@ -448,6 +450,7 @@ impl Workspace {
     pub fn to_proto(&self) -> proto::Workspace {
         let mut out = self.proto.clone();
         out.env.clear();
+        out.skills = self.skills.proto_states();
         let snapshot_nonempty = match self.config.as_value() {
             Value::Object(map) => !map.is_empty(),
             Value::Null => false,
@@ -586,6 +589,9 @@ pub struct Registry {
     /// as in Go. Set by the server at startup; a leaf lock, never
     /// held while acquiring the registry lock.
     shutdown_fn: Arc<Mutex<Option<ShutdownCallback>>>,
+    /// Test-only discovery environment override so unit tests do not
+    /// read the developer's real home/global config.
+    discovery_override: Option<crate::config_file::DiscoveryEnv>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -644,7 +650,30 @@ impl Registry {
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             refresh_flights: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
+            discovery_override: None,
         }
+    }
+
+    /// Unit-test constructor whose config/skill discovery ignores
+    /// the process environment and developer home directories.
+    #[cfg(test)]
+    pub(crate) fn new_isolated(data_dir: PathBuf) -> Self {
+        let mut registry = Self::new(data_dir.clone());
+        let home = data_dir.join(".crush-test-home");
+        registry.discovery_override = Some(crate::config_file::DiscoveryEnv {
+            system_config: None,
+            global_config: data_dir.join(".crush-test-global/crush.json"),
+            global_data: data_dir.join(".crush-test-global/data.json"),
+            home_dir: home.clone(),
+            config_home: home.join(".config"),
+            data_dir_env: None,
+            disable_provider_auto_update_env: Some("true".to_string()),
+            disable_default_providers_env: None,
+            skills_dir_env: None,
+            agents_dir_env: None,
+            term_program: None,
+        });
+        registry
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
@@ -1013,7 +1042,10 @@ impl Registry {
         let mut effective_args = args.clone();
         let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let discovery = crate::config_file::DiscoveryEnv::from_process_env();
+        let discovery = self
+            .discovery_override
+            .clone()
+            .unwrap_or_else(crate::config_file::DiscoveryEnv::from_process_env);
         let enrich = crate::config_enrich::EnrichEnv::from_process(&args.env, &discovery);
         let loaded = match crate::config_enrich::load_workspace_config_enriched(
             Path::new(key),
@@ -1026,6 +1058,28 @@ impl Registry {
             Ok(loaded) => loaded,
             Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
         };
+        let (skill_paths, disabled_skills) = {
+            let options = loaded.value.get("options");
+            let list = |key: &str| -> Vec<String> {
+                options
+                    .and_then(|o| o.get(key))
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            (list("skills_paths"), list("disabled_skills"))
+        };
+        let skills = crate::skills::Catalog::discover_from_config(
+            &skill_paths,
+            &disabled_skills,
+            Path::new(key),
+            &enrich.vars,
+        );
         for warning in &loaded.warnings {
             eprintln!("Config warning: {warning}");
         }
@@ -1057,6 +1111,7 @@ impl Registry {
         let mut proto_ws = effective_args;
         proto_ws.id = id.clone();
         proto_ws.data_dir = resolved_dir.display().to_string();
+        proto_ws.skills = skills.proto_states();
         if proto_ws.version.is_empty() {
             proto_ws.version = env!("CARGO_PKG_VERSION").to_string();
         }
@@ -1070,6 +1125,7 @@ impl Registry {
             clients: HashMap::new(),
             host_context: proto::HostContext::default(),
             theme: Mutex::new(None),
+            skills,
             db_dir: Some(db_key),
             db_pool: Some(self.db_pool.clone()),
             run_cancels: Vec::new(),
@@ -1612,6 +1668,19 @@ impl Registry {
             .get(workspace_id)
             .ok_or(RegistryError::NotFound)?;
         ws.db_dir.clone().ok_or(RegistryError::NotFound)
+    }
+
+    /// Clone of a workspace's discovered skill catalog.
+    pub fn skills_catalog(
+        &self,
+        workspace_id: &str,
+    ) -> Result<crate::skills::Catalog, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.skills.clone())
     }
 
     /// The workspace's stored creator env entries parsed as
@@ -3804,6 +3873,7 @@ mod tests {
                 clients,
                 host_context: proto::HostContext::default(),
                 theme: Mutex::new(None),
+                skills: crate::skills::Catalog::default(),
                 db_dir: None,
                 db_pool: None,
                 run_cancels: Vec::new(),

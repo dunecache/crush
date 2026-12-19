@@ -7902,20 +7902,26 @@ mod tests {
     }
 
     fn harness(tag: &str) -> Harness {
-        harness_with(tag, Vec::new(), None)
+        harness_with_skills(tag, &[], None)
     }
 
-    /// Harness whose workspace carries the given synced skill
-    /// states and optional config snapshot (skill tool fixtures).
-    fn harness_with(
+    /// Harness whose workspace is seeded with project skill fixtures
+    /// under `.agents/skills/<name>/SKILL.md` and an optional config
+    /// snapshot (discovery runs during workspace creation).
+    fn harness_with_skills(
         tag: &str,
-        skills: Vec<crate::proto::SkillState>,
+        skills: &[(&str, &str)],
         config: Option<serde_json::Value>,
     ) -> Harness {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("crush-sup-tools-{}-{tag}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create workspace dir");
+        for (name, content) in skills {
+            let skill_dir = dir.join(".agents").join("skills").join(name);
+            std::fs::create_dir_all(&skill_dir).expect("create skill fixture dir");
+            std::fs::write(skill_dir.join("SKILL.md"), content).expect("write skill fixture");
+        }
         if let Some(value) = &config {
             std::fs::write(
                 dir.join("crush.json"),
@@ -7923,13 +7929,12 @@ mod tests {
             )
             .expect("write config fixture");
         }
-        let registry = Registry::new(dir.clone());
+        let registry = Registry::new_isolated(dir.clone());
         let ws = registry
             .create(crate::proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
                 config: None,
-                skills,
                 ..Default::default()
             })
             .expect("create workspace");
@@ -10008,32 +10013,6 @@ mod tests {
         assert_eq!(result.content, INTERRUPTED_TOOL_CALL_RESULT);
     }
 
-    /// Writes a SKILL.md fixture under a fresh temp dir; returns
-    /// (file path, dir path).
-    fn skill_fixture(tag: &str, dirname: &str, body: &str) -> (PathBuf, PathBuf) {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir()
-            .join(format!("crush-sup-skill-{}-{tag}-{n}", std::process::id()))
-            .join(dirname);
-        std::fs::create_dir_all(&dir).expect("create skill fixture dir");
-        let file = dir.join("SKILL.md");
-        std::fs::write(
-            &file,
-            format!("---\nname: {dirname}\ndescription: {dirname} description\n---\n{body}\n"),
-        )
-        .expect("write skill fixture");
-        (file, dir)
-    }
-
-    fn skill_state(name: &str, path: &Path, state: i64) -> crate::proto::SkillState {
-        crate::proto::SkillState {
-            name: name.to_string(),
-            path: path.display().to_string(),
-            state,
-            ..Default::default()
-        }
-    }
-
     async fn dispatch_skill(h: &Harness, id: &str) -> crate::proto::ToolResult {
         let results = h
             .dispatcher
@@ -10045,9 +10024,16 @@ mod tests {
 
     #[tokio::test]
     async fn skill_tool_loads_by_name_path_and_crush_prefix() {
-        let (file, dir) = skill_fixture("load", "demo", "Do the demo thing carefully.");
-        let states = vec![skill_state("demo", &file, 0)];
-        let h = harness_with("skillload", states, None);
+        let h = harness_with_skills(
+            "skillload",
+            &[(
+                "demo",
+                "---\nname: demo\ndescription: demo description\n---\nDo the demo thing carefully.\n",
+            )],
+            None,
+        );
+        let dir = h.ws_path.join(".agents").join("skills").join("demo");
+        let file = dir.join("SKILL.md");
         for id in ["demo", &file.display().to_string(), "crush:demo"] {
             let result = dispatch_skill(&h, id).await;
             assert!(!result.is_error, "id={id}: {result:?}");
@@ -10077,30 +10063,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skill_tool_dir_state_resolves_skill_md_inside() {
-        let (file, dir) = skill_fixture("dirpath", "demo", "Dir state body.");
-        assert!(file.exists());
-        let h = harness_with("skilldir", vec![skill_state("demo", &dir, 0)], None);
-        let result = dispatch_skill(&h, "demo").await;
-        assert!(!result.is_error, "{result:?}");
-        assert!(
-            result.content.contains("Dir state body."),
-            "{}",
-            result.content
+    async fn skill_tool_invalid_frontmatter_skill_is_unavailable() {
+        let h = harness_with_skills("skilldir", &[("plain", "no frontmatter here\n")], None);
+        let result = dispatch_skill(&h, "plain").await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            result.content,
+            "skill \"plain\" not found. Available skills: crush-config, crush-hooks, jq"
         );
-        let meta = metadata(&result);
-        assert_eq!(meta["directory"], dir.display().to_string(), "{meta}");
     }
 
     #[tokio::test]
     async fn skill_tool_unknown_id_lists_available_sorted() {
-        let (demo_file, _) = skill_fixture("unknown", "demo", "demo body");
-        let (alpha_file, _) = skill_fixture("unknown", "alpha", "alpha body");
-        let h = harness_with(
+        let h = harness_with_skills(
             "skillunknown",
-            vec![
-                skill_state("demo", &demo_file, 0),
-                skill_state("alpha", &alpha_file, 0),
+            &[
+                (
+                    "demo",
+                    "---\nname: demo\ndescription: demo description\n---\ndemo body\n",
+                ),
+                (
+                    "alpha",
+                    "---\nname: alpha\ndescription: alpha description\n---\nalpha body\n",
+                ),
             ],
             None,
         );
@@ -10108,14 +10093,14 @@ mod tests {
         assert!(result.is_error, "{result:?}");
         assert_eq!(
             result.content,
-            "skill \"nope\" not found. Available skills: alpha, demo"
+            "skill \"nope\" not found. Available skills: alpha, crush-config, crush-hooks, demo, jq"
         );
 
         let empty = harness("skillempty");
         let result = dispatch_skill(&empty, "nope").await;
         assert_eq!(
             result.content,
-            "skill \"nope\" not found. Available skills: none"
+            "skill \"nope\" not found. Available skills: crush-config, crush-hooks, jq"
         );
     }
 
@@ -10134,15 +10119,18 @@ mod tests {
 
     #[tokio::test]
     async fn skill_tool_disabled_and_error_states_are_not_found() {
-        let (demo_file, _) = skill_fixture("disabled", "demo", "demo body");
-        let (alpha_file, _) = skill_fixture("disabled", "alpha", "alpha body");
-        let (broken_file, _) = skill_fixture("disabled", "broken", "broken body");
-        let h = harness_with(
+        let h = harness_with_skills(
             "skilldisabled",
-            vec![
-                skill_state("demo", &demo_file, 0),
-                skill_state("alpha", &alpha_file, 0),
-                skill_state("broken", &broken_file, 1),
+            &[
+                (
+                    "demo",
+                    "---\nname: demo\ndescription: demo description\n---\ndemo body\n",
+                ),
+                (
+                    "alpha",
+                    "---\nname: alpha\ndescription: alpha description\n---\nalpha body\n",
+                ),
+                ("broken", "---\nname: broken\n---\nbroken body\n"),
             ],
             Some(serde_json::json!({"options": {"disabled_skills": ["demo"]}})),
         );
@@ -10151,7 +10139,9 @@ mod tests {
             assert!(result.is_error, "{id}: {result:?}");
             assert_eq!(
                 result.content,
-                format!("skill \"{id}\" not found. Available skills: alpha"),
+                format!(
+                    "skill \"{id}\" not found. Available skills: alpha, crush-config, crush-hooks, jq"
+                ),
                 "{id}"
             );
         }
@@ -10161,47 +10151,29 @@ mod tests {
 
     #[tokio::test]
     async fn skill_tool_builtin_crush_scheme_errors_without_fs_read() {
-        let (demo_file, _) = skill_fixture("builtin", "demo", "demo body");
-        let h = harness_with(
-            "skillbuiltin",
-            vec![
-                skill_state(
-                    "builtin-one",
-                    Path::new("crush://skills/builtin-one/SKILL.md"),
-                    0,
-                ),
-                skill_state("demo", &demo_file, 0),
-            ],
-            None,
-        );
-        let result = dispatch_skill(&h, "builtin-one").await;
+        let h = harness("skillbuiltin");
+        let result = dispatch_skill(&h, "crush-config").await;
         assert!(result.is_error, "{result:?}");
         assert_eq!(
             result.content,
-            "builtin skill \"builtin-one\" is not available in the Rust supervisor"
+            "builtin skill \"crush-config\" is not available in the Rust supervisor"
         );
         // Lookup by the crush:// path id refuses the same way (the
         // scheme is never resolved as a filesystem path).
-        let by_path = dispatch_skill(&h, "crush://skills/builtin-one/SKILL.md").await;
+        let by_path = dispatch_skill(&h, "crush://skills/crush-config/SKILL.md").await;
         assert!(by_path.is_error, "{by_path:?}");
         assert_eq!(by_path.content, result.content);
         // On-disk skills are unaffected.
-        let ok = dispatch_skill(&h, "demo").await;
+        let demo = harness_with_skills(
+            "skillbuiltindemo",
+            &[(
+                "demo",
+                "---\nname: demo\ndescription: demo description\n---\ndemo body\n",
+            )],
+            None,
+        );
+        let ok = dispatch_skill(&demo, "demo").await;
         assert!(!ok.is_error, "{ok:?}");
-    }
-
-    #[tokio::test]
-    async fn skill_tool_missing_frontmatter_errors() {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let file = std::env::temp_dir()
-            .join(format!("crush-sup-skill-plain-{}-{n}", std::process::id()))
-            .join("SKILL.md");
-        std::fs::create_dir_all(file.parent().expect("parent")).expect("fixture dir");
-        std::fs::write(&file, "no frontmatter here\n").expect("write fixture");
-        let h = harness_with("skillplain", vec![skill_state("plain", &file, 0)], None);
-        let result = dispatch_skill(&h, "plain").await;
-        assert!(result.is_error, "{result:?}");
-        assert_eq!(result.content, "no YAML frontmatter found");
     }
 
     fn grep_tree(h: &Harness) {
