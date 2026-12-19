@@ -1563,6 +1563,11 @@ async fn get_host_context(
 /// `maxHostThemeBody` (`internal/server/theme.go`).
 const MAX_HOST_THEME_BODY: usize = 64 << 10;
 
+/// Oversized bodies up to this size are drained before the 413 reply so
+/// the peer receives it instead of a TCP reset from the unread request
+/// body. Mirrors Go net/http's bounded post-handler drain (256 KiB).
+const MAX_HOST_THEME_DRAIN: u64 = MAX_HOST_THEME_BODY as u64 + 256 * 1024;
+
 /// `GET /v1/workspaces/{id}/theme`: the workspace's host theme state.
 async fn get_workspace_theme(
     State(state): State<AppState>,
@@ -1590,6 +1595,9 @@ async fn post_workspace_theme(
         .and_then(|s| s.parse::<u64>().ok())
         && len > MAX_HOST_THEME_BODY as u64
     {
+        if len <= MAX_HOST_THEME_DRAIN {
+            let _ = axum::body::to_bytes(req.into_body(), len as usize).await;
+        }
         return error_response(StatusCode::PAYLOAD_TOO_LARGE, "theme request is too large");
     }
     let bytes = match axum::body::to_bytes(req.into_body(), MAX_HOST_THEME_BODY).await {
