@@ -134,6 +134,13 @@ fn duration_from_env_secs(name: &str, def: Duration) -> Duration {
     }
 }
 
+/// What changed in a workspace's host theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeChange {
+    Updated,
+    Deleted,
+}
+
 /// Why a registry operation failed. `Display` strings mirror the Go
 /// backend error texts so HTTP handlers can forward them verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,9 +309,9 @@ pub struct Workspace {
     clients: HashMap<String, ClientState>,
     /// Host context set by the hosting application.
     host_context: proto::HostContext,
-    /// Host theme name set via the theme endpoints (Task 6 scope; the
-    /// value is stored so later tasks can serve it). Empty when unset.
-    pub host_theme: String,
+    /// Host theme supplied by the hosting application. Never persisted;
+    /// lives with the workspace until cleared or torn down.
+    theme: Mutex<Option<proto::HostTheme>>,
     /// Pool key of this workspace's resolved data directory; the
     /// shared pooled connection is released (last ref closes it
     /// and drops the directory lock) when the workspace shuts down.
@@ -450,6 +457,45 @@ impl Workspace {
             out.config = Some(self.config.as_value().clone());
         }
         out
+    }
+
+    /// Returns the workspace's current host theme state.
+    pub fn host_theme_state(&self) -> proto::HostThemeState {
+        let theme = self.theme.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        proto::HostThemeState {
+            workspace_id: self.proto.id.clone(),
+            theme,
+        }
+    }
+
+    /// Sets or clears the workspace's host theme, publishing the change
+    /// while holding the theme lock so concurrent sets reach subscribers
+    /// in the order they were stored. Setting an equal theme returns the
+    /// current state without calling `publish`.
+    pub fn set_host_theme(
+        &self,
+        theme: Option<proto::HostTheme>,
+        publish: impl FnOnce(ThemeChange, &proto::HostThemeState),
+    ) -> proto::HostThemeState {
+        let mut current = self.theme.lock().unwrap_or_else(|e| e.into_inner());
+        let state = proto::HostThemeState {
+            workspace_id: self.proto.id.clone(),
+            theme,
+        };
+        if *current == state.theme {
+            return proto::HostThemeState {
+                workspace_id: self.proto.id.clone(),
+                theme: current.clone(),
+            };
+        }
+        let change = if state.theme.is_none() {
+            ThemeChange::Deleted
+        } else {
+            ThemeChange::Updated
+        };
+        *current = state.theme.clone();
+        publish(change, &state);
+        state
     }
 }
 
@@ -1023,7 +1069,7 @@ impl Registry {
             config,
             clients: HashMap::new(),
             host_context: proto::HostContext::default(),
-            host_theme: String::new(),
+            theme: Mutex::new(None),
             db_dir: Some(db_key),
             db_pool: Some(self.db_pool.clone()),
             run_cancels: Vec::new(),
@@ -2195,6 +2241,35 @@ impl Registry {
             .ok_or(RegistryError::NotFound)?;
         ws.host_context = ctx;
         Ok(())
+    }
+
+    /// Returns the workspace's current host theme state.
+    pub fn host_theme(&self, workspace_id: &str) -> Result<proto::HostThemeState, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.host_theme_state())
+    }
+
+    /// Sets or clears the workspace's host theme, calling `publish` under
+    /// the workspace's theme lock when the theme actually changes.
+    pub fn set_host_theme<P>(
+        &self,
+        workspace_id: &str,
+        theme: Option<proto::HostTheme>,
+        publish: P,
+    ) -> Result<proto::HostThemeState, RegistryError>
+    where
+        P: FnOnce(ThemeChange, &proto::HostThemeState),
+    {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.set_host_theme(theme, publish))
     }
 
     /// Mirrors one session's busy state into the probe set. Called
@@ -3728,7 +3803,7 @@ mod tests {
                 config: ConfigSnapshot::new(None),
                 clients,
                 host_context: proto::HostContext::default(),
-                host_theme: String::new(),
+                theme: Mutex::new(None),
                 db_dir: None,
                 db_pool: None,
                 run_cancels: Vec::new(),

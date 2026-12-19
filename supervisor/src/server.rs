@@ -37,7 +37,7 @@ use crush_supervisor::provider::{self, Provider};
 use crush_supervisor::sshaskpass::{REQUEST_TIMEOUT, SshAskpassIntegration};
 use crush_supervisor::supervisor::{CompactTrigger, Supervisor, validate_call};
 use crush_supervisor::workspace::{
-    ProviderCredential, RefreshOAuthError, RefreshOutcome, Registry, RegistryError,
+    ProviderCredential, RefreshOAuthError, RefreshOutcome, Registry, RegistryError, ThemeChange,
 };
 
 /// Message carried by every 501 fallback response.
@@ -694,6 +694,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{id}/host-context",
             get(get_host_context).post(set_host_context),
+        )
+        .route(
+            "/v1/workspaces/{id}/theme",
+            get(get_workspace_theme).post(post_workspace_theme),
         )
         .route("/v1/workspaces/{id}/config", get(get_config))
         .route("/v1/workspaces/{id}/config/set", post(post_config_set))
@@ -1551,6 +1555,113 @@ async fn get_host_context(
 ) -> Response {
     match state.registry.host_context(&id) {
         Ok(ctx) => json_response(StatusCode::OK, &ctx),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// Bounds the body of a host theme request, mirroring Go
+/// `maxHostThemeBody` (`internal/server/theme.go`).
+const MAX_HOST_THEME_BODY: usize = 64 << 10;
+
+/// `GET /v1/workspaces/{id}/theme`: the workspace's host theme state.
+async fn get_workspace_theme(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.host_theme(&id) {
+        Ok(st) => json_response(StatusCode::OK, &st),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/theme`: sets or clears the workspace's host
+/// theme. A body without the `theme` key is rejected rather than treated
+/// as a clear, so a theme sent without its wrapper cannot wipe the
+/// current one.
+async fn post_workspace_theme(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    if let Some(len) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        && len > MAX_HOST_THEME_BODY as u64
+    {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "theme request is too large");
+    }
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_HOST_THEME_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "theme request is too large");
+        }
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    let Some(object) = value.as_object() else {
+        return error_response(StatusCode::BAD_REQUEST, "failed to decode request");
+    };
+    let Some(raw_theme) = object.get("theme") else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            r#"missing theme; send {"theme": null} to clear it"#,
+        );
+    };
+    let theme: Option<proto::HostTheme> = if raw_theme.is_null() {
+        None
+    } else {
+        match serde_json::from_value::<proto::HostTheme>(raw_theme.clone()) {
+            Ok(theme) => Some(theme),
+            Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+        }
+    };
+
+    // Go obtains the workspace before validating the theme, so an
+    // unknown workspace is a 404 even with an invalid theme.
+    if let Err(e) = state.registry.get(&id) {
+        return registry_err_response(e);
+    }
+    if let Some(t) = &theme {
+        let discovery = crush_supervisor::config_file::DiscoveryEnv::from_process_env();
+        let global_dir = discovery
+            .global_config
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if let Err(detail) = crush_supervisor::theme::validate_host_theme(
+            &global_dir,
+            &t.base,
+            &t.palette,
+            &t.syntax,
+        ) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid host theme: {detail}"),
+            );
+        }
+    }
+
+    let broker = state.broker.clone();
+    let event_ws = id.clone();
+    let publish = move |change: ThemeChange, st: &proto::HostThemeState| {
+        let event_type = match change {
+            ThemeChange::Updated => events::event_type::UPDATED,
+            ThemeChange::Deleted => events::event_type::DELETED,
+        };
+        let value = serde_json::to_value(st).expect("host theme state serializes");
+        broker.publish(
+            &event_ws,
+            events::payload_type::HOST_THEME,
+            event_type,
+            value,
+        );
+    };
+    match state.registry.set_host_theme(&id, theme, publish) {
+        Ok(st) => json_response(StatusCode::OK, &st),
         Err(e) => registry_err_response(e),
     }
 }
@@ -3875,6 +3986,7 @@ struct EventStream {
     registry: Registry,
     workspace_id: String,
     client_id: String,
+    replay: Option<Payload>,
 }
 
 impl futures_core::Stream for EventStream {
@@ -3885,6 +3997,9 @@ impl futures_core::Stream for EventStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = &mut *self;
+        if let Some(replay) = this.replay.take() {
+            return std::task::Poll::Ready(Some(Ok(bytes::Bytes::from(sse_frame(&replay)))));
+        }
         loop {
             match this.sub.poll_recv(cx) {
                 std::task::Poll::Ready(Some(payload)) => {
@@ -3950,15 +4065,24 @@ async fn handle_workspace_events(
         return registry_err_response(e);
     }
 
-    // Replay hooks for host-theme / client-sessions are no-ops in
-    // Rust mode: no replay frames are written (the Go replay
-    // endpoints remain 501 here).
+    // Replay the current host theme to a client attaching after the host
+    // set it, so a fresh stream starts with the theme instead of waiting
+    // for the next change. Unset themes replay nothing.
+    let replay = match state.registry.host_theme(&id) {
+        Ok(st) if st.theme.is_some() => Some(events::wrap(
+            events::payload_type::HOST_THEME,
+            events::event_type::UPDATED,
+            serde_json::to_value(&st).expect("host theme state serializes"),
+        )),
+        _ => None,
+    };
 
     let stream = EventStream {
         sub,
         registry: state.registry.clone(),
         workspace_id: id.clone(),
         client_id: client_id.clone(),
+        replay,
     };
     let registry = state.registry.clone();
     let ws_id = id.clone();

@@ -3813,9 +3813,27 @@ fn sse_connect(server: &Server, path: &str) -> (UnixStream, String) {
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).expect("write sse request");
-    let mut buf = vec![0u8; 4096];
-    let n = stream.read(&mut buf).expect("read sse headers");
-    let headers = String::from_utf8_lossy(&buf[..n]).to_string();
+    // Read only through the header terminator so any immediately
+    // flushed SSE frames (attach replay) stay queued on the stream
+    // for the frame readers instead of being consumed here.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if raw.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out reading sse headers");
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => raw.push(byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("read sse headers: {e}"),
+        }
+    }
+    let headers = String::from_utf8_lossy(&raw).to_string();
     assert!(
         headers.contains("200"),
         "sse connect must return 200 immediately: {headers:?}"
@@ -3862,6 +3880,277 @@ fn drain_for(stream: &mut UnixStream, window: Duration) -> String {
         }
     }
     acc
+}
+
+// --- host theme ---
+
+#[test]
+fn host_theme_get_set_clear_and_validation_wire() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let theme_path = format!("/v1/workspaces/{ws_id}/theme");
+
+    // Fresh workspace: no theme.
+    let (status, body) = http(&server, "GET", &theme_path, None).expect("get theme");
+    assert_eq!(status, 200, "fresh get theme: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"workspace_id": ws_id, "theme": null}),
+        "fresh theme state: {body}"
+    );
+
+    // Set a theme; unknown keys are ignored, known palette/syntax echo.
+    let first_body = r##"{"theme":{"base":"","palette":{"primary":"#ff0000"},"syntax":{"keyword":"Sash"},"unknown":1}}"##;
+    let (status, body) = http(&server, "POST", &theme_path, Some(first_body)).expect("post theme");
+    assert_eq!(status, 200, "post theme: {status} {body}");
+    let state = json(&body);
+    assert_eq!(state["workspace_id"], ws_id, "state: {body}");
+    assert_eq!(state["theme"]["palette"]["primary"], "#ff0000", "{body}");
+    assert_eq!(state["theme"]["syntax"]["keyword"], "Sash", "{body}");
+    assert!(
+        state["theme"].get("unknown").is_none(),
+        "unknown keys are dropped: {body}"
+    );
+    let (status, get_body) = http(&server, "GET", &theme_path, None).expect("get theme");
+    assert_eq!(status, 200, "get set theme: {get_body}");
+    assert_eq!(json(&get_body), state, "GET echoes the set state");
+
+    // Host informational keys round-trip.
+    let named_body = r##"{"theme":{"name":"custom","source":"superjoy","palette":{"primary":"#00ff00"},"transparent":true}}"##;
+    let (status, body) =
+        http(&server, "POST", &theme_path, Some(named_body)).expect("post named theme");
+    assert_eq!(status, 200, "post named theme: {status} {body}");
+    let state = json(&body);
+    assert_eq!(state["theme"]["name"], "custom", "{body}");
+    assert_eq!(state["theme"]["source"], "superjoy", "{body}");
+    assert_eq!(state["theme"]["transparent"], true, "{body}");
+
+    // Alpha hex is rejected with Go's wrapped invalid-theme text.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &theme_path,
+        Some(r##"{"theme":{"palette":{"primary":"#ff0000ff"}}}"##),
+    )
+    .expect("post invalid color");
+    assert_eq!(status, 400, "invalid color: {body}");
+    let message = json(&body)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        message.starts_with(
+            r##"invalid host theme: invalid theme colors: palette.primary: invalid color "#ff0000ff""##
+        ),
+        "invalid color message: {message}"
+    );
+
+    // Unknown base theme is rejected after color validation.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &theme_path,
+        Some(r#"{"theme":{"base":"nope"}}"#),
+    )
+    .expect("post unknown base");
+    assert_eq!(status, 400, "unknown base: {body}");
+    let message = json(&body)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        message.contains(r##"base theme: unknown theme "nope"; available themes:"##),
+        "unknown base message: {message}"
+    );
+
+    // Missing theme key (including `{}`) is rejected rather than cleared.
+    let (status, body) = http(&server, "POST", &theme_path, Some("{}")).expect("post empty object");
+    assert_eq!(status, 400, "missing theme: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        r#"missing theme; send {"theme": null} to clear it"#,
+        "missing theme message: {body}"
+    );
+
+    // Oversized body is rejected with 413.
+    let oversized = format!(r#"{{"theme":{{"name":"{}"}}}}"#, "x".repeat(65_536));
+    assert!(oversized.len() > 65_536, "oversized body length");
+    let (status, body) =
+        http(&server, "POST", &theme_path, Some(&oversized)).expect("post oversized theme");
+    assert_eq!(status, 413, "oversized theme: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "theme request is too large",
+        "oversized message: {body}"
+    );
+
+    // Rejected requests did not store anything: the named theme remains.
+    let (status, body) = http(&server, "GET", &theme_path, None).expect("get theme after errors");
+    assert_eq!(status, 200, "get after errors: {body}");
+    assert_eq!(json(&body)["theme"]["name"], "custom", "unchanged: {body}");
+
+    // Explicit null clears it.
+    let (status, body) =
+        http(&server, "POST", &theme_path, Some(r#"{"theme":null}"#)).expect("clear theme");
+    assert_eq!(status, 200, "clear theme: {body}");
+    let cleared = json(&body);
+    assert_eq!(cleared["workspace_id"], ws_id, "{body}");
+    assert!(
+        cleared.as_object().is_some_and(|o| o.contains_key("theme")) && cleared["theme"].is_null(),
+        "cleared state has theme:null: {body}"
+    );
+    let (status, body) = http(&server, "GET", &theme_path, None).expect("get cleared theme");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"workspace_id": ws_id, "theme": null}),
+        "cleared state: {body}"
+    );
+
+    // Unknown workspace is 404 on both methods.
+    let (status, body) =
+        http(&server, "GET", "/v1/workspaces/nope/theme", None).expect("get unknown ws theme");
+    assert_eq!(status, 404, "unknown ws get: {body}");
+    assert_eq!(json(&body)["message"], "workspace not found", "{body}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/theme",
+        Some(r##"{"theme":{"palette":{"primary":"#ff0000"}}}"##),
+    )
+    .expect("post unknown ws theme");
+    assert_eq!(status, 404, "unknown ws post: {body}");
+    assert_eq!(json(&body)["message"], "workspace not found", "{body}");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn host_theme_events_and_attach_replay_wire() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let theme_path = format!("/v1/workspaces/{ws_id}/theme");
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    // A set broadcasts one updated event carrying the state.
+    let first = r##"{"theme":{"name":"first","palette":{"primary":"#ff0000"}}}"##;
+    let (status, body) = http(&server, "POST", &theme_path, Some(first)).expect("set theme");
+    assert_eq!(status, 200, "set theme: {status} {body}");
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |frames| {
+        frames.iter().any(|f| f["type"] == "host_theme")
+    });
+    let ev = frames
+        .iter()
+        .find(|f| f["type"] == "host_theme")
+        .expect("host_theme event");
+    assert_eq!(ev["payload"]["type"], "updated", "event: {ev}");
+    assert_eq!(
+        ev["payload"]["payload"]["workspace_id"], ws_id,
+        "event state: {ev}"
+    );
+    assert_eq!(
+        ev["payload"]["payload"]["theme"]["name"], "first",
+        "event theme: {ev}"
+    );
+
+    // Setting an equal theme is a no-op and publishes nothing.
+    let (status, body) = http(&server, "POST", &theme_path, Some(first)).expect("repeat theme");
+    assert_eq!(status, 200, "repeat set: {status} {body}");
+    let quiet = read_frames_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        quiet.iter().all(|f| f["type"] != "host_theme"),
+        "equal set must not publish: {quiet:?}"
+    );
+
+    // A changed theme publishes updated again.
+    let second = r##"{"theme":{"name":"second","syntax":{"keyword":"#00a4ff"}}}"##;
+    let (status, body) = http(&server, "POST", &theme_path, Some(second)).expect("set second");
+    assert_eq!(status, 200, "set second: {status} {body}");
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |frames| {
+        frames.iter().any(|f| {
+            f["type"] == "host_theme" && f["payload"]["payload"]["theme"]["name"] == "second"
+        })
+    });
+    assert!(
+        frames.iter().any(|f| f["payload"]["type"] == "updated"),
+        "second theme updated: {frames:?}"
+    );
+
+    // Clearing publishes a deleted event with a null theme.
+    let (status, body) =
+        http(&server, "POST", &theme_path, Some(r#"{"theme":null}"#)).expect("clear theme");
+    assert_eq!(status, 200, "clear: {status} {body}");
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |frames| {
+        frames
+            .iter()
+            .any(|f| f["type"] == "host_theme" && f["payload"]["type"] == "deleted")
+    });
+    let ev = frames
+        .iter()
+        .find(|f| f["type"] == "host_theme" && f["payload"]["type"] == "deleted")
+        .expect("deleted host_theme event");
+    assert_eq!(ev["payload"]["payload"]["workspace_id"], ws_id, "{ev}");
+    assert!(ev["payload"]["payload"]["theme"].is_null(), "{ev}");
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+
+    // A late attach after the clear receives no replay.
+    let (mut late, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID_2}"),
+    );
+    let quiet = read_frames_for(&mut late, Duration::from_millis(300));
+    assert!(
+        quiet.iter().all(|f| f["type"] != "host_theme"),
+        "cleared theme must not replay: {quiet:?}"
+    );
+
+    // Setting a theme before attach is replayed first to the next client.
+    let early = r##"{"theme":{"name":"early","syntax":{"keyword":"#00a4ff"}}}"##;
+    let (status, body) = http(&server, "POST", &theme_path, Some(early)).expect("set early theme");
+    assert_eq!(status, 200, "set early: {status} {body}");
+    let third_client = "550e8400-e29b-41d4-a716-446655440002";
+    let (mut replay, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={third_client}"),
+    );
+    let frames = read_frames_until(&mut replay, Duration::from_secs(5), |frames| {
+        frames.iter().any(|f| f["type"] == "host_theme")
+    });
+    assert_eq!(
+        frames[0]["type"], "host_theme",
+        "replay must be the first frame: {frames:?}"
+    );
+    assert_eq!(frames[0]["payload"]["type"], "updated", "{frames:?}");
+    assert_eq!(
+        frames[0]["payload"]["payload"]["theme"]["name"], "early",
+        "replay theme: {frames:?}"
+    );
+    assert_eq!(frames[0]["payload"]["payload"]["workspace_id"], ws_id);
+
+    let (status, _) = http(
+        &server,
+        "DELETE",
+        &format!("/v1/workspaces/{ws_id}?client_id={third_client}"),
+        None,
+    )
+    .expect("release third client");
+    assert_eq!(status, 200, "release third client");
+    drop(replay);
+    drop(late);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
 }
 
 #[test]
