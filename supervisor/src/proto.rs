@@ -1373,6 +1373,20 @@ pub struct WorktreeCreateResponse {
     pub directory: String,
 }
 
+/// Whether a workspace's project needs initialization. Mirrors Go
+/// `proto.ProjectNeedsInitResponse` (`needs_init` always emitted).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectNeedsInitResponse {
+    pub needs_init: bool,
+}
+
+/// The rendered project initialization prompt. Mirrors Go
+/// `proto.ProjectInitPromptResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInitPromptResponse {
+    pub prompt: String,
+}
+
 /// Event emitted by the agent. Mirrors Go `proto.AgentEvent`, including
 /// the retry fields (`retry_attempt`/`retry_next`) and the `error`
 /// string carried by Go's custom marshaler (`None` omits the key).

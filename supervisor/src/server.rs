@@ -709,6 +709,18 @@ pub fn router(state: AppState) -> Router {
                 .post(post_workspace_worktrees)
                 .delete(delete_workspace_worktrees),
         )
+        .route(
+            "/v1/workspaces/{id}/project/needs-init",
+            get(get_workspace_project_needs_init),
+        )
+        .route(
+            "/v1/workspaces/{id}/project/init",
+            post(post_workspace_project_init),
+        )
+        .route(
+            "/v1/workspaces/{id}/project/init-prompt",
+            get(get_workspace_project_init_prompt),
+        )
         .route("/v1/workspaces/{id}/config", get(get_config))
         .route("/v1/workspaces/{id}/config/set", post(post_config_set))
         .route(
@@ -1663,6 +1675,83 @@ async fn delete_workspace_worktrees(
     match result {
         Ok(()) => Response::new(Body::empty()),
         Err(e) => registry_err_response(e),
+    }
+}
+
+/// The working directory, data directory and config snapshot a project
+/// initialization handler needs for workspace `id`.
+fn workspace_project_context(
+    state: &AppState,
+    id: &str,
+) -> Result<(PathBuf, PathBuf, Value), Response> {
+    let ws = state.registry.get(id).map_err(registry_err_response)?;
+    let base = state
+        .registry
+        .workspace_path(id)
+        .map_err(registry_err_response)?;
+    let data_dir = if ws.data_dir.is_empty() {
+        state
+            .registry
+            .workspace_data_dir(id)
+            .map_err(registry_err_response)?
+    } else {
+        PathBuf::from(&ws.data_dir)
+    };
+    let config = ws.config.unwrap_or(Value::Null);
+    Ok((base, data_dir, config))
+}
+
+/// `GET /v1/workspaces/{id}/project/needs-init`: whether the workspace
+/// project still needs initialization.
+async fn get_workspace_project_needs_init(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (base, data_dir, _) = match workspace_project_context(&state, &id) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    match crush_supervisor::project_init::needs_initialization(&base, &data_dir) {
+        Ok(needs_init) => json_response(
+            StatusCode::OK,
+            &proto::ProjectNeedsInitResponse { needs_init },
+        ),
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/project/init`: marks the workspace project
+/// initialized and announces the config change.
+async fn post_workspace_project_init(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (_, data_dir, _) = match workspace_project_context(&state, &id) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    match crush_supervisor::project_init::mark_initialized(&data_dir) {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+/// `GET /v1/workspaces/{id}/project/init-prompt`: the rendered prompt
+/// used to initialize the workspace project.
+async fn get_workspace_project_init_prompt(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (base, _, config) = match workspace_project_context(&state, &id) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    match crush_supervisor::project_init::init_prompt(&base, &config) {
+        Ok(prompt) => json_response(StatusCode::OK, &proto::ProjectInitPromptResponse { prompt }),
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
     }
 }
 

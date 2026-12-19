@@ -3907,6 +3907,37 @@ const COMMON_IGNORED_DIRS: &[&str] = &[
     "jspm_packages",
 ];
 
+/// Go `fsext.commonIgnorePatterns`: editor cruft, build output and
+/// dependency locks ignored everywhere (lowest matching priority).
+const COMMON_IGNORE_PATTERNS: &[&str] = &[
+    "*.swp",
+    "*.swo",
+    "*~",
+    ".DS_Store",
+    "Thumbs.db",
+    "target",
+    "build",
+    "dist",
+    "out",
+    "bin",
+    "obj",
+    "*.o",
+    "*.so",
+    "*.dylib",
+    "*.dll",
+    "*.exe",
+    "*.log",
+    "*.tmp",
+    "*.temp",
+    "*.pyc",
+    "*.pyo",
+    "vendor",
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+];
+
 #[derive(Debug, Clone)]
 struct IgnorePattern {
     domain: Vec<String>,
@@ -4066,6 +4097,38 @@ fn is_ignored(patterns: &[IgnorePattern], path: &[String], is_dir: bool) -> bool
         }
     }
     false
+}
+
+/// Bounded `fsext.ListDirectory(dir, nil, 1, 1)` equivalent: reports
+/// whether `dir` has no visible direct entries after fast-ignore
+/// dirs, common ignore patterns and the root `.gitignore` /
+/// `.crushignore` rules. A missing or unreadable directory is an
+/// error; unreadable entries are skipped like Go's walker callback.
+pub(crate) fn dir_has_no_visible_files(dir: &Path) -> std::io::Result<bool> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    let mut patterns = parse_ignore_content(&COMMON_IGNORE_PATTERNS.join("\n"), &[]);
+    patterns.extend(load_ignore_patterns(dir, &[]));
+    for (name, full) in entries {
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        if is_dir && FAST_IGNORE_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if is_ignored(&patterns, std::slice::from_ref(&name), is_dir) {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 // --- Shared tree walk -------------------------------------------------------------

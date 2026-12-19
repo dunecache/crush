@@ -7674,3 +7674,140 @@ fn worktrees_endpoints_wire() {
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&plain);
 }
+
+// --- project init ---
+
+#[test]
+fn project_init_endpoints_wire() {
+    let visible = wire_temp_dir("project-init-visible");
+    std::fs::write(visible.join("main.go"), "package main\n").expect("write main.go");
+    let only_ctx = wire_temp_dir("project-init-ctx");
+    std::fs::write(only_ctx.join("AGENTS.md"), "# context\n").expect("write AGENTS.md");
+    let empty = wire_temp_dir("project-init-empty");
+
+    let mut server = Server::spawn();
+    let (status, ws) = create_workspace(&server, &visible.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create visible workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let data_dir = ws["data_dir"].as_str().expect("ws data dir").to_string();
+    let needs_url = format!("/v1/workspaces/{ws_id}/project/needs-init");
+    let init_url = format!("/v1/workspaces/{ws_id}/project/init");
+    let prompt_url = format!("/v1/workspaces/{ws_id}/project/init-prompt");
+
+    let (status, body) = http(&server, "GET", &needs_url, None).expect("needs-init before");
+    assert_eq!(status, 200, "needs-init before: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": true}),
+        "visible project needs init: {body}"
+    );
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let (status, body) = http(&server, "POST", &init_url, None).expect("post init");
+    assert_eq!(status, 200, "post init: {body}");
+    assert!(body.is_empty(), "post init answers empty 200: {body:?}");
+    let marker = std::path::Path::new(&data_dir).join("init");
+    assert!(
+        marker.exists(),
+        "init marker created at {} (data_dir {data_dir})",
+        marker.display()
+    );
+    let frame = read_until(&mut sse, "config_changed", Duration::from_secs(5));
+    assert!(
+        frame.contains("data: {\"type\":\"config_changed\""),
+        "init publishes config_changed: {frame:?}"
+    );
+    assert!(
+        frame.contains(&format!("\"workspace_id\":\"{ws_id}\"")),
+        "config_changed payload carries workspace_id: {frame:?}"
+    );
+    drop(sse);
+
+    let (status, body) = http(&server, "GET", &needs_url, None).expect("needs-init after");
+    assert_eq!(status, 200, "needs-init after: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": false}),
+        "marker skips init: {body}"
+    );
+
+    let (status, body) = http(&server, "GET", &prompt_url, None).expect("init prompt");
+    assert_eq!(status, 200, "init prompt: {body}");
+    let prompt = json(&body)["prompt"]
+        .as_str()
+        .unwrap_or_else(|| panic!("prompt string: {body}"))
+        .to_string();
+    assert!(
+        prompt.contains("AGENTS.md"),
+        "prompt names AGENTS.md: {body}"
+    );
+    assert!(
+        prompt.contains(
+            "Analyze this codebase and create/update **AGENTS.md** to help future agents work effectively in this repository."
+        ),
+        "prompt carries the opening sentence: {body}"
+    );
+
+    let (status, ctx_ws) = create_workspace(&server, &only_ctx.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create context workspace: {ctx_ws}");
+    let ctx_id = ctx_ws["id"].as_str().expect("ctx ws id");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{ctx_id}/project/needs-init"),
+        None,
+    )
+    .expect("ctx needs-init");
+    assert_eq!(status, 200, "ctx needs-init: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": false}),
+        "context file skips init: {body}"
+    );
+
+    let (status, empty_ws) = create_workspace(&server, &empty.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create empty workspace: {empty_ws}");
+    let empty_id = empty_ws["id"].as_str().expect("empty ws id");
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{empty_id}/project/needs-init"),
+        None,
+    )
+    .expect("empty needs-init");
+    assert_eq!(status, 200, "empty needs-init: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": false}),
+        "empty workspace skips init: {body}"
+    );
+
+    for (method, path, body) in [
+        (
+            "GET",
+            "/v1/workspaces/missing-workspace-id/project/needs-init",
+            None,
+        ),
+        (
+            "POST",
+            "/v1/workspaces/missing-workspace-id/project/init",
+            None,
+        ),
+        (
+            "GET",
+            "/v1/workspaces/missing-workspace-id/project/init-prompt",
+            None,
+        ),
+    ] {
+        let (status, resp) = http(&server, method, path, body).expect("unknown workspace");
+        assert_eq!(status, 404, "{method} {path}: {resp}");
+    }
+
+    server.shutdown_and_wait();
+    let _ = std::fs::remove_dir_all(&visible);
+    let _ = std::fs::remove_dir_all(&only_ctx);
+    let _ = std::fs::remove_dir_all(&empty);
+}
