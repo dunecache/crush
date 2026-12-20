@@ -14,8 +14,6 @@ use crate::config_file::{ConfigError, DiscoveryEnv, LoadedConfig};
 
 /// Default catwalk catalog URL (Go `defaultCatwalkURL`, `load.go:36`).
 pub const DEFAULT_CATALOG_URL: &str = "https://catwalk.charm.land";
-/// Default Hyper base URL (Go `hyper.defaultBaseURL`).
-pub const DEFAULT_HYPER_URL: &str = "https://hyper.charm.land";
 /// Catalog fetch client timeout (Go `newCatwalkClient`, `catwalk.go:21`).
 pub const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Inline discovery probe deadline (Go `discoveryProbeTimeout`,
@@ -32,9 +30,6 @@ pub struct EnrichEnv {
     /// Catalog base URL override (`CATWALK_URL`); `None` reads `vars`,
     /// then the Go default.
     pub catalog_url: Option<String>,
-    /// Hyper base URL override (`HYPER_URL`); `None` reads `vars`, then
-    /// the Go default.
-    pub hyper_url: Option<String>,
     /// Catalog cache directory (`dir(GlobalConfigData())`).
     pub cache_dir: PathBuf,
     /// Global data config path (fallback persistence + anthropic oauth
@@ -68,7 +63,6 @@ impl EnrichEnv {
         EnrichEnv {
             vars,
             catalog_url: None,
-            hyper_url: None,
             cache_dir: discovery
                 .global_data
                 .parent()
@@ -89,16 +83,6 @@ impl EnrichEnv {
             .or_else(|| self.vars.get("CATWALK_URL").cloned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string());
-        url.trim_end_matches('/').to_string()
-    }
-
-    fn hyper_base(&self) -> String {
-        let url = self
-            .hyper_url
-            .clone()
-            .or_else(|| self.vars.get("HYPER_URL").cloned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_HYPER_URL.to_string());
         url.trim_end_matches('/').to_string()
     }
 }
@@ -150,7 +134,7 @@ pub fn enrich_loaded_config(
     let catalog = if disable_defaults {
         Vec::new()
     } else {
-        load_catalog(enrich, &loaded.value, autoupdate, &mut loaded.warnings)
+        load_catalog(enrich, autoupdate, &mut loaded.warnings)
     };
 
     // `applyEnv` (Go `load.go:353`): sorted keys resolved against the
@@ -939,11 +923,10 @@ fn push_pop_crush_env(vars: &mut HashMap<String, String>) {
 
 // --- Catalog ---------------------------------------------------------------------
 
-// Vendored embedded catalogs: generated from the Go oracle
-// (`embedded.GetAll()` at catwalk v3.4.6 per go.mod, and
-// `hyper.Embedded()` from internal/agent/hyper/provider.json) by
-// marshaling them to JSON. Regenerate by re-running that marshal
-// snippet when the catwalk/hyper pins move; see task-3-report.md.
+// Vendored embedded catalog: generated from the Go oracle
+// (`embedded.GetAll()` at catwalk v3.4.6 per go.mod) by marshaling it
+// to JSON. Regenerate by re-running that marshal snippet when the
+// catwalk pin moves; see task-3-report.md.
 fn embedded_providers() -> Vec<Value> {
     static CACHE: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     CACHE
@@ -953,38 +936,8 @@ fn embedded_providers() -> Vec<Value> {
         .clone()
 }
 
-// See `embedded_providers` for provenance/regeneration.
-fn embedded_hyper(enrich: &EnrichEnv) -> Value {
-    static CACHE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let mut value = CACHE
-        .get_or_init(|| {
-            serde_json::from_str(include_str!("embedded_hyper.json")).unwrap_or(Value::Null)
-        })
-        .clone();
-    if let Some(url) = enrich.vars.get("HYPER_URL").filter(|s| !s.is_empty())
-        && let Some(map) = value.as_object_mut()
-    {
-        map.insert(
-            "api_endpoint".to_string(),
-            Value::String(format!("{}/api/v1/fantasy", url.trim_end_matches('/'))),
-        );
-    }
-    value
-}
-
 fn valid_catalog(value: &Value) -> bool {
     matches!(value, Value::Array(list) if !list.is_empty() && list.iter().all(|e| e.is_object()))
-}
-
-fn valid_hyper(value: &Value) -> bool {
-    value
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-        && value
-            .get("models")
-            .and_then(Value::as_array)
-            .is_some_and(|m| !m.is_empty())
 }
 
 fn fetch_bytes(
@@ -1057,65 +1010,8 @@ fn cache_etag(bytes: &[u8]) -> String {
     )
 }
 
-fn load_catalog(
-    enrich: &EnrichEnv,
-    config_value: &Value,
-    autoupdate: bool,
-    warnings: &mut Vec<String>,
-) -> Vec<Value> {
+fn load_catalog(enrich: &EnrichEnv, autoupdate: bool, warnings: &mut Vec<String>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    // Hyper first (Go `provider.go:182`).
-    let hyper_cache = enrich.cache_dir.join("hyper.json");
-    let hyper_cached = std::fs::read(&hyper_cache).ok();
-    let hyper_from_cache = hyper_cached
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-        .filter(valid_hyper_ref);
-    let hyper_value = match hyper_from_cache {
-        Some(v) => v,
-        None => {
-            let fetched = if enrich.allow_network && autoupdate {
-                let bearer = enrich
-                    .vars
-                    .get("HYPER_API_KEY")
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .or_else(|| {
-                        let raw = config_value["providers"]["hyper"]["api_key"]
-                            .as_str()
-                            .unwrap_or("");
-                        (!raw.is_empty()).then(|| raw.to_string())
-                    });
-                let etag = hyper_cached.as_deref().map(cache_etag);
-                let url = format!("{}/api/v1/provider/v3", enrich.hyper_base());
-                fetch_bytes(
-                    &url,
-                    etag.as_deref(),
-                    bearer.as_deref(),
-                    enrich.catalog_timeout,
-                )
-                .and_then(|(status, bytes)| {
-                    if status == 200 {
-                        let parsed: Option<Value> =
-                            serde_json::from_slice(&bytes).ok().filter(valid_hyper_ref);
-                        if parsed.is_some() {
-                            store_cache(&hyper_cache, &bytes, warnings);
-                        }
-                        parsed
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
-            fetched.unwrap_or_else(|| embedded_hyper(enrich))
-        }
-    };
-    if valid_hyper(&hyper_value) {
-        out.push(hyper_value);
-    }
-
     let providers_cache = enrich.cache_dir.join("providers.json");
     let catwalk_cached = std::fs::read(&providers_cache).ok();
     let catwalk_from_cache = catwalk_cached
@@ -1153,10 +1049,6 @@ fn load_catalog(
         out.extend(list.iter().cloned());
     }
     out
-}
-
-fn valid_hyper_ref(value: &Value) -> bool {
-    valid_hyper(value)
 }
 
 fn valid_catalog_ref(value: &Value) -> bool {
@@ -1421,17 +1313,6 @@ fn configure_providers(
             "bedrock" | "bedrock-europe" => {
                 api_key.is_empty() && !has_aws_credentials(vars, &enrich.home_dir)
             }
-            "hyper" => {
-                if vars.get("HYPER_API_KEY").is_some_and(|s| !s.is_empty()) {
-                    user.insert(
-                        "api_key".to_string(),
-                        Value::String(vars["HYPER_API_KEY"].clone()),
-                    );
-                    false
-                } else {
-                    !matches!(resolve_template(vars, &api_key), Ok(v) if !v.is_empty())
-                }
-            }
             _ => {
                 if user_oauth {
                     false
@@ -1482,10 +1363,8 @@ fn configure_providers(
             ptype = "completions".to_string();
         }
         pc.insert("type".to_string(), Value::String(ptype.clone()));
-        let type_ok = matches!(
-            ptype.as_str(),
-            "completions" | "responses" | "messages" | "hyper"
-        ) || ENRICHER_TYPES.contains(&ptype.as_str());
+        let type_ok = matches!(ptype.as_str(), "completions" | "responses" | "messages")
+            || ENRICHER_TYPES.contains(&ptype.as_str());
         if !type_ok {
             warnings.push(format!(
                 "Skipping custom provider due to unsupported provider type (provider {id})"
@@ -2489,7 +2368,6 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
                 catalog_url: None,
-                hyper_url: None,
                 cache_dir: self.data().parent().expect("data parent").to_path_buf(),
                 global_data_path: self.data(),
                 home_dir: self.discovery.home_dir.clone(),
@@ -2649,25 +2527,24 @@ mod tests {
     }
 
     #[test]
-    fn config_enrich_catalog_miss_offline_uses_embedded_and_hyper() {
+    fn config_enrich_catalog_miss_offline_uses_embedded_without_hyper() {
         let fx = fixture("embedded");
         // No cache file, no network: embedded catalog answers.
         let loaded = fx
-            .load(&[
-                ("ANTHROPIC_API_KEY", "sk-ant"),
-                ("HYPER_API_KEY", "hyper-key"),
-            ])
+            .load(&[("ANTHROPIC_API_KEY", "sk-ant")])
             .expect("offline embedded load");
         let anthropic = provider(&loaded, "anthropic");
         assert_eq!(anthropic["name"], json!("Anthropic"));
         assert_eq!(anthropic["type"], json!("messages"));
         assert!(!anthropic["models"].as_array().expect("models").is_empty());
-        let hyper = provider(&loaded, "hyper");
-        assert_eq!(hyper["api_key"], json!("hyper-key"), "env key written back");
-        // Hyper precedes catwalk in catalog order and is first configured.
+        assert!(
+            loaded.value["providers"].get("hyper").is_none(),
+            "Hyper is dropped from enrichment: {}",
+            loaded.value
+        );
         let large = &loaded.value["models"]["large"];
-        assert_eq!(large["provider"], json!("hyper"));
-        assert_eq!(large["model"], json!("prism"));
+        assert_eq!(large["provider"], json!("anthropic"));
+        assert_eq!(large["model"], json!("claude-sonnet-4-6"));
     }
 
     #[test]
@@ -2676,8 +2553,6 @@ mod tests {
         let server = MockServer::serve(200, TESTAI_CATALOG.to_string());
         let mut env = fx.enrich_env(&[("TESTAI_API_KEY", "sekrit")], true);
         env.catalog_url = Some(server.base.clone());
-        // Hyper fetch must not escape to the real network in tests.
-        env.hyper_url = Some("http://127.0.0.1:1".to_string());
         let loaded = load_workspace_config_enriched(
             &fx.working,
             Path::new(""),
@@ -3359,7 +3234,6 @@ mod tests {
         fx.write(&cfg_path, r#"{"marker":"v1"}"#);
         let mut enrich = fx.enrich_env(&[], true);
         enrich.catalog_url = Some("http://127.0.0.1:1".to_string());
-        enrich.hyper_url = Some("http://127.0.0.1:1".to_string());
         enrich.discovery_timeout = Duration::from_secs(5);
         let loaded = load_workspace_config_enriched(
             &fx.working,

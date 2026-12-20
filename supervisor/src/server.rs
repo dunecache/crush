@@ -697,6 +697,10 @@ pub fn router(state: AppState) -> Router {
             post(set_current_session_handler),
         )
         .route(
+            "/v1/workspaces/{id}/providers",
+            get(get_workspace_providers),
+        )
+        .route(
             "/v1/workspaces/{id}/host-context",
             get(get_host_context).post(set_host_context),
         )
@@ -2057,6 +2061,46 @@ async fn set_host_context(
     }
 }
 
+/// `GET /v1/workspaces/{id}/providers`: the workspace's configured
+/// provider entries as a JSON array sorted by provider id. The
+/// supervisor derives the list from the enriched config snapshot,
+/// not the static catwalk catalog (documented divergence); Hyper is
+/// never listed.
+async fn get_workspace_providers(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.get(&id) {
+        Ok(ws) => json_response(StatusCode::OK, &workspace_providers(ws.config.as_ref())),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+fn workspace_providers(config: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(providers) = config.and_then(|cfg| cfg.get("providers")) else {
+        return serde_json::Value::Array(Vec::new());
+    };
+    match providers {
+        serde_json::Value::Array(list) => serde_json::Value::Array(list.clone()),
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map
+                .iter()
+                .map(|(key, value)| {
+                    let id = value
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| key.clone());
+                    (id, value.clone())
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Array(entries.into_iter().map(|(_, value)| value).collect())
+        }
+        _ => serde_json::Value::Array(Vec::new()),
+    }
+}
+
 async fn get_config(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.registry.get(&id) {
         Ok(ws) => {
@@ -2770,10 +2814,6 @@ fn login_error_response(err: LoginError) -> Response {
             StatusCode::CONFLICT,
             &format!("login already in progress for provider {provider}"),
         ),
-        LoginError::HyperUnsupported => error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "hyper login is not supported by the Rust supervisor; Hyper login runs in the Go client",
-        ),
         LoginError::UnknownPlatform(arg) => {
             error_response(StatusCode::BAD_REQUEST, &format!("unknown platform: {arg}"))
         }
@@ -2788,8 +2828,7 @@ fn login_error_response(err: LoginError) -> Response {
 
 /// `POST /v1/workspaces/{id}/login/{provider}`: initiate a login
 /// flow (copilot device, openai browser callback, grok browser
-/// with device fallback). Hyper answers 501 (Go in-process flow
-/// in every mode — task-4 builder ruling).
+/// with device fallback).
 async fn post_login_initiate(
     State(state): State<AppState>,
     AxumPath((id, provider)): AxumPath<(String, String)>,
@@ -6344,23 +6383,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_hyper_unsupported_and_unknown_platform() {
+    async fn login_unknown_platform_and_unknown_workspace() {
         let (h, _mock) =
             login_harness(serde_json::json!({"providers":{}}), vec![], &[], Some("{}")).await;
-        let (status, body) = login_http(
-            "POST",
-            &format!("{}/v1/workspaces/{}/login/hyper", h.base, h.workspace_id),
-            Some(serde_json::json!({})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "hyper: {body}");
-        assert!(
-            body["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("not supported"),
-            "hyper text: {body}"
-        );
         let (status, body) = login_http(
             "POST",
             &format!("{}/v1/workspaces/{}/login/bogus", h.base, h.workspace_id),

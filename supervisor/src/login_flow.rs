@@ -2,7 +2,8 @@
 //! (Task 4): GitHub Copilot device flow, OpenAI (ChatGPT) browser
 //! callback flow, and xAI (Grok) browser/device flows, mirroring
 //! `internal/cmd/login.go` + `internal/login/` + `internal/oauth/`
-//! on the Rust supervisor side.
+//! on the Rust supervisor side. Any other provider name answers
+//! `unknown platform: <name>`.
 //!
 //! Endpoint surface (shapes pinned by the Task 4 builder):
 //!
@@ -31,10 +32,6 @@
 //! same write to the workspace snapshot so serve-time resolution
 //! sees the credential immediately. Deny/timeout/abandon never
 //! touch the file.
-//!
-//! Hyper is deliberately NOT served here: the Rust endpoint answers
-//! an unsupported error and the Go thin client keeps the in-process
-//! Hyper flow in every mode (see task-4 report).
 //!
 //! Provider endpoint URLs resolve from env overrides so tests can
 //! point flows at loopback mocks (the `oauth_exchange` seam
@@ -172,7 +169,6 @@ impl ProviderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsedProvider {
     Kind(ProviderKind),
-    Hyper,
 }
 
 /// Parses a provider argument; `Err` carries the raw argument for
@@ -182,7 +178,6 @@ pub fn parse_provider(arg: &str) -> Result<ParsedProvider, String> {
         "copilot" | "github" | "github-copilot" => Ok(ParsedProvider::Kind(ProviderKind::Copilot)),
         "openai" | "chatgpt" => Ok(ParsedProvider::Kind(ProviderKind::OpenAI)),
         "grok" | "xai" => Ok(ParsedProvider::Kind(ProviderKind::Xai)),
-        "hyper" => Ok(ParsedProvider::Hyper),
         other => Err(other.to_string()),
     }
 }
@@ -192,7 +187,6 @@ pub fn parse_provider(arg: &str) -> Result<ParsedProvider, String> {
 pub enum LoginError {
     WorkspaceNotFound,
     AlreadyInProgress(&'static str),
-    HyperUnsupported,
     UnknownPlatform(String),
     NoFlow(&'static str),
     BadRequest(String),
@@ -479,7 +473,6 @@ impl LoginFlows {
     ) -> Result<LoginInitiateResponse, LoginError> {
         let kind = match parse_provider(provider_arg) {
             Ok(ParsedProvider::Kind(k)) => k,
-            Ok(ParsedProvider::Hyper) => return Err(LoginError::HyperUnsupported),
             Err(raw) => return Err(LoginError::UnknownPlatform(raw)),
         };
         let persisted = kind.persisted();
@@ -614,7 +607,6 @@ impl LoginFlows {
     ) -> Result<LoginStatusResponse, LoginError> {
         let kind = match parse_provider(provider_arg) {
             Ok(ParsedProvider::Kind(k)) => k,
-            Ok(ParsedProvider::Hyper) => return Err(LoginError::HyperUnsupported),
             Err(raw) => return Err(LoginError::UnknownPlatform(raw)),
         };
         let persisted = kind.persisted();
@@ -657,7 +649,6 @@ impl LoginFlows {
     ) -> Result<LoginStatusResponse, LoginError> {
         let kind = match parse_provider(provider_arg) {
             Ok(ParsedProvider::Kind(k)) => k,
-            Ok(ParsedProvider::Hyper) => return Err(LoginError::HyperUnsupported),
             Err(raw) => return Err(LoginError::UnknownPlatform(raw)),
         };
         let persisted = kind.persisted();
@@ -700,7 +691,6 @@ impl LoginFlows {
     ) -> Result<LoginStatusResponse, LoginError> {
         let kind = match parse_provider(provider_arg) {
             Ok(ParsedProvider::Kind(k)) => k,
-            Ok(ParsedProvider::Hyper) => return Err(LoginError::HyperUnsupported),
             Err(raw) => return Err(LoginError::UnknownPlatform(raw)),
         };
         let persisted = kind.persisted();
@@ -2091,7 +2081,6 @@ mod tests {
                 "{arg}"
             );
         }
-        assert_eq!(parse_provider("hyper"), Ok(ParsedProvider::Hyper));
         assert_eq!(parse_provider("bogus"), Err("bogus".to_string()));
         assert_eq!(ProviderKind::Xai.persisted(), "xai");
     }

@@ -1,8 +1,8 @@
 //! Provider OAuth token exchanges for the `refresh-oauth` endpoint.
 //!
 //! Mirrors Go's `ConfigStore.exchangeWithProvider` dispatch
-//! (`internal/config/store.go:1141`): copilot, openai, xai (grok), and
-//! hyper have refresh exchanges; every other provider errors with
+//! (`internal/config/store.go:1141`): copilot, openai, and xai
+//! (grok) have refresh exchanges; every other provider errors with
 //! `OAuth refresh not supported for provider %s`. Each exchange
 //! returns an `oauth.Token`-shaped JSON value (built by
 //! [`token_value`]) that the caller writes back with `tokenFields`
@@ -10,12 +10,11 @@
 //!
 //! Token-endpoint URLs resolve from environment overrides
 //! (`CRUSH_OPENAI_TOKEN_URL`, `CRUSH_XAI_TOKEN_URL`,
-//! `CRUSH_COPILOT_TOKEN_URL`, `HYPER_URL`) so tests can point the
-//! supervisor at a loopback stub; production uses the inventoried Go
-//! constants. `HYPER_URL` is Go's own override
-//! (`internal/agent/hyper/provider.go:47`); the `CRUSH_*` names are
-//! supervisor test seams replacing Go's package-var endpoint stubs
-//! (`tokenEndpoint` in `internal/oauth/openai|grok/oauth.go`).
+//! `CRUSH_COPILOT_TOKEN_URL`) so tests can point the supervisor at a
+//! loopback stub; production uses the inventoried Go constants. The
+//! `CRUSH_*` names are supervisor test seams replacing Go's
+//! package-var endpoint stubs (`tokenEndpoint` in
+//! `internal/oauth/openai|grok/oauth.go`).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,12 +89,6 @@ fn copilot_token_url() -> String {
     )
     .trim_end_matches('/')
     .to_string()
-}
-
-fn hyper_base_url() -> String {
-    env_or("HYPER_URL", "https://hyper.charm.land")
-        .trim_end_matches('/')
-        .to_string()
 }
 
 /// Builds the stored `oauth.Token` JSON the way Go marshals its
@@ -189,7 +182,7 @@ fn client() -> reqwest::Client {
 /// Go bounds every token-response read at 1MiB
 /// (`io.LimitReader(resp.Body, 1<<20)`) and surfaces read failures
 /// as exchange errors (`read token response: %w`,
-/// `openai/oauth.go:165`; hyper `read response: %w`).
+/// `openai/oauth.go:165`).
 const MAX_TOKEN_BODY: usize = 1 << 20;
 
 pub(crate) async fn read_body(resp: reqwest::Response) -> Result<String, String> {
@@ -350,71 +343,6 @@ fn decode_base64url(s: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// Hyper exchange (Go `hyper.ExchangeToken`,
-/// `internal/oauth/hyper/device.go:153`): JSON POST
-/// `{"refresh_token": ...}` to `{base}/token/exchange` with
-/// `User-Agent: crush`; the response unmarshals directly into
-/// `oauth.Token` (unknown fields dropped, struct order preserved by
-/// [`token_value`]), then `SetExpiresAt` runs.
-async fn hyper_exchange(refresh_token: &str) -> Result<Value, String> {
-    let url = format!("{}/token/exchange", hyper_base_url());
-    let body = serde_json::json!({ "refresh_token": refresh_token }).to_string();
-    let resp = client()
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("User-Agent", "crush")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("execute request: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = read_body(resp).await?;
-    if status != 200 {
-        return Err(exchange_error(status, &text));
-    }
-    // Go unmarshals directly into `oauth.Token`: a wrong-typed known
-    // field is an unmarshal error, not a silent zero. Decode through
-    // a typed wire struct (nulls accept as zero, unknown fields are
-    // ignored by both decoders) and re-marshal with struct order.
-    #[derive(serde::Deserialize)]
-    struct HyperTokenWire {
-        #[serde(default)]
-        access_token: Option<String>,
-        #[serde(default)]
-        refresh_token: Option<String>,
-        #[serde(default)]
-        id_token: Option<String>,
-        #[serde(default)]
-        account_id: Option<String>,
-        #[serde(default)]
-        expires_in: Option<i64>,
-        #[serde(default)]
-        expires_at: Option<i64>,
-        #[serde(default)]
-        client: Option<Value>,
-    }
-    let wire: HyperTokenWire =
-        serde_json::from_str(&text).map_err(|e| format!("unmarshal response: {e}"))?;
-    let expires_in = wire.expires_in.unwrap_or(0);
-    let expires_at_in = wire.expires_at.unwrap_or(0);
-    let expires_at = set_expires_at(expires_in, expires_at_in);
-    let mut tok = match token_value(
-        &wire.access_token.unwrap_or_default(),
-        &wire.refresh_token.unwrap_or_default(),
-        &wire.id_token.unwrap_or_default(),
-        &wire.account_id.unwrap_or_default(),
-        expires_in,
-        expires_at,
-    ) {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    };
-    if let Some(client) = wire.client {
-        tok.insert("client".to_string(), client);
-    }
-    Ok(Value::Object(tok))
-}
-
 /// Copilot refresh (Go `copilot.RefreshToken` →
 /// `getCopilotToken`, `internal/oauth/copilot/oauth.go:149`): GET
 /// the copilot token URL with `Authorization: Bearer <github token>`
@@ -551,7 +479,6 @@ pub async fn exchange_with_provider(
         "xai" => form_refresh(&xai_token_endpoint(), XAI_CLIENT_ID, refresh_token, false)
             .await
             .map_err(|e| format!("refresh token: {e}")),
-        "hyper" => hyper_exchange(refresh_token).await,
         other => Err(format!("OAuth refresh not supported for provider {other}")),
     }
 }

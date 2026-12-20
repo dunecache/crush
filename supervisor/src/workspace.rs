@@ -2196,7 +2196,7 @@ impl Registry {
     ///
     /// Deliberately not ported (best-effort Go side effects with
     /// no supervisor counterpart yet): the post-login model
-    /// catalog refetches (Hyper/OpenAI/xAI) and Copilot's
+    /// catalog refetches (OpenAI/xAI) and Copilot's
     /// in-memory-only `SetupGitHubCopilot` header copy.
     pub fn config_apply_provider_key(
         &self,
@@ -3662,7 +3662,6 @@ mod tests {
             "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE",
             "TESTAI_API_KEY",
             "CATWALK_URL",
-            "HYPER_URL",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -3675,10 +3674,9 @@ mod tests {
         unsafe { std::env::remove_var("CRUSH_DATA_DIR") };
         unsafe { std::env::set_var("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1") };
         unsafe { std::env::set_var("TESTAI_API_KEY", "sekrit") };
-        // Loopback discard endpoint: any catalog/hyper fetch that
-        // somehow runs hits 127.0.0.1 only, never the network.
+        // Loopback discard endpoint: any catalog fetch that somehow
+        // runs hits 127.0.0.1 only, never the network.
         unsafe { std::env::set_var("CATWALK_URL", "http://127.0.0.1:9") };
-        unsafe { std::env::set_var("HYPER_URL", "http://127.0.0.1:9") };
 
         let client_id = "550e8400-e29b-41d4-a716-446655440000";
         let registry = Registry::new(PathBuf::new());
