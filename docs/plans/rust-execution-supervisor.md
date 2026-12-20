@@ -549,16 +549,39 @@ Known limitations / follow-ons (honest status):
   `POST .../config/compact` (`options.tui.compact_mode`, scope 0|1,
   publishes `config_changed`), session and workspace user-message
   lists, and the filetracker endpoints (`files`, `read`, `lastread`
-  over the `read_files` table). Remaining 501 routes and residuals:
-  theme endpoints need the `styles.ValidateHostTheme` port (palette/
-  syntax keys, CharmTone/ANSI parsing, user-theme base resolution);
-  the providers list needs the catwalk catalog shape
-  (`config.Providers`); docs routes need the `internal/apigen` port;
-  project init routes (`needs-init`, `init`, `init-prompt`) need
-  context-file/ignore checks and initialize prompt template rendering;
-  skill discovery (filesystem walk of `skills_paths` including builtin
-  skills, with post-create refresh) is not ported, and tool-side
-  filetracker reads are not persisted to the table yet.
+  over the `read_files` table). Tool-side filetracker reads are not
+  persisted to the table yet.
+- P1 server parity endpoints landed (17 endpoints + docs):
+  - host theme `GET/POST /v1/workspaces/{id}/theme` (validation,
+    in-memory state, `host_theme` events + attach replay);
+  - `GET /v1/workspaces/{id}/providers` (enriched config snapshot);
+  - `POST /v1/workspaces/{id}/sessions/{sid}/directory`;
+  - project init `GET .../project/needs-init`, `POST .../project/init`,
+    `GET .../project/init-prompt`;
+  - `GET .../git/branch`; worktrees `GET/POST/DELETE .../worktrees`;
+  - skills `GET .../skills`, `POST .../skills/read`,
+    `GET/POST .../skills/disabled`, `GET .../skills/enabled`,
+    `POST .../skills/config-disabled` (filesystem discovery + overrides);
+  - API docs `GET /v1/docs` (301 to `/v1/docs/`), `GET /v1/docs/`
+    (HTML reference), `GET /v1/docs/openapi.json` (OpenAPI 3.2.1).
+  Remaining 501 fallback applies only to unknown routes and wrong
+  methods; all 91 v1 routes answer without 501 (swept by a wire test).
+
+### P1 divergences
+
+- Hyper is dropped end-to-end: no inference provider, removed from the
+  providers listing and enriched catalog (`embedded_hyper.json` gone),
+  no `/login/hyper` exchange, and OAuth refresh for Hyper fails with
+  an unsupported error.
+- `GET /v1/workspaces/{id}/providers` derives the listing from the
+  workspace's enriched config snapshot, sorted by provider id, rather
+  than from Go's catwalk catalog; config field names (`base_url`,
+  `extra_headers`) and skipped/absent entries differ accordingly.
+- OpenAPI endpoint schemas are generic JSON object/string schemas
+  instead of Go reflection-derived component schemas.
+- The initialize prompt renders custom templates with only
+  `{{.Config.Options.InitializeAs}}` substitution (other Go template
+  functions/fields are not evaluated).
 Design authority: `docs/design/DESIGN.md` (§5 glossary, §9 index) wins on
 UI/phase naming; this plan owns execution-supervisor scope and status only.
 
