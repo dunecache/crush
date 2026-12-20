@@ -726,6 +726,18 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}/skills/read",
             post(post_workspace_skill_read),
         )
+        .route(
+            "/v1/workspaces/{id}/skills/disabled",
+            get(get_workspace_skills_disabled).post(post_workspace_set_skill_disabled),
+        )
+        .route(
+            "/v1/workspaces/{id}/skills/enabled",
+            get(get_workspace_skills_enabled),
+        )
+        .route(
+            "/v1/workspaces/{id}/skills/config-disabled",
+            post(post_workspace_set_skill_config_disabled),
+        )
         .route("/v1/workspaces/{id}/config", get(get_config))
         .route("/v1/workspaces/{id}/config/set", post(post_config_set))
         .route(
@@ -1478,6 +1490,7 @@ fn registry_err_response(err: RegistryError) -> Response {
         RegistryError::ClientNotAttached => (StatusCode::CONFLICT, err.to_string()),
         RegistryError::Db(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
         RegistryError::InvalidConfig(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+        RegistryError::Config(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
     };
     error_response(status, &message)
 }
@@ -1815,6 +1828,83 @@ async fn post_workspace_skill_read(
             },
         ),
         Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+/// `GET /v1/workspaces/{id}/skills/disabled`: repository-scoped
+/// disabled skill overrides.
+async fn get_workspace_skills_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.skills_disabled(&id) {
+        Ok(names) => json_response(StatusCode::OK, &names),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET /v1/workspaces/{id}/skills/enabled`: repository-scoped
+/// enabled-override skills.
+async fn get_workspace_skills_enabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.skills_enabled(&id) {
+        Ok(names) => json_response(StatusCode::OK, &names),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/skills/disabled`: records a
+/// repository-scoped skill override.
+async fn post_workspace_set_skill_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::SkillSetDisabledRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    let config_disabled = match state.registry.skill_config_disabled(&id, &body.name) {
+        Ok(disabled) => disabled,
+        Err(e) => return registry_err_response(e),
+    };
+    match state
+        .registry
+        .set_skill_disabled(&id, &body.name, body.disabled, config_disabled)
+    {
+        Ok(()) => Response::new(Body::empty()),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/skills/config-disabled`: toggles a
+/// skill in the global config's `options.disabled_skills` list.
+async fn post_workspace_set_skill_config_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::SkillSetDisabledRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    match state
+        .registry
+        .set_skill_config_disabled(&id, &body.name, body.disabled)
+    {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(e) => registry_err_response(e),
     }
 }
 

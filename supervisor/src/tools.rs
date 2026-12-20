@@ -1862,12 +1862,14 @@ impl ToolRegistry {
 
     /// Loads a discovered skill's instructions into the
     /// conversation (Go `NewSkillTool`): the id resolves against the
-    /// workspace's active skill states first by path (Go's catalog
-    /// id), then by name (with Go's optional `crush:` prefix). The
-    /// instructions are read from the skill file at dispatch time —
-    /// Go pre-parses them at discovery, but the supervisor's
-    /// snapshot carries only discovery states.
-    fn execute_skill(&self, ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
+    /// workspace's active catalog first by path (Go's catalog id),
+    /// then by name (with Go's optional `crush:` prefix). The
+    /// catalog's create-time snapshot is filtered by the current
+    /// config's `options.disabled_skills`; builtin instructions come
+    /// from the embedded catalog content, on-disk skills from the
+    /// parsed skill. Repository overrides do not filter the server
+    /// catalog (Go parity).
+    fn execute_skill(&self, _ctx: &ToolCtx, call: &ToolCall) -> proto::ToolResult {
         let obj = match parse_file_object(SKILL_TOOL_NAME, &call.input) {
             Ok(obj) => obj,
             Err(err) => return error_result(call, &err),
@@ -1882,12 +1884,15 @@ impl ToolRegistry {
         }
         let active = self.active_skills();
         let stripped = id.strip_prefix("crush:").unwrap_or(id);
-        let found = active.iter().find(|state| state.path == id).or_else(|| {
-            active
-                .iter()
-                .find(|state| state.name == id || state.name == stripped)
-        });
-        let Some(state) = found else {
+        let found = active
+            .iter()
+            .find(|skill| skill.skill_file_path == id)
+            .or_else(|| {
+                active
+                    .iter()
+                    .find(|skill| skill.name == id || skill.name == stripped)
+            });
+        let Some(skill) = found else {
             return error_result(
                 call,
                 &format!(
@@ -1897,89 +1902,25 @@ impl ToolRegistry {
                 ),
             );
         };
-        // Builtin skills live in Go's embedded FS under `crush://`
-        // paths (`skills.BuiltinPrefix`); the supervisor has no
-        // embedded skill FS, so refuse them cleanly instead of
-        // resolving the scheme as a bogus relative filesystem path.
-        if state.path.starts_with("crush://") {
-            return error_result(
-                call,
-                &format!(
-                    "builtin skill {} is not available in the Rust supervisor",
-                    go_quote(&state.name)
-                ),
-            );
-        }
-        let resolved = self.resolve_path(ctx, &state.path);
-        let (file, dir) = if resolved.is_dir() {
-            (resolved.join("SKILL.md"), resolved.clone())
-        } else {
-            let parent = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
-            (resolved.clone(), parent)
-        };
-        let content = match std::fs::read_to_string(&file) {
-            Ok(content) => content,
-            Err(err) => {
-                return error_result(call, &format!("read skill {}: {err}", go_quote(id)));
-            }
-        };
-        let instructions = match skill_instructions(&content) {
-            Ok(instructions) => instructions,
-            Err(err) => return error_result(call, &err),
-        };
-        let directory = dir.display().to_string();
+        let directory = skill.path.clone();
         let text = format!(
             "<skill_content name={}>\n# Skill: {}\n\n{}\n\nBase directory for this skill: {}\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\n</skill_content>",
-            go_quote(&state.name),
-            state.name,
-            instructions.trim(),
+            go_quote(&skill.name),
+            skill.name,
+            skill.instructions.trim(),
             directory
         );
         let mut map = Map::new();
-        map.insert("name".to_string(), Value::String(state.name.clone()));
+        map.insert("name".to_string(), Value::String(skill.name.clone()));
         map.insert("directory".to_string(), Value::String(directory));
         text_result(call, text, metadata_string(map))
     }
 
-    /// The workspace's discovery states as synced on the wire view.
-    fn workspace_skill_states(&self) -> Vec<proto::SkillState> {
+    /// Skills the tool may load: the workspace catalog's active set
+    /// minus names currently disabled in the config snapshot.
+    fn active_skills(&self) -> Vec<crate::skills::Skill> {
         self.registry
-            .get(&self.workspace_id)
-            .map(|ws| ws.skills)
-            .unwrap_or_default()
-    }
-
-    /// Skills the tool may load: discovery states that parsed
-    /// cleanly (`state == 0`, Go `StateNormal`), minus names in
-    /// `options.disabled_skills`, deduplicated by name with the
-    /// last occurrence winning (Go `Filter` + `Deduplicate` over
-    /// the active set). Error states never became skills in Go, so
-    /// they are neither loadable nor listed as available.
-    fn active_skills(&self) -> Vec<proto::SkillState> {
-        let disabled = self.disabled_skill_names();
-        let mut by_name: HashMap<String, proto::SkillState> = HashMap::new();
-        for state in self.workspace_skill_states() {
-            if state.state != 0 || state.name.is_empty() || disabled.contains(&state.name) {
-                continue;
-            }
-            by_name.insert(state.name.clone(), state);
-        }
-        by_name.into_values().collect()
-    }
-
-    /// `options.disabled_skills` from the config snapshot.
-    fn disabled_skill_names(&self) -> HashSet<String> {
-        let snapshot = self.workspace_snapshot();
-        snapshot
-            .get("options")
-            .and_then(|options| options.get("disabled_skills"))
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
+            .active_skills(&self.workspace_id)
             .unwrap_or_default()
     }
 
@@ -2290,32 +2231,13 @@ fn internal_answer_value(answer: &proto::QuestionResponse) -> Value {
 
 /// The sorted names of the active skills, or `none` (Go
 /// `availableSkillNames`).
-fn available_skill_names(active: &[proto::SkillState]) -> String {
+fn available_skill_names(active: &[crate::skills::Skill]) -> String {
     if active.is_empty() {
         return "none".to_string();
     }
-    let mut names: Vec<&str> = active.iter().map(|state| state.name.as_str()).collect();
+    let mut names: Vec<&str> = active.iter().map(|skill| skill.name.as_str()).collect();
     names.sort();
     names.join(", ")
-}
-
-/// Extracts the instruction body from SKILL.md content (Go
-/// `splitFrontmatter` + trim): YAML frontmatter between `---`
-/// fences is required, matching the discovery parse errors.
-fn skill_instructions(content: &str) -> Result<String, String> {
-    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let Some(start) = lines.iter().position(|line| !line.trim().is_empty()) else {
-        return Err("no YAML frontmatter found".to_string());
-    };
-    if lines[start].trim() != "---" {
-        return Err("no YAML frontmatter found".to_string());
-    }
-    let Some(end) = (start + 1..lines.len()).find(|&index| lines[index].trim() == "---") else {
-        return Err("unclosed frontmatter".to_string());
-    };
-    Ok(lines[end + 1..].join("\n").trim().to_string())
 }
 
 /// Filetracker freshness verdict (Go `filetracker.LastReadTime`).
@@ -10150,18 +10072,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skill_tool_builtin_crush_scheme_errors_without_fs_read() {
+    async fn skill_tool_builtin_loads_embedded_content() {
         let h = harness("skillbuiltin");
         let result = dispatch_skill(&h, "crush-config").await;
-        assert!(result.is_error, "{result:?}");
-        assert_eq!(
-            result.content,
-            "builtin skill \"crush-config\" is not available in the Rust supervisor"
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result
+                .content
+                .starts_with("<skill_content name=\"crush-config\">"),
+            "{}",
+            result.content
         );
-        // Lookup by the crush:// path id refuses the same way (the
-        // scheme is never resolved as a filesystem path).
+        assert!(
+            result.content.contains("# Skill: crush-config"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("Base directory for this skill: crush://skills/crush-config"),
+            "{}",
+            result.content
+        );
+        let meta = metadata(&result);
+        assert_eq!(meta["name"], "crush-config", "{meta}");
+        assert_eq!(meta["directory"], "crush://skills/crush-config", "{meta}");
+        // Lookup by the crush:// path id resolves the same embedded skill.
         let by_path = dispatch_skill(&h, "crush://skills/crush-config/SKILL.md").await;
-        assert!(by_path.is_error, "{by_path:?}");
+        assert!(!by_path.is_error, "{by_path:?}");
         assert_eq!(by_path.content, result.content);
         // On-disk skills are unaffected.
         let demo = harness_with_skills(
@@ -10174,6 +10113,36 @@ mod tests {
         );
         let ok = dispatch_skill(&demo, "demo").await;
         assert!(!ok.is_error, "{ok:?}");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_filters_current_config_disabled_names() {
+        let h = harness_with_skills(
+            "skilldynamictoggle",
+            &[(
+                "demo",
+                "---\nname: demo\ndescription: demo description\n---\ndemo body\n",
+            )],
+            None,
+        );
+        let ok = dispatch_skill(&h, "demo").await;
+        assert!(!ok.is_error, "{ok:?}");
+        h.dispatcher
+            .registry
+            .config_apply_set(
+                &h.ws_id,
+                "options.disabled_skills",
+                serde_json::json!(["demo"]),
+            )
+            .expect("disable demo in snapshot");
+        let result = dispatch_skill(&h, "demo").await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            result.content,
+            "skill \"demo\" not found. Available skills: crush-config, crush-hooks, jq"
+        );
+        let builtin = dispatch_skill(&h, "crush-config").await;
+        assert!(!builtin.is_error, "{builtin:?}");
     }
 
     fn grep_tree(h: &Harness) {

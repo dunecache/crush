@@ -924,6 +924,86 @@ impl Db {
         Ok(out)
     }
 
+    /// Lists repository-scoped disabled skill names ordered by name
+    /// (Go `ListSkillsDisabled`).
+    pub fn list_skills_disabled(&self) -> Result<Vec<String>, DbError> {
+        self.list_mcp_override_names("SELECT name FROM disabled_skills ORDER BY name")
+    }
+
+    /// Records a repository-scoped disabled skill override (Go
+    /// `InsertSkillsDisabled`).
+    pub fn insert_skill_disabled(&self, name: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO disabled_skills (name) VALUES (?)",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a repository-scoped disabled skill override (Go
+    /// `DeleteSkillsDisabled`).
+    pub fn delete_skill_disabled(&self, name: &str) -> Result<(), DbError> {
+        self.conn
+            .execute("DELETE FROM disabled_skills WHERE name = ?", params![name])?;
+        Ok(())
+    }
+
+    /// Lists repository-scoped enabled-override skill names ordered by
+    /// name (Go `ListSkillsEnabled`).
+    pub fn list_skills_enabled(&self) -> Result<Vec<String>, DbError> {
+        self.list_mcp_override_names("SELECT name FROM enabled_skills ORDER BY name")
+    }
+
+    /// Records a repository-scoped enabled skill override (Go
+    /// `InsertSkillsEnabled`).
+    pub fn insert_skill_enabled(&self, name: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO enabled_skills (name) VALUES (?)",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a repository-scoped enabled skill override (Go
+    /// `DeleteSkillsEnabled`).
+    pub fn delete_skill_enabled(&self, name: &str) -> Result<(), DbError> {
+        self.conn
+            .execute("DELETE FROM enabled_skills WHERE name = ?", params![name])?;
+        Ok(())
+    }
+
+    /// Applies Go's repository skill-override precedence in one
+    /// transaction (`session.SetSkillDisabled`): disabling records the
+    /// disabled row and drops any enabled row; enabling drops the
+    /// disabled row and records an enabled row only when the merged
+    /// config disables the skill.
+    pub fn set_skill_disabled(
+        &self,
+        name: &str,
+        disabled: bool,
+        config_disabled: bool,
+    ) -> Result<(), DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if disabled {
+            tx.execute(
+                "INSERT OR IGNORE INTO disabled_skills (name) VALUES (?)",
+                params![name],
+            )?;
+        } else {
+            tx.execute("DELETE FROM disabled_skills WHERE name = ?", params![name])?;
+        }
+        if !disabled && config_disabled {
+            tx.execute(
+                "INSERT OR IGNORE INTO enabled_skills (name) VALUES (?)",
+                params![name],
+            )?;
+        } else {
+            tx.execute("DELETE FROM enabled_skills WHERE name = ?", params![name])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn update_session(&self, p: &UpdateSessionParams) -> Result<Session, DbError> {
         let sql = format!(
             "UPDATE sessions SET parent_session_id = ?, title = ?, message_count = ?, prompt_tokens = ?, completion_tokens = ?, cost = ?, summary_message_id = ?, channel = ?, directory = ?, updated_at = strftime('%s', 'now') WHERE id = ? RETURNING {SESSION_COLUMNS}"
@@ -1192,5 +1272,68 @@ impl Db {
             .prepare("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?")?;
         let c: i64 = stmt.query_row(params![name], |r| r.get(0))?;
         Ok(c > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db(tag: &str) -> (Db, PathBuf) {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "crush-supervisor-dbunit-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create db test dir");
+        let db = open(&dir).expect("open db");
+        (db, dir)
+    }
+
+    #[test]
+    fn skill_override_lists_order_and_inserts_are_idempotent() {
+        let (db, dir) = temp_db("lists");
+        db.insert_skill_disabled("zeta").unwrap();
+        db.insert_skill_disabled("alpha").unwrap();
+        db.insert_skill_disabled("alpha").unwrap();
+        assert_eq!(db.list_skills_disabled().unwrap(), ["alpha", "zeta"]);
+        db.insert_skill_enabled("beta").unwrap();
+        db.insert_skill_enabled("beta").unwrap();
+        assert_eq!(db.list_skills_enabled().unwrap(), ["beta"]);
+        db.delete_skill_disabled("alpha").unwrap();
+        db.delete_skill_disabled("zeta").unwrap();
+        db.delete_skill_enabled("beta").unwrap();
+        assert!(db.list_skills_disabled().unwrap().is_empty());
+        assert!(db.list_skills_enabled().unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_skill_disabled_precedence_matrix() {
+        let (db, dir) = temp_db("precedence");
+
+        db.set_skill_disabled("a", true, false).unwrap();
+        assert_eq!(db.list_skills_disabled().unwrap(), ["a"]);
+        assert!(db.list_skills_enabled().unwrap().is_empty());
+
+        db.set_skill_disabled("a", false, false).unwrap();
+        assert!(db.list_skills_disabled().unwrap().is_empty());
+        assert!(db.list_skills_enabled().unwrap().is_empty());
+
+        db.set_skill_disabled("a", false, true).unwrap();
+        assert!(db.list_skills_disabled().unwrap().is_empty());
+        assert_eq!(db.list_skills_enabled().unwrap(), ["a"]);
+
+        db.set_skill_disabled("a", true, true).unwrap();
+        assert_eq!(db.list_skills_disabled().unwrap(), ["a"]);
+        assert!(db.list_skills_enabled().unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

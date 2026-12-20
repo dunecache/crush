@@ -768,6 +768,16 @@ pub struct ReadSkillRequest {
     pub skill_id: String,
 }
 
+/// Request body for toggling a skill override or config-disabled
+/// entry. Mirrors Go `proto.SkillSetDisabledRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetDisabledRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
 /// Response for reading a skill's content (`content` is Go `[]byte`
 /// JSON base64). Mirrors Go `proto.ReadSkillResponse`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

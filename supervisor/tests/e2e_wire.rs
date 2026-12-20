@@ -211,6 +211,18 @@ impl Drop for Server {
     }
 }
 
+impl Server {
+    /// Isolated config-discovery root seeded by [`apply_config_isolation`].
+    fn config_root(&self) -> PathBuf {
+        self.sock.with_extension("cfghome")
+    }
+
+    /// Global-data config file (`CRUSH_GLOBAL_DATA/crush.json`).
+    fn global_config_path(&self) -> PathBuf {
+        self.config_root().join("global-data").join("crush.json")
+    }
+}
+
 fn lock_path_for(sock: &std::path::Path) -> PathBuf {
     let mut os = sock.as_os_str().to_os_string();
     os.push(".lock");
@@ -8133,4 +8145,198 @@ fn skills_endpoints_wire() {
     let _ = std::fs::remove_dir_all(&collision);
     let _ = std::fs::remove_dir_all(&user_work);
     let _ = std::fs::remove_dir_all(&user_root);
+}
+
+// --- skills overrides ---
+
+#[test]
+fn skills_overrides_wire() {
+    let mut server = Server::spawn();
+    let cfg_path = server.global_config_path();
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).expect("global config dir");
+    std::fs::write(
+        &cfg_path,
+        r#"{"options":{"disabled_skills":["zzz","aaa"]},"theme":"x"}"#,
+    )
+    .expect("seed global config");
+
+    let work = wire_temp_dir("skills-overrides");
+    let (status, ws) = create_workspace(&server, &work.display().to_string(), CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let base = format!("/v1/workspaces/{ws_id}/skills");
+
+    // Repository-scoped overrides start empty.
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/disabled"), None).expect("list disabled skills");
+    assert_eq!(status, 200, "list disabled: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "disabled: {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled skills");
+    assert_eq!(status, 200, "list enabled: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "enabled: {body}");
+
+    // Disable then re-enable a repository override.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"s","disabled":true}"#),
+    )
+    .expect("disable skill");
+    assert_eq!(status, 200, "disable skill: {status} {body}");
+    assert!(body.is_empty(), "empty 200 body: {body:?}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/disabled"), None).expect("list disabled");
+    assert_eq!(status, 200, "list disabled: {body}");
+    assert_eq!(json(&body), serde_json::json!(["s"]), "disabled: {body}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"s","disabled":false}"#),
+    )
+    .expect("enable skill");
+    assert_eq!(status, 200, "enable skill: {status} {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/disabled"), None).expect("list disabled after");
+    assert_eq!(status, 200, "list disabled after: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "disabled: {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled after");
+    assert_eq!(status, 200, "list enabled after: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "enabled: {body}");
+
+    // Config-disabled: global file rewrite sorts, appends/removes, and
+    // preserves unrelated keys.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/config-disabled"),
+        Some(r#"{"name":"mmm","disabled":true}"#),
+    )
+    .expect("config disable");
+    assert_eq!(status, 200, "config disable: {status} {body}");
+    assert!(body.is_empty(), "empty 200 body: {body:?}");
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).expect("global config")).expect("json");
+    assert_eq!(
+        file["options"]["disabled_skills"],
+        serde_json::json!(["aaa", "mmm", "zzz"]),
+        "sorted list: {file}"
+    );
+    assert_eq!(file["theme"], "x", "other keys preserved: {file}");
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/config-disabled"),
+        Some(r#"{"name":"aaa","disabled":false}"#),
+    )
+    .expect("config enable");
+    assert_eq!(status, 200, "config enable: {status} {body}");
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).expect("global config")).expect("json");
+    assert_eq!(
+        file["options"]["disabled_skills"],
+        serde_json::json!(["mmm", "zzz"]),
+        "removed list: {file}"
+    );
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{ws_id}/config"),
+        None,
+    )
+    .expect("get config after toggle");
+    assert_eq!(status, 200, "get config: {body}");
+    assert_eq!(
+        json(&body)["options"]["disabled_skills"],
+        serde_json::json!(["mmm", "zzz"]),
+        "snapshot refreshed: {body}"
+    );
+
+    // A repository enable of a config-disabled skill records an enabled
+    // override; disabling drops it again.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"mmm","disabled":false}"#),
+    )
+    .expect("repo enable config-disabled");
+    assert_eq!(status, 200, "repo enable: {status} {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled override");
+    assert_eq!(status, 200, "list enabled override: {body}");
+    assert_eq!(json(&body), serde_json::json!(["mmm"]), "enabled: {body}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"other","disabled":false}"#),
+    )
+    .expect("repo enable config-enabled");
+    assert_eq!(status, 200, "repo enable other: {status} {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled override 2");
+    assert_eq!(status, 200, "list enabled override 2: {body}");
+    assert_eq!(json(&body), serde_json::json!(["mmm"]), "enabled: {body}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("{base}/disabled"),
+        Some(r#"{"name":"mmm","disabled":true}"#),
+    )
+    .expect("repo disable config-disabled");
+    assert_eq!(status, 200, "repo disable: {status} {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled cleared");
+    assert_eq!(status, 200, "list enabled cleared: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "enabled: {body}");
+    let (status, body) =
+        http(&server, "GET", &format!("{base}/disabled"), None).expect("list repo disabled");
+    assert_eq!(status, 200, "list repo disabled: {body}");
+    assert_eq!(json(&body), serde_json::json!(["mmm"]), "disabled: {body}");
+
+    // Validation parity on both POSTs.
+    for path in ["disabled", "config-disabled"] {
+        let (status, body) = http(&server, "POST", &format!("{base}/{path}"), Some("{"))
+            .expect("malformed skills toggle");
+        assert_eq!(status, 400, "malformed {path}: {body}");
+        assert_eq!(
+            json(&body)["message"],
+            "failed to decode request",
+            "{path}: {body}"
+        );
+        let (status, body) = http(&server, "POST", &format!("{base}/{path}"), Some("{}"))
+            .expect("skills toggle missing name");
+        assert_eq!(status, 400, "missing name {path}: {body}");
+        assert_eq!(json(&body)["message"], "name is required", "{path}: {body}");
+    }
+
+    // Unknown workspace.
+    for (method, path, body) in [
+        (
+            "GET",
+            "/v1/workspaces/missing-workspace-id/skills/disabled",
+            None,
+        ),
+        (
+            "GET",
+            "/v1/workspaces/missing-workspace-id/skills/enabled",
+            None,
+        ),
+        (
+            "POST",
+            "/v1/workspaces/missing-workspace-id/skills/config-disabled",
+            Some(r#"{"name":"s","disabled":true}"#),
+        ),
+    ] {
+        let (status, resp) = http(&server, method, path, body).expect("unknown workspace");
+        assert_eq!(status, 404, "{method} {path}: {resp}");
+    }
+
+    server.shutdown_and_wait();
+    let _ = std::fs::remove_dir_all(&work);
 }

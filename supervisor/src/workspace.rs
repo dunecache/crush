@@ -170,6 +170,9 @@ pub enum RegistryError {
     /// The string names the bad pattern; the mutation is not
     /// persisted.
     InvalidConfig(String),
+    /// A config-file write or read failed (Go `SetSkillDisabledConfig`
+    /// and other file-backed config mutations).
+    Config(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -192,6 +195,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::ClientNotAttached => write!(f, "client not attached"),
             RegistryError::Db(msg) => write!(f, "{msg}"),
             RegistryError::InvalidConfig(msg) => write!(f, "{msg}"),
+            RegistryError::Config(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -500,6 +504,89 @@ impl Workspace {
         publish(change, &state);
         state
     }
+
+    /// Reports whether the merged config disables `name` (Go
+    /// `ConfigStore.SkillConfigDisabled`).
+    pub fn skill_config_disabled(&self, name: &str) -> bool {
+        disabled_skill_names(self.config.as_value())
+            .iter()
+            .any(|disabled| disabled == name)
+    }
+
+    /// The create-time active skills minus names currently disabled
+    /// in the config snapshot (Go prompt's `skills.Filter` over the
+    /// current `Options.DisabledSkills`). The catalog snapshot itself
+    /// stays create-time, so repository overrides never rewrite it.
+    pub fn active_skills(&self) -> Vec<crate::skills::Skill> {
+        let disabled: HashSet<String> = disabled_skill_names(self.config.as_value())
+            .into_iter()
+            .collect();
+        self.skills
+            .active()
+            .iter()
+            .filter(|skill| !disabled.contains(&skill.name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// `options.disabled_skills` from a config value.
+fn disabled_skill_names(value: &Value) -> Vec<String> {
+    value
+        .get("options")
+        .and_then(|options| options.get("disabled_skills"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rewrites `options.disabled_skills` in the global config file
+/// (Go `SetSkillDisabledConfig`): remove `name`, append it when
+/// disabling, sort, and preserve every other key. Returns the new
+/// sorted list for the in-memory snapshot.
+fn set_skill_disabled_config(
+    path: &Path,
+    name: &str,
+    disabled: bool,
+) -> Result<Vec<String>, crate::config_file::ConfigError> {
+    let root = match std::fs::read(path) {
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Value::Object(Default::default()),
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+            crate::config_file::ConfigError::InvalidJson {
+                path: path.to_path_buf(),
+            }
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Default::default()),
+        Err(e) => {
+            return Err(crate::config_file::ConfigError::Write {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            });
+        }
+    };
+    if !root.is_object() {
+        return Err(crate::config_file::ConfigError::Write {
+            path: path.to_path_buf(),
+            message: "config root is not a JSON object".to_string(),
+        });
+    }
+    let mut list = disabled_skill_names(&root);
+    list.retain(|existing| existing != name);
+    if disabled {
+        list.push(name.to_string());
+    }
+    list.sort();
+    crate::config_file::write_config_field(
+        path,
+        "options.disabled_skills",
+        &Value::Array(list.iter().cloned().map(Value::String).collect()),
+    )?;
+    Ok(list)
 }
 
 struct RegistryInner {
@@ -2285,6 +2372,97 @@ impl Registry {
         }
         let enabled = self.mcp_enabled_servers(workspace_id)?;
         Ok(enabled.iter().any(|n| n == name))
+    }
+
+    /// Lists the workspace's repository-scoped disabled skills (Go
+    /// `SkillsDisabled`), ordered by name.
+    pub fn skills_disabled(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_skills_disabled()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Lists the workspace's repository-scoped enabled-override skills
+    /// (Go `SkillsEnabled`), ordered by name.
+    pub fn skills_enabled(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_skills_enabled()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Applies a repository-scoped skill override to the workspace DB
+    /// (Go `session.SetSkillDisabled`).
+    pub fn set_skill_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        disabled: bool,
+        config_disabled: bool,
+    ) -> Result<(), RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.set_skill_disabled(name, disabled, config_disabled)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Reports whether the workspace's current config disables `name`
+    /// (Go `Backend.SetSkillDisabled`'s `ws.Cfg.SkillConfigDisabled`).
+    pub fn skill_config_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> Result<bool, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.skill_config_disabled(name))
+    }
+
+    /// The workspace's active skills after applying the current
+    /// config's `options.disabled_skills` (see
+    /// [`Workspace::active_skills`]).
+    pub fn active_skills(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<crate::skills::Skill>, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.active_skills())
+    }
+
+    /// Toggles a skill's entry in the global config's
+    /// `options.disabled_skills` list and refreshes the workspace
+    /// snapshot (Go `SetSkillDisabledConfig` + reload).
+    pub fn set_skill_config_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        disabled: bool,
+    ) -> Result<(), RegistryError> {
+        let path = self
+            .discovery_override
+            .clone()
+            .unwrap_or_else(crate::config_file::DiscoveryEnv::from_process_env)
+            .global_data;
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let list = set_skill_disabled_config(&path, name, disabled)
+            .map_err(|e| RegistryError::Config(e.to_string()))?;
+        ws.config.apply_set(
+            "options.disabled_skills",
+            Value::Array(list.into_iter().map(Value::String).collect()),
+        );
+        Ok(())
     }
 
     /// Returns the workspace's host context.
