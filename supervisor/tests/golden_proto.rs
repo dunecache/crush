@@ -12,9 +12,13 @@ use std::path::PathBuf;
 
 use crush_supervisor::proto::{
     AgentEvent, AgentInfo, AgentMessage, ContentPart, CreateMessageParams, CurrentSession, Error,
-    HostContext, Message, RunComplete, ServerControl, Session, ShellCommandRequest,
-    ShellCommandResponse, VersionInfo, Workspace,
+    GitBranchResponse, HostContext, HostTheme, HostThemeState, Message, ProjectInitPromptResponse,
+    ProjectNeedsInitResponse, ReadSkillResponse, RunComplete, ServerControl, Session,
+    SessionDirectoryRequest, ShellCommandRequest, ShellCommandResponse, SkillInfo,
+    SkillSetDisabledRequest, VersionInfo, Workspace, Worktree, WorktreeCreateRequest,
+    WorktreeCreateResponse,
 };
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -255,6 +259,53 @@ fn agent_info_roundtrips_full_and_minimal() {
     let model = encoded.get("model").expect("model");
     assert!(model.get("options").is_none(), "zero options omitted");
     assert!(model.get("type").is_none(), "empty model type omitted");
+}
+
+#[test]
+fn p1_proto_cases_roundtrip_exact_go_json() {
+    let root: Value =
+        serde_json::from_str(&fixture("p1_golden.json")).expect("parse p1_golden.json");
+    let cases = root["cases"].as_array().expect("cases array");
+    assert_eq!(cases.len(), 15, "all P1 golden cases present");
+    for case in cases {
+        let name = case["name"].as_str().expect("case name");
+        let text = case["json"].as_str().expect("case json");
+        match name {
+            "HostTheme.full" | "HostTheme.minimal" => roundtrip_exact::<HostTheme>(name, text),
+            "HostThemeState.set" | "HostThemeState.cleared" => {
+                roundtrip_exact::<HostThemeState>(name, text);
+            }
+            "GitBranchResponse" => roundtrip_exact::<GitBranchResponse>(name, text),
+            "Worktree.full" | "Worktree.minimal" => roundtrip_exact::<Worktree>(name, text),
+            "WorktreeCreateRequest" => roundtrip_exact::<WorktreeCreateRequest>(name, text),
+            "WorktreeCreateResponse" => roundtrip_exact::<WorktreeCreateResponse>(name, text),
+            "SkillInfo" => roundtrip_exact::<SkillInfo>(name, text),
+            "ReadSkillResponse" => roundtrip_exact::<ReadSkillResponse>(name, text),
+            "ProjectNeedsInitResponse" => {
+                roundtrip_exact::<ProjectNeedsInitResponse>(name, text);
+            }
+            "ProjectInitPromptResponse" => {
+                roundtrip_exact::<ProjectInitPromptResponse>(name, text);
+            }
+            "SessionDirectoryRequest" => {
+                roundtrip_exact::<SessionDirectoryRequest>(name, text);
+            }
+            "SkillSetDisabledRequest" => {
+                roundtrip_exact::<SkillSetDisabledRequest>(name, text);
+            }
+            other => panic!("unexpected P1 golden case {other}"),
+        }
+    }
+}
+
+fn roundtrip_exact<T>(name: &str, want: &str)
+where
+    T: DeserializeOwned + Serialize,
+{
+    let decoded: T =
+        serde_json::from_str(want).unwrap_or_else(|e| panic!("decode {name}: {e}\nwant: {want}"));
+    let got = serde_json::to_string(&decoded).unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    assert_eq!(got, want, "exact JSON key order mismatch for {name}");
 }
 
 #[test]

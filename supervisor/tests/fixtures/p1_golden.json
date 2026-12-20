@@ -1,0 +1,64 @@
+{
+  "cases": [
+    {
+      "name": "HostTheme.full",
+      "json": "{\"name\":\"Editor Dark\",\"source\":\"vscode\",\"base\":\"charmtone-panther\",\"palette\":{\"bg_base\":\"#101010\",\"primary\":\"#ff0000\"},\"syntax\":{\"keyword\":\"#00ff00\",\"string\":\"#0000ff\"},\"transparent\":true}"
+    },
+    {
+      "name": "HostTheme.minimal",
+      "json": "{}"
+    },
+    {
+      "name": "HostThemeState.set",
+      "json": "{\"workspace_id\":\"ws-1\",\"theme\":{\"name\":\"Editor Dark\",\"source\":\"vscode\",\"base\":\"charmtone-panther\",\"palette\":{\"bg_base\":\"#101010\",\"primary\":\"#ff0000\"},\"syntax\":{\"keyword\":\"#00ff00\",\"string\":\"#0000ff\"},\"transparent\":true}}"
+    },
+    {
+      "name": "HostThemeState.cleared",
+      "json": "{\"workspace_id\":\"ws-1\",\"theme\":null}"
+    },
+    {
+      "name": "GitBranchResponse",
+      "json": "{\"branch\":\"main\"}"
+    },
+    {
+      "name": "Worktree.full",
+      "json": "{\"path\":\"/repo/wt\",\"head\":\"abc123\",\"branch\":\"feature/x\",\"bare\":true,\"detached\":true,\"locked\":true,\"prunable\":true,\"main\":true}"
+    },
+    {
+      "name": "Worktree.minimal",
+      "json": "{\"path\":\"/repo/main\"}"
+    },
+    {
+      "name": "WorktreeCreateRequest",
+      "json": "{\"name\":\"feature/new\"}"
+    },
+    {
+      "name": "WorktreeCreateResponse",
+      "json": "{\"directory\":\"/repo/wt\"}"
+    },
+    {
+      "name": "SkillInfo",
+      "json": "{\"id\":\"skill-1\",\"name\":\"test-skill\",\"description\":\"Does things\",\"label\":\"Test Skill\",\"source\":\"project\",\"user_invocable\":true}"
+    },
+    {
+      "name": "ReadSkillResponse",
+      "json": "{\"content\":\"aGVsbG8gc2tpbGwK\",\"result\":{\"name\":\"test-skill\",\"description\":\"Does things\",\"source\":\"project\",\"builtin\":true}}"
+    },
+    {
+      "name": "ProjectNeedsInitResponse",
+      "json": "{\"needs_init\":true}"
+    },
+    {
+      "name": "ProjectInitPromptResponse",
+      "json": "{\"prompt\":\"Detected a fresh project. Initialize it?\"}"
+    },
+    {
+      "name": "SessionDirectoryRequest",
+      "json": "{\"directory\":\"/repo/wt\"}"
+    },
+    {
+      "name": "SkillSetDisabledRequest",
+      "json": "{\"name\":\"test-skill\",\"disabled\":true}"
+    }
+  ]
+}

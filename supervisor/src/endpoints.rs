@@ -2023,4 +2023,19 @@ mod tests {
         assert_eq!(status_text(413), "Request Entity Too Large");
         assert_eq!(status_text(999), "");
     }
+
+    #[test]
+    fn v1_endpoint_inventory_matches_go_fixture() {
+        let mut actual: Vec<String> = V1_ENDPOINTS
+            .iter()
+            .map(|e| format!("{} {}", e.method, e.path))
+            .collect();
+        actual.sort();
+        let expected = include_str!("../tests/fixtures/v1_endpoints.txt");
+        assert_eq!(
+            actual.join("\n"),
+            expected.trim_end_matches('\n'),
+            "v1 endpoint inventory drifted from the Go fixture"
+        );
+    }
 }

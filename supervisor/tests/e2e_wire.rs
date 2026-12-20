@@ -3228,6 +3228,47 @@ fn docs_routes_serve_html_redirect_and_openapi() {
 }
 
 #[test]
+fn workspace_routes_never_answer_501() {
+    let mut server = Server::spawn();
+    for e in crush_supervisor::endpoints::V1_ENDPOINTS {
+        if !e.path.starts_with("/v1/workspaces/") {
+            continue;
+        }
+        if e.response == crush_supervisor::endpoints::ResponseKind::Sse {
+            continue;
+        }
+        let path = dummy_workspace_path(e.path);
+        let body = e.request.then_some("{}");
+        let (status, response_body) = http(&server, e.method, &path, body)
+            .unwrap_or_else(|err| panic!("{} {}: {err}", e.method, e.path));
+        assert_ne!(
+            status, 501,
+            "{} {} answered 501: {response_body}",
+            e.method, e.path
+        );
+    }
+    server.shutdown_and_wait();
+}
+
+fn dummy_workspace_path(path: &str) -> String {
+    let mut out = String::new();
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            let name: String = chars.by_ref().take_while(|c| *c != '}').collect();
+            out.push_str(match name.as_str() {
+                "id" => "missing-ws",
+                "sid" => "missing-session",
+                _ => "x",
+            });
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[test]
 fn explicit_server_refuses_idle_shutdown_and_keeps_workspaces() {
     // Go: `crush server` (no CRUSH_SPAWNED_SERVER) disables idle
     // shutdown; both control spellings decline even when idle.
