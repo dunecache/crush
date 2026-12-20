@@ -684,6 +684,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/version", get(handle_version))
         .route("/v1/control", post(handle_control))
         .route("/v1/config", get(get_global_config))
+        .route("/v1/docs", get(get_docs_redirect))
+        .route("/v1/docs/", get(get_docs_html))
+        .route("/v1/docs/openapi.json", get(get_docs_openapi))
         .route(
             "/v1/workspaces",
             get(list_workspaces).post(create_workspace),
@@ -4336,6 +4339,39 @@ async fn handle_health(State(state): State<AppState>) -> Response {
 
 async fn handle_version() -> Json<VersionInfo> {
     Json(VersionInfo::current())
+}
+
+/// `GET /v1/docs`: redirects to the canonical docs page like Go
+/// `handleDocsIndex` (exact path check; `/v1/docs/` is the page).
+async fn get_docs_redirect() -> Response {
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    res.headers_mut().insert(
+        axum::http::header::LOCATION,
+        axum::http::HeaderValue::from_static("/v1/docs/"),
+    );
+    res
+}
+
+/// `GET /v1/docs/`: the self-contained HTML API reference.
+async fn get_docs_html() -> Response {
+    let mut res = Response::new(Body::from(crush_supervisor::docs::render_docs_html()));
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    res
+}
+
+/// `GET /v1/docs/openapi.json`: the OpenAPI 3.2.1 document, raw
+/// serialized body (no extra trailing newline).
+async fn get_docs_openapi() -> Response {
+    let mut res = Response::new(Body::from(crush_supervisor::docs::render_openapi_json()));
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    res
 }
 
 async fn handle_control(State(state): State<AppState>, req: Request) -> Response {

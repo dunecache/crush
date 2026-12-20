@@ -9,6 +9,8 @@ pub mod config_enrich;
 pub mod config_file;
 pub mod config_sync;
 pub mod db;
+pub mod docs;
+pub mod endpoints;
 pub mod events;
 pub mod gate;
 pub mod gitutil;

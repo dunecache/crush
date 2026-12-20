@@ -3136,6 +3136,97 @@ fn workspace_providers_empty_config_is_empty_array() {
     server.shutdown_and_wait();
 }
 
+// --- docs ---
+
+/// Sends a raw GET and returns `(status, response head, body)` so tests
+/// can inspect response headers such as Content-Type and Location.
+fn raw_get(server: &Server, path: &str) -> (u16, String, String) {
+    let mut stream = UnixStream::connect(&server.sock).expect("connect");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .expect("write raw GET request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read raw response");
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn docs_routes_serve_html_redirect_and_openapi() {
+    let mut server = Server::spawn();
+
+    let (status, head, body) = raw_get(&server, "/v1/docs");
+    assert_eq!(status, 301, "docs redirect: {head} {body}");
+    assert!(
+        head.to_ascii_lowercase().contains("location: /v1/docs/"),
+        "Location header: {head}"
+    );
+
+    let (status, head, body) = raw_get(&server, "/v1/docs/");
+    assert_eq!(status, 200, "docs html: {head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: text/html; charset=utf-8"),
+        "html content type: {head}"
+    );
+    assert!(body.contains("<title>Crush API</title>"), "title: {body}");
+    for path in [
+        "/v1/health",
+        "/v1/workspaces/{id}/theme",
+        "/v1/workspaces/{id}/providers",
+        "/v1/workspaces/{id}/events",
+    ] {
+        assert!(body.contains(path), "html missing known path {path}");
+    }
+
+    let (status, head, body) = raw_get(&server, "/v1/docs/openapi.json");
+    assert_eq!(status, 200, "openapi: {head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "json content type: {head}"
+    );
+    assert!(
+        !body.ends_with('\n'),
+        "raw spec body has no trailing newline"
+    );
+    let doc = json(&body);
+    assert_eq!(doc["openapi"], "3.2.1");
+    let paths = doc["paths"].as_object().expect("paths object");
+    let distinct: std::collections::HashSet<&str> = crush_supervisor::endpoints::V1_ENDPOINTS
+        .iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(
+        paths.len(),
+        distinct.len(),
+        "one spec path per distinct path"
+    );
+    let operations: usize = paths
+        .values()
+        .map(|item| item.as_object().expect("path item").len())
+        .sum();
+    assert_eq!(
+        operations,
+        crush_supervisor::endpoints::V1_ENDPOINTS.len(),
+        "one operation per v1 endpoint"
+    );
+
+    let (status, _) = http(&server, "GET", "/v1/not-a-route", None).expect("unknown route");
+    assert_eq!(status, 501, "unknown route hits the 501 fallback");
+    let (status, _) = http(&server, "POST", "/v1/docs/", Some("{}")).expect("wrong method");
+    assert_eq!(status, 501, "wrong method hits the 501 fallback");
+
+    server.shutdown_and_wait();
+}
+
 #[test]
 fn explicit_server_refuses_idle_shutdown_and_keeps_workspaces() {
     // Go: `crush server` (no CRUSH_SPAWNED_SERVER) disables idle
