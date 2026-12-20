@@ -23,8 +23,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::broker::Broker;
 use crate::config_sync::ConfigSnapshot;
 use crate::db::{self, Db, DbPool};
+use crate::events;
 use crate::proto;
 
 /// Typed outcome of one refresh-oauth flight, shared verbatim by
@@ -340,6 +342,9 @@ pub struct Workspace {
     /// tool port; the flag is recorded now so `crush run` attach
     /// matches the Go server contract.
     auto_approved_sessions: HashSet<String>,
+    /// Queued session-directory moves for busy sessions, newest
+    /// destination wins (Go `App.pendingMoves`).
+    pending_moves: Mutex<HashMap<String, String>>,
     /// Config file watcher (file-mode workspaces only): cancelled and
     /// abort-joined in `shutdown` so no task leaks past teardown.
     config_watch: Option<ConfigWatchHandle>,
@@ -679,6 +684,10 @@ pub struct Registry {
     /// Test-only discovery environment override so unit tests do not
     /// read the developer's real home/global config.
     discovery_override: Option<crate::config_file::DiscoveryEnv>,
+    /// Broker used by events originating inside the registry (queued
+    /// session-directory moves). Installed by the server when it
+    /// pairs a registry with its broker.
+    broker: Arc<Mutex<Option<Broker>>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -738,6 +747,7 @@ impl Registry {
             refresh_flights: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
             discovery_override: None,
+            broker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1218,6 +1228,7 @@ impl Registry {
             run_cancels: Vec::new(),
             claim_ended_hooks: Vec::new(),
             auto_approved_sessions: HashSet::new(),
+            pending_moves: Mutex::new(HashMap::new()),
             config_watch: None,
             pinned_models: pinned_models.clone(),
         };
@@ -2519,15 +2530,243 @@ impl Registry {
         Ok(ws.set_host_theme(theme, publish))
     }
 
+    /// Installs the broker used for events originating inside the
+    /// registry (queued session-directory moves). Server construction
+    /// and broker/registry swaps keep this paired with `AppState`'s
+    /// broker so queued moves never publish into a stale broker.
+    pub fn set_broker(&self, broker: Broker) {
+        *self.broker.lock().expect("registry broker mutex poisoned") = Some(broker);
+    }
+
+    fn publish(&self, workspace_id: &str, payload_type: &str, inner_type: &str, value: Value) {
+        let broker = self
+            .broker
+            .lock()
+            .expect("registry broker mutex poisoned")
+            .clone();
+        if let Some(broker) = broker {
+            broker.publish(workspace_id, payload_type, inner_type, value);
+        }
+    }
+
+    /// Remembers a directory move for a busy session, replacing any
+    /// earlier request so the newest destination wins (Go
+    /// `queuePendingMove`).
+    pub fn queue_pending_move(&self, workspace_id: &str, session_id: &str, dir: &str) {
+        if session_id.is_empty() || dir.is_empty() {
+            return;
+        }
+        let inner = self.lock();
+        let Some(ws) = inner.workspaces.get(workspace_id) else {
+            return;
+        };
+        let mut pending = ws.pending_moves.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(session_id.to_string(), dir.to_string());
+    }
+
+    fn peek_pending_move(&self, workspace_id: &str, session_id: &str) -> Option<String> {
+        let inner = self.lock();
+        let ws = inner.workspaces.get(workspace_id)?;
+        let pending = ws.pending_moves.lock().unwrap_or_else(|e| e.into_inner());
+        pending.get(session_id).cloned()
+    }
+
+    fn take_pending_move(&self, workspace_id: &str, session_id: &str) -> Option<String> {
+        let inner = self.lock();
+        let ws = inner.workspaces.get(workspace_id)?;
+        let mut pending = ws.pending_moves.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(session_id)
+    }
+
+    /// Applies a queued move once a session goes idle. If the session
+    /// is still busy (another turn started first), the move stays
+    /// queued; a failure is logged and never propagated (Go
+    /// `applyPendingMove`).
+    pub fn apply_pending_move(&self, workspace_id: &str, session_id: &str) {
+        if self.peek_pending_move(workspace_id, session_id).is_none() {
+            return;
+        }
+        if self.is_session_busy(workspace_id, session_id) {
+            return;
+        }
+        let Some(dir) = self.take_pending_move(workspace_id, session_id) else {
+            return;
+        };
+        if let Err(err) = self.move_session_directory(workspace_id, session_id, &dir) {
+            eprintln!(
+                "Failed to apply queued session move: session_id={session_id} directory={dir} error={err}"
+            );
+        }
+    }
+
+    fn read_session_row(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<db::Session, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.get_session(session_id)
+                .map_err(|e| RegistryError::Db(e.to_string()))?
+                .ok_or_else(|| RegistryError::Db("sql: no rows in result set".to_string()))
+        })
+    }
+
+    /// Moves one session to `requested` (empty means the workspace
+    /// base directory), queuing the move while the session is busy
+    /// (Go `SetSessionDirectory`). Returns the current session row.
+    pub fn set_session_directory(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        requested: &str,
+    ) -> Result<db::Session, RegistryError> {
+        let base = self.workspace_base_dir(workspace_id)?;
+        let dir = if requested.is_empty() {
+            base.clone()
+        } else {
+            requested.to_string()
+        };
+        let abs = absolute_clean(&dir).map_err(|e| {
+            RegistryError::Config(format!(
+                "resolving session directory {}: {e}",
+                crate::gate::go_quote(&dir)
+            ))
+        })?;
+        let abs_str = abs.to_string_lossy().into_owned();
+        let current = self.read_session_row(workspace_id, session_id)?;
+        let current_dir = current
+            .directory
+            .clone()
+            .filter(|d| !d.is_empty())
+            .unwrap_or(base);
+        if same_dir(&current_dir, &abs_str) {
+            return Ok(current);
+        }
+        if self.is_session_busy(workspace_id, session_id) {
+            self.queue_pending_move(workspace_id, session_id, &abs_str);
+            // Close the idle-transition race: if the turn finished
+            // between the probe and the enqueue, apply it now.
+            if !self.is_session_busy(workspace_id, session_id) {
+                self.apply_pending_move(workspace_id, session_id);
+            }
+            return self.read_session_row(workspace_id, session_id);
+        }
+        self.move_session_directory(workspace_id, session_id, &abs_str)
+    }
+
+    /// Updates the session row and records the switch as a hidden
+    /// user message for the model; publishes the session updated and
+    /// message created events (Go `moveSessionDirectory` +
+    /// `recordDirectorySwitch`).
+    fn move_session_directory(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        dir: &str,
+    ) -> Result<db::Session, RegistryError> {
+        let base = self.workspace_base_dir(workspace_id)?;
+        let (updated, hidden_message) = self.with_db(workspace_id, |db| {
+            let previous = db
+                .get_session(session_id)
+                .map_err(|e| RegistryError::Db(e.to_string()))?
+                .ok_or_else(|| RegistryError::Db("sql: no rows in result set".to_string()))?;
+            let previous_dir = previous
+                .directory
+                .clone()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| base.clone());
+            let updated = db
+                .set_session_directory(session_id, dir)
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+            let new_dir = updated.directory.clone().unwrap_or_default();
+            let hidden = if !same_dir(&previous_dir, &new_dir) {
+                let text = format!(
+                    "<system_reminder>The session working directory changed to {new_dir}. File and shell tools now operate there; use paths relative to this directory.</system_reminder>"
+                );
+                let parts = vec![
+                    proto::ContentPart::Text(proto::TextContent {
+                        text,
+                        hidden: true,
+                    }),
+                    proto::ContentPart::Finish(proto::Finish {
+                        reason: "stop".to_string(),
+                        time: 0,
+                        message: String::new(),
+                        details: String::new(),
+                    }),
+                ];
+                let parts_json = serde_json::to_string(&parts)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                let params = db::CreateMessageParams {
+                    id: new_uuid(),
+                    session_id: session_id.to_string(),
+                    role: "user".to_string(),
+                    parts: parts_json,
+                    model: None,
+                    model_name: None,
+                    provider: None,
+                    is_summary_message: 0,
+                };
+                match db.create_message(&params) {
+                    Ok(row) => Some(message_row_to_proto(row)),
+                    Err(err) => {
+                        eprintln!(
+                            "Failed to record session directory switch: session_id={session_id} directory={new_dir} error={err}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Ok((updated, hidden))
+        })?;
+        if let Ok(value) = serde_json::to_value(session_row_to_proto(&updated)) {
+            self.publish(
+                workspace_id,
+                events::payload_type::SESSION,
+                events::event_type::UPDATED,
+                value,
+            );
+        }
+        if let Some(message) = hidden_message
+            && let Ok(value) = serde_json::to_value(&message)
+        {
+            self.publish(
+                workspace_id,
+                events::payload_type::MESSAGE,
+                events::event_type::CREATED,
+                value,
+            );
+        }
+        self.read_session_row(workspace_id, session_id)
+    }
+
+    fn workspace_base_dir(&self, workspace_id: &str) -> Result<String, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.resolved_path.clone())
+    }
+
     /// Mirrors one session's busy state into the probe set. Called
     /// by the workspace's run supervisor whenever its active or
-    /// accepted counts change; a no-op for unknown workspaces.
+    /// accepted counts change; a no-op for unknown workspaces. The
+    /// busy-to-idle transition applies any queued directory move.
     pub fn set_session_busy(&self, workspace_id: &str, session_id: &str, busy: bool) {
-        let mut set = self.session_busy.lock().expect("busy probe mutex poisoned");
-        if busy {
-            set.insert((workspace_id.to_string(), session_id.to_string()));
-        } else {
-            set.remove(&(workspace_id.to_string(), session_id.to_string()));
+        let became_idle = {
+            let mut set = self.session_busy.lock().expect("busy probe mutex poisoned");
+            if busy {
+                set.insert((workspace_id.to_string(), session_id.to_string()));
+                false
+            } else {
+                set.remove(&(workspace_id.to_string(), session_id.to_string()))
+            }
+        };
+        if became_idle {
+            self.apply_pending_move(workspace_id, session_id);
         }
     }
 
@@ -2810,6 +3049,75 @@ fn fill_random(buf: &mut [u8]) {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         *b = (seed >> 56) as u8;
+    }
+}
+
+/// Resolves `path` to a lexically cleaned absolute path (Go
+/// `filepath.Abs` + `filepath.Clean`).
+fn absolute_clean(path: &str) -> Result<PathBuf, String> {
+    let p = Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(p)
+    };
+    Ok(clean_lexically(&abs))
+}
+
+fn lexical_canonical(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    match absolute_clean(path) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => clean_lexically(Path::new(path))
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// Compares two directory paths lexically (Go `sameDir`).
+fn same_dir(a: &str, b: &str) -> bool {
+    lexical_canonical(a) == lexical_canonical(b)
+}
+
+fn session_row_to_proto(s: &db::Session) -> proto::Session {
+    proto::Session {
+        id: s.id.clone(),
+        parent_session_id: s.parent_session_id.clone().unwrap_or_default(),
+        title: s.title.clone(),
+        message_count: s.message_count,
+        prompt_tokens: s.prompt_tokens,
+        completion_tokens: s.completion_tokens,
+        estimated_usage: false,
+        summary_message_id: s.summary_message_id.clone().unwrap_or_default(),
+        cost: s.cost,
+        channel: s.channel.clone().unwrap_or_default(),
+        directory: s.directory.clone().unwrap_or_default(),
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+        is_busy: false,
+        attached_clients: 0,
+    }
+}
+
+fn message_row_to_proto(m: db::Message) -> proto::Message {
+    let parts: Vec<proto::ContentPart> = serde_json::from_str(&m.parts).unwrap_or_default();
+    proto::Message {
+        id: m.id,
+        role: m.role,
+        session_id: m.session_id,
+        parts,
+        model: m.model.unwrap_or_default(),
+        model_name: m.model_name.unwrap_or_default(),
+        provider: m.provider.unwrap_or_default(),
+        prism_model_id: m.prism_model_id.unwrap_or_default(),
+        prism_model_name: m.prism_model_name.unwrap_or_default(),
+        prism_hypercredit_savings: m.prism_hypercredit_savings,
+        prism_dollar_savings: m.prism_dollar_savings,
+        created_at: m.created_at,
+        updated_at: m.updated_at,
+        is_summary_message: m.is_summary_message != 0,
     }
 }
 
@@ -4057,6 +4365,7 @@ mod tests {
                 run_cancels: Vec::new(),
                 claim_ended_hooks: Vec::new(),
                 auto_approved_sessions: HashSet::new(),
+                pending_moves: Mutex::new(HashMap::new()),
                 config_watch: None,
                 pinned_models: Arc::new(Mutex::new(HashMap::new())),
             };
@@ -4229,5 +4538,191 @@ mod tests {
         assert_eq!(read_token(&registry), None);
         registry.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn session_dir_fixture(tag: &str) -> (Registry, proto::Workspace, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "crush-sup-sessdir-{}-{tag}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&root).expect("create session dir temp");
+        let registry = Registry::new_isolated(root.clone());
+        let ws = registry
+            .create(proto::Workspace {
+                path: root.display().to_string(),
+                client_id: LIFECYCLE_CLIENT.to_string(),
+                ..Default::default()
+            })
+            .expect("create session dir workspace");
+        registry
+            .with_db(&ws.id, |db| {
+                db.create_session(&db::CreateSessionParams::new("s1", "T"))
+                    .map_err(|e| RegistryError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .expect("insert session");
+        (registry, ws, root)
+    }
+
+    #[test]
+    fn pending_move_newest_wins_applies_on_idle_and_clears() {
+        let (registry, ws, root) = session_dir_fixture("pending");
+        let other1 = root.join("other1");
+        let other2 = root.join("other2");
+        std::fs::create_dir_all(&other1).expect("create other1");
+        std::fs::create_dir_all(&other2).expect("create other2");
+        let other1_str = other1.display().to_string();
+        let other2_str = other2.display().to_string();
+        let base = registry.workspace_path(&ws.id).expect("base");
+
+        registry.set_session_busy(&ws.id, "s1", true);
+        registry.queue_pending_move(&ws.id, "s1", &other1_str);
+        registry.queue_pending_move(&ws.id, "s1", &other2_str);
+        assert_eq!(
+            registry.peek_pending_move(&ws.id, "s1").as_deref(),
+            Some(other2_str.as_str()),
+            "newest queued move wins"
+        );
+
+        // Still busy: apply leaves the move queued and the row alone.
+        registry.apply_pending_move(&ws.id, "s1");
+        assert_eq!(
+            registry.peek_pending_move(&ws.id, "s1").as_deref(),
+            Some(other2_str.as_str()),
+            "busy session keeps its queued move"
+        );
+        let before = registry
+            .read_session_row(&ws.id, "s1")
+            .expect("read session before move");
+        assert_eq!(
+            before.directory.as_deref(),
+            None,
+            "no move while busy: {before:?}"
+        );
+
+        // Idle transition applies the queued move and clears it.
+        registry.set_session_busy(&ws.id, "s1", false);
+        assert_eq!(
+            registry.peek_pending_move(&ws.id, "s1"),
+            None,
+            "queued move is cleared after applying"
+        );
+        let after = registry
+            .read_session_row(&ws.id, "s1")
+            .expect("read session after move");
+        assert_eq!(
+            after.directory.as_deref(),
+            Some(other2_str.as_str()),
+            "queued destination applied"
+        );
+        let messages = registry
+            .with_db(&ws.id, |db| {
+                db.list_messages("s1")
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            })
+            .expect("list messages");
+        assert_eq!(messages.len(), 1, "one hidden switch message");
+        let expected = format!(
+            "<system_reminder>The session working directory changed to {other2_str}. File and shell tools now operate there; use paths relative to this directory.</system_reminder>"
+        );
+        let parts: Vec<proto::ContentPart> =
+            serde_json::from_str(&messages[0].parts).expect("message parts parse");
+        assert_eq!(
+            parts,
+            vec![
+                proto::ContentPart::Text(proto::TextContent {
+                    text: expected,
+                    hidden: true,
+                }),
+                proto::ContentPart::Finish(proto::Finish {
+                    reason: "stop".to_string(),
+                    time: 0,
+                    message: String::new(),
+                    details: String::new(),
+                }),
+            ]
+        );
+        assert_eq!(messages[0].role, "user");
+
+        // A second apply after the queue was taken is a no-op.
+        registry.apply_pending_move(&ws.id, "s1");
+        let messages_after = registry
+            .with_db(&ws.id, |db| {
+                db.list_messages("s1")
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            })
+            .expect("list messages after second apply");
+        assert_eq!(messages_after.len(), 1, "no extra message on no-op apply");
+        assert_ne!(
+            base.display().to_string(),
+            other2_str,
+            "fixture dirs differ"
+        );
+
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_session_directory_same_dir_noop_unknown_and_reset() {
+        let (registry, ws, root) = session_dir_fixture("move");
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).expect("create other");
+        let other_str = other.display().to_string();
+        let base = registry.workspace_path(&ws.id).expect("base");
+        let base_str = base.display().to_string();
+
+        // Same as the effective base directory: no write, no message.
+        let same = registry
+            .set_session_directory(&ws.id, "s1", "")
+            .expect("same-dir reset");
+        assert_eq!(same.directory.as_deref(), None, "no write on same dir");
+        let count_messages = || {
+            registry
+                .with_db(&ws.id, |db| {
+                    db.list_messages("s1")
+                        .map_err(|e| RegistryError::Db(e.to_string()))
+                })
+                .expect("list messages")
+                .len()
+        };
+        assert_eq!(count_messages(), 0, "same dir records no message");
+
+        // Unknown session yields Go's exact DB error.
+        let err = registry
+            .set_session_directory(&ws.id, "missing", &other_str)
+            .expect_err("unknown session must fail");
+        assert_eq!(err.to_string(), "sql: no rows in result set");
+
+        // Unknown workspace yields NotFound.
+        let err = registry
+            .set_session_directory("nope", "s1", &other_str)
+            .expect_err("unknown workspace must fail");
+        assert!(matches!(err, RegistryError::NotFound), "{err:?}");
+
+        // Move to another absolute directory.
+        let moved = registry
+            .set_session_directory(&ws.id, "s1", &other_str)
+            .expect("move session");
+        assert_eq!(moved.directory.as_deref(), Some(other_str.as_str()));
+        assert_eq!(count_messages(), 1);
+
+        // Repeating the same target is a no-op.
+        let again = registry
+            .set_session_directory(&ws.id, "s1", &other_str)
+            .expect("same target again");
+        assert_eq!(again.directory.as_deref(), Some(other_str.as_str()));
+        assert_eq!(count_messages(), 1, "same target records no new message");
+
+        // Empty destination resets to the workspace base directory.
+        let reset = registry
+            .set_session_directory(&ws.id, "s1", "")
+            .expect("reset to base");
+        assert_eq!(reset.directory.as_deref(), Some(base_str.as_str()));
+        assert_eq!(count_messages(), 2, "reset records a second message");
+
+        registry.shutdown_all();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

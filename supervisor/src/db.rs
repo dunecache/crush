@@ -1033,6 +1033,26 @@ impl Db {
         Ok(())
     }
 
+    /// Updates only a session's working directory and returns the
+    /// updated row. A missing session maps to Go's exact
+    /// `sql: no rows in result set` error text.
+    pub fn set_session_directory(
+        &self,
+        session_id: &str,
+        directory: &str,
+    ) -> Result<Session, DbError> {
+        let sql =
+            format!("UPDATE sessions SET directory = ? WHERE id = ? RETURNING {SESSION_COLUMNS}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        match stmt.query_row(params![directory, session_id], Session::from_row) {
+            Ok(session) => Ok(session),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(DbError::Message("sql: no rows in result set".to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn create_message(&self, p: &CreateMessageParams) -> Result<Message, DbError> {
         let sql = format!(
             "INSERT INTO messages (id, session_id, role, parts, model, model_name, provider, is_summary_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'), strftime('%s', 'now')) RETURNING {MESSAGE_COLUMNS}"
@@ -1332,6 +1352,33 @@ mod tests {
         db.set_skill_disabled("a", true, true).unwrap();
         assert_eq!(db.list_skills_disabled().unwrap(), ["a"]);
         assert!(db.list_skills_enabled().unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_session_directory_updates_only_directory_and_errors_like_go() {
+        let (db, dir) = temp_db("set-session-dir");
+        let created = db
+            .create_session(&CreateSessionParams::new("s1", "title"))
+            .expect("create session");
+        assert_eq!(created.directory, None);
+
+        let moved = db
+            .set_session_directory("s1", "/repo/wt")
+            .expect("set directory");
+        assert_eq!(moved.id, "s1");
+        assert_eq!(moved.title, "title");
+        assert_eq!(moved.directory.as_deref(), Some("/repo/wt"));
+        assert_eq!(moved.message_count, created.message_count);
+        assert_eq!(moved.created_at, created.created_at);
+        assert!(moved.updated_at >= created.updated_at);
+
+        let missing = db
+            .set_session_directory("missing", "/repo/wt")
+            .expect_err("missing session must error");
+        assert_eq!(missing.to_string(), "sql: no rows in result set");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

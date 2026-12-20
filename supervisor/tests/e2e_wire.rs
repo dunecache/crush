@@ -7393,6 +7393,192 @@ fn mcp_toggles_config_start_and_repository_disabled() {
     server.shutdown_and_wait();
 }
 
+// --- session directory ---
+
+#[test]
+fn session_directory_move_records_hidden_message_and_publishes_events() {
+    let mut server = Server::spawn();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let base = std::fs::canonicalize(&server.data_dir)
+        .expect("canonical workspace base")
+        .display()
+        .to_string();
+
+    let sid = create_session(&server, &ws_id);
+    let session_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}");
+    let dir_path = format!("{session_path}/directory");
+    let (status, body) = http(&server, "GET", &session_path, None).expect("get session");
+    assert_eq!(status, 200, "get session: {body}");
+    assert_eq!(
+        json(&body)["directory"],
+        base,
+        "new session defaults to the workspace base: {body}"
+    );
+
+    let other = wire_temp_dir("sessdir-other");
+    let other_str = other.display().to_string();
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/current-session?client_id={CLIENT_ID}"),
+        Some(&format!(r#"{{"session_id":{sid:?}}}"#)),
+    )
+    .expect("report current session");
+    assert_eq!(status, 200, "report current session: {body}");
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        &dir_path,
+        Some(&format!(r#"{{"directory":{other_str:?}}}"#)),
+    )
+    .expect("move session");
+    assert_eq!(status, 200, "move session: {status} {body}");
+    let moved = json(&body);
+    assert_eq!(moved["directory"], other_str, "moved directory: {body}");
+    assert_eq!(moved["is_busy"], false, "move is not busy: {body}");
+    assert_eq!(
+        moved["attached_clients"], 1,
+        "attached SSE client counted: {body}"
+    );
+
+    // The move is persisted and visible on a fresh read.
+    let (status, body) = http(&server, "GET", &session_path, None).expect("get moved session");
+    assert_eq!(status, 200, "get moved session: {body}");
+    assert_eq!(json(&body)["directory"], other_str, "{body}");
+
+    // A hidden user message records the switch for the model.
+    let expected = format!(
+        "<system_reminder>The session working directory changed to {other_str}. File and shell tools now operate there; use paths relative to this directory.</system_reminder>"
+    );
+    let messages_path = format!("{session_path}/messages");
+    let (status, body) = http(&server, "GET", &messages_path, None).expect("get messages");
+    assert_eq!(status, 200, "get messages: {body}");
+    let messages = json(&body);
+    assert_eq!(
+        messages.as_array().map(Vec::len),
+        Some(1),
+        "one hidden switch message: {body}"
+    );
+    assert_eq!(messages[0]["role"], "user", "{body}");
+    assert_eq!(messages[0]["parts"][0]["type"], "text", "{body}");
+    assert_eq!(messages[0]["parts"][0]["data"]["text"], expected, "{body}");
+    assert_eq!(
+        messages[0]["parts"][0]["data"]["hidden"], true,
+        "switch message is hidden: {body}"
+    );
+    assert_eq!(messages[0]["parts"][1]["type"], "finish", "{body}");
+    assert_eq!(messages[0]["parts"][1]["data"]["reason"], "stop", "{body}");
+
+    // The attached client sees the session update and message create.
+    let frames = read_frames_until(&mut sse, Duration::from_secs(5), |frames| {
+        frames.iter().any(|f| {
+            f["type"] == "session"
+                && f["payload"]["type"] == "updated"
+                && f["payload"]["payload"]["directory"] == other_str
+        }) && frames
+            .iter()
+            .any(|f| f["type"] == "message" && f["payload"]["type"] == "created")
+    });
+    let session_ev = frames
+        .iter()
+        .find(|f| f["type"] == "session" && f["payload"]["type"] == "updated")
+        .expect("session updated event");
+    assert_eq!(session_ev["payload"]["payload"]["id"], sid, "{session_ev}");
+    let message_ev = frames
+        .iter()
+        .find(|f| f["type"] == "message" && f["payload"]["type"] == "created")
+        .expect("message created event");
+    assert_eq!(
+        message_ev["payload"]["payload"]["role"], "user",
+        "{message_ev}"
+    );
+    assert_eq!(
+        message_ev["payload"]["payload"]["parts"][0]["data"]["text"], expected,
+        "{message_ev}"
+    );
+    assert_eq!(
+        message_ev["payload"]["payload"]["parts"][0]["data"]["hidden"], true,
+        "{message_ev}"
+    );
+
+    // An empty directory resets the session to the workspace base.
+    let (status, body) = http(&server, "POST", &dir_path, Some(r#"{"directory":""}"#))
+        .expect("reset session directory");
+    assert_eq!(status, 200, "reset session directory: {status} {body}");
+    assert_eq!(json(&body)["directory"], base, "reset directory: {body}");
+    let (status, body) = http(&server, "GET", &messages_path, None).expect("get reset messages");
+    assert_eq!(status, 200, "get reset messages: {body}");
+    let messages = json(&body);
+    assert_eq!(
+        messages.as_array().map(Vec::len),
+        Some(2),
+        "reset records a second switch message: {body}"
+    );
+    let reset_expected = format!(
+        "<system_reminder>The session working directory changed to {base}. File and shell tools now operate there; use paths relative to this directory.</system_reminder>"
+    );
+    assert_eq!(
+        messages[1]["parts"][0]["data"]["text"], reset_expected,
+        "{body}"
+    );
+
+    // Repeating the same directory is a no-op: no new message.
+    let (status, body) = http(&server, "POST", &dir_path, Some(r#"{"directory":""}"#))
+        .expect("repeat session directory");
+    assert_eq!(status, 200, "repeat same directory: {status} {body}");
+    assert_eq!(json(&body)["directory"], base, "{body}");
+    assert_eq!(
+        json(&body)["message_count"],
+        2,
+        "same directory records no message: {body}"
+    );
+
+    // Error parity: unknown session, unknown workspace, malformed body.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/sessions/nope/directory"),
+        Some(&format!(r#"{{"directory":{other_str:?}}}"#)),
+    )
+    .expect("unknown session move");
+    assert_eq!(status, 500, "unknown session must be 500: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "sql: no rows in result set",
+        "unknown session error: {body}"
+    );
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/nope/sessions/{sid}/directory"),
+        Some(&format!(r#"{{"directory":{other_str:?}}}"#)),
+    )
+    .expect("unknown workspace move");
+    assert_eq!(status, 404, "unknown workspace must be 404: {body}");
+    let (status, body) =
+        http(&server, "POST", &dir_path, Some("{")).expect("malformed directory move");
+    assert_eq!(status, 400, "malformed body must be 400: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "failed to decode request",
+        "malformed body error: {body}"
+    );
+
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(&other);
+    server.shutdown_and_wait();
+}
+
 // --- git branch ---
 
 fn wire_temp_dir(tag: &str) -> PathBuf {

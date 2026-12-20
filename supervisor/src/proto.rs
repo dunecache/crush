@@ -1414,6 +1414,15 @@ pub struct WorktreeCreateRequest {
     pub name: String,
 }
 
+/// Request body for moving a session to another directory. Mirrors
+/// Go `proto.SessionDirectoryRequest`; an empty directory moves the
+/// session back to the workspace base directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDirectoryRequest {
+    #[serde(default)]
+    pub directory: String,
+}
+
 /// Response carrying a newly created worktree's directory. Mirrors Go
 /// `proto.WorktreeCreateResponse`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

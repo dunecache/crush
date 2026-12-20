@@ -184,8 +184,9 @@ impl AppState {
     }
 
     fn for_network_data_dir(network: &str, addr: &str, data_dir: PathBuf) -> Self {
-        let registry = Registry::new(data_dir);
         let broker = Broker::new();
+        let registry = Registry::new(data_dir);
+        registry.set_broker(broker.clone());
         AppState {
             inner: Arc::new(AppStateInner {
                 closing: AtomicBool::new(false),
@@ -225,7 +226,9 @@ impl AppState {
     /// `CRUSH_SPAWNED_SERVER`), keeping headless work hosted.
     pub fn explicit_for_host_with_data_dir(host: &Host, data_dir: PathBuf) -> Self {
         let mut state = Self::for_host_with_data_dir(host, data_dir);
-        state.registry = Registry::explicit(state.registry.data_dir().to_path_buf());
+        let registry = Registry::explicit(state.registry.data_dir().to_path_buf());
+        registry.set_broker(state.broker.clone());
+        state.registry = registry;
         state.rebuild_login_flows();
         state
     }
@@ -241,6 +244,7 @@ impl AppState {
     /// Creates state with an explicit registry (tests, embeddings).
     #[allow(dead_code)]
     pub fn with_registry(mut self, registry: Registry) -> Self {
+        registry.set_broker(self.broker.clone());
         self.registry = registry;
         self.rebuild_login_flows();
         self
@@ -250,6 +254,7 @@ impl AppState {
     #[allow(dead_code)]
     pub fn with_broker(mut self, broker: Broker) -> Self {
         self.broker = broker;
+        self.registry.set_broker(self.broker.clone());
         self.rebuild_login_flows();
         self
     }
@@ -782,6 +787,10 @@ pub fn router(state: AppState) -> Router {
             get(get_session_handler)
                 .put(put_session_handler)
                 .delete(delete_session_handler),
+        )
+        .route(
+            "/v1/workspaces/{id}/sessions/{session_id}/directory",
+            post(post_workspace_session_directory),
         )
         .route(
             "/v1/workspaces/{id}/sessions/{session_id}/messages",
@@ -2940,6 +2949,14 @@ async fn create_session_handler(
     } else {
         body.id.clone()
     };
+    let directory = if body.directory.is_empty() {
+        match state.registry.workspace_path(&id) {
+            Ok(base) => base.display().to_string(),
+            Err(e) => return registry_err_response(e),
+        }
+    } else {
+        body.directory.clone()
+    };
     let params = CreateSessionParams {
         id: sid.clone(),
         parent_session_id: if body.parent_session_id.is_empty() {
@@ -2952,11 +2969,7 @@ async fn create_session_handler(
         prompt_tokens: body.prompt_tokens,
         completion_tokens: body.completion_tokens,
         cost: body.cost,
-        directory: if body.directory.is_empty() {
-            None
-        } else {
-            Some(body.directory.clone())
-        },
+        directory: Some(directory),
     };
     let result = state.registry.with_db(&id, |db| {
         db.create_session(&params)
@@ -3049,6 +3062,30 @@ async fn put_session_handler(
             .map_err(|e| RegistryError::Db(e.to_string()))
     });
     match result {
+        Ok(s) => {
+            let (busy, attached) = state.registry.session_flags(&id, &s.id);
+            json_response(StatusCode::OK, &db_session_to_proto(&s, busy, attached))
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn post_workspace_session_directory(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let body: proto::SessionDirectoryRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state
+        .registry
+        .set_session_directory(&id, &session_id, &body.directory)
+    {
         Ok(s) => {
             let (busy, attached) = state.registry.session_flags(&id, &s.id);
             json_response(StatusCode::OK, &db_session_to_proto(&s, busy, attached))
