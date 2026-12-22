@@ -25,7 +25,9 @@
 //!   performed.
 
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -1108,6 +1110,969 @@ pub(crate) fn run_http_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send 
         .expect("blocking Google HTTP worker thread panicked")
 }
 
+fn is_workforce_audience(audience: &str) -> bool {
+    let prefix = "//iam.googleapis.com/locations/";
+    let mut rest = audience;
+    while let Some(index) = rest.find(prefix) {
+        let after_prefix = &rest[index + prefix.len()..];
+        if let Some(slash) = after_prefix.find('/')
+            && slash > 0
+            && after_prefix[slash..].starts_with("/workforcePools/")
+        {
+            return true;
+        }
+        rest = after_prefix;
+    }
+    false
+}
+
+/// Validates required external-account fields and credential-source presence.
+pub fn external_account_validate(cred: &ExternalAccountFields) -> Result<(), String> {
+    if cred.audience.is_empty() {
+        return Err("oauth2/google/externalaccount: Audience must be set".to_string());
+    }
+    if cred.subject_token_type.is_empty() {
+        return Err("oauth2/google/externalaccount: Subject token type must be set".to_string());
+    }
+    if !cred.workforce_pool_user_project.is_empty() && !is_workforce_audience(&cred.audience) {
+        return Err(
+            "oauth2/google/externalaccount: Workforce pool user project should not be set for non-workforce pool credentials"
+                .to_string(),
+        );
+    }
+    let source = &cred.credential_source;
+    let has_source = !source.file.is_empty()
+        || !source.url.is_empty()
+        || source.executable.is_some()
+        || !source.environment_id.is_empty()
+        || cred.aws_credential_source.is_some();
+    if !has_source {
+        return Err(
+            "oauth2/google/externalaccount: One of CredentialSource, SubjectTokenSupplier, or AwsSecurityCredentialsSupplier must be set"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_source_token(raw: &str, format: &SourceFormat) -> Result<String, String> {
+    match format.r#type.as_str() {
+        "json" => {
+            let value: Value = serde_json::from_str(raw).map_err(|err| {
+                format!(
+                    "oauth2/google/externalaccount: failed to unmarshal subject token file: {err}"
+                )
+            })?;
+            let Some(object) = value.as_object() else {
+                return Err(
+                    "oauth2/google/externalaccount: failed to unmarshal subject token file: expected a JSON object"
+                        .to_string(),
+                );
+            };
+            let Some(field) = object.get(&format.subject_token_field_name) else {
+                return Err(
+                    "oauth2/google/externalaccount: provided subject_token_field_name not found in credentials"
+                        .to_string(),
+                );
+            };
+            let Value::String(token) = field else {
+                return Err(
+                    "oauth2/google/externalaccount: improperly formatted subject token".to_string(),
+                );
+            };
+            Ok(token.clone())
+        }
+        "text" | "" => Ok(raw.trim().to_string()),
+        _ => Err(
+            "oauth2/google/externalaccount: invalid credential_source file format type".to_string(),
+        ),
+    }
+}
+
+fn file_source_token(source: &CredentialSource) -> Result<String, String> {
+    let path = &source.file;
+    let mut file = std::fs::File::open(path).map_err(|_| {
+        format!("oauth2/google/externalaccount: failed to open credential file {path:?}")
+    })?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(ADC_METADATA_BODY_CAP as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            format!("oauth2/google/externalaccount: failed to read credential file: {err}")
+        })?;
+    let raw = String::from_utf8_lossy(&bytes);
+    parse_source_token(raw.as_ref(), &source.format)
+}
+
+fn url_source_token(source: &CredentialSource, http: &dyn GoogleHttp) -> Result<String, String> {
+    let request = HttpRequest {
+        method: "GET",
+        url: source.url.clone(),
+        headers: source.format.headers.clone(),
+        body: None,
+        timeout: Duration::from_secs(PRODUCTION_HTTP_TIMEOUT_SECS),
+        max_body: ADC_METADATA_BODY_CAP,
+    };
+    let response = http.send(&request).map_err(|err| {
+        if err.contains("response body") {
+            format!(
+                "oauth2/google/externalaccount: invalid body in subject token URL query: {err}"
+            )
+        } else {
+            format!(
+                "oauth2/google/externalaccount: invalid response when retrieving subject token: {err}"
+            )
+        }
+    })?;
+    if response.body.len() > ADC_METADATA_BODY_CAP {
+        return Err(format!(
+            "oauth2/google/externalaccount: invalid body in subject token URL query: response body exceeded {ADC_METADATA_BODY_CAP} bytes"
+        ));
+    }
+    if !(200..=299).contains(&response.status) {
+        let status = response.status;
+        let body = String::from_utf8_lossy(&response.body);
+        return Err(format!(
+            "oauth2/google/externalaccount: status code {status}: {body}"
+        ));
+    }
+    let raw = String::from_utf8_lossy(&response.body);
+    parse_source_token(raw.as_ref(), &source.format)
+}
+
+/// Parses an RFC3339 timestamp (`Z` or `±HH:MM`, optional fractional
+/// seconds) into Unix seconds.
+pub fn parse_rfc3339_unix(input: &str) -> Result<i64, String> {
+    let bytes = input.as_bytes();
+    let invalid = || "invalid RFC3339 timestamp".to_string();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(invalid());
+    }
+    let digits = |start: usize, len: usize| -> Result<i64, String> {
+        let mut value = 0_i64;
+        for byte in &bytes[start..start + len] {
+            if !byte.is_ascii_digit() {
+                return Err(invalid());
+            }
+            value = value * 10 + i64::from(*byte - b'0');
+        }
+        Ok(value)
+    };
+    let year = digits(0, 4)?;
+    let month = digits(5, 2)?;
+    let day = digits(8, 2)?;
+    let hour = digits(11, 2)?;
+    let minute = digits(14, 2)?;
+    let second = digits(17, 2)?;
+    let mut index = 19;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == fraction_start {
+            return Err(invalid());
+        }
+    }
+    let offset_seconds = match bytes.get(index) {
+        Some(b'Z') => {
+            index += 1;
+            0_i64
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            if bytes.len() != index + 6 || bytes[index + 3] != b':' {
+                return Err(invalid());
+            }
+            let offset_hour = digits(index + 1, 2)?;
+            let offset_minute = digits(index + 4, 2)?;
+            if offset_hour > 23 || offset_minute > 59 {
+                return Err(invalid());
+            }
+            let seconds = offset_hour * 3600 + offset_minute * 60;
+            index += 6;
+            if *sign == b'+' { seconds } else { -seconds }
+        }
+        _ => return Err(invalid()),
+    };
+    if index != bytes.len() || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59
+    {
+        return Err(invalid());
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(invalid());
+    }
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Ok(days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds)
+}
+
+fn executable_timeout(exec: &ExecutableSource) -> Result<Duration, String> {
+    if exec.command.trim().is_empty() {
+        return Err(
+            "oauth2/google/externalaccount: missing `command` field — executable command must be provided"
+                .to_string(),
+        );
+    }
+    let timeout_millis = if exec.timeout_millis == 0 {
+        30_000
+    } else {
+        exec.timeout_millis
+    };
+    if !(5_000..=120_000).contains(&timeout_millis) {
+        return Err(
+            "oauth2/google/externalaccount: invalid `timeout_millis` field — executable timeout must be between 5 and 120 seconds"
+                .to_string(),
+        );
+    }
+    Ok(Duration::from_millis(timeout_millis as u64))
+}
+
+fn impersonated_email(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://iamcredentials.")?;
+    let marker = "/v1/projects/-/serviceAccounts/";
+    let marker_index = rest.find(marker)?;
+    if marker_index == 0 {
+        return None;
+    }
+    let after_marker = &rest[marker_index + marker.len()..];
+    let suffix = ":generateAccessToken";
+    let suffix_index = after_marker.find(suffix)?;
+    let email = &after_marker[..suffix_index];
+    email.contains('@').then_some(email)
+}
+
+fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    bytes
+}
+
+fn read_executable_cache(exec: &ExecutableSource, now: i64) -> Result<Option<String>, String> {
+    if exec.output_file.is_empty() {
+        return Ok(None);
+    }
+    let Ok(file) = std::fs::File::open(&exec.output_file) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(ADC_METADATA_BODY_CAP as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.is_empty()
+    {
+        return Ok(None);
+    }
+    let raw = String::from_utf8_lossy(&bytes);
+    match parse_executable_response_inner(&raw, "output file", true, now) {
+        Ok(token) => Ok(Some(token.access_token)),
+        Err(error) if error.non_cacheable => Ok(None),
+        Err(error) => Err(error.message),
+    }
+}
+
+fn exec_source_token_with_context(
+    exec: &ExecutableSource,
+    now: i64,
+    audience: &str,
+    subject_token_type: &str,
+    impersonation_url: &str,
+) -> Result<String, String> {
+    let timeout = executable_timeout(exec)?;
+    if let Some(token) = read_executable_cache(exec, now)? {
+        return Ok(token);
+    }
+    if std::env::var("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return Err(
+            "oauth2/google/externalaccount: executables need to be explicitly allowed (set GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES to '1') to run"
+                .to_string(),
+        );
+    }
+    let mut parts = exec.command.split_whitespace();
+    let program = parts.next().ok_or_else(|| {
+        "oauth2/google/externalaccount: missing `command` field — executable command must be provided"
+            .to_string()
+    })?;
+    let mut command = Command::new(program);
+    command.args(parts);
+    command
+        .env("GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE", audience)
+        .env("GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE", subject_token_type)
+        .env("GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE", "0");
+    if let Some(email) = impersonated_email(impersonation_url) {
+        command.env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", email);
+    }
+    if !exec.output_file.is_empty() {
+        command.env("GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE", &exec.output_file);
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            format!("oauth2/google/externalaccount: executable command failed: {err}")
+        })?;
+    let stdout_reader = std::thread::spawn({
+        let pipe = child.stdout.take();
+        move || read_pipe(pipe)
+    });
+    let stderr_reader = std::thread::spawn({
+        let pipe = child.stderr.take();
+        move || read_pipe(pipe)
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(
+                        "oauth2/google/externalaccount: executable command failed: context deadline exceeded"
+                            .to_string(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!(
+                    "oauth2/google/externalaccount: executable command failed: {err}"
+                ));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        return Err(format!(
+            "oauth2/google/externalaccount: executable command failed with exit code {code}"
+        ));
+    }
+    let stdout_text = String::from_utf8_lossy(&stdout);
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let trimmed_stdout = stdout_text.trim();
+    let output = if trimmed_stdout.is_empty() {
+        stderr_text.trim()
+    } else {
+        trimmed_stdout
+    };
+    let token =
+        parse_executable_response_inner(output, "response", !exec.output_file.is_empty(), now)
+            .map_err(|error| error.message)?;
+    Ok(token.access_token)
+}
+
+/// Runs an executable credential source and returns its subject token.
+pub fn exec_source_token(
+    exec: &ExecutableSource,
+    _format: &SourceFormat,
+    now: i64,
+) -> Result<String, String> {
+    exec_source_token_with_context(exec, now, "", "", "")
+}
+
+struct ExecParseError {
+    message: String,
+    non_cacheable: bool,
+}
+
+impl ExecParseError {
+    fn cacheable(message: String) -> Self {
+        Self {
+            message,
+            non_cacheable: false,
+        }
+    }
+
+    fn non_cacheable(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            non_cacheable: true,
+        }
+    }
+}
+
+fn missing_executable_field(source: &str, field: &str) -> String {
+    format!("oauth2/google/externalaccount: {source} missing `\"{field}\"` field")
+}
+
+fn parse_executable_response_inner(
+    raw: &str,
+    source: &str,
+    require_expiration: bool,
+    now: i64,
+) -> Result<GoogleAccessToken, ExecParseError> {
+    let value: Value = serde_json::from_str(raw).map_err(|err| {
+        ExecParseError::cacheable(format!(
+            "oauth2/google/externalaccount: unable to parse response: {err}"
+        ))
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(ExecParseError::cacheable(
+            "oauth2/google/externalaccount: unable to parse response: expected a JSON object"
+                .to_string(),
+        ));
+    };
+    let string_field = |name: &str| -> Result<String, ExecParseError> {
+        match object.get(name) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(text)) => Ok(text.clone()),
+            Some(_) => Err(ExecParseError::cacheable(format!(
+                "oauth2/google/externalaccount: unable to parse response: invalid `{name}` field"
+            ))),
+        }
+    };
+    let version = match object.get("version") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
+            ExecParseError::cacheable(
+                "oauth2/google/externalaccount: unable to parse response: invalid `version` field"
+                    .to_string(),
+            )
+        })?,
+        Some(_) => {
+            return Err(ExecParseError::cacheable(
+                "oauth2/google/externalaccount: unable to parse response: invalid `version` field"
+                    .to_string(),
+            ));
+        }
+    };
+    if version == 0 {
+        return Err(ExecParseError::cacheable(missing_executable_field(
+            source, "version",
+        )));
+    }
+    let success = match object.get("success") {
+        None | Some(Value::Null) => {
+            return Err(ExecParseError::cacheable(missing_executable_field(
+                source, "success",
+            )));
+        }
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(ExecParseError::cacheable(
+                "oauth2/google/externalaccount: unable to parse response: invalid `success` field"
+                    .to_string(),
+            ));
+        }
+    };
+    if !success {
+        let error_field = string_field("error")?;
+        let code_field = string_field("code")?;
+        let message = string_field("message")?;
+        let code = if code_field.is_empty() {
+            error_field
+        } else {
+            code_field
+        };
+        if code.is_empty() || message.is_empty() {
+            return Err(ExecParseError::non_cacheable(
+                "oauth2/google/externalaccount: response must include `error` and `message` fields when unsuccessful",
+            ));
+        }
+        return Err(ExecParseError {
+            message: format!(
+                "oauth2/google/externalaccount: response contains unsuccessful response: ({code}) {message}"
+            ),
+            non_cacheable: true,
+        });
+    }
+    if !(0..=1).contains(&version) {
+        return Err(ExecParseError::cacheable(format!(
+            "oauth2/google/externalaccount: {source} contains unsupported version: {version}"
+        )));
+    }
+    let expiration_time = match object.get("expiration_time") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
+            ExecParseError::cacheable(
+                "oauth2/google/externalaccount: unable to parse response: invalid `expiration_time` field"
+                    .to_string(),
+            )
+        })?,
+        Some(Value::String(text)) => parse_rfc3339_unix(text).map_err(|err| {
+            ExecParseError::cacheable(format!(
+                "oauth2/google/externalaccount: unable to parse response: {err}"
+            ))
+        })?,
+        Some(_) => {
+            return Err(ExecParseError::cacheable(
+                "oauth2/google/externalaccount: unable to parse response: invalid `expiration_time` field"
+                    .to_string(),
+            ));
+        }
+    };
+    if require_expiration && expiration_time == 0 {
+        return Err(ExecParseError::cacheable(missing_executable_field(
+            source,
+            "expiration_time",
+        )));
+    }
+    let token_type = string_field("token_type")?;
+    if token_type.is_empty() {
+        return Err(ExecParseError::cacheable(missing_executable_field(
+            source,
+            "token_type",
+        )));
+    }
+    if expiration_time != 0 && expiration_time < now {
+        return Err(ExecParseError::non_cacheable(
+            "oauth2/google/externalaccount: the token returned by the executable is expired",
+        ));
+    }
+    let id_token = string_field("id_token")?;
+    let saml_response = string_field("saml_response")?;
+    let token_value = match token_type.as_str() {
+        "urn:ietf:params:oauth:token-type:jwt" | "urn:ietf:params:oauth:token-type:id_token" => {
+            if id_token.is_empty() {
+                return Err(ExecParseError::cacheable(missing_executable_field(
+                    source, "id_token",
+                )));
+            }
+            id_token.clone()
+        }
+        "urn:ietf:params:oauth:token-type:saml2" => {
+            if saml_response.is_empty() {
+                return Err(ExecParseError::cacheable(missing_executable_field(
+                    source,
+                    "saml_response",
+                )));
+            }
+            saml_response.clone()
+        }
+        _ => {
+            return Err(ExecParseError::cacheable(format!(
+                "oauth2/google/externalaccount: {source} contains unsupported token type"
+            )));
+        }
+    };
+    let expires_in = if expiration_time > 0 {
+        expiration_time.saturating_sub(now)
+    } else {
+        0
+    };
+    Ok(GoogleAccessToken {
+        access_token: token_value,
+        token_type,
+        refresh_token: String::new(),
+        expires_in,
+        expires_at: expiration_time,
+        id_token,
+        saml_response,
+        scope: String::new(),
+        extras: Vec::new(),
+    })
+}
+
+/// Parses an executable credential-source response into a token.
+pub fn parse_executable_response(
+    raw: &str,
+    output_file: Option<&str>,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    let (source, require_expiration) = match output_file {
+        Some(path) if !path.is_empty() => ("output file", true),
+        _ => ("response", false),
+    };
+    parse_executable_response_inner(raw, source, require_expiration, now)
+        .map_err(|error| error.message)
+}
+
+fn encode_form_pairs(pairs: &[(String, String)]) -> Vec<u8> {
+    let mut sorted: Vec<&(String, String)> = pairs.iter().collect();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut encoded = String::new();
+    for (index, (key, value)) in sorted.iter().enumerate() {
+        if index > 0 {
+            encoded.push('&');
+        }
+        encoded.push_str(&query_escape(key));
+        encoded.push('=');
+        encoded.push_str(&query_escape(value));
+    }
+    encoded.into_bytes()
+}
+
+#[derive(Clone, Copy)]
+enum StsExpiry {
+    Exchange,
+    Refresh,
+}
+
+fn sts_post_form(
+    pairs: &[(String, String)],
+    token_url: &str,
+    mut headers: Vec<(String, String)>,
+    expiry: StsExpiry,
+    now: i64,
+    http: &dyn GoogleHttp,
+) -> Result<GoogleAccessToken, String> {
+    let body = encode_form_pairs(pairs);
+    headers.push(("Content-Length".to_string(), body.len().to_string()));
+    let request = HttpRequest {
+        method: "POST",
+        url: token_url.to_string(),
+        headers,
+        body: Some(body),
+        timeout: Duration::from_secs(PRODUCTION_HTTP_TIMEOUT_SECS),
+        max_body: ADC_METADATA_BODY_CAP,
+    };
+    let response = http.send(&request).map_err(|err| {
+        format!("oauth2/google: invalid response from Secure Token Server: {err}")
+    })?;
+    if response.body.len() > ADC_METADATA_BODY_CAP {
+        return Err(format!(
+            "oauth2/google: invalid response from Secure Token Server: HTTP response body exceeded {ADC_METADATA_BODY_CAP} bytes"
+        ));
+    }
+    if !(200..=299).contains(&response.status) {
+        let status = response.status;
+        let body = String::from_utf8_lossy(&response.body);
+        return Err(format!("oauth2/google: status code {status}: {body}"));
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct RawStsResponse {
+        access_token: String,
+        expires_in: i64,
+        token_type: String,
+        refresh_token: String,
+        id_token: String,
+        scope: String,
+    }
+    let parsed: RawStsResponse = serde_json::from_slice(&response.body).map_err(|err| {
+        format!("oauth2/google: failed to unmarshal response body from Secure Token Server: {err}")
+    })?;
+    match expiry {
+        StsExpiry::Exchange if parsed.expires_in <= 0 => {
+            return Err(
+                "oauth2/google/externalaccount: got invalid expiry from security token service"
+                    .to_string(),
+            );
+        }
+        StsExpiry::Refresh if parsed.expires_in < 0 => {
+            return Err(
+                "oauth2/google: got invalid expiry from security token service".to_string(),
+            );
+        }
+        _ => {}
+    }
+    Ok(GoogleAccessToken {
+        access_token: parsed.access_token,
+        token_type: parsed.token_type,
+        refresh_token: parsed.refresh_token,
+        expires_in: parsed.expires_in,
+        expires_at: now.saturating_add(parsed.expires_in),
+        id_token: parsed.id_token,
+        saml_response: String::new(),
+        scope: parsed.scope,
+        extras: Vec::new(),
+    })
+}
+
+/// Performs an RFC8693 token exchange against a Secure Token Server.
+pub fn sts_exchange(
+    form: &[(String, String)],
+    token_url: &str,
+    http: &dyn GoogleHttp,
+) -> Result<GoogleAccessToken, String> {
+    sts_post_form(
+        form,
+        token_url,
+        vec![(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )],
+        StsExpiry::Exchange,
+        unix_now_secs(),
+        http,
+    )
+}
+
+/// Refreshes an external-account-authorized-user token at the STS
+/// endpoint; style 1 uses Basic auth and other styles put the client
+/// credentials in the form body.
+pub fn sts_refresh(
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+    token_url: &str,
+    style: i64,
+    http: &dyn GoogleHttp,
+) -> Result<GoogleAccessToken, String> {
+    let mut pairs = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        ("refresh_token".to_string(), refresh_token.to_string()),
+    ];
+    let mut headers = vec![(
+        "Content-Type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )];
+    if !client_id.is_empty() && !client_secret.is_empty() {
+        if style == 1 {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{client_id}:{client_secret}"));
+            headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
+        } else {
+            pairs.push(("client_id".to_string(), client_id.to_string()));
+            pairs.push(("client_secret".to_string(), client_secret.to_string()));
+        }
+    }
+    sts_post_form(
+        &pairs,
+        token_url,
+        headers,
+        StsExpiry::Refresh,
+        unix_now_secs(),
+        http,
+    )
+}
+
+fn credential_source_type(cred: &ExternalAccountFields) -> &'static str {
+    let source = &cred.credential_source;
+    if !source.file.is_empty() {
+        "file"
+    } else if !source.url.is_empty() {
+        "url"
+    } else if source.executable.is_some() {
+        "executable"
+    } else if source
+        .environment_id
+        .to_ascii_lowercase()
+        .starts_with("aws")
+        || cred.aws_credential_source.is_some()
+    {
+        "aws"
+    } else {
+        "unknown"
+    }
+}
+
+fn external_account_metrics_header(cred: &ExternalAccountFields) -> String {
+    format!(
+        "gl-go/unknown auth/unknown google-byoid-sdk source/{} sa-impersonation/{} config-lifetime/{}",
+        credential_source_type(cred),
+        !cred.service_account_impersonation_url.is_empty(),
+        cred.service_account_impersonation.token_lifetime_seconds != 0
+    )
+}
+
+/// Exchanges a subject token for a Google access token via STS.
+pub fn external_account_exchange(
+    cred: &ExternalAccountFields,
+    subject_token: &str,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    let token_url = if cred.token_url.is_empty() {
+        "https://sts.googleapis.com/v1/token"
+    } else {
+        cred.token_url.as_str()
+    };
+    let mut pairs = vec![
+        ("audience".to_string(), cred.audience.clone()),
+        (
+            "grant_type".to_string(),
+            "urn:ietf:params:oauth:grant-type:token-exchange".to_string(),
+        ),
+        (
+            "requested_token_type".to_string(),
+            "urn:ietf:params:oauth:token-type:access_token".to_string(),
+        ),
+        (
+            "subject_token_type".to_string(),
+            cred.subject_token_type.clone(),
+        ),
+        ("subject_token".to_string(), subject_token.to_string()),
+        ("scope".to_string(), cred.scopes.join(" ")),
+    ];
+    if !cred.workforce_pool_user_project.is_empty() && cred.client_id.is_empty() {
+        let options = serde_json::json!({
+            "userProject": cred.workforce_pool_user_project.as_str(),
+        })
+        .to_string();
+        pairs.push(("options".to_string(), options));
+    }
+    let mut headers = vec![
+        (
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+        (
+            "x-goog-api-client".to_string(),
+            external_account_metrics_header(cred),
+        ),
+    ];
+    if !cred.client_id.is_empty() && !cred.client_secret.is_empty() {
+        use base64::Engine as _;
+        let client_id = &cred.client_id;
+        let client_secret = &cred.client_secret;
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(format!("{client_id}:{client_secret}"));
+        headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
+    }
+    sts_post_form(&pairs, token_url, headers, StsExpiry::Exchange, now, http)
+}
+
+/// Requests an impersonated service-account access token.
+pub fn impersonate_access_token(
+    url: &str,
+    source_token: &str,
+    lifetime: i64,
+    delegates: &[String],
+    scopes: &[String],
+    http: &dyn GoogleHttp,
+) -> Result<GoogleAccessToken, String> {
+    let lifetime = if lifetime == 0 {
+        "3600s".to_string()
+    } else {
+        format!("{lifetime}s")
+    };
+    let mut map = serde_json::Map::new();
+    if !delegates.is_empty() {
+        map.insert(
+            "delegates".to_string(),
+            Value::Array(delegates.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    map.insert("lifetime".to_string(), Value::String(lifetime));
+    if !scopes.is_empty() {
+        map.insert(
+            "scope".to_string(),
+            Value::Array(scopes.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    let body = serde_json::to_vec(&Value::Object(map))
+        .map_err(|err| format!("oauth2/google: unable to marshal request: {err}"))?;
+    let request = HttpRequest {
+        method: "POST",
+        url: url.to_string(),
+        headers: vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            (
+                "Authorization".to_string(),
+                format!("Bearer {source_token}"),
+            ),
+        ],
+        body: Some(body),
+        timeout: Duration::from_secs(PRODUCTION_HTTP_TIMEOUT_SECS),
+        max_body: ADC_METADATA_BODY_CAP,
+    };
+    let response = http.send(&request).map_err(|err| {
+        if err.contains("response body") {
+            format!("oauth2/google: unable to read body: {err}")
+        } else {
+            format!("oauth2/google: unable to generate access token: {err}")
+        }
+    })?;
+    if response.body.len() > ADC_METADATA_BODY_CAP {
+        return Err(format!(
+            "oauth2/google: unable to read body: HTTP response body exceeded {ADC_METADATA_BODY_CAP} bytes"
+        ));
+    }
+    if !(200..=299).contains(&response.status) {
+        let status = response.status;
+        let body = String::from_utf8_lossy(&response.body);
+        return Err(format!("oauth2/google: status code {status}: {body}"));
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct RawImpersonateResponse {
+        #[serde(rename = "accessToken")]
+        access_token: String,
+        #[serde(rename = "expireTime")]
+        expire_time: String,
+    }
+    let parsed: RawImpersonateResponse = serde_json::from_slice(&response.body)
+        .map_err(|err| format!("oauth2/google: unable to parse response: {err}"))?;
+    let expires_at = parse_rfc3339_unix(&parsed.expire_time)
+        .map_err(|err| format!("oauth2/google: unable to parse expiry: {err}"))?;
+    Ok(GoogleAccessToken {
+        access_token: parsed.access_token,
+        token_type: "Bearer".to_string(),
+        refresh_token: String::new(),
+        expires_in: 0,
+        expires_at,
+        id_token: String::new(),
+        saml_response: String::new(),
+        scope: String::new(),
+        extras: Vec::new(),
+    })
+}
+
+/// Fetches the external-account subject token from the configured
+/// credential source.
+pub fn external_account_source_token(
+    cred: &ExternalAccountFields,
+    http: &dyn GoogleHttp,
+) -> Result<String, String> {
+    external_account_validate(cred)?;
+    let source = &cred.credential_source;
+    if !source.file.is_empty() {
+        return file_source_token(source);
+    }
+    if !source.url.is_empty() {
+        return url_source_token(source, http);
+    }
+    if let Some(exec) = &source.executable {
+        return exec_source_token_with_context(
+            exec,
+            unix_now_secs(),
+            &cred.audience,
+            &cred.subject_token_type,
+            &cred.service_account_impersonation_url,
+        );
+    }
+    if source
+        .environment_id
+        .to_ascii_lowercase()
+        .starts_with("aws")
+    {
+        return Err("oauth2/google/externalaccount: unsupported environment_id".to_string());
+    }
+    Err("oauth2/google/externalaccount: unable to parse credential source".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1987,5 +2952,1190 @@ mod tests {
         );
 
         unsafe { std::env::remove_var("GCE_METADATA_HOST") };
+    }
+
+    struct MockGoogleHttp {
+        seen: Mutex<Vec<HttpRequest>>,
+        replies: Mutex<VecDeque<Result<HttpResponse, String>>>,
+    }
+
+    impl MockGoogleHttp {
+        fn new(replies: Vec<Result<HttpResponse, String>>) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.into()),
+            }
+        }
+
+        fn take_seen(&self) -> Vec<HttpRequest> {
+            std::mem::take(&mut *self.seen.lock().unwrap())
+        }
+    }
+
+    impl GoogleHttp for MockGoogleHttp {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+            self.seen.lock().unwrap().push(req.clone());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("no scripted response".to_string()))
+        }
+    }
+
+    fn response(status: u16, body: &str) -> Result<HttpResponse, String> {
+        Ok(HttpResponse {
+            status,
+            status_text: String::new(),
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    fn external_fields() -> ExternalAccountFields {
+        ExternalAccountFields {
+            audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x"
+                .to_string(),
+            subject_token_type: "urn:ietf:params:oauth:token-type:jwt".to_string(),
+            token_url: String::new(),
+            token_info_url: String::new(),
+            service_account_impersonation_url: String::new(),
+            service_account_impersonation: ImpersonationConfig::default(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            quota_project_id: String::new(),
+            workforce_pool_user_project: String::new(),
+            scopes: Vec::new(),
+            credential_source: CredentialSource {
+                file: "/tmp/token".to_string(),
+                url: String::new(),
+                executable: None,
+                environment_id: String::new(),
+                format: SourceFormat::default(),
+            },
+            aws_credential_source: None,
+        }
+    }
+
+    struct EnvRestore {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let old = std::env::var(key).ok();
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.old {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write script");
+        path.to_str().expect("utf8 script path").to_string()
+    }
+
+    fn decode_form_component(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                b'%' if i + 2 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                    let byte = u8::from_str_radix(hex, 16).unwrap_or(b'%');
+                    out.push(byte);
+                    i += 3;
+                }
+                byte => {
+                    out.push(byte);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn form_pairs(body: &[u8]) -> Vec<(String, String)> {
+        let text = String::from_utf8_lossy(body);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.split('&')
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (decode_form_component(key), decode_form_component(value))
+            })
+            .collect()
+    }
+
+    fn form_value<'a>(form: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        form.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn external_account_validation_errors() {
+        let mut cred = external_fields();
+        cred.audience = String::new();
+        assert_eq!(
+            external_account_validate(&cred),
+            Err("oauth2/google/externalaccount: Audience must be set".to_string())
+        );
+
+        cred.audience = "aud".to_string();
+        cred.subject_token_type = String::new();
+        assert_eq!(
+            external_account_validate(&cred),
+            Err("oauth2/google/externalaccount: Subject token type must be set".to_string())
+        );
+
+        cred.subject_token_type = "urn:ietf:params:oauth:token-type:jwt".to_string();
+        cred.workforce_pool_user_project = "wp-project".to_string();
+        assert_eq!(
+            external_account_validate(&cred),
+            Err(
+                "oauth2/google/externalaccount: Workforce pool user project should not be set for non-workforce pool credentials"
+                    .to_string()
+            )
+        );
+
+        cred.audience =
+            "//iam.googleapis.com/locations/global/workforcePools/pool/providers/provider"
+                .to_string();
+        assert_eq!(external_account_validate(&cred), Ok(()));
+
+        let mut missing = external_fields();
+        missing.credential_source = CredentialSource::default();
+        assert_eq!(
+            external_account_validate(&missing),
+            Err(
+                "oauth2/google/externalaccount: One of CredentialSource, SubjectTokenSupplier, or AwsSecurityCredentialsSupplier must be set"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn file_source_json_text_and_errors() {
+        let root = temp_home("ext-file");
+        let missing_path = root.join("missing-token.txt");
+        let missing_str = missing_path.to_str().expect("utf8 path");
+        let mut cred = external_fields();
+        cred.credential_source.file = missing_str.to_string();
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Err(format!(
+                "oauth2/google/externalaccount: failed to open credential file {:?}",
+                missing_str
+            ))
+        );
+
+        let json_path = root.join("subject.json");
+        let json_str = json_path.to_str().expect("utf8 path");
+        fs::write(&json_path, r#"{"access_token":"file-token"}"#).unwrap();
+        let mut cred = external_fields();
+        cred.credential_source.file = json_str.to_string();
+        cred.credential_source.format = SourceFormat {
+            r#type: "json".to_string(),
+            subject_token_field_name: "access_token".to_string(),
+            headers: Vec::new(),
+        };
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Ok("file-token".to_string())
+        );
+
+        fs::write(&json_path, "not json").unwrap();
+        let err =
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())).unwrap_err();
+        assert!(
+            err.starts_with(
+                "oauth2/google/externalaccount: failed to unmarshal subject token file: "
+            ),
+            "{err}"
+        );
+
+        fs::write(&json_path, r#"{"other":"value"}"#).unwrap();
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Err(
+                "oauth2/google/externalaccount: provided subject_token_field_name not found in credentials"
+                    .to_string()
+            )
+        );
+
+        fs::write(&json_path, r#"{"access_token":123}"#).unwrap();
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Err("oauth2/google/externalaccount: improperly formatted subject token".to_string())
+        );
+
+        fs::write(&json_path, "  \ttext-token \r\n").unwrap();
+        cred.credential_source.format = SourceFormat {
+            r#type: "text".to_string(),
+            subject_token_field_name: String::new(),
+            headers: Vec::new(),
+        };
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Ok("text-token".to_string())
+        );
+        cred.credential_source.format.r#type = String::new();
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Ok("text-token".to_string())
+        );
+
+        cred.credential_source.format.r#type = "xml".to_string();
+        assert_eq!(
+            external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+            Err(
+                "oauth2/google/externalaccount: invalid credential_source file format type"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn url_source_headers_status_and_cap() {
+        let mut cred = external_fields();
+        cred.credential_source.file = String::new();
+        cred.credential_source.url = "https://tokens.example/subject".to_string();
+        cred.credential_source.format = SourceFormat {
+            r#type: "json".to_string(),
+            subject_token_field_name: "token".to_string(),
+            headers: vec![
+                ("Metadata".to_string(), "true".to_string()),
+                ("X-Custom".to_string(), "abc".to_string()),
+            ],
+        };
+
+        let http = MockGoogleHttp::new(vec![response(200, r#"{"token":"url-token"}"#)]);
+        assert_eq!(
+            external_account_source_token(&cred, &http),
+            Ok("url-token".to_string())
+        );
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.url, "https://tokens.example/subject");
+        assert!(req.body.is_none());
+        assert_eq!(req.max_body, 1 << 20);
+        assert_eq!(header_value(&req.headers, "Metadata"), Some("true"));
+        assert_eq!(header_value(&req.headers, "X-Custom"), Some("abc"));
+
+        cred.credential_source.format.r#type = "text".to_string();
+        cred.credential_source.format.subject_token_field_name = String::new();
+        let http = MockGoogleHttp::new(vec![response(200, "  url-text \n")]);
+        assert_eq!(
+            external_account_source_token(&cred, &http),
+            Ok("url-text".to_string())
+        );
+        cred.credential_source.format.r#type = String::new();
+        let http = MockGoogleHttp::new(vec![response(200, "plain-text")]);
+        assert_eq!(
+            external_account_source_token(&cred, &http),
+            Ok("plain-text".to_string())
+        );
+
+        cred.credential_source.format.r#type = "json".to_string();
+        cred.credential_source.format.subject_token_field_name = "token".to_string();
+        let http = MockGoogleHttp::new(vec![response(403, "forbidden\n")]);
+        assert_eq!(
+            external_account_source_token(&cred, &http),
+            Err("oauth2/google/externalaccount: status code 403: forbidden\n".to_string())
+        );
+
+        let too_big = vec![b'a'; (1 << 20) + 1];
+        let http = MockGoogleHttp::new(vec![Ok(HttpResponse {
+            status: 200,
+            status_text: String::new(),
+            headers: Vec::new(),
+            body: too_big,
+        })]);
+        let err = external_account_source_token(&cred, &http).unwrap_err();
+        assert!(
+            err.starts_with(
+                "oauth2/google/externalaccount: invalid body in subject token URL query: "
+            ),
+            "{err}"
+        );
+
+        let http = MockGoogleHttp::new(vec![Err(
+            "HTTP response body exceeded 1048576 bytes".to_string()
+        )]);
+        let err = external_account_source_token(&cred, &http).unwrap_err();
+        assert!(
+            err.starts_with(
+                "oauth2/google/externalaccount: invalid body in subject token URL query: "
+            ),
+            "{err}"
+        );
+
+        let http = MockGoogleHttp::new(vec![Err("connection refused".to_string())]);
+        let err = external_account_source_token(&cred, &http).unwrap_err();
+        assert!(
+            err.starts_with(
+                "oauth2/google/externalaccount: invalid response when retrieving subject token: "
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn executable_response_validation_and_token_types() {
+        let now = 1000;
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":2,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"x"}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: response contains unsupported version: 2"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(r#"{"version":1,"success":false}"#, None, now),
+            Err(
+                "oauth2/google/externalaccount: response must include `error` and `message` fields when unsuccessful"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":false,"code":"404","message":"Token Not Found"}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: response contains unsuccessful response: (404) Token Not Found"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":false,"error":"500","message":"Boom"}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: response contains unsuccessful response: (500) Boom"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt"}"#,
+                None,
+                now,
+            ),
+            Err("oauth2/google/externalaccount: response missing `\"id_token\"` field".to_string())
+        );
+        let jwt = parse_executable_response(
+            r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"jwt-tok","expiration_time":4600}"#,
+            None,
+            now,
+        )
+        .expect("jwt response");
+        assert_eq!(jwt.access_token, "jwt-tok");
+        assert_eq!(jwt.id_token, "jwt-tok");
+        assert_eq!(jwt.token_type, "urn:ietf:params:oauth:token-type:jwt");
+        assert_eq!(jwt.expires_at, 4600);
+        let id_tok = parse_executable_response(
+            r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"id-tok"}"#,
+            None,
+            now,
+        )
+        .expect("id token response");
+        assert_eq!(id_tok.access_token, "id-tok");
+        assert_eq!(id_tok.id_token, "id-tok");
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:saml2"}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: response missing `\"saml_response\"` field"
+                    .to_string()
+            )
+        );
+        let saml = parse_executable_response(
+            r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:saml2","saml_response":"saml-tok"}"#,
+            None,
+            now,
+        )
+        .expect("saml response");
+        assert_eq!(saml.access_token, "saml-tok");
+        assert_eq!(saml.saml_response, "saml-tok");
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:invalid","id_token":"x"}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: response contains unsupported token type"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"x","expiration_time":999}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: the token returned by the executable is expired"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":true,"expiration_time":4600}"#,
+                None,
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: response missing `\"token_type\"` field"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_executable_response(
+                r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"x"}"#,
+                Some("/tmp/cache.json"),
+                now,
+            ),
+            Err(
+                "oauth2/google/externalaccount: output file missing `\"expiration_time\"` field"
+                    .to_string()
+            )
+        );
+        let rfc = parse_executable_response(
+            r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"rfc-tok","expiration_time":"2030-01-02T03:04:05Z"}"#,
+            None,
+            now,
+        )
+        .expect("rfc3339 expiry");
+        assert_eq!(rfc.expires_at, 1893553445);
+
+        let err = parse_executable_response("SUPERSECRET-RESPONSE", None, now).unwrap_err();
+        assert!(
+            err.starts_with("oauth2/google/externalaccount: unable to parse response"),
+            "{err}"
+        );
+        assert!(!err.contains("SUPERSECRET-RESPONSE"), "{err}");
+    }
+
+    #[test]
+    fn executable_source_requires_allow_env_and_parses() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _allow = EnvRestore::set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", None);
+            let exec = ExecutableSource {
+                command: "definitely-not-a-real-executable-crush".to_string(),
+                timeout_millis: 5000,
+                output_file: String::new(),
+            };
+            assert_eq!(
+                exec_source_token(&exec, &SourceFormat::default(), 1000),
+                Err(
+                    "oauth2/google/externalaccount: executables need to be explicitly allowed (set GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES to '1') to run"
+                        .to_string()
+                )
+            );
+        }
+        {
+            let _allow = EnvRestore::set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", Some("1"));
+            let exec = ExecutableSource {
+                command: String::new(),
+                timeout_millis: 0,
+                output_file: String::new(),
+            };
+            assert_eq!(
+                exec_source_token(&exec, &SourceFormat::default(), 1000),
+                Err(
+                    "oauth2/google/externalaccount: missing `command` field — executable command must be provided"
+                        .to_string()
+                )
+            );
+            for timeout_millis in [4999, 120001] {
+                let exec = ExecutableSource {
+                    command: "true".to_string(),
+                    timeout_millis,
+                    output_file: String::new(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Err(
+                        "oauth2/google/externalaccount: invalid `timeout_millis` field — executable timeout must be between 5 and 120 seconds"
+                            .to_string()
+                    ),
+                    "timeout {timeout_millis}"
+                );
+            }
+
+            let root = temp_home("ext-exec");
+            let cache_path = root.join("valid-cache.json");
+            let cache_str = cache_path.to_str().expect("utf8 cache path");
+            fs::write(
+                &cache_path,
+                r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"cached-tok","expiration_time":4600}"#,
+            )
+            .unwrap();
+            let exec = ExecutableSource {
+                command: "definitely-not-a-real-executable-crush".to_string(),
+                timeout_millis: 5000,
+                output_file: cache_str.to_string(),
+            };
+            assert_eq!(
+                exec_source_token(&exec, &SourceFormat::default(), 1000),
+                Ok("cached-tok".to_string())
+            );
+
+            let broken_cache = root.join("broken-cache.json");
+            let broken_str = broken_cache.to_str().expect("utf8 cache path");
+            fs::write(
+                &broken_cache,
+                r#"{"version":1,"success":true,"id_token":"old","expiration_time":4600}"#,
+            )
+            .unwrap();
+            let exec = ExecutableSource {
+                command: "definitely-not-a-real-executable-crush".to_string(),
+                timeout_millis: 5000,
+                output_file: broken_str.to_string(),
+            };
+            assert_eq!(
+                exec_source_token(&exec, &SourceFormat::default(), 1000),
+                Err(
+                    "oauth2/google/externalaccount: output file missing `\"token_type\"` field"
+                        .to_string()
+                )
+            );
+
+            #[cfg(unix)]
+            {
+                let split_script = write_script(
+                    &root,
+                    "split.sh",
+                    r#"#!/bin/sh
+printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"%s"}\n' "$1"
+"#,
+                );
+                let exec = ExecutableSource {
+                    command: format!("   sh   {split_script}   hello-world   "),
+                    timeout_millis: 5000,
+                    output_file: String::new(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("hello-world".to_string())
+                );
+
+                let stdout_script = write_script(
+                    &root,
+                    "stdout-stderr.sh",
+                    r#"#!/bin/sh
+printf 'not-json' >&2
+printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"stdout-tok"}'
+"#,
+                );
+                let exec = ExecutableSource {
+                    command: format!("sh {stdout_script}"),
+                    timeout_millis: 5000,
+                    output_file: String::new(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("stdout-tok".to_string())
+                );
+
+                let stderr_script = write_script(
+                    &root,
+                    "stderr.sh",
+                    r#"#!/bin/sh
+printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"stderr-tok"}' >&2
+"#,
+                );
+                let exec = ExecutableSource {
+                    command: format!("sh {stderr_script}"),
+                    timeout_millis: 5000,
+                    output_file: String::new(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("stderr-tok".to_string())
+                );
+
+                let exit_script = write_script(&root, "exit.sh", "#!/bin/sh\nexit 7\n");
+                let exec = ExecutableSource {
+                    command: format!("sh {exit_script}"),
+                    timeout_millis: 5000,
+                    output_file: String::new(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Err(
+                        "oauth2/google/externalaccount: executable command failed with exit code 7"
+                            .to_string()
+                    )
+                );
+
+                let env_output = root.join("env-cache.json");
+                let env_output_str = env_output.to_str().expect("utf8 cache path");
+                let env_script = write_script(
+                    &root,
+                    "env.sh",
+                    r#"#!/bin/sh
+printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"%s|%s|%s|%s|%s","expiration_time":9999999999}\n' "$GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE" "$GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE" "$GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE" "$GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL" "$GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE"
+"#,
+                );
+                let mut cred = external_fields();
+                cred.audience = "aud-1".to_string();
+                cred.subject_token_type = "urn:ietf:params:oauth:token-type:jwt".to_string();
+                cred.service_account_impersonation_url =
+                    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/test@project.iam.gserviceaccount.com:generateAccessToken"
+                        .to_string();
+                cred.credential_source = CredentialSource {
+                    file: String::new(),
+                    url: String::new(),
+                    executable: Some(ExecutableSource {
+                        command: format!("sh {env_script}"),
+                        timeout_millis: 5000,
+                        output_file: env_output_str.to_string(),
+                    }),
+                    environment_id: String::new(),
+                    format: SourceFormat::default(),
+                };
+                cred.aws_credential_source = None;
+                assert_eq!(
+                    external_account_source_token(&cred, &MockGoogleHttp::new(Vec::new())),
+                    Ok(format!(
+                        "aud-1|urn:ietf:params:oauth:token-type:jwt|0|test@project.iam.gserviceaccount.com|{env_output_str}"
+                    ))
+                );
+
+                let hang_script = write_script(&root, "hang.sh", "#!/bin/sh\nexec sleep 10\n");
+                let exec = ExecutableSource {
+                    command: format!("sh {hang_script}"),
+                    timeout_millis: 5000,
+                    output_file: String::new(),
+                };
+                let started = std::time::Instant::now();
+                let err = exec_source_token(&exec, &SourceFormat::default(), 1000).unwrap_err();
+                assert!(
+                    err.starts_with("oauth2/google/externalaccount: executable command failed: "),
+                    "{err}"
+                );
+                assert!(
+                    started.elapsed() >= Duration::from_millis(4000),
+                    "timed out too quickly: {:?}",
+                    started.elapsed()
+                );
+
+                let fresh_script = write_script(
+                    &root,
+                    "fresh.sh",
+                    r#"#!/bin/sh
+printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"fresh-tok","expiration_time":9999999999}\n'
+"#,
+                );
+                let fresh_command = format!("sh {fresh_script}");
+
+                let missing_cache = root.join("missing-cache.json");
+                let exec = ExecutableSource {
+                    command: fresh_command.clone(),
+                    timeout_millis: 5000,
+                    output_file: missing_cache.to_str().expect("utf8 path").to_string(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("fresh-tok".to_string())
+                );
+
+                let empty_cache = root.join("empty-cache.json");
+                fs::write(&empty_cache, "").unwrap();
+                let exec = ExecutableSource {
+                    command: fresh_command.clone(),
+                    timeout_millis: 5000,
+                    output_file: empty_cache.to_str().expect("utf8 path").to_string(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("fresh-tok".to_string())
+                );
+
+                let dir_cache = root.join("dir-cache");
+                fs::create_dir(&dir_cache).unwrap();
+                let exec = ExecutableSource {
+                    command: fresh_command.clone(),
+                    timeout_millis: 5000,
+                    output_file: dir_cache.to_str().expect("utf8 path").to_string(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("fresh-tok".to_string())
+                );
+
+                let expired_cache = root.join("expired-cache.json");
+                fs::write(
+                    &expired_cache,
+                    r#"{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"old-tok","expiration_time":999}"#,
+                )
+                .unwrap();
+                let exec = ExecutableSource {
+                    command: fresh_command,
+                    timeout_millis: 5000,
+                    output_file: expired_cache.to_str().expect("utf8 path").to_string(),
+                };
+                assert_eq!(
+                    exec_source_token(&exec, &SourceFormat::default(), 1000),
+                    Ok("fresh-tok".to_string())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sts_exchange_form_and_errors() {
+        use base64::Engine as _;
+        let now = 1_700_000_000;
+        let mut cred = external_fields();
+        cred.subject_token_type = "urn:ietf:params:oauth:token-type:jwt".to_string();
+        cred.scopes = vec!["scope-a".to_string(), "scope-b".to_string()];
+        cred.workforce_pool_user_project = "wp-project".to_string();
+        cred.token_url = String::new();
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"sts-access","token_type":"Bearer","expires_in":3600,"refresh_token":"sts-refresh","id_token":"sts-id","scope":"scope-a scope-b"}"#,
+        )]);
+        let token = external_account_exchange(&cred, "subj-tok", &http, now).expect("sts exchange");
+        assert_eq!(token.access_token, "sts-access");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.refresh_token, "sts-refresh");
+        assert_eq!(token.expires_in, 3600);
+        assert_eq!(token.expires_at, now + 3600);
+        assert_eq!(token.id_token, "sts-id");
+        assert_eq!(token.scope, "scope-a scope-b");
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://sts.googleapis.com/v1/token");
+        assert_eq!(req.max_body, 1 << 20);
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(header_value(&req.headers, "x-goog-api-client").is_some());
+        let body = req.body.as_ref().expect("form body");
+        let body_len = body.len().to_string();
+        assert_eq!(
+            header_value(&req.headers, "Content-Length"),
+            Some(body_len.as_str())
+        );
+        assert!(header_value(&req.headers, "Authorization").is_none());
+        let form = form_pairs(body);
+        assert_eq!(form.len(), 7, "{form:?}");
+        assert_eq!(form_value(&form, "audience"), Some(cred.audience.as_str()));
+        assert_eq!(
+            form_value(&form, "grant_type"),
+            Some("urn:ietf:params:oauth:grant-type:token-exchange")
+        );
+        assert_eq!(
+            form_value(&form, "requested_token_type"),
+            Some("urn:ietf:params:oauth:token-type:access_token")
+        );
+        assert_eq!(
+            form_value(&form, "subject_token_type"),
+            Some("urn:ietf:params:oauth:token-type:jwt")
+        );
+        assert_eq!(form_value(&form, "subject_token"), Some("subj-tok"));
+        assert_eq!(form_value(&form, "scope"), Some("scope-a scope-b"));
+        assert_eq!(
+            form_value(&form, "options"),
+            Some(r#"{"userProject":"wp-project"}"#)
+        );
+
+        let mut auth_cred = cred.clone();
+        auth_cred.token_url = "https://sts.example/v1/token".to_string();
+        auth_cred.client_id = "cid".to_string();
+        auth_cred.client_secret = "sec".to_string();
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"auth-access","expires_in":60}"#,
+        )]);
+        let token =
+            external_account_exchange(&auth_cred, "subj", &http, now).expect("auth exchange");
+        assert_eq!(token.access_token, "auth-access");
+        let seen = http.take_seen();
+        let req = &seen[0];
+        assert_eq!(req.url, "https://sts.example/v1/token");
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("cid:sec")
+        );
+        assert_eq!(
+            header_value(&req.headers, "Authorization"),
+            Some(expected_auth.as_str())
+        );
+        let form = form_pairs(req.body.as_ref().expect("body"));
+        assert!(form_value(&form, "options").is_none());
+        assert!(form_value(&form, "client_id").is_none());
+        assert!(form_value(&form, "client_secret").is_none());
+
+        let mut no_auth_cred = cred.clone();
+        no_auth_cred.client_id = "cid".to_string();
+        no_auth_cred.client_secret = String::new();
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"t","expires_in":60}"#,
+        )]);
+        external_account_exchange(&no_auth_cred, "subj", &http, now).expect("no auth");
+        let seen = http.take_seen();
+        assert!(header_value(&seen[0].headers, "Authorization").is_none());
+        let form = form_pairs(seen[0].body.as_ref().expect("body"));
+        assert!(form_value(&form, "options").is_none());
+
+        for expires_in in [0_i64, -1] {
+            let http = MockGoogleHttp::new(vec![response(
+                200,
+                &format!(r#"{{"access_token":"t","expires_in":{expires_in}}}"#),
+            )]);
+            assert_eq!(
+                external_account_exchange(&cred, "subj", &http, now),
+                Err(
+                    "oauth2/google/externalaccount: got invalid expiry from security token service"
+                        .to_string()
+                )
+            );
+        }
+
+        let http = MockGoogleHttp::new(vec![response(200, "not json")]);
+        let err = external_account_exchange(&cred, "subj", &http, now).unwrap_err();
+        assert!(
+            err.starts_with(
+                "oauth2/google: failed to unmarshal response body from Secure Token Server: "
+            ),
+            "{err}"
+        );
+
+        let http = MockGoogleHttp::new(vec![response(500, "boom")]);
+        assert_eq!(
+            external_account_exchange(&cred, "subj", &http, now),
+            Err("oauth2/google: status code 500: boom".to_string())
+        );
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"direct","token_type":"Bearer","expires_in":120}"#,
+        )]);
+        let form = vec![
+            ("b".to_string(), "two words".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ];
+        let token = sts_exchange(&form, "https://sts.example/v1/token", &http)
+            .expect("direct sts exchange");
+        assert_eq!(token.access_token, "direct");
+        assert_eq!(token.expires_in, 120);
+        let seen = http.take_seen();
+        let req = &seen[0];
+        assert_eq!(req.body.as_deref(), Some(b"a=1&b=two+words".as_slice()));
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(header_value(&req.headers, "Content-Length"), Some("15"));
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"t","expires_in":0}"#,
+        )]);
+        assert_eq!(
+            sts_exchange(&form, "https://sts.example/v1/token", &http),
+            Err(
+                "oauth2/google/externalaccount: got invalid expiry from security token service"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sts_refresh_form_and_auth_styles() {
+        use base64::Engine as _;
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"new-access","expires_in":100,"token_type":"Bearer","refresh_token":"rotated"}"#,
+        )]);
+        let token = sts_refresh(
+            "old-refresh",
+            "cid",
+            "sec",
+            "https://sts.example/token",
+            1,
+            &http,
+        )
+        .expect("refresh style 1");
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(token.access_token, "new-access");
+        assert_eq!(token.refresh_token, "rotated");
+        assert_eq!(token.expires_in, 100);
+        assert!(
+            token.expires_at >= before + 100 && token.expires_at <= after + 100,
+            "expires_at {}",
+            token.expires_at
+        );
+        let seen = http.take_seen();
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://sts.example/token");
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("cid:sec")
+        );
+        assert_eq!(
+            header_value(&req.headers, "Authorization"),
+            Some(expected_auth.as_str())
+        );
+        let form = form_pairs(req.body.as_ref().expect("body"));
+        assert_eq!(form.len(), 2, "{form:?}");
+        assert_eq!(form_value(&form, "grant_type"), Some("refresh_token"));
+        assert_eq!(form_value(&form, "refresh_token"), Some("old-refresh"));
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"access-2","expires_in":30}"#,
+        )]);
+        sts_refresh(
+            "old-2",
+            "cid2",
+            "sec2",
+            "https://sts.example/token",
+            2,
+            &http,
+        )
+        .expect("refresh style 2");
+        let seen = http.take_seen();
+        let req = &seen[0];
+        assert!(header_value(&req.headers, "Authorization").is_none());
+        let form = form_pairs(req.body.as_ref().expect("body"));
+        assert_eq!(form.len(), 4, "{form:?}");
+        assert_eq!(form_value(&form, "grant_type"), Some("refresh_token"));
+        assert_eq!(form_value(&form, "refresh_token"), Some("old-2"));
+        assert_eq!(form_value(&form, "client_id"), Some("cid2"));
+        assert_eq!(form_value(&form, "client_secret"), Some("sec2"));
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"access-0","expires_in":30}"#,
+        )]);
+        sts_refresh(
+            "old-0",
+            "cid0",
+            "sec0",
+            "https://sts.example/token",
+            0,
+            &http,
+        )
+        .expect("refresh style 0");
+        let seen = http.take_seen();
+        let req = &seen[0];
+        assert!(header_value(&req.headers, "Authorization").is_none());
+        let form = form_pairs(req.body.as_ref().expect("body"));
+        assert_eq!(form_value(&form, "client_id"), Some("cid0"));
+        assert_eq!(form_value(&form, "client_secret"), Some("sec0"));
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"access-none","expires_in":30}"#,
+        )]);
+        sts_refresh("old-none", "cid", "", "https://sts.example/token", 1, &http)
+            .expect("refresh no secret");
+        let seen = http.take_seen();
+        assert!(header_value(&seen[0].headers, "Authorization").is_none());
+        let seen = &seen[0];
+        let form = form_pairs(seen.body.as_ref().expect("body"));
+        assert_eq!(form.len(), 2, "{form:?}");
+
+        for (body, expected) in [
+            (
+                r#"{"access_token":"t","expires_in":-1}"#,
+                "oauth2/google: got invalid expiry from security token service",
+            ),
+            (
+                "not json",
+                "oauth2/google: failed to unmarshal response body from Secure Token Server: ",
+            ),
+        ] {
+            let http = MockGoogleHttp::new(vec![response(200, body)]);
+            let err = sts_refresh(
+                "refresh",
+                "cid",
+                "sec",
+                "https://sts.example/token",
+                1,
+                &http,
+            )
+            .unwrap_err();
+            if expected.ends_with(": ") {
+                assert!(err.starts_with(expected), "{err}");
+            } else {
+                assert_eq!(err, expected);
+            }
+        }
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"zero","expires_in":0}"#,
+        )]);
+        let token = sts_refresh(
+            "refresh",
+            "cid",
+            "sec",
+            "https://sts.example/token",
+            1,
+            &http,
+        )
+        .expect("zero expiry allowed for refresh");
+        assert_eq!(token.access_token, "zero");
+        assert_eq!(token.expires_in, 0);
+    }
+
+    #[test]
+    fn impersonation_posts_json_and_parses_rfc3339() {
+        let url = "https://iamcredentials.example/v1/projects/-/serviceAccounts/sa@example.com:generateAccessToken";
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"accessToken":"imp-token","expireTime":"2030-01-02T03:04:05Z"}"#,
+        )]);
+        let token = impersonate_access_token(
+            url,
+            "source-tok",
+            1800,
+            &["del-a".to_string(), "del-b".to_string()],
+            &["scope-1".to_string(), "scope-2".to_string()],
+            &http,
+        )
+        .expect("impersonation");
+        assert_eq!(token.access_token, "imp-token");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.expires_at, 1893553445);
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, url);
+        assert_eq!(req.max_body, 1 << 20);
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/json")
+        );
+        assert_eq!(
+            header_value(&req.headers, "Authorization"),
+            Some("Bearer source-tok")
+        );
+        let body: Value = serde_json::from_slice(req.body.as_ref().expect("json body")).unwrap();
+        assert_eq!(body["delegates"], serde_json::json!(["del-a", "del-b"]));
+        assert_eq!(body["lifetime"], "1800s");
+        assert_eq!(body["scope"], serde_json::json!(["scope-1", "scope-2"]));
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"accessToken":"t2","expireTime":"2030-01-02T03:04:05Z"}"#,
+        )]);
+        impersonate_access_token(url, "src", 0, &[], &[], &http).expect("default lifetime");
+        let seen = http.take_seen();
+        let body: Value =
+            serde_json::from_slice(seen[0].body.as_ref().expect("json body")).unwrap();
+        assert_eq!(body["lifetime"], "3600s");
+        assert!(body.get("delegates").is_none());
+        assert!(body.get("scope").is_none());
+
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"accessToken":"t","expireTime":"not-a-date"}"#,
+        )]);
+        let err = impersonate_access_token(url, "src", 3600, &[], &[], &http).unwrap_err();
+        assert!(
+            err.starts_with("oauth2/google: unable to parse expiry: "),
+            "{err}"
+        );
+        let http = MockGoogleHttp::new(vec![response(403, "denied")]);
+        assert_eq!(
+            impersonate_access_token(url, "src", 3600, &[], &[], &http),
+            Err("oauth2/google: status code 403: denied".to_string())
+        );
+        let http = MockGoogleHttp::new(vec![response(200, "not-json")]);
+        let err = impersonate_access_token(url, "src", 3600, &[], &[], &http).unwrap_err();
+        assert!(
+            err.starts_with("oauth2/google: unable to parse response: "),
+            "{err}"
+        );
+
+        assert_eq!(
+            parse_rfc3339_unix("2030-01-02T03:04:05Z").unwrap(),
+            1893553445
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2030-01-02T03:04:05.123456789Z").unwrap(),
+            1893553445
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2030-01-02T04:04:05+01:00").unwrap(),
+            1893553445
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2030-01-01T22:04:05-05:00").unwrap(),
+            1893553445
+        );
+        assert!(parse_rfc3339_unix("2023-02-29T00:00:00Z").is_err());
+        assert!(parse_rfc3339_unix("2024-02-29T00:00:00Z").is_ok());
+        assert!(parse_rfc3339_unix("2030-01-02 03:04:05Z").is_err());
+        assert!(parse_rfc3339_unix("2030-01-02T03:04:05").is_err());
     }
 }
