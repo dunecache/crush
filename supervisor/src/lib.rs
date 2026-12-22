@@ -14,6 +14,7 @@ pub mod endpoints;
 pub mod events;
 pub mod gate;
 pub mod gitutil;
+pub mod google_adc;
 pub mod google_provider;
 pub mod login_flow;
 pub mod mcp;
