@@ -30,6 +30,7 @@ pub mod responses_provider;
 pub mod retry;
 pub mod search;
 pub mod shell;
+pub mod sigv4;
 pub mod skills;
 pub mod sshaskpass;
 pub mod subagent;

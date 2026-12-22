@@ -29,9 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::anthropic_provider::{Consume, EventState, apply_effort_fields, build_messages};
 use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
@@ -2128,122 +2126,32 @@ impl Provider for BedrockProvider {
 /// `content-type` and `host` are signed but not returned: the
 /// transport sends `content-type: application/json` itself and
 /// reqwest sends the URL's authority as `Host`, so both match
-/// the canonical values verbatim.
+/// the canonical values verbatim. Delegates to the shared
+/// [`crate::sigv4`] core.
 fn sign_sigv4_headers(
     credentials: &SigV4Credentials,
     region: &str,
     url: &str,
     body: &[u8],
     amz_date: &str,
-    date_stamp: &str,
+    _date_stamp: &str,
 ) -> Vec<(String, String)> {
-    let host = host_from_url(url);
-    let canonical_uri = canonical_uri(&path_from_url(url));
-    let mut signed_headers: Vec<(&str, &str)> = vec![
-        ("content-type", "application/json"),
-        ("host", &host),
-        ("x-amz-date", amz_date),
-    ];
-    if let Some(session_token) = credentials
-        .session_token
-        .as_deref()
-        .filter(|token| !token.is_empty())
-    {
-        signed_headers.push(("x-amz-security-token", session_token));
-    }
-    signed_headers.sort_by_key(|(name, _)| *name);
-    let canonical_headers: String = signed_headers
-        .iter()
-        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
-        .collect();
-    let signed_headers_list: Vec<&str> = signed_headers.iter().map(|(name, _)| *name).collect();
-    let payload_hash = sha256_hex(body);
-    let canonical_request = format!(
-        "POST\n{canonical_uri}\n\n{canonical_headers}\n{}\n{payload_hash}",
-        signed_headers_list.join(";")
-    );
-    let scope = format!("{date_stamp}/{region}/bedrock/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        sha256_hex(canonical_request.as_bytes())
-    );
-    let signature = hex_encode(&hmac_sha256(
-        &signing_key(&credentials.secret_access_key, date_stamp, region),
-        string_to_sign.as_bytes(),
-    ));
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={}, Signature={signature}",
-        credentials.access_key_id,
-        signed_headers_list.join(";")
-    );
-    let mut headers = vec![
-        ("x-amz-date".to_string(), amz_date.to_string()),
-        ("authorization".to_string(), authorization),
-    ];
-    if let Some(session_token) = credentials
-        .session_token
-        .as_deref()
-        .filter(|token| !token.is_empty())
-    {
-        headers.push((
-            "x-amz-security-token".to_string(),
-            session_token.to_string(),
-        ));
-    }
-    headers
-}
-
-/// The SigV4 signing key: the HMAC chain
-/// `AWS4<secret>` -> date -> region -> `bedrock` ->
-/// `aws4_request`.
-fn signing_key(secret_access_key: &str, date_stamp: &str, region: &str) -> Vec<u8> {
-    let date_key = hmac_sha256(
-        format!("AWS4{secret_access_key}").as_bytes(),
-        date_stamp.as_bytes(),
-    );
-    let region_key = hmac_sha256(&date_key, region.as_bytes());
-    let service_key = hmac_sha256(&region_key, b"bedrock");
-    hmac_sha256(&service_key, b"aws4_request")
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex_encode(&Sha256::digest(data))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The URL authority (`host[:port]`) SigV4 signs as `host`.
-fn host_from_url(url: &str) -> String {
-    let rest = match url.split_once("://") {
-        Some((_, rest)) => rest,
-        None => url,
+    let request_headers = vec![("content-type".to_string(), "application/json".to_string())];
+    let input = crate::sigv4::SigV4SignInput {
+        method: "POST",
+        url,
+        headers: &request_headers,
+        body,
+        region,
+        service: "bedrock",
+        amz_date,
+        credentials,
     };
-    rest.split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// The URL path SigV4 canonicalizes (query/fragment dropped;
-/// the signed query string is always empty here).
-fn path_from_url(url: &str) -> String {
-    let rest = match url.split_once("://") {
-        Some((_, rest)) => rest,
-        None => url,
-    };
-    let path = match rest.find('/') {
-        Some(index) => &rest[index..],
-        None => "/",
-    };
-    path.split(['?', '#']).next().unwrap_or("/").to_string()
+    crate::sigv4::sign_headers(&input)
+        .into_iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect()
 }
 
 /// Percent-encodes one path segment: unreserved bytes
@@ -2283,35 +2191,9 @@ fn encode_model_path(model: &str) -> String {
 /// model id before signing, and canonicalization must not
 /// double-encode it — the wire URI and the signed canonical
 /// URI are the same string).
+#[cfg(test)]
 fn canonical_uri(path: &str) -> String {
-    if path.is_empty() {
-        return "/".to_string();
-    }
-    let bytes = path.as_bytes();
-    let mut out = String::with_capacity(path.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'%'
-            && index + 2 < bytes.len()
-            && bytes[index + 1].is_ascii_hexdigit()
-            && bytes[index + 2].is_ascii_hexdigit()
-        {
-            out.push('%');
-            out.push(bytes[index + 1] as char);
-            out.push(bytes[index + 2] as char);
-            index += 3;
-            continue;
-        }
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-        index += 1;
-    }
-    out
+    crate::sigv4::canonical_path(path)
 }
 
 /// The current UTC time as SigV4 `(amz_date, date_stamp)`
