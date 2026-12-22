@@ -191,6 +191,7 @@ pub struct ExternalAccountFields {
     pub subject_token_type: String,
     pub token_url: String,
     pub token_info_url: String,
+    pub universe_domain: String,
     pub service_account_impersonation_url: String,
     pub service_account_impersonation: ImpersonationConfig,
     pub client_id: String,
@@ -209,6 +210,7 @@ impl fmt::Debug for ExternalAccountFields {
             .field("subject_token_type", &self.subject_token_type)
             .field("token_url", &self.token_url)
             .field("token_info_url", &self.token_info_url)
+            .field("universe_domain", &self.universe_domain)
             .field(
                 "service_account_impersonation_url",
                 &self.service_account_impersonation_url,
@@ -506,6 +508,7 @@ struct RawExternalAccount {
     subject_token_type: Option<Value>,
     token_url: Option<Value>,
     token_info_url: Option<Value>,
+    universe_domain: Option<Value>,
     service_account_impersonation_url: Option<Value>,
     service_account_impersonation: Option<Value>,
     client_id: Option<Value>,
@@ -728,11 +731,17 @@ fn parse_external_account(value: Value) -> Result<ExternalAccountFields, String>
     let (credential_source, aws_credential_source) =
         parse_credential_source(raw.credential_source)?;
     let top_delegates = string_list_value(raw.delegates, "delegates")?;
+    let universe_domain = string_value(raw.universe_domain, "universe_domain")?;
     Ok(ExternalAccountFields {
         audience: string_value(raw.audience, "audience")?,
         subject_token_type: string_value(raw.subject_token_type, "subject_token_type")?,
         token_url: string_value(raw.token_url, "token_url")?,
         token_info_url: string_value(raw.token_info_url, "token_info_url")?,
+        universe_domain: if universe_domain.is_empty() {
+            "googleapis.com".to_string()
+        } else {
+            universe_domain
+        },
         service_account_impersonation_url: string_value(
             raw.service_account_impersonation_url,
             "service_account_impersonation_url",
@@ -1155,7 +1164,7 @@ pub fn external_account_validate(cred: &ExternalAccountFields) -> Result<(), Str
     Ok(())
 }
 
-fn parse_source_token(raw: &str, format: &SourceFormat) -> Result<String, String> {
+fn parse_source_token(raw: &str, format: &SourceFormat, trim_text: bool) -> Result<String, String> {
     match format.r#type.as_str() {
         "json" => {
             let value: Value = serde_json::from_str(raw).map_err(|err| {
@@ -1182,7 +1191,11 @@ fn parse_source_token(raw: &str, format: &SourceFormat) -> Result<String, String
             };
             Ok(token.clone())
         }
-        "text" | "" => Ok(raw.trim().to_string()),
+        "text" | "" => Ok(if trim_text {
+            raw.trim().to_string()
+        } else {
+            raw.to_string()
+        }),
         _ => Err(
             "oauth2/google/externalaccount: invalid credential_source file format type".to_string(),
         ),
@@ -1202,7 +1215,7 @@ fn file_source_token(source: &CredentialSource) -> Result<String, String> {
             format!("oauth2/google/externalaccount: failed to read credential file: {err}")
         })?;
     let raw = String::from_utf8_lossy(&bytes);
-    parse_source_token(raw.as_ref(), &source.format)
+    parse_source_token(raw.as_ref(), &source.format, true)
 }
 
 fn url_source_token(source: &CredentialSource, http: &dyn GoogleHttp) -> Result<String, String> {
@@ -1238,7 +1251,7 @@ fn url_source_token(source: &CredentialSource, http: &dyn GoogleHttp) -> Result<
         ));
     }
     let raw = String::from_utf8_lossy(&response.body);
-    parse_source_token(raw.as_ref(), &source.format)
+    parse_source_token(raw.as_ref(), &source.format, false)
 }
 
 /// Parses an RFC3339 timestamp (`Z` or `±HH:MM`, optional fractional
@@ -1398,12 +1411,18 @@ fn read_executable_cache(exec: &ExecutableSource, now: i64) -> Result<Option<Str
     }
 }
 
-fn exec_source_token_with_context(
+/// Runs an executable credential source with external-account context,
+/// returning its subject token. Sets `GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE`,
+/// `GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE`, and
+/// `GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE=0`; when the impersonation URL
+/// identifies a service account, also sets
+/// `GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL`.
+pub fn exec_source_token_with_context(
     exec: &ExecutableSource,
     now: i64,
     audience: &str,
     subject_token_type: &str,
-    impersonation_url: &str,
+    service_account_impersonation_url: &str,
 ) -> Result<String, String> {
     let timeout = executable_timeout(exec)?;
     if let Some(token) = read_executable_cache(exec, now)? {
@@ -1430,7 +1449,7 @@ fn exec_source_token_with_context(
         .env("GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE", audience)
         .env("GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE", subject_token_type)
         .env("GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE", "0");
-    if let Some(email) = impersonated_email(impersonation_url) {
+    if let Some(email) = impersonated_email(service_account_impersonation_url) {
         command.env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", email);
     }
     if !exec.output_file.is_empty() {
@@ -1501,7 +1520,10 @@ fn exec_source_token_with_context(
     Ok(token.access_token)
 }
 
-/// Runs an executable credential source and returns its subject token.
+/// Compatibility wrapper that runs an executable credential source without
+/// external-account context. Callers that have external-account fields should
+/// use [`exec_source_token_with_context`] so the audience, subject token type,
+/// and impersonated email are provided to the executable.
 pub fn exec_source_token(
     exec: &ExecutableSource,
     _format: &SourceFormat,
@@ -1905,9 +1927,14 @@ pub fn external_account_exchange(
     now: i64,
 ) -> Result<GoogleAccessToken, String> {
     let token_url = if cred.token_url.is_empty() {
-        "https://sts.googleapis.com/v1/token"
+        let universe_domain = if cred.universe_domain.is_empty() {
+            "googleapis.com"
+        } else {
+            cred.universe_domain.as_str()
+        };
+        format!("https://sts.{universe_domain}/v1/token")
     } else {
-        cred.token_url.as_str()
+        cred.token_url.clone()
     };
     let mut pairs = vec![
         ("audience".to_string(), cred.audience.clone()),
@@ -1951,7 +1978,7 @@ pub fn external_account_exchange(
             .encode(format!("{client_id}:{client_secret}"));
         headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
     }
-    sts_post_form(&pairs, token_url, headers, StsExpiry::Exchange, now, http)
+    sts_post_form(&pairs, &token_url, headers, StsExpiry::Exchange, now, http)
 }
 
 /// Requests an impersonated service-account access token.
@@ -2270,6 +2297,7 @@ mod tests {
                 assert_eq!(f.subject_token_type, "urn:ietf:params:oauth:token-type:jwt");
                 assert_eq!(f.token_url, "https://sts.googleapis.com/v1/token");
                 assert_eq!(f.token_info_url, "https://sts.googleapis.com/v1/introspect");
+                assert_eq!(f.universe_domain, "googleapis.com");
                 assert!(
                     f.service_account_impersonation_url
                         .contains("generateAccessToken")
@@ -2532,6 +2560,33 @@ mod tests {
             err.contains("invalid type for field \"audience\""),
             "got {err}"
         );
+
+        let err = parse_google_credentials(
+            r#"{"type":"external_account","universe_domain":["not","a","string"]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("invalid type for field \"universe_domain\""),
+            "got {err}"
+        );
+        let custom_universe = parse_google_credentials(
+            r#"{"type":"external_account","universe_domain":"custom.example.com"}"#,
+        )
+        .expect("custom external account universe domain");
+        match custom_universe {
+            GoogleCredentials::ExternalAccount(f) => {
+                assert_eq!(f.universe_domain, "custom.example.com");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let default_universe =
+            parse_google_credentials(r#"{"type":"external_account"}"#).expect("default universe");
+        match default_universe {
+            GoogleCredentials::ExternalAccount(f) => {
+                assert_eq!(f.universe_domain, "googleapis.com");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
 
         let err = parse_google_credentials(
             r#"{"type":"external_account","credential_source":{"executable":"not-an-object"}}"#,
@@ -2999,6 +3054,7 @@ mod tests {
             subject_token_type: "urn:ietf:params:oauth:token-type:jwt".to_string(),
             token_url: String::new(),
             token_info_url: String::new(),
+            universe_domain: "googleapis.com".to_string(),
             service_account_impersonation_url: String::new(),
             service_account_impersonation: ImpersonationConfig::default(),
             client_id: String::new(),
@@ -3261,13 +3317,13 @@ mod tests {
         let http = MockGoogleHttp::new(vec![response(200, "  url-text \n")]);
         assert_eq!(
             external_account_source_token(&cred, &http),
-            Ok("url-text".to_string())
+            Ok("  url-text \n".to_string())
         );
         cred.credential_source.format.r#type = String::new();
-        let http = MockGoogleHttp::new(vec![response(200, "plain-text")]);
+        let http = MockGoogleHttp::new(vec![response(200, "  plain-text \n")]);
         assert_eq!(
             external_account_source_token(&cred, &http),
-            Ok("plain-text".to_string())
+            Ok("  plain-text \n".to_string())
         );
 
         cred.credential_source.format.r#type = "json".to_string();
@@ -3731,6 +3787,39 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn exec_source_token_with_context_sets_env() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _allow = EnvRestore::set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", Some("1"));
+        let root = temp_home("ext-exec-context");
+        let script = write_script(
+            &root,
+            "context.sh",
+            r#"#!/bin/sh
+printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:id_token","id_token":"%s|%s|%s|%s","expiration_time":9999999999}\n' "$GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE" "$GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE" "$GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE" "$GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL"
+"#,
+        );
+        let exec = ExecutableSource {
+            command: format!("sh {script}"),
+            timeout_millis: 5000,
+            output_file: String::new(),
+        };
+        assert_eq!(
+            exec_source_token_with_context(
+                &exec,
+                1000,
+                "ctx-aud-1",
+                "urn:ietf:params:oauth:token-type:jwt",
+                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ctx@project.iam.gserviceaccount.com:generateAccessToken",
+            ),
+            Ok(
+                "ctx-aud-1|urn:ietf:params:oauth:token-type:jwt|0|ctx@project.iam.gserviceaccount.com"
+                    .to_string()
+            )
+        );
+    }
+
     #[test]
     fn sts_exchange_form_and_errors() {
         use base64::Engine as _;
@@ -3791,6 +3880,29 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
             form_value(&form, "options"),
             Some(r#"{"userProject":"wp-project"}"#)
         );
+
+        let mut custom_universe = cred.clone();
+        custom_universe.universe_domain = "example.googleapis.com".to_string();
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"universe-access","expires_in":60}"#,
+        )]);
+        let token = external_account_exchange(&custom_universe, "subj", &http, now)
+            .expect("universe exchange");
+        assert_eq!(token.access_token, "universe-access");
+        let seen = http.take_seen();
+        assert_eq!(seen[0].url, "https://sts.example.googleapis.com/v1/token");
+
+        let mut blank_universe = cred.clone();
+        blank_universe.universe_domain = String::new();
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"default-access","expires_in":60}"#,
+        )]);
+        external_account_exchange(&blank_universe, "subj", &http, now)
+            .expect("default universe exchange");
+        let seen = http.take_seen();
+        assert_eq!(seen[0].url, "https://sts.googleapis.com/v1/token");
 
         let mut auth_cred = cred.clone();
         auth_cred.token_url = "https://sts.example/v1/token".to_string();
