@@ -4344,15 +4344,17 @@ async fn copilot_messages_wire_posts_to_messages_endpoint_with_copilot_headers()
 const VERTEX_TEST_PRIVATE_KEY_PEM: &str = include_str!("fixtures/vertex_test_private.pem");
 const VERTEX_TEST_RSA_PUBLIC_DER: &[u8] = include_bytes!("fixtures/vertex_test_rsa_pub.der");
 
-fn vertex_credentials(token_uri: String) -> crush_supervisor::google_provider::VertexCredentials {
-    crush_supervisor::google_provider::VertexCredentials {
+fn vertex_credentials(token_uri: String) -> crush_supervisor::google_adc::GoogleCredentials {
+    use crush_supervisor::google_adc::{GoogleCredentials, ServiceAccountFields};
+    GoogleCredentials::ServiceAccount(ServiceAccountFields {
         client_email: "svc@proj.iam.gserviceaccount.com".to_string(),
         private_key: VERTEX_TEST_PRIVATE_KEY_PEM.to_string(),
-        private_key_id: Some("test-key-id".to_string()),
+        private_key_id: "test-key-id".to_string(),
         token_uri,
         project_id: "proj".to_string(),
-        quota_project_id: None,
-    }
+        quota_project_id: String::new(),
+        universe_domain: "googleapis.com".to_string(),
+    })
 }
 
 fn vertex_sse_body() -> Vec<u8> {
@@ -4647,7 +4649,7 @@ async fn vertex_projectless_sa_credentials_stream() {
     // Fix round 1 (I1): an SA file with no project_id/quota parses
     // (the project requirement moved post-sourcing); with the
     // project supplied by configuration the stream works end to end.
-    use crush_supervisor::google_provider::VertexCredentials;
+    use crush_supervisor::google_adc::{GoogleCredentials, parse_google_credentials};
     let sa_json = serde_json::json!({
         "type": "service_account",
         "private_key_id": "test-key-id",
@@ -4656,7 +4658,7 @@ async fn vertex_projectless_sa_credentials_stream() {
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();
-    let mut creds = VertexCredentials::parse_json(&sa_json).expect("projectless SA JSON parses");
+    let mut creds = parse_google_credentials(&sa_json).expect("projectless SA JSON parses");
     assert_eq!(creds.sa_project(), "");
     let (token_base, token_cap) = spawn_mock_n(
         200,
@@ -4666,7 +4668,11 @@ async fn vertex_projectless_sa_credentials_stream() {
         None,
     )
     .await;
-    creds.token_uri = format!("{token_base}/token");
+    if let GoogleCredentials::ServiceAccount(fields) = &mut creds {
+        fields.token_uri = format!("{token_base}/token");
+    } else {
+        panic!("expected service account credentials");
+    }
     let (gemini_base, gemini_cap) = spawn_mock(200, vec![], vec![vertex_sse_body()]).await;
     let provider = GoogleProvider::new(gemini_base, String::new(), "gemini-x".to_string())
         .with_vertex(creds, "env-proj".to_string(), "us-central1".to_string());

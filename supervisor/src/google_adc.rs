@@ -13,8 +13,9 @@
 //! - Go's `CredentialsFromJSON` first attempts `ConfigFromJSON`
 //!   (`client_credentials.json` web/installed OAuth client configs), which
 //!   returns a browser auth-handler token source. The supervisor never
-//!   opens a browser, so such files fail here as `missing 'type' field in
-//!   credentials` or an unknown credential type; there is no browser flow.
+//!   opens a browser, so such files fail here with an unsupported
+//!   credential type error naming the browser flow; there is no browser
+//!   flow.
 //! - The well-known ADC file is located from `HOME` (unix) or `APPDATA`
 //!   (windows) only; Go falls back to the OS user database when `HOME` is
 //!   unset, which the supervisor does not.
@@ -30,6 +31,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::sigv4::SigV4Credentials;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -392,6 +394,20 @@ impl GoogleCredentials {
             GoogleCredentials::GdchServiceAccount(_) => "gdch_service_account",
             GoogleCredentials::Metadata(_) => "metadata",
         }
+    }
+
+    /// The service-account fields for the two JWT-flow variants.
+    pub fn sa_fields(&self) -> Option<&ServiceAccountFields> {
+        match self {
+            GoogleCredentials::ServiceAccount(fields)
+            | GoogleCredentials::GdchServiceAccount(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// The resolved token-source kind name (`credential_type`).
+    pub fn token_source_kind(&self) -> &'static str {
+        self.credential_type()
     }
 }
 
@@ -817,6 +833,14 @@ pub fn parse_google_credentials(raw: &str) -> Result<GoogleCredentials, String> 
         let Some(object) = value.as_object() else {
             return Err("Google credentials are not valid JSON".to_string());
         };
+        if !object.contains_key("type")
+            && (object.contains_key("web") || object.contains_key("installed"))
+        {
+            return Err(
+                "unsupported credential type: browser OAuth flow (web/installed client_credentials.json) is not supported"
+                    .to_string(),
+            );
+        }
         match object.get("type") {
             Some(Value::String(text)) if !text.is_empty() => text.clone(),
             _ => return Err("missing 'type' field in credentials".to_string()),
@@ -872,7 +896,7 @@ pub fn resolve_google_credentials() -> Result<GoogleCredentials, String> {
     #[cfg(not(target_os = "windows"))]
     let home = std::env::var("HOME").ok().filter(|value| !value.is_empty());
     resolve_google_credentials_with(env_file.as_deref(), home.as_deref(), || {
-        on_gce(&ReqwestGoogleHttp::new())
+        run_http_blocking(|| on_gce(&ReqwestGoogleHttp::new()))
     })
 }
 
@@ -971,6 +995,15 @@ pub fn metadata_token(
     account: &str,
     scopes: &[&str],
 ) -> Result<GoogleAccessToken, String> {
+    metadata_token_at(http, account, scopes, unix_now_secs())
+}
+
+fn metadata_token_at(
+    http: &dyn GoogleHttp,
+    account: &str,
+    scopes: &[&str],
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
     let account = if account.is_empty() {
         "default"
     } else {
@@ -1014,7 +1047,7 @@ pub fn metadata_token(
         token_type: parsed.token_type,
         refresh_token: String::new(),
         expires_in: parsed.expires_in,
-        expires_at: unix_now_secs() + parsed.expires_in - METADATA_EARLY_EXPIRY_SECS,
+        expires_at: now + parsed.expires_in - METADATA_EARLY_EXPIRY_SECS,
         id_token: String::new(),
         saml_response: String::new(),
         scope: String::new(),
@@ -1029,6 +1062,366 @@ pub fn metadata_token(
             ),
         ],
     })
+}
+
+const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const AUTHORIZED_USER_DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const JWT_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+const EAU_TOKEN_VALID_ERROR: &str = "oauth2/google: Token should be created with fields to make it valid (`token` and `expiry`), or fields to allow it to refresh (`refresh_token`, `token_url`, `client_id`, `client_secret`).";
+const EAU_REFRESH_FIELDS_ERROR: &str = "oauth2/google: The credentials do not contain the necessary fields need to refresh the access token. You must specify refresh_token, token_url, client_id, and client_secret.";
+
+fn parse_service_account_key(
+    fields: &ServiceAccountFields,
+) -> Result<ring::signature::RsaKeyPair, String> {
+    let invalid =
+        || "Vertex service-account private_key is not a valid RSA private key".to_string();
+    let mut label_is_pkcs1 = false;
+    let mut b64 = String::new();
+    for line in fields.private_key.lines() {
+        let line = line.trim();
+        if line.starts_with("-----BEGIN ") {
+            label_is_pkcs1 = line.contains("RSA PRIVATE KEY");
+            continue;
+        }
+        if line.starts_with("-----END ") {
+            break;
+        }
+        b64.push_str(line);
+    }
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|_| invalid())?;
+    let parsed = if label_is_pkcs1 {
+        ring::signature::RsaKeyPair::from_der(&der)
+    } else {
+        ring::signature::RsaKeyPair::from_pkcs8(&der)
+    };
+    parsed.map_err(|_| invalid())
+}
+
+pub(crate) fn sign_service_account_jwt(
+    fields: &ServiceAccountFields,
+    token_uri: &str,
+    now: i64,
+) -> Result<String, String> {
+    let iat = now - 10;
+    let exp = iat + 3600;
+    let mut header = serde_json::json!({"alg": "RS256", "typ": "JWT"});
+    if !fields.private_key_id.is_empty() {
+        header["kid"] = Value::String(fields.private_key_id.clone());
+    }
+    let claims = serde_json::json!({
+        "iss": fields.client_email,
+        "scope": CLOUD_PLATFORM_SCOPE,
+        "aud": token_uri,
+        "iat": iat,
+        "exp": exp,
+    });
+    let b64 = |data: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data);
+    let signing_input = format!(
+        "{}.{}",
+        b64(header.to_string().as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let key_pair = parse_service_account_key(fields)?;
+    let mut signature = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| "Vertex AI service-account JWT signing failed".to_string())?;
+    Ok(format!("{signing_input}.{}", b64(&signature)))
+}
+
+fn service_account_token(
+    fields: &ServiceAccountFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    let token_url = if fields.token_uri.is_empty() {
+        AUTHORIZED_USER_DEFAULT_TOKEN_URL
+    } else {
+        fields.token_uri.as_str()
+    };
+    let assertion = sign_service_account_jwt(fields, token_url, now)?;
+    let pairs = vec![
+        ("grant_type".to_string(), JWT_GRANT_TYPE.to_string()),
+        ("assertion".to_string(), assertion),
+    ];
+    let body = encode_form_pairs(&pairs);
+    let request = HttpRequest {
+        method: "POST",
+        url: token_url.to_string(),
+        headers: vec![
+            (
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+            ("Content-Length".to_string(), body.len().to_string()),
+        ],
+        body: Some(body),
+        timeout: Duration::from_secs(PRODUCTION_HTTP_TIMEOUT_SECS),
+        max_body: ADC_METADATA_BODY_CAP,
+    };
+    let response = http.send(&request).map_err(|err| {
+        if err.contains("response body") {
+            "Vertex AI token exchange returned an invalid response".to_string()
+        } else {
+            "Vertex AI token exchange request failed".to_string()
+        }
+    })?;
+    if response.body.len() > ADC_METADATA_BODY_CAP {
+        return Err("Vertex AI token exchange returned an invalid response".to_string());
+    }
+    if !(200..=299).contains(&response.status) {
+        return Err(format!(
+            "Vertex AI token exchange failed with status {}",
+            response.status
+        ));
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct RawJwtToken {
+        access_token: String,
+        token_type: String,
+        expires_in: i64,
+        refresh_token: String,
+        scope: String,
+        id_token: String,
+    }
+    let parsed: RawJwtToken = serde_json::from_slice(&response.body)
+        .map_err(|_| "Vertex AI token exchange returned an invalid response".to_string())?;
+    if parsed.access_token.is_empty() {
+        return Err("Vertex AI token exchange returned an invalid response".to_string());
+    }
+    Ok(GoogleAccessToken {
+        access_token: parsed.access_token,
+        token_type: parsed.token_type,
+        refresh_token: parsed.refresh_token,
+        expires_in: parsed.expires_in,
+        expires_at: now.saturating_add(parsed.expires_in),
+        id_token: parsed.id_token,
+        saml_response: String::new(),
+        scope: parsed.scope,
+        extras: Vec::new(),
+    })
+}
+
+fn authorized_user_token(
+    fields: &AuthorizedUserFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    if fields.refresh_token.is_empty() {
+        return Err("oauth2: token expired and refresh token is not set".to_string());
+    }
+    let token_url = if fields.token_url.is_empty() {
+        AUTHORIZED_USER_DEFAULT_TOKEN_URL
+    } else {
+        fields.token_url.as_str()
+    };
+    let mut pairs = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        ("refresh_token".to_string(), fields.refresh_token.clone()),
+    ];
+    if !fields.client_id.is_empty() {
+        pairs.push(("client_id".to_string(), fields.client_id.clone()));
+    }
+    if !fields.client_secret.is_empty() {
+        pairs.push(("client_secret".to_string(), fields.client_secret.clone()));
+    }
+    let body = encode_form_pairs(&pairs);
+    let request = HttpRequest {
+        method: "POST",
+        url: token_url.to_string(),
+        headers: vec![
+            (
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+            ("Content-Length".to_string(), body.len().to_string()),
+        ],
+        body: Some(body),
+        timeout: Duration::from_secs(PRODUCTION_HTTP_TIMEOUT_SECS),
+        max_body: ADC_METADATA_BODY_CAP,
+    };
+    let response = http
+        .send(&request)
+        .map_err(|err| format!("oauth2: cannot fetch token: {err}"))?;
+    if response.body.len() > ADC_METADATA_BODY_CAP {
+        return Err("oauth2: cannot fetch token: response body exceeded cap".to_string());
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct RawTokenResponse {
+        access_token: String,
+        token_type: String,
+        expires_in: i64,
+        refresh_token: String,
+        scope: String,
+        id_token: String,
+        error: String,
+        error_description: String,
+        error_uri: String,
+    }
+    let failure_status = !(200..=299).contains(&response.status);
+    let parsed: RawTokenResponse = match serde_json::from_slice(&response.body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if failure_status {
+                RawTokenResponse::default()
+            } else {
+                return Err(format!("oauth2: cannot parse json: {err}"));
+            }
+        }
+    };
+    if failure_status || !parsed.error.is_empty() {
+        if !parsed.error.is_empty() {
+            let mut message = format!("oauth2: {:?}", parsed.error);
+            if !parsed.error_description.is_empty() {
+                message.push_str(&format!(" {:?}", parsed.error_description));
+            }
+            if !parsed.error_uri.is_empty() {
+                message.push_str(&format!(" {:?}", parsed.error_uri));
+            }
+            return Err(message);
+        }
+        let text = String::from_utf8_lossy(&response.body);
+        return Err(format!(
+            "oauth2: cannot fetch token: {} {}\nResponse: {}",
+            response.status, response.status_text, text
+        ));
+    }
+    if parsed.access_token.is_empty() {
+        return Err("oauth2: server response missing access_token".to_string());
+    }
+    let refresh_token = if parsed.refresh_token.is_empty() {
+        fields.refresh_token.clone()
+    } else {
+        parsed.refresh_token
+    };
+    Ok(GoogleAccessToken {
+        access_token: parsed.access_token,
+        token_type: parsed.token_type,
+        refresh_token,
+        expires_in: parsed.expires_in,
+        expires_at: now.saturating_add(parsed.expires_in),
+        id_token: parsed.id_token,
+        saml_response: String::new(),
+        scope: parsed.scope,
+        extras: Vec::new(),
+    })
+}
+
+fn external_account_token(
+    fields: &ExternalAccountFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    external_account_validate(fields)?;
+    let subject_token = external_account_source_token_at(fields, http, now)?;
+    let mut sts_fields = fields.clone();
+    if !fields.service_account_impersonation_url.is_empty() {
+        sts_fields.scopes = vec![CLOUD_PLATFORM_SCOPE.to_string()];
+    }
+    let sts_token = external_account_exchange(&sts_fields, &subject_token, http, now)?;
+    if fields.service_account_impersonation_url.is_empty() {
+        return Ok(sts_token);
+    }
+    impersonate_access_token(
+        &fields.service_account_impersonation_url,
+        &sts_token.access_token,
+        fields.service_account_impersonation.token_lifetime_seconds,
+        &fields.service_account_impersonation.delegates,
+        &fields.scopes,
+        http,
+    )
+}
+
+fn external_account_authorized_user_can_refresh(
+    fields: &ExternalAccountAuthorizedUserFields,
+) -> bool {
+    !fields.refresh_token.is_empty()
+        && !fields.token_url.is_empty()
+        && !fields.client_id.is_empty()
+        && !fields.client_secret.is_empty()
+}
+
+pub fn refresh_external_account_authorized_user(
+    fields: &ExternalAccountAuthorizedUserFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    if !external_account_authorized_user_can_refresh(fields) {
+        return Err(EAU_REFRESH_FIELDS_ERROR.to_string());
+    }
+    let mut token = sts_refresh_at(
+        &fields.refresh_token,
+        &fields.client_id,
+        &fields.client_secret,
+        &fields.token_url,
+        1,
+        now,
+        http,
+    )?;
+    if token.refresh_token.is_empty() {
+        token.refresh_token = fields.refresh_token.clone();
+    }
+    token.token_type = "Bearer".to_string();
+    Ok(token)
+}
+
+fn external_account_authorized_user_token(
+    fields: &ExternalAccountAuthorizedUserFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    if !external_account_authorized_user_can_refresh(fields) {
+        return Err(EAU_TOKEN_VALID_ERROR.to_string());
+    }
+    refresh_external_account_authorized_user(fields, http, now)
+}
+
+fn impersonated_service_account_token(
+    fields: &ImpersonatedFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    let source = token_for_credentials(&fields.source_credentials, http, now)?;
+    impersonate_access_token(
+        &fields.service_account_impersonation_url,
+        &source.access_token,
+        fields.token_lifetime_seconds,
+        &fields.delegates,
+        &[],
+        http,
+    )
+}
+
+/// Dispatches one credential source to its token flow.
+pub fn token_for_credentials(
+    credentials: &GoogleCredentials,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<GoogleAccessToken, String> {
+    match credentials {
+        GoogleCredentials::ServiceAccount(fields)
+        | GoogleCredentials::GdchServiceAccount(fields) => service_account_token(fields, http, now),
+        GoogleCredentials::AuthorizedUser(fields) => authorized_user_token(fields, http, now),
+        GoogleCredentials::ExternalAccount(fields) => external_account_token(fields, http, now),
+        GoogleCredentials::ExternalAccountAuthorizedUser(fields) => {
+            external_account_authorized_user_token(fields, http, now)
+        }
+        GoogleCredentials::ImpersonatedServiceAccount(fields) => {
+            impersonated_service_account_token(fields, http, now)
+        }
+        GoogleCredentials::Metadata(_) => {
+            metadata_token_at(http, "default", &[CLOUD_PLATFORM_SCOPE], now)
+        }
+    }
 }
 
 /// Production [`GoogleHttp`] backed by `reqwest::blocking`. Builds a
@@ -1860,6 +2253,26 @@ pub fn sts_refresh(
     style: i64,
     http: &dyn GoogleHttp,
 ) -> Result<GoogleAccessToken, String> {
+    sts_refresh_at(
+        refresh_token,
+        client_id,
+        client_secret,
+        token_url,
+        style,
+        unix_now_secs(),
+        http,
+    )
+}
+
+fn sts_refresh_at(
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+    token_url: &str,
+    style: i64,
+    now: i64,
+    http: &dyn GoogleHttp,
+) -> Result<GoogleAccessToken, String> {
     let mut pairs = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
@@ -1879,14 +2292,7 @@ pub fn sts_refresh(
             pairs.push(("client_secret".to_string(), client_secret.to_string()));
         }
     }
-    sts_post_form(
-        &pairs,
-        token_url,
-        headers,
-        StsExpiry::Refresh,
-        unix_now_secs(),
-        http,
-    )
+    sts_post_form(&pairs, token_url, headers, StsExpiry::Refresh, now, http)
 }
 
 fn credential_source_type(cred: &ExternalAccountFields) -> &'static str {
@@ -2067,9 +2473,17 @@ pub fn external_account_source_token(
     cred: &ExternalAccountFields,
     http: &dyn GoogleHttp,
 ) -> Result<String, String> {
+    external_account_source_token_at(cred, http, unix_now_secs())
+}
+
+fn external_account_source_token_at(
+    cred: &ExternalAccountFields,
+    http: &dyn GoogleHttp,
+    now: i64,
+) -> Result<String, String> {
     external_account_validate(cred)?;
     if let Some(aws) = &cred.aws_credential_source {
-        return aws_subject_token(aws, &cred.audience, http, unix_now_secs());
+        return aws_subject_token(aws, &cred.audience, http, now);
     }
     let source = &cred.credential_source;
     if !source.file.is_empty() {
@@ -2081,7 +2495,7 @@ pub fn external_account_source_token(
     if let Some(exec) = &source.executable {
         return exec_source_token_with_context(
             exec,
-            unix_now_secs(),
+            now,
             &cred.audience,
             &cred.subject_token_type,
             &cred.service_account_impersonation_url,
@@ -5126,5 +5540,492 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
             "{dispatched}"
         );
         assert!(dispatched.contains(r#""X-Goog-Cloud-Target-Resource","value":"dispatch-aud""#));
+    }
+
+    #[test]
+    fn dispatch_authorized_user_refreshes_and_rotates_refresh_token() {
+        let now = 1_700_000_000i64;
+        let creds = parse_google_credentials(
+            r#"{
+                "type":"authorized_user",
+                "client_id":"cid",
+                "client_secret":"csecret",
+                "refresh_token":"old-refresh",
+                "token_url":"https://oauth2.example/token",
+                "quota_project_id":"q"
+            }"#,
+        )
+        .expect("authorized user parses");
+        assert_eq!(creds.token_source_kind(), "authorized_user");
+        assert!(creds.sa_fields().is_none());
+        let http = MockGoogleHttp::new(vec![
+            response(
+                200,
+                r#"{"access_token":"access-1","expires_in":1200,"token_type":"Bearer","refresh_token":"rotated-refresh","scope":"scope-a"}"#,
+            ),
+            response(
+                200,
+                r#"{"access_token":"access-2","expires_in":600,"token_type":"Bearer"}"#,
+            ),
+        ]);
+        let token = token_for_credentials(&creds, &http, now).expect("authorized user refreshes");
+        assert_eq!(token.access_token, "access-1");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.refresh_token, "rotated-refresh");
+        assert_eq!(token.expires_in, 1200);
+        assert_eq!(token.expires_at, now + 1200);
+        assert_eq!(token.scope, "scope-a");
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://oauth2.example/token");
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(header_value(&req.headers, "Authorization").is_none());
+        let form = form_pairs(req.body.as_ref().expect("form body"));
+        assert_eq!(form.len(), 4, "{form:?}");
+        assert_eq!(form_value(&form, "grant_type"), Some("refresh_token"));
+        assert_eq!(form_value(&form, "refresh_token"), Some("old-refresh"));
+        assert_eq!(form_value(&form, "client_id"), Some("cid"));
+        assert_eq!(form_value(&form, "client_secret"), Some("csecret"));
+
+        let token = token_for_credentials(&creds, &http, now).expect("second refresh");
+        assert_eq!(token.access_token, "access-2");
+        assert_eq!(
+            token.refresh_token, "old-refresh",
+            "no rotated token keeps the configured refresh token"
+        );
+        assert_eq!(http.take_seen()[0].url, "https://oauth2.example/token");
+
+        let default_url =
+            parse_google_credentials(r#"{"type":"authorized_user","refresh_token":"r"}"#)
+                .expect("default endpoint creds");
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"a","expires_in":10}"#,
+        )]);
+        token_for_credentials(&default_url, &http, now).expect("default endpoint refresh");
+        assert_eq!(
+            http.take_seen()[0].url,
+            "https://oauth2.googleapis.com/token"
+        );
+    }
+
+    #[test]
+    fn dispatch_external_account_runs_source_sts_and_impersonation() {
+        let now = 1_700_000_000i64;
+        let dir = temp_home("ext-dispatch");
+        let subject_path = dir.join("subject.txt");
+        fs::write(&subject_path, "subject-123").expect("write subject token");
+        let subject_file = subject_path.to_str().expect("utf8 path").to_string();
+
+        let mut cred = external_fields();
+        let audience = cred.audience.clone();
+        cred.token_url = "https://sts.example/v1/token".to_string();
+        cred.scopes = vec!["scope-a".to_string(), "scope-b".to_string()];
+        cred.service_account_impersonation_url =
+            "https://iamcredentials.example/v1/projects/-/serviceAccounts/sa@example.com:generateAccessToken"
+                .to_string();
+        cred.service_account_impersonation = ImpersonationConfig {
+            token_lifetime_seconds: 1800,
+            delegates: vec!["del-1".to_string()],
+        };
+        cred.credential_source.file = subject_file.clone();
+        cred.credential_source.format.r#type = "text".to_string();
+        let creds = GoogleCredentials::ExternalAccount(Box::new(cred));
+        assert_eq!(creds.token_source_kind(), "external_account");
+        let http = MockGoogleHttp::new(vec![
+            response(
+                200,
+                r#"{"access_token":"sts-access","token_type":"Bearer","expires_in":3600,"refresh_token":"sts-refresh"}"#,
+            ),
+            response(
+                200,
+                r#"{"accessToken":"imp-access","expireTime":"2030-01-02T03:04:05Z"}"#,
+            ),
+            response(
+                200,
+                r#"{"access_token":"plain-access","token_type":"Mac","expires_in":60,"refresh_token":"plain-refresh"}"#,
+            ),
+        ]);
+        let token = token_for_credentials(&creds, &http, now).expect("external account");
+        assert_eq!(token.access_token, "imp-access");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.expires_at, 1893553445);
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 2);
+        let sts = &seen[0];
+        assert_eq!(sts.method, "POST");
+        assert_eq!(sts.url, "https://sts.example/v1/token");
+        assert_eq!(
+            header_value(&sts.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(header_value(&sts.headers, "x-goog-api-client").is_some());
+        assert!(header_value(&sts.headers, "Authorization").is_none());
+        let form = form_pairs(sts.body.as_ref().expect("sts form"));
+        assert_eq!(form_value(&form, "audience"), Some(audience.as_str()));
+        assert_eq!(
+            form_value(&form, "grant_type"),
+            Some("urn:ietf:params:oauth:grant-type:token-exchange")
+        );
+        assert_eq!(
+            form_value(&form, "requested_token_type"),
+            Some("urn:ietf:params:oauth:token-type:access_token")
+        );
+        assert_eq!(
+            form_value(&form, "subject_token_type"),
+            Some("urn:ietf:params:oauth:token-type:jwt")
+        );
+        assert_eq!(form_value(&form, "subject_token"), Some("subject-123"));
+        assert_eq!(
+            form_value(&form, "scope"),
+            Some("https://www.googleapis.com/auth/cloud-platform"),
+            "STS exchange requests cloud-platform when impersonating"
+        );
+        let imp = &seen[1];
+        assert_eq!(
+            imp.url,
+            "https://iamcredentials.example/v1/projects/-/serviceAccounts/sa@example.com:generateAccessToken"
+        );
+        assert_eq!(
+            header_value(&imp.headers, "Authorization"),
+            Some("Bearer sts-access")
+        );
+        let body: Value =
+            serde_json::from_slice(imp.body.as_ref().expect("impersonation body")).unwrap();
+        assert_eq!(body["delegates"], serde_json::json!(["del-1"]));
+        assert_eq!(body["lifetime"], "1800s");
+        assert_eq!(body["scope"], serde_json::json!(["scope-a", "scope-b"]));
+
+        let mut plain = external_fields();
+        plain.token_url = "https://sts.example/v1/token".to_string();
+        plain.scopes = vec!["scope-a".to_string(), "scope-b".to_string()];
+        plain.credential_source.file = subject_file;
+        plain.credential_source.format.r#type = "text".to_string();
+        let plain = GoogleCredentials::ExternalAccount(Box::new(plain));
+        let token = token_for_credentials(&plain, &http, now).expect("plain external account");
+        assert_eq!(token.access_token, "plain-access");
+        assert_eq!(token.token_type, "Mac");
+        assert_eq!(token.refresh_token, "plain-refresh");
+        assert_eq!(token.expires_at, now + 60);
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let form = form_pairs(seen[0].body.as_ref().expect("sts form"));
+        assert_eq!(form_value(&form, "scope"), Some("scope-a scope-b"));
+    }
+
+    #[test]
+    fn dispatch_external_account_authorized_user_uses_basic_auth_and_rotates() {
+        use base64::Engine as _;
+        let now = 1_700_000_000i64;
+        let creds = parse_google_credentials(
+            r#"{
+                "type":"external_account_authorized_user",
+                "audience":"//iam.googleapis.com/locations/global/workforcePools/p/providers/x",
+                "refresh_token":"eau-old",
+                "token_url":"https://sts.example/v1/oauthtoken",
+                "client_id":"cid",
+                "client_secret":"csecret"
+            }"#,
+        )
+        .expect("external account authorized user parses");
+        assert_eq!(
+            creds.token_source_kind(),
+            "external_account_authorized_user"
+        );
+        let http = MockGoogleHttp::new(vec![
+            response(
+                200,
+                r#"{"access_token":"eau-access","token_type":"mac","expires_in":90,"refresh_token":"eau-rotated"}"#,
+            ),
+            response(
+                200,
+                r#"{"access_token":"eau-access-2","token_type":"mac","expires_in":90}"#,
+            ),
+        ]);
+        let token = token_for_credentials(&creds, &http, now).expect("eau refresh");
+        assert_eq!(token.access_token, "eau-access");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.refresh_token, "eau-rotated");
+        assert_eq!(token.expires_in, 90);
+        assert_eq!(token.expires_at, now + 90);
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://sts.example/v1/oauthtoken");
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("cid:csecret")
+        );
+        assert_eq!(
+            header_value(&req.headers, "Authorization"),
+            Some(expected_auth.as_str())
+        );
+        let form = form_pairs(req.body.as_ref().expect("form body"));
+        assert_eq!(form.len(), 2, "{form:?}");
+        assert_eq!(form_value(&form, "grant_type"), Some("refresh_token"));
+        assert_eq!(form_value(&form, "refresh_token"), Some("eau-old"));
+
+        let token = token_for_credentials(&creds, &http, now).expect("second eau refresh");
+        assert_eq!(token.access_token, "eau-access-2");
+        assert_eq!(token.refresh_token, "eau-old");
+    }
+
+    #[test]
+    fn dispatch_impersonated_sources_recursively_then_impersonates() {
+        let now = 1_700_000_000i64;
+        let creds = parse_google_credentials(
+            r#"{
+                "type":"impersonated_service_account",
+                "service_account_impersonation_url":"https://iam.example/v1/projects/-/serviceAccounts/target@example.com:generateAccessToken",
+                "delegates":["d1"],
+                "service_account_impersonation":{"token_lifetime_seconds":900},
+                "source_credentials":{
+                    "type":"authorized_user",
+                    "client_id":"cid",
+                    "client_secret":"sec",
+                    "refresh_token":"src-refresh",
+                    "token_url":"https://oauth2.example/token"
+                }
+            }"#,
+        )
+        .expect("impersonated parses");
+        assert_eq!(creds.token_source_kind(), "impersonated_service_account");
+        let http = MockGoogleHttp::new(vec![
+            response(
+                200,
+                r#"{"access_token":"source-access","token_type":"Bearer","expires_in":3600}"#,
+            ),
+            response(
+                200,
+                r#"{"accessToken":"target-access","expireTime":"2030-01-02T03:04:05Z"}"#,
+            ),
+        ]);
+        let token = token_for_credentials(&creds, &http, now).expect("impersonated token");
+        assert_eq!(token.access_token, "target-access");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.expires_at, 1893553445);
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].url, "https://oauth2.example/token");
+        let form = form_pairs(seen[0].body.as_ref().expect("source refresh body"));
+        assert_eq!(form_value(&form, "grant_type"), Some("refresh_token"));
+        assert_eq!(form_value(&form, "refresh_token"), Some("src-refresh"));
+        assert_eq!(
+            seen[1].url,
+            "https://iam.example/v1/projects/-/serviceAccounts/target@example.com:generateAccessToken"
+        );
+        assert_eq!(
+            header_value(&seen[1].headers, "Authorization"),
+            Some("Bearer source-access")
+        );
+        let body: Value =
+            serde_json::from_slice(seen[1].body.as_ref().expect("impersonation body")).unwrap();
+        assert_eq!(body["delegates"], serde_json::json!(["d1"]));
+        assert_eq!(body["lifetime"], "900s");
+        assert!(body.get("scope").is_none());
+    }
+
+    #[test]
+    fn dispatch_gdch_service_account_uses_jwt_flow() {
+        use base64::Engine as _;
+        const PEM: &str = include_str!("../tests/fixtures/vertex_test_private.pem");
+        const PUB: &[u8] = include_bytes!("../tests/fixtures/vertex_test_rsa_pub.der");
+        let now = 1_700_000_000i64;
+        let raw = serde_json::json!({
+            "type": "gdch_service_account",
+            "client_email": "gdch@example.com",
+            "private_key": PEM,
+            "private_key_id": "kid-9",
+            "token_uri": "https://gdch.example/token",
+            "project_id": "gdch-proj"
+        })
+        .to_string();
+        let creds = parse_google_credentials(&raw).expect("gdch parses");
+        assert_eq!(creds.token_source_kind(), "gdch_service_account");
+        assert!(creds.sa_fields().is_some());
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"gdch-access","token_type":"Bearer","expires_in":3600}"#,
+        )]);
+        let token = token_for_credentials(&creds, &http, now).expect("gdch token");
+        assert_eq!(token.access_token, "gdch-access");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.expires_at, now + 3600);
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://gdch.example/token");
+        assert_eq!(
+            header_value(&req.headers, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        let form = form_pairs(req.body.as_ref().expect("jwt form"));
+        assert_eq!(
+            form_value(&form, "grant_type"),
+            Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+        );
+        let assertion = form_value(&form, "assertion").expect("assertion present");
+        let parts: Vec<&str> = assertion.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let decode = |segment: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .expect("base64url segment")
+        };
+        let header: Value = serde_json::from_slice(&decode(parts[0])).expect("header JSON");
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["typ"], "JWT");
+        assert_eq!(header["kid"], "kid-9");
+        let claims: Value = serde_json::from_slice(&decode(parts[1])).expect("claims JSON");
+        assert_eq!(claims["iss"], "gdch@example.com");
+        assert_eq!(
+            claims["scope"],
+            "https://www.googleapis.com/auth/cloud-platform"
+        );
+        assert_eq!(claims["aud"], "https://gdch.example/token");
+        assert_eq!(claims["iat"], now - 10);
+        assert_eq!(claims["exp"], now - 10 + 3600);
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let signature = decode(parts[2]);
+        ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, PUB)
+            .verify(signing_input.as_bytes(), &signature)
+            .expect("JWT signature verifies");
+    }
+
+    #[test]
+    fn dispatch_metadata_source_returns_metadata_token() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _host = EnvRestore::set("GCE_METADATA_HOST", Some("metadata.dispatch.test"));
+        let now = 1_700_000_000i64;
+        let creds = GoogleCredentials::Metadata(ComputeFields {
+            quota_project_id: "meta-quota".to_string(),
+        });
+        assert_eq!(creds.token_source_kind(), "metadata");
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"meta-access","expires_in":3600,"token_type":"Bearer"}"#,
+        )]);
+        let token = token_for_credentials(&creds, &http, now).expect("metadata token");
+        assert_eq!(token.access_token, "meta-access");
+        assert_eq!(token.token_type, "Bearer");
+        assert_eq!(token.expires_at, now + 3600 - 225);
+        assert_eq!(
+            token.extras,
+            vec![
+                (
+                    "oauth2.google.tokenSource".to_string(),
+                    "compute-metadata".to_string(),
+                ),
+                (
+                    "oauth2.google.serviceAccount".to_string(),
+                    "default".to_string(),
+                ),
+            ]
+        );
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(
+            seen[0].url,
+            "http://metadata.dispatch.test/computeMetadata/v1/instance/service-accounts/default/token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"
+        );
+        assert_eq!(
+            header_value(&seen[0].headers, "Metadata-Flavor"),
+            Some("Google")
+        );
+    }
+
+    #[test]
+    fn token_for_credentials_validation_errors_match_go() {
+        let now = 1_700_000_000i64;
+        let http = MockGoogleHttp::new(Vec::new());
+
+        let user = parse_google_credentials(
+            r#"{"type":"authorized_user","client_id":"cid","client_secret":"sec"}"#,
+        )
+        .expect("authorized user parses");
+        assert_eq!(
+            token_for_credentials(&user, &http, now),
+            Err("oauth2: token expired and refresh token is not set".to_string())
+        );
+
+        let mut cred = external_fields();
+        cred.audience = String::new();
+        let ext = GoogleCredentials::ExternalAccount(Box::new(cred));
+        assert_eq!(
+            token_for_credentials(&ext, &http, now),
+            Err("oauth2/google/externalaccount: Audience must be set".to_string())
+        );
+
+        let mut cred = external_fields();
+        cred.credential_source = CredentialSource::default();
+        cred.aws_credential_source = None;
+        let ext = GoogleCredentials::ExternalAccount(Box::new(cred));
+        assert_eq!(
+            token_for_credentials(&ext, &http, now),
+            Err(
+                "oauth2/google/externalaccount: One of CredentialSource, SubjectTokenSupplier, or AwsSecurityCredentialsSupplier must be set"
+                    .to_string()
+            )
+        );
+
+        let mut aws = external_fields();
+        aws.credential_source.file = String::new();
+        aws.credential_source.environment_id = "aws2".to_string();
+        aws.aws_credential_source = Some(AwsCredentialSource {
+            environment_id: "aws2".to_string(),
+            ..AwsCredentialSource::default()
+        });
+        let ext = GoogleCredentials::ExternalAccount(Box::new(aws));
+        assert_eq!(
+            token_for_credentials(&ext, &http, now),
+            Err(
+                "oauth2/google/externalaccount: aws version '2' is not supported in the current build"
+                    .to_string()
+            )
+        );
+
+        const FIRST: &str = "oauth2/google: Token should be created with fields to make it valid (`token` and `expiry`), or fields to allow it to refresh (`refresh_token`, `token_url`, `client_id`, `client_secret`).";
+        const SECOND: &str = "oauth2/google: The credentials do not contain the necessary fields need to refresh the access token. You must specify refresh_token, token_url, client_id, and client_secret.";
+        let valid: Value = serde_json::from_str(
+            r#"{"type":"external_account_authorized_user","audience":"aud","refresh_token":"r","token_url":"https://sts.example/token","client_id":"cid","client_secret":"sec"}"#,
+        )
+        .unwrap();
+        for field in ["refresh_token", "token_url", "client_id", "client_secret"] {
+            let mut value = valid.clone();
+            value.as_object_mut().unwrap().remove(field);
+            let creds = parse_google_credentials(&value.to_string()).expect("partial eau parses");
+            assert_eq!(
+                token_for_credentials(&creds, &http, now),
+                Err(FIRST.to_string()),
+                "missing {field}"
+            );
+        }
+        let incomplete = parse_google_credentials(
+            r#"{"type":"external_account_authorized_user","audience":"aud"}"#,
+        )
+        .expect("incomplete eau parses");
+        let GoogleCredentials::ExternalAccountAuthorizedUser(fields) = &incomplete else {
+            panic!("expected external account authorized user");
+        };
+        assert_eq!(
+            refresh_external_account_authorized_user(fields, &http, now),
+            Err(SECOND.to_string())
+        );
+        assert!(
+            http.take_seen().is_empty(),
+            "validation failures perform no HTTP"
+        );
     }
 }

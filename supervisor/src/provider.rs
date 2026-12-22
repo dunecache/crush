@@ -23,10 +23,8 @@ use crate::bedrock_provider::{
     BedrockCredentials, BedrockProvider, resolve_bedrock_region_with_option,
 };
 use crate::config_sync::ConfigSnapshot;
-use crate::google_provider::{
-    GoogleProvider, VertexCredentials, parse_vertex_project_location, resolve_vertex_credentials,
-    vertex_base_url,
-};
+use crate::google_adc::{GoogleCredentials, resolve_google_credentials};
+use crate::google_provider::{GoogleProvider, parse_vertex_project_location, vertex_base_url};
 use crate::openai_provider::{
     AuthStyle, OpenAiProvider, azure_responses_base_url, parse_azure_url,
 };
@@ -608,10 +606,10 @@ pub struct ResolvedProviderConfig {
     /// stored `anthropic` flag is also set so the kind reads as
     /// the Anthropic client downstream.
     pub vertex_anthropic: bool,
-    /// Vertex service-account credentials resolved during
-    /// resolution; `Some` only for the vertex kind. Never printed:
-    /// [`VertexCredentials`] `Debug` redacts the private key.
-    pub vertex_credentials: Option<VertexCredentials>,
+    /// Vertex Google credentials resolved during resolution;
+    /// `Some` only for the vertex kind. Never printed:
+    /// [`GoogleCredentials`] `Debug` redacts secrets.
+    pub vertex_credentials: Option<GoogleCredentials>,
     /// The resolved Vertex project (explicit base parse, entry
     /// field, `VERTEXAI_PROJECT`, else the SA `project_id`); empty
     /// for the other kinds.
@@ -1056,10 +1054,10 @@ fn bedrock_credentials_error(provider_id: &str) -> ProviderError {
     }
 }
 
-/// The not-configured error for a Vertex entry whose
-/// service-account source is missing or unparsable, naming the
-/// credential gap (field-level only — never file content, paths,
-/// or raw OS errors) and the provider when known.
+/// The not-configured error for a Vertex entry whose Google ADC
+/// source is missing or unparsable, naming the credential gap
+/// (field-level only — never file content, paths, or raw OS
+/// errors) and the provider when known.
 fn vertex_credentials_error(provider_id: &str, gap: &str) -> ProviderError {
     let message = if provider_id.is_empty() {
         format!("model provider not configured ({gap})")
@@ -1411,8 +1409,8 @@ fn provider_options_effort(kind: ProviderKind, options: Option<&Value>) -> Provi
 /// snapshot's `options.request_timeout` resolves onto the config
 /// (120s default, zero disables). A `google` entry with a
 /// Vertex-shaped base (contains `projects/`) routes to Vertex
-/// mode: it needs a parsable service-account source (see
-/// `crate::google_provider::resolve_vertex_credentials`) and
+/// mode: it needs a parsable Google ADC source (see
+/// `crate::google_adc::resolve_google_credentials`) and
 /// fails closed as not-configured naming the credential gap
 /// without one — never an AI Studio fallback; other google
 /// entries keep the AI Studio API-key path. An `azure` entry resolves
@@ -1676,7 +1674,7 @@ pub fn resolve_provider_config_with_effort(
         // (pure substring predicate; see
         // `vertex_model_is_anthropic_publisher`).
         let vertex_anthropic = vertex_model_is_anthropic_publisher(&model);
-        let credentials = resolve_vertex_credentials()
+        let credentials = resolve_google_credentials()
             .map_err(|gap| vertex_credentials_error(provider_id, &gap))?;
         let (base_project, base_location) =
             parse_vertex_project_location(explicit_base).unwrap_or_default();
@@ -3026,6 +3024,97 @@ mod tests {
     }
 
     #[test]
+    fn vertex_resolution_uses_google_credentials_types() {
+        let _vertex_env_guard = lock_vertex_env();
+        let snap = snapshot(serde_json::json!({
+            "vertexai": {"id": "vertexai", "type": "completions"}
+        }));
+
+        let user_path = write_vertex_sa_file(
+            "authorized-user",
+            r#"{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"rt","token_uri":"https://oauth2.example/token","quota_project_id":"auth-q"}"#,
+        );
+        set_vertex_sa_env(&user_path);
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("authorized_user resolves into Vertex config");
+        assert!(cfg.vertex && !cfg.google && !cfg.anthropic);
+        assert_eq!(cfg.vertex_project, "auth-q");
+        assert_eq!(
+            cfg.vertex_credentials
+                .as_ref()
+                .expect("credentials retained")
+                .token_source_kind(),
+            "authorized_user"
+        );
+        assert!(resolve_provider(&snap, &selected("vertexai", "gemini-x")).is_ok());
+
+        let external_path = write_vertex_sa_file(
+            "external-account",
+            r#"{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.example/token","credential_source":{"file":"/tmp/subj"},"quota_project_id":"ext-q"}"#,
+        );
+        set_vertex_sa_env(&external_path);
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("external_account resolves into Vertex config");
+        assert!(cfg.vertex && !cfg.google && !cfg.anthropic);
+        assert_eq!(cfg.vertex_project, "ext-q");
+        assert_eq!(
+            cfg.vertex_credentials
+                .as_ref()
+                .expect("credentials retained")
+                .token_source_kind(),
+            "external_account"
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        let saved_home = std::env::var_os("HOME");
+        #[cfg(not(target_os = "windows"))]
+        let isolated_home =
+            std::env::temp_dir().join(format!("crush-sup-vertex-adc-{}", std::process::id()));
+        #[cfg(not(target_os = "windows"))]
+        unsafe {
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+            std::env::set_var("HOME", &isolated_home);
+            std::env::set_var("VERTEXAI_PROJECT", "meta-proj");
+            std::env::set_var("GCE_METADATA_HOST", "metadata.test");
+        }
+        #[cfg(target_os = "windows")]
+        let saved_home = std::env::var_os("APPDATA");
+        #[cfg(target_os = "windows")]
+        let isolated_home =
+            std::env::temp_dir().join(format!("crush-sup-vertex-adc-{}", std::process::id()));
+        #[cfg(target_os = "windows")]
+        unsafe {
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+            std::env::set_var("APPDATA", &isolated_home);
+            std::env::set_var("VERTEXAI_PROJECT", "meta-proj");
+            std::env::set_var("GCE_METADATA_HOST", "metadata.test");
+        }
+        let cfg = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
+            .expect("metadata ADC resolves into Vertex config");
+        assert_eq!(cfg.vertex_project, "meta-proj");
+        assert_eq!(
+            cfg.vertex_credentials
+                .as_ref()
+                .expect("credentials retained")
+                .token_source_kind(),
+            "metadata"
+        );
+        unsafe {
+            std::env::remove_var("VERTEXAI_PROJECT");
+            std::env::remove_var("GCE_METADATA_HOST");
+            let home_key = if cfg!(target_os = "windows") {
+                "APPDATA"
+            } else {
+                "HOME"
+            };
+            match saved_home {
+                Some(value) => std::env::set_var(home_key, value),
+                None => std::env::remove_var(home_key),
+            }
+        }
+    }
+
+    #[test]
     fn resolve_provider_vertexai_resolves_with_sa_env_file() {
         let _vertex_env_guard = lock_vertex_env();
         let sa_path = write_vertex_sa_file(
@@ -3174,14 +3263,13 @@ mod tests {
     #[test]
     fn resolve_provider_vertexai_malformed_sa_is_not_configured_without_secret_echo() {
         let _vertex_env_guard = lock_vertex_env();
-        // A JSON object missing private_key, carrying a sentinel
-        // standing in for key material: the error names the field
-        // and must never echo the sentinel.
+        // A sentinel stands in for bad key material: the error names
+        // the field only and must never echo file content.
         let sentinel = "SENTINEL-SECRET-MARKER";
         let raw = format!(
             "{{\"type\":\"service_account\",\"project_id\":\"proj\",\
              \"client_email\":\"svc@example.com\",\"token_uri\":\"https://oauth2.googleapis.com/token\",\
-             \"note\":\"{sentinel}\"}}"
+             \"private_key\":[\"{sentinel}\"]}}"
         );
         let sa_path = write_vertex_sa_file("malformed", &raw);
         set_vertex_sa_env(&sa_path);
@@ -3189,7 +3277,7 @@ mod tests {
             "vertexai": {"id": "vertexai", "type": "completions"}
         }));
         let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
-            .expect_err("SA JSON missing private_key must not resolve");
+            .expect_err("SA JSON with a non-string private_key must not resolve");
         assert!(
             err.message.contains("private_key"),
             "names the field: {}",
@@ -3203,27 +3291,27 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provider_vertexai_unsupported_credential_type_is_not_configured() {
+    fn resolve_provider_vertexai_unknown_credential_type_is_not_configured() {
         let _vertex_env_guard = lock_vertex_env();
         let mut value: serde_json::Value =
             serde_json::from_str(&vertex_sa_fixture("https://oauth2.googleapis.com/token"))
                 .expect("fixture parses");
-        value["type"] = serde_json::json!("authorized_user");
-        let sa_path = write_vertex_sa_file("authorized-user", &value.to_string());
+        value["type"] = serde_json::json!("weird_type");
+        let sa_path = write_vertex_sa_file("unknown-type", &value.to_string());
         set_vertex_sa_env(&sa_path);
         let snap = snapshot(serde_json::json!({
             "vertexai": {"id": "vertexai", "type": "completions"}
         }));
         let err = resolve_provider_config(&snap, &selected("vertexai", "gemini-x"))
-            .expect_err("authorized_user must not resolve in the SA-only subset");
+            .expect_err("unknown credential type must not resolve");
         assert!(
-            err.message.contains("authorized_user"),
+            err.message.contains("unknown credential type"),
             "names the unsupported type: {}",
             err.message
         );
         assert!(
-            err.message.contains("service_account"),
-            "names the supported type: {}",
+            err.message.contains("weird_type"),
+            "names the type value: {}",
             err.message
         );
     }

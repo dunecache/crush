@@ -33,7 +33,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::config_sync::DEFAULT_REQUEST_TIMEOUT;
-use crate::google_provider::{VertexCredentials, VertexMode, vertex_access_token};
+use crate::google_adc::GoogleCredentials;
+use crate::google_provider::{VertexMode, vertex_access_token};
 use crate::proto::{ContentPart, Message};
 use crate::provider::{
     Provider, ProviderCtx, ProviderDefinedToolDef, ProviderError, ProviderPart, ProviderRequest,
@@ -161,7 +162,7 @@ impl AnthropicProvider {
     /// path, same tokens.
     pub fn with_vertex(
         mut self,
-        credentials: VertexCredentials,
+        credentials: GoogleCredentials,
         project: String,
         location: String,
     ) -> Self {
@@ -386,7 +387,12 @@ impl Provider for AnthropicProvider {
         Box::pin(async move {
             let (url, headers) = match &vertex {
                 Some(mode) => {
-                    let access = vertex_access_token(mode, &token).await?;
+                    let (access, token_type) = vertex_access_token(mode, &token).await?;
+                    let token_type = if token_type.is_empty() {
+                        "Bearer"
+                    } else {
+                        token_type.as_str()
+                    };
                     // Go `LanguageModel` stamps
                     // `anthropic-version: 2023-06-01` on every
                     // non-Bedrock anthropic client (client.go:19,
@@ -396,7 +402,10 @@ impl Provider for AnthropicProvider {
                     // (Vertex ignores the header, parity is free).
                     let mut headers = vec![
                         ("anthropic-version".to_string(), "2023-06-01".to_string()),
-                        ("authorization".to_string(), format!("Bearer {access}")),
+                        (
+                            "authorization".to_string(),
+                            format!("{token_type} {access}"),
+                        ),
                     ];
                     headers.extend(vertex_extra.iter().cloned());
                     (

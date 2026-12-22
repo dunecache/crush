@@ -67,19 +67,28 @@ Known limitations / follow-ons (honest status):
   pattern) only when no wire type is present. Azure never
   consults wire type (Go azure design: explicit api, else the
   same `IsResponsesModel` port). **Vertex AI auth has landed**
-  (#109) — the `vertexai` id and google entries with a
-  Vertex-shaped (`projects/`) base resolve to Vertex clients
-  backed by service-account credentials
-  (`GOOGLE_APPLICATION_CREDENTIALS`, else the well-known ADC file
-  `$HOME/.config/gcloud/application_default_credentials.json`):
-  an RS256 JWT assertion (iss = client_email, cloud-platform
-  scope, aud = token endpoint, 1h exp) exchanges for a Bearer
-  token cached per provider instance (60s early refresh;
-  success-path single-flight, per-waiter re-exchange on failure
-  — Go `ReuseTokenSource` parity on the Gemini path; the
-  Anthropic publisher path re-derives credentials per send in
-  Go, so the supervisor's cached exchange there means strictly
-  fewer exchanges, same tokens). Gemini models stream via
+  (#109; credential-source dispatch completed) — the `vertexai` id
+  and google entries with a Vertex-shaped (`projects/`) base resolve
+  to Vertex clients backed by Google ADC credentials in Go's source
+  order (`GOOGLE_APPLICATION_CREDENTIALS`, else the well-known ADC
+  file `$HOME/.config/gcloud/application_default_credentials.json`,
+  else GCE metadata) across every credential type:
+  `service_account`/`gdch_service_account` (RS256 JWT assertion:
+  iss = client_email, cloud-platform scope, aud = token endpoint,
+  1h exp), `authorized_user` (refresh-token exchange),
+  `external_account` (subject token source, STS exchange, optional
+  impersonation), `external_account_authorized_user` (STS refresh
+  with Basic auth), `impersonated_service_account` (recursive source
+  token plus impersonation), and GCE metadata. Tokens are cached
+  per provider instance keyed by access token, token type, and
+  expiry (60s early refresh; success-path single-flight,
+  per-waiter re-exchange on failure — Go `ReuseTokenSource` parity
+  on the Gemini path; the Anthropic publisher path re-derives
+  credentials per send in Go, so the supervisor's cached exchange
+  there means strictly fewer exchanges, same tokens), and auth
+  headers use the returned token type (`Bearer` default). The
+  production exchange runs `reqwest::blocking` off the Tokio runtime
+  worker. Gemini models stream via
   `publishers/google` (`streamGenerateContent`); models whose id
   contains `claude`/`anthropic` route to `publishers/anthropic`
   (`streamRawPredict`, body `anthropic_version:
@@ -94,13 +103,17 @@ Known limitations / follow-ons (honest status):
   env > `GOOGLE_CLOUD_LOCATION` (location only) > SA
   `project_id` (project only) > `us-central1` (location only);
   no project anywhere fails not-configured naming the gap, and
-  a missing/unparsable SA source fails the same way (never an
-  AI Studio fallback). Residuals: GCE metadata-server ADC,
-  `authorized_user` (refresh-token) and external-account /
-  web-identity credential JSON types (clean not-configured naming
-  the unsupported type), and gemini-id AI Studio entries keep
-  the API-key client even for claude-named models (Go's
-  degenerate empty-project delegation is not ported).
+  a missing/unparsable ADC source fails the same way (never an
+  AI Studio fallback). Non-port: Go `ConfigFromJSON` tries
+  web/installed `client_credentials.json` first and returns a
+  browser auth-handler token source; the supervisor never opens a
+  browser, so such files fail with an unsupported credential type
+  message naming the browser flow. The well-known ADC file is
+  located from `HOME` (APPDATA on Windows) only; Go falls back to
+  the OS user database when it is unset, which the supervisor does
+  not. Residual: gemini-id AI Studio entries keep the API-key
+  client even for claude-named models (Go's degenerate empty-project
+  delegation is not ported).
   **Bedrock credentials resolve through the
   local + remote AWS chain** (implemented legs in Go order):
   config `api_key` bearer (any non-empty string) >
