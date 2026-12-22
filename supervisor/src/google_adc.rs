@@ -704,10 +704,8 @@ fn parse_credential_source(
     )?;
     let imdsv2_session_token_url =
         string_value(raw.imdsv2_session_token_url, "imdsv2_session_token_url")?;
-    let aws_credential_source = environment_id
-        .to_ascii_lowercase()
-        .starts_with("aws")
-        .then(|| AwsCredentialSource {
+    let aws_credential_source =
+        is_aws_environment_id(&environment_id).then(|| AwsCredentialSource {
             environment_id: environment_id.clone(),
             region_url,
             url: url.clone(),
@@ -1893,19 +1891,14 @@ pub fn sts_refresh(
 
 fn credential_source_type(cred: &ExternalAccountFields) -> &'static str {
     let source = &cred.credential_source;
-    if !source.file.is_empty() {
+    if cred.aws_credential_source.is_some() || is_aws_environment_id(&source.environment_id) {
+        "aws"
+    } else if !source.file.is_empty() {
         "file"
     } else if !source.url.is_empty() {
         "url"
     } else if source.executable.is_some() {
         "executable"
-    } else if source
-        .environment_id
-        .to_ascii_lowercase()
-        .starts_with("aws")
-        || cred.aws_credential_source.is_some()
-    {
-        "aws"
     } else {
         "unknown"
     }
@@ -2075,6 +2068,9 @@ pub fn external_account_source_token(
     http: &dyn GoogleHttp,
 ) -> Result<String, String> {
     external_account_validate(cred)?;
+    if let Some(aws) = &cred.aws_credential_source {
+        return aws_subject_token(aws, &cred.audience, http, unix_now_secs());
+    }
     let source = &cred.credential_source;
     if !source.file.is_empty() {
         return file_source_token(source);
@@ -2090,16 +2086,6 @@ pub fn external_account_source_token(
             &cred.subject_token_type,
             &cred.service_account_impersonation_url,
         );
-    }
-    if let Some(aws) = &cred.aws_credential_source {
-        return aws_subject_token(aws, &cred.audience, http, unix_now_secs());
-    }
-    if source
-        .environment_id
-        .to_ascii_lowercase()
-        .starts_with("aws")
-    {
-        return Err("oauth2/google/externalaccount: unable to parse credential source".to_string());
     }
     Err("oauth2/google/externalaccount: unable to parse credential source".to_string())
 }
@@ -2132,20 +2118,25 @@ fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-fn validate_aws_environment_id(environment_id: &str) -> Result<(), String> {
-    if let Some(suffix) = environment_id
+fn parse_aws_environment_version(environment_id: &str) -> Option<i64> {
+    environment_id
         .strip_prefix("aws")
         .filter(|suffix| !suffix.is_empty())
-        && let Ok(version) = suffix.parse::<i64>()
-    {
-        if version != 1 {
-            return Err(format!(
-                "oauth2/google/externalaccount: aws version '{version}' is not supported in the current build"
-            ));
-        }
-        return Ok(());
+        .and_then(|suffix| suffix.parse::<i64>().ok())
+}
+
+fn is_aws_environment_id(environment_id: &str) -> bool {
+    parse_aws_environment_version(environment_id).is_some()
+}
+
+fn validate_aws_environment_id(environment_id: &str) -> Result<(), String> {
+    match parse_aws_environment_version(environment_id) {
+        Some(1) => Ok(()),
+        Some(version) => Err(format!(
+            "oauth2/google/externalaccount: aws version '{version}' is not supported in the current build"
+        )),
+        None => Err("oauth2/google/externalaccount: unable to parse credential source".to_string()),
     }
-    Err("oauth2/google/externalaccount: unable to parse credential source".to_string())
 }
 
 fn aws_metadata_base() -> String {
@@ -2217,9 +2208,19 @@ fn aws_imds_v2_session_token(url: &str, http: &dyn GoogleHttp) -> Result<String,
     Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
+fn can_retrieve_region_from_environment() -> bool {
+    env_non_empty("AWS_REGION").is_some() || env_non_empty("AWS_DEFAULT_REGION").is_some()
+}
+
+fn can_retrieve_security_credentials_from_environment() -> bool {
+    env_non_empty("AWS_ACCESS_KEY_ID").is_some() && env_non_empty("AWS_SECRET_ACCESS_KEY").is_some()
+}
+
 fn resolve_aws_region(
     source: &AwsCredentialSource,
     http: &dyn GoogleHttp,
+    imds_token: Option<&str>,
+    allowed_hosts: &[String],
 ) -> Result<String, String> {
     let env_region = env_non_empty("AWS_REGION");
     let env_default = env_non_empty("AWS_DEFAULT_REGION");
@@ -2229,7 +2230,8 @@ fn resolve_aws_region(
     if source.region_url.is_empty() {
         return Err("oauth2/google/externalaccount: unable to determine AWS region".to_string());
     }
-    let request = aws_metadata_request("GET", source.region_url.clone(), Vec::new());
+    let headers = aws_metadata_headers(&source.region_url, imds_token, allowed_hosts);
+    let request = aws_metadata_request("GET", source.region_url.clone(), headers);
     let response = http.send(&request)?;
     if response.status != 200 {
         return Err(format!(
@@ -2248,6 +2250,8 @@ fn resolve_aws_region(
 fn resolve_aws_credentials(
     source: &AwsCredentialSource,
     http: &dyn GoogleHttp,
+    imds_token: Option<&str>,
+    allowed_hosts: &[String],
 ) -> Result<SigV4Credentials, String> {
     if let (Some(access_key_id), Some(secret_access_key)) = (
         env_non_empty("AWS_ACCESS_KEY_ID"),
@@ -2274,15 +2278,7 @@ fn resolve_aws_credentials(
         );
     };
 
-    let allowed_hosts = aws_metadata_hosts(source);
-    let imds_token = if source.imdsv2_session_token_url.is_empty() {
-        None
-    } else {
-        let token = aws_imds_v2_session_token(&source.imdsv2_session_token_url, http)?;
-        (!token.is_empty()).then_some(token)
-    };
-
-    let role_headers = aws_metadata_headers(&role_endpoint, imds_token.as_deref(), &allowed_hosts);
+    let role_headers = aws_metadata_headers(&role_endpoint, imds_token, allowed_hosts);
     let role_request = aws_metadata_request("GET", role_endpoint.clone(), role_headers);
     let role_response = http.send(&role_request)?;
     if role_response.status != 200 {
@@ -2291,13 +2287,10 @@ fn resolve_aws_credentials(
             String::from_utf8_lossy(&role_response.body)
         ));
     }
-    let role = String::from_utf8_lossy(&role_response.body)
-        .trim()
-        .to_string();
+    let role = String::from_utf8_lossy(&role_response.body).into_owned();
 
     let credentials_url = format!("{}/{}", role_endpoint.trim_end_matches('/'), role);
-    let credentials_headers =
-        aws_metadata_headers(&credentials_url, imds_token.as_deref(), &allowed_hosts);
+    let credentials_headers = aws_metadata_headers(&credentials_url, imds_token, allowed_hosts);
     let credentials_request = aws_metadata_request("GET", credentials_url, credentials_headers);
     let credentials_response = http.send(&credentials_request)?;
     if credentials_response.status != 200 {
@@ -2332,8 +2325,17 @@ pub fn aws_region_and_credentials(
     http: &dyn GoogleHttp,
 ) -> Result<(String, SigV4Credentials), String> {
     validate_aws_environment_id(&source.environment_id)?;
-    let region = resolve_aws_region(source, http)?;
-    let credentials = resolve_aws_credentials(source, http)?;
+    let should_use_metadata = !can_retrieve_region_from_environment()
+        || !can_retrieve_security_credentials_from_environment();
+    let allowed_hosts = aws_metadata_hosts(source);
+    let imds_token = if should_use_metadata && !source.imdsv2_session_token_url.is_empty() {
+        let token = aws_imds_v2_session_token(&source.imdsv2_session_token_url, http)?;
+        (!token.is_empty()).then_some(token)
+    } else {
+        None
+    };
+    let credentials = resolve_aws_credentials(source, http, imds_token.as_deref(), &allowed_hosts)?;
+    let region = resolve_aws_region(source, http, imds_token.as_deref(), &allowed_hosts)?;
     Ok((region, credentials))
 }
 
@@ -4631,30 +4633,47 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
         }
 
         {
-            let http = MockGoogleHttp::new(vec![response(200, "us-east-2b\n")]);
+            // Env credentials are present, but the region is absent, so the
+            // metadata server is used and its IMDSv2 token is attached.
+            let http = MockGoogleHttp::new(vec![
+                response(200, "imds-token"),
+                response(200, "us-east-2b\n"),
+            ]);
             let (region, _) = aws_region_and_credentials(&source, &http).expect("region url");
             assert_eq!(region, "us-east-2");
             let seen = http.take_seen();
-            assert_eq!(seen.len(), 1);
-            assert_eq!(seen[0].method, "GET");
-            assert_eq!(seen[0].url, source.region_url);
-            assert_eq!(seen[0].timeout, Duration::from_secs(30));
-            assert_eq!(seen[0].max_body, ADC_METADATA_BODY_CAP);
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].method, "PUT");
+            assert_eq!(seen[0].url, source.imdsv2_session_token_url);
+            assert_eq!(seen[1].method, "GET");
+            assert_eq!(seen[1].url, source.region_url);
+            assert_eq!(
+                header_value(&seen[1].headers, "X-aws-ec2-metadata-token"),
+                Some("imds-token")
+            );
+            assert_eq!(seen[1].timeout, Duration::from_secs(30));
+            assert_eq!(seen[1].max_body, ADC_METADATA_BODY_CAP);
         }
 
         {
             let mut empty = source.clone();
             empty.region_url = String::new();
-            let http = MockGoogleHttp::new(Vec::new());
+            let http = MockGoogleHttp::new(vec![response(200, "imds-token")]);
             assert_eq!(
                 aws_region_and_credentials(&empty, &http),
                 Err("oauth2/google/externalaccount: unable to determine AWS region".to_string())
             );
-            assert!(http.take_seen().is_empty());
+            let seen = http.take_seen();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].method, "PUT");
+            assert_eq!(seen[0].url, source.imdsv2_session_token_url);
         }
 
         {
-            let http = MockGoogleHttp::new(vec![response(404, "missing-region")]);
+            let http = MockGoogleHttp::new(vec![
+                response(200, "imds-token"),
+                response(404, "missing-region"),
+            ]);
             assert_eq!(
                 aws_region_and_credentials(&source, &http),
                 Err(
@@ -4662,6 +4681,204 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
                         .to_string()
                 )
             );
+            let seen = http.take_seen();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].method, "PUT");
+            assert_eq!(seen[1].url, source.region_url);
+        }
+    }
+
+    #[test]
+    fn aws_metadata_gets_carry_imdsv2_token_when_needed() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = clear_aws_env_vars();
+        let source = aws_source();
+        let http = MockGoogleHttp::new(vec![
+            response(200, "session-token-1"),
+            response(200, "my-role"),
+            response(
+                200,
+                r#"{"AccessKeyId":"IMDS-AKID","SecretAccessKey":"IMDS-SECRET","Token":"IMDS-TOKEN"}"#,
+            ),
+            response(200, "us-east-2b\n"),
+        ]);
+        let (region, credentials) =
+            aws_region_and_credentials(&source, &http).expect("imds region and credentials");
+        assert_eq!(region, "us-east-2");
+        assert_eq!(credentials.access_key_id, "IMDS-AKID");
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(seen[0].url, source.imdsv2_session_token_url);
+        assert_eq!(seen[1].url, source.url);
+        assert_eq!(seen[2].url, format!("{}/my-role", source.url));
+        assert_eq!(seen[3].url, source.region_url);
+        for request in &seen[1..] {
+            assert_eq!(
+                header_value(&request.headers, "X-aws-ec2-metadata-token"),
+                Some("session-token-1"),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aws_complete_env_skips_imdsv2_token_and_header() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = clear_aws_env_vars();
+        let _region = EnvRestore::set("AWS_REGION", Some("us-east-2"));
+        let _access = EnvRestore::set("AWS_ACCESS_KEY_ID", Some("AKID"));
+        let _secret = EnvRestore::set("AWS_SECRET_ACCESS_KEY", Some("SECRET"));
+        let source = aws_source();
+        assert!(!source.imdsv2_session_token_url.is_empty());
+
+        let http = MockGoogleHttp::new(Vec::new());
+        let escaped =
+            aws_subject_token(&source, "aud", &http, 1_597_128_922).expect("subject token");
+        assert!(http.take_seen().is_empty());
+        let decoded = decode_form_component(&escaped);
+        assert!(
+            !decoded.to_ascii_lowercase().contains("metadata-token"),
+            "{decoded}"
+        );
+    }
+
+    #[test]
+    fn aws_parsed_config_uses_aws_source_before_url_and_validates_version() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = clear_aws_env_vars();
+        let parsed = parse_google_credentials(
+            r#"{
+                "type":"external_account",
+                "audience":"aws-aud",
+                "subject_token_type":"urn:ietf:params:oauth:token-type:jwt",
+                "credential_source":{
+                    "environment_id":"aws1",
+                    "url":"http://metadata.example/latest/meta-data/iam/security-credentials",
+                    "region_url":"http://metadata.example/latest/meta-data/placement/availability-zone",
+                    "regional_cred_verification_url":"https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15",
+                    "imdsv2_session_token_url":"http://metadata.example/latest/api/token"
+                }
+            }"#,
+        )
+        .expect("parse aws config");
+        let GoogleCredentials::ExternalAccount(fields) = parsed else {
+            panic!("expected external account");
+        };
+        assert!(fields.aws_credential_source.is_some());
+
+        let http = MockGoogleHttp::new(vec![
+            response(200, "imds-token"),
+            response(200, "my-role"),
+            response(
+                200,
+                r#"{"AccessKeyId":"AKID","SecretAccessKey":"SECRET","Token":"SESSION"}"#,
+            ),
+            response(200, "us-east-2b\n"),
+        ]);
+        let escaped = external_account_source_token(&fields, &http).expect("aws subject token");
+        assert!(
+            escaped.starts_with(
+                "%7B%22url%22%3A%22https%3A%2F%2Fsts.us-east-2.amazonaws.com%3FAction%3DGetCallerIdentity%26Version%3D2011-06-15%22"
+            ),
+            "{escaped}"
+        );
+        assert!(!escaped.contains("my-role"));
+        let decoded = decode_form_component(&escaped);
+        let value: Value = serde_json::from_str(&decoded).expect("valid json");
+        assert_eq!(
+            value["url"],
+            "https://sts.us-east-2.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+        );
+        assert_eq!(value["method"], "POST");
+        assert!(
+            decoded.contains(r#""key":"Authorization","value":"AWS4-HMAC-SHA256 Credential=AKID/"#),
+            "{decoded}"
+        );
+        assert!(decoded.contains(r#""key":"X-Amz-Security-Token","value":"SESSION""#));
+        assert!(!decoded.to_ascii_lowercase().contains("metadata-token"));
+
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(seen[0].url, "http://metadata.example/latest/api/token");
+        assert_eq!(seen[1].method, "GET");
+        assert_eq!(
+            seen[1].url,
+            "http://metadata.example/latest/meta-data/iam/security-credentials"
+        );
+        assert_eq!(
+            seen[2].url,
+            "http://metadata.example/latest/meta-data/iam/security-credentials/my-role"
+        );
+        assert_eq!(
+            seen[3].url,
+            "http://metadata.example/latest/meta-data/placement/availability-zone"
+        );
+        for request in &seen[1..] {
+            assert_eq!(
+                header_value(&request.headers, "X-aws-ec2-metadata-token"),
+                Some("imds-token")
+            );
+        }
+
+        let parsed_v2 = parse_google_credentials(
+            r#"{
+                "type":"external_account",
+                "audience":"aws-aud",
+                "subject_token_type":"urn:ietf:params:oauth:token-type:jwt",
+                "credential_source":{
+                    "environment_id":"aws2",
+                    "url":"http://metadata.example/latest/meta-data/iam/security-credentials",
+                    "region_url":"http://metadata.example/latest/meta-data/placement/availability-zone",
+                    "regional_cred_verification_url":"https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15",
+                    "imdsv2_session_token_url":"http://metadata.example/latest/api/token"
+                }
+            }"#,
+        )
+        .expect("parse aws2 config");
+        let GoogleCredentials::ExternalAccount(fields_v2) = parsed_v2 else {
+            panic!("expected external account");
+        };
+        let http = MockGoogleHttp::new(Vec::new());
+        assert_eq!(
+            external_account_source_token(&fields_v2, &http),
+            Err(
+                "oauth2/google/externalaccount: aws version '2' is not supported in the current build"
+                    .to_string()
+            )
+        );
+        assert!(http.take_seen().is_empty());
+
+        for env_id in ["awsfoo", "AWS1"] {
+            let fallthrough = parse_google_credentials(&format!(
+                r#"{{
+                    "type":"external_account",
+                    "audience":"aws-aud",
+                    "subject_token_type":"urn:ietf:params:oauth:token-type:jwt",
+                    "credential_source":{{
+                        "environment_id":"{env_id}",
+                        "url":"http://metadata.example/subject-token",
+                        "format":{{"type":"text"}}
+                    }}
+                }}"#
+            ))
+            .expect("parse non-aws environment id");
+            let GoogleCredentials::ExternalAccount(fields) = fallthrough else {
+                panic!("expected external account");
+            };
+            assert!(
+                fields.aws_credential_source.is_none(),
+                "{env_id} should fall through"
+            );
+            let http = MockGoogleHttp::new(vec![response(200, "url-token")]);
+            assert_eq!(
+                external_account_source_token(&fields, &http),
+                Ok("url-token".to_string())
+            );
+            let seen = http.take_seen();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].url, "http://metadata.example/subject-token");
         }
     }
 
