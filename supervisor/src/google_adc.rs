@@ -5437,10 +5437,7 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
         let _env = clear_aws_env_vars();
         let _region = EnvRestore::set("AWS_REGION", Some("us-east-2"));
         let _access = EnvRestore::set("AWS_ACCESS_KEY_ID", Some("AKIDEXAMPLE"));
-        let _secret = EnvRestore::set(
-            "AWS_SECRET_ACCESS_KEY",
-            Some("secret"),
-        );
+        let _secret = EnvRestore::set("AWS_SECRET_ACCESS_KEY", Some("secret"));
         let _token = EnvRestore::set("AWS_SESSION_TOKEN", Some("session-token"));
 
         let source = aws_source();
