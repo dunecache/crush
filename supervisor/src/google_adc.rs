@@ -833,8 +833,9 @@ pub fn parse_google_credentials(raw: &str) -> Result<GoogleCredentials, String> 
         let Some(object) = value.as_object() else {
             return Err("Google credentials are not valid JSON".to_string());
         };
-        if !object.contains_key("type")
-            && (object.contains_key("web") || object.contains_key("installed"))
+        if ["web", "installed"]
+            .iter()
+            .any(|key| matches!(object.get(*key), Some(Value::Object(_))))
         {
             return Err(
                 "unsupported credential type: browser OAuth flow (web/installed client_credentials.json) is not supported"
@@ -1323,10 +1324,13 @@ fn external_account_token(
 ) -> Result<GoogleAccessToken, String> {
     external_account_validate(fields)?;
     let subject_token = external_account_source_token_at(fields, http, now)?;
+    let effective_scopes = if fields.scopes.is_empty() {
+        vec![CLOUD_PLATFORM_SCOPE.to_string()]
+    } else {
+        fields.scopes.clone()
+    };
     let mut sts_fields = fields.clone();
-    if !fields.service_account_impersonation_url.is_empty() {
-        sts_fields.scopes = vec![CLOUD_PLATFORM_SCOPE.to_string()];
-    }
+    sts_fields.scopes = effective_scopes.clone();
     let sts_token = external_account_exchange(&sts_fields, &subject_token, http, now)?;
     if fields.service_account_impersonation_url.is_empty() {
         return Ok(sts_token);
@@ -1336,7 +1340,7 @@ fn external_account_token(
         &sts_token.access_token,
         fields.service_account_impersonation.token_lifetime_seconds,
         &fields.service_account_impersonation.delegates,
-        &fields.scopes,
+        &effective_scopes,
         http,
     )
 }
@@ -1391,12 +1395,13 @@ fn impersonated_service_account_token(
     now: i64,
 ) -> Result<GoogleAccessToken, String> {
     let source = token_for_credentials(&fields.source_credentials, http, now)?;
+    let scopes = [CLOUD_PLATFORM_SCOPE.to_string()];
     impersonate_access_token(
         &fields.service_account_impersonation_url,
         &source.access_token,
         fields.token_lifetime_seconds,
         &fields.delegates,
-        &[],
+        &scopes,
         http,
     )
 }
@@ -5683,8 +5688,8 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
         assert_eq!(form_value(&form, "subject_token"), Some("subject-123"));
         assert_eq!(
             form_value(&form, "scope"),
-            Some("https://www.googleapis.com/auth/cloud-platform"),
-            "STS exchange requests cloud-platform when impersonating"
+            Some("scope-a scope-b"),
+            "STS exchange uses explicit file scopes joined by a space"
         );
         let imp = &seen[1];
         assert_eq!(
@@ -5716,6 +5721,75 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
         assert_eq!(seen.len(), 1);
         let form = form_pairs(seen[0].body.as_ref().expect("sts form"));
         assert_eq!(form_value(&form, "scope"), Some("scope-a scope-b"));
+    }
+
+    #[test]
+    fn dispatch_external_account_defaults_to_cloud_platform_scopes() {
+        let now = 1_700_000_000i64;
+        let dir = temp_home("ext-default-scope");
+        let subject_path = dir.join("subject.txt");
+        fs::write(&subject_path, "subject-default").expect("write subject token");
+        let subject_file = subject_path.to_str().expect("utf8 path").to_string();
+
+        let mut cred = external_fields();
+        cred.token_url = "https://sts.example/v1/token".to_string();
+        cred.service_account_impersonation_url =
+            "https://iamcredentials.example/v1/projects/-/serviceAccounts/sa@example.com:generateAccessToken"
+                .to_string();
+        cred.credential_source.file = subject_file;
+        cred.credential_source.format.r#type = "text".to_string();
+        assert!(cred.scopes.is_empty(), "standard ADC file has no scopes");
+        let creds = GoogleCredentials::ExternalAccount(Box::new(cred));
+        let http = MockGoogleHttp::new(vec![
+            response(
+                200,
+                r#"{"access_token":"sts-access","token_type":"Bearer","expires_in":3600}"#,
+            ),
+            response(
+                200,
+                r#"{"accessToken":"imp-access","expireTime":"2030-01-02T03:04:05Z"}"#,
+            ),
+        ]);
+        let token =
+            token_for_credentials(&creds, &http, now).expect("default-scope external account");
+        assert_eq!(token.access_token, "imp-access");
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 2);
+        let form = form_pairs(seen[0].body.as_ref().expect("sts form"));
+        assert_eq!(
+            form_value(&form, "scope"),
+            Some("https://www.googleapis.com/auth/cloud-platform"),
+            "standard external_account STS exchange defaults to cloud-platform"
+        );
+        let body: Value =
+            serde_json::from_slice(seen[1].body.as_ref().expect("impersonation body")).unwrap();
+        assert_eq!(
+            body["scope"],
+            serde_json::json!(["https://www.googleapis.com/auth/cloud-platform"]),
+            "impersonation requests cloud-platform when the file has no scopes"
+        );
+
+        let mut plain = external_fields();
+        plain.token_url = "https://sts.example/v1/token".to_string();
+        plain.credential_source.file = dir.join("subject.txt").to_str().expect("utf8").to_string();
+        plain.credential_source.format.r#type = "text".to_string();
+        assert!(plain.scopes.is_empty());
+        let plain = GoogleCredentials::ExternalAccount(Box::new(plain));
+        let http = MockGoogleHttp::new(vec![response(
+            200,
+            r#"{"access_token":"plain-access","token_type":"Bearer","expires_in":60}"#,
+        )]);
+        let token = token_for_credentials(&plain, &http, now)
+            .expect("plain default-scope external account");
+        assert_eq!(token.access_token, "plain-access");
+        let seen = http.take_seen();
+        assert_eq!(seen.len(), 1);
+        let form = form_pairs(seen[0].body.as_ref().expect("sts form"));
+        assert_eq!(
+            form_value(&form, "scope"),
+            Some("https://www.googleapis.com/auth/cloud-platform"),
+            "non-impersonated standard external_account STS exchange defaults to cloud-platform"
+        );
     }
 
     #[test]
@@ -5832,7 +5906,11 @@ printf '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-ty
             serde_json::from_slice(seen[1].body.as_ref().expect("impersonation body")).unwrap();
         assert_eq!(body["delegates"], serde_json::json!(["d1"]));
         assert_eq!(body["lifetime"], "900s");
-        assert!(body.get("scope").is_none());
+        assert_eq!(
+            body["scope"],
+            serde_json::json!(["https://www.googleapis.com/auth/cloud-platform"]),
+            "impersonated_service_account defaults to cloud-platform scope"
+        );
     }
 
     #[test]

@@ -1680,6 +1680,21 @@ mod tests {
             err.contains("unsupported credential type") && err.contains("browser"),
             "names the unsupported browser flow: {err}"
         );
+        let err =
+            parse_google_credentials(r#"{"type":"service_account","web":{"client_id":"cid"}}"#)
+                .expect_err("Go ConfigFromJSON classifies any web object as browser flow");
+        assert!(
+            err.contains("unsupported credential type") && err.contains("browser"),
+            "names the unsupported browser flow even with type present: {err}"
+        );
+        let err = parse_google_credentials(
+            r#"{"type":"service_account","installed":{"client_id":"cid"}}"#,
+        )
+        .expect_err("Go ConfigFromJSON classifies any installed object as browser flow");
+        assert!(
+            err.contains("unsupported credential type") && err.contains("browser"),
+            "names the unsupported browser flow for installed: {err}"
+        );
     }
 
     #[tokio::test]
