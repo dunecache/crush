@@ -1112,6 +1112,7 @@ func allToolNames() []string {
 		"read_mcp_resource",
 		"skill",
 		"execute",
+		"search",
 	}
 }
 
@@ -1205,7 +1206,7 @@ func resolveAllowedTools(allTools []string, disabledTools []string) []string {
 }
 
 func resolveReadOnlyTools(tools []string) []string {
-	readOnlyTools := []string{"glob", "grep", "read"}
+	readOnlyTools := []string{"glob", "grep", "read", "search"}
 	// filter to only include tools that are in allowedtools (include mode)
 	return filterSlice(tools, readOnlyTools, true)
 }
@@ -1220,6 +1221,7 @@ func resolvePlanTools(tools []string) []string {
 		"grep",
 		"question",
 		"read",
+		"search",
 	}
 	return filterSlice(tools, planTools, true)
 }

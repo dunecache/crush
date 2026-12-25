@@ -72,6 +72,58 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
+      # Generate the Linux supervisor embeds the embedsupervisor tag
+      # expects (internal/supervisorbin/crush-supervisor_linux_*,
+      # gitignored). Linux only: darwin/windows (and the other
+      # goreleaser targets) compile the embed stub, so darwin keeps
+      # using the sibling asset from the supervisor-assets job and
+      # windows keeps using the Go server.
+      - name: Install Rust stable (minimal) for supervisor embeds
+        shell: bash
+        run: |
+          command -v rustup >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          cargo --version
+          rustc --version
+          rustup target list --installed
+          version="$(cargo --version | awk '{print $2}')"
+          major="${version%%.*}"
+          minor="${version#*.}"
+          minor="${minor%%.*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 85 ]; }; then
+            echo "::error::Rust ${version} is too old: edition 2024 requires cargo >= 1.85"
+            exit 1
+          fi
+      - name: Build amd64 supervisor embed (native)
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/build-supervisor.sh x86_64-unknown-linux-gnu
+          cp dist/crush-supervisor internal/supervisorbin/crush-supervisor_linux_amd64
+          chmod +x internal/supervisorbin/crush-supervisor_linux_amd64
+      # Cross-linker for the arm64 leg only: the env is set on this
+      # step (not in scripts/build-supervisor.sh) so the native amd64
+      # build above and the supervisor-assets matrix keep their
+      # default linkers.
+      - name: Build arm64 supervisor embed (cross)
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          aarch64-linux-gnu-gcc --version
+          bash scripts/build-supervisor.sh aarch64-unknown-linux-gnu
+          cp dist/crush-supervisor internal/supervisorbin/crush-supervisor_linux_arm64
+          chmod +x internal/supervisorbin/crush-supervisor_linux_arm64
+          test -s internal/supervisorbin/crush-supervisor_linux_amd64
+          test -s internal/supervisorbin/crush-supervisor_linux_arm64
+          ls -lh internal/supervisorbin/crush-supervisor_linux_amd64 internal/supervisorbin/crush-supervisor_linux_arm64
       - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
         with:
           version: latest
@@ -79,6 +131,11 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Embed the Linux supervisor generated above. Scoped to
+          # this step only, so snapshot/nightly/build workflows
+          # (which never generate the embed files) keep compiling
+          # the stub.
+          GOFLAGS: -tags=embedsupervisor
           # Blacksmith runners identify as "self-hosted", and npm supports
           # neither trusted publishing (OIDC) nor provenance there, so
           # publish with a token and without the attestation.
@@ -96,6 +153,54 @@ jobs:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+      # Fail loudly if goreleaser did not propagate GOFLAGS to its
+      # `go build` invocations: without the tag the Linux builds
+      # silently compile the embed stub and would publish green with
+      # no embedded supervisor. Goreleaser's unpacked build artifacts
+      # live at dist/crush_linux_<arch>[_<variant>]/crush (the
+      # archives use the x86_64 spelling instead of amd64, so accept
+      # both), and `go version -m` records the effective -tags in the
+      # binary's build settings, readable cross-arch without running
+      # the binary. The upload-artifact step below still runs
+      # (always()) so dist/ is preserved for forensics on failure.
+      - name: Verify Linux embeds in goreleaser artifacts
+        shell: bash
+        run: |
+          status=0
+          check_linux_artifact() {
+            label="$1"
+            pattern="$2"
+            candidates="$(find dist -type f -name crush | grep -E "$pattern" || true)"
+            if [ -z "$candidates" ]; then
+              echo "::error::No linux $label crush artifact found under dist/; plain crush artifacts are:"
+              find dist -type f -name crush | sort || true
+              return 1
+            fi
+            if [ "$(printf '%s\n' "$candidates" | wc -l)" -ne 1 ]; then
+              echo "::error::Expected exactly one linux $label crush artifact under dist/, found:"
+              printf '%s\n' "$candidates"
+              return 1
+            fi
+            echo "Checking linux $label artifact: $candidates"
+            info="$(go version -m "$candidates")"
+            printf '%s\n' "$info"
+            case "$info" in
+              *"-tags=embedsupervisor"*)
+                echo "::notice::linux $label artifact carries -tags=embedsupervisor"
+                ;;
+              *)
+                echo "::error::linux $label artifact $candidates was built WITHOUT -tags=embedsupervisor: GOFLAGS did not reach goreleaser's go build, so it silently compiled the embed stub (no embedded supervisor)"
+                return 1
+                ;;
+            esac
+          }
+          check_linux_artifact amd64 'linux.*(amd64|x86_64)' || status=1
+          check_linux_artifact arm64 'linux.*arm64' || status=1
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Linux embed verification failed (see above)"
+            exit 1
+          fi
+          echo "Both linux artifacts carry -tags=embedsupervisor"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
@@ -164,3 +269,104 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: gh release upload "$RELEASE_TAG" packslip/packslip.sigstore.json --repo "$GH_REPO" --clobber
+
+  # Ship the Rust crush-supervisor as sibling tarballs next to the
+  # GoReleaser archives. Every entry builds on a native runner except
+  # darwin/x86_64, which is cross-compiled from the arm64 macOS runner
+  # via `rustup target add` (the macOS SDK and clang are multi-arch,
+  # so no custom linker env is needed). No Windows supervisor asset:
+  # the crate is unix-only (unix sockets/fd, flock, getuid) and Windows
+  # uses the Go server by design (supervisorMode windows stub).
+  # Goreleaser-only targets with no native GitHub-hosted runner
+  # (linux/386, linux/armv7, the BSDs, android) are not built here.
+  supervisor-assets:
+    needs: release
+    if: ${{ !contains(github.repository, '-internal') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - os: linux
+            arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - os: darwin
+            arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-latest
+          - os: darwin
+            arch: aarch64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.target }}-
+      - name: Install Rust stable (minimal)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          command -v rustup >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+          cargo --version
+          rustc --version
+          rustup target list --installed
+          version="$(cargo --version | awk '{print $2}')"
+          major="${version%%.*}"
+          minor="${version#*.}"
+          minor="${minor%%.*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 85 ]; }; then
+            echo "::error::Rust ${version} is too old: edition 2024 requires cargo >= 1.85"
+            exit 1
+          fi
+      - name: Build supervisor for ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/build-supervisor.sh "$TARGET"
+      - name: Package supervisor asset
+        id: package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS_NAME: ${{ matrix.os }}
+          ARCH_NAME: ${{ matrix.arch }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          bin="crush-supervisor"
+          asset="crush-supervisor_${TAG}_${OS_NAME}_${ARCH_NAME}.tar.gz"
+          tar -czf "$asset" -C dist "$bin"
+          tar tzf "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - name: Upload supervisor asset to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          ASSET: ${{ steps.package.outputs.asset }}
+        run: gh release upload "$RELEASE_TAG" "$ASSET" --repo "$GH_REPO" --clobber

@@ -68,7 +68,10 @@ func newSandbox(t *testing.T, bin string, env ...string) *sandbox {
 	}
 	sb.host = "unix://" + sb.socket
 	require.NoError(t, os.MkdirAll(sb.project, 0o700))
-	sb.env = []string{"CRUSH_DISABLE_METRICS=1", "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1"}
+	// These tests cover Go client/server spawn and respawn
+	// semantics; pin the Go server explicitly so the flipped Rust
+	// default (and any ambient CRUSH_SUPERVISOR) cannot leak in.
+	sb.env = []string{"CRUSH_DISABLE_METRICS=1", "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1", "CRUSH_SUPERVISOR=go"}
 	for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} {
 		d := filepath.Join(dir, strings.ToLower(name))
 		require.NoError(t, os.MkdirAll(d, 0o700))

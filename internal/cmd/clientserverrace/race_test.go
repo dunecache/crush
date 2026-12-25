@@ -68,6 +68,9 @@ func TestClientServerSpawnRace(t *testing.T) {
 
 	env := append(
 		os.Environ(),
+		// The spawn race under test is the Go server's; pin it so
+		// the flipped Rust default cannot leak in from ambient env.
+		"CRUSH_SUPERVISOR=go",
 		"CRUSH_CLIENT_SERVER=1",
 		"XDG_CACHE_HOME="+cacheHome,
 		"XDG_DATA_HOME="+dataHome,

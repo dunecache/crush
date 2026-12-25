@@ -891,15 +891,15 @@ func TestConfig_setupAgentsWithNoDisabledTools(t *testing.T) {
 	cfg.SetupAgents()
 	coderAgent, ok := cfg.Agents[AgentCoder]
 	require.True(t, ok)
-	assert.Equal(t, []string{"subagent", "shell", "edit", "glob", "grep", "question", "read", "write", "list_mcp_resources", "read_mcp_resource", "skill", "execute"}, coderAgent.AllowedTools)
+	assert.Equal(t, []string{"subagent", "shell", "edit", "glob", "grep", "question", "read", "write", "list_mcp_resources", "read_mcp_resource", "skill", "execute", "search"}, coderAgent.AllowedTools)
 
 	taskAgent, ok := cfg.Agents[AgentTask]
 	require.True(t, ok)
-	assert.Equal(t, []string{"shell", "glob", "grep", "read"}, taskAgent.AllowedTools)
+	assert.Equal(t, []string{"shell", "glob", "grep", "read", "search"}, taskAgent.AllowedTools)
 
 	planAgent, ok := cfg.Agents[AgentPlan]
 	require.True(t, ok)
-	assert.Equal(t, []string{"subagent", "glob", "grep", "question", "read"}, planAgent.AllowedTools)
+	assert.Equal(t, []string{"subagent", "glob", "grep", "question", "read", "search"}, planAgent.AllowedTools)
 }
 
 func TestConfig_setupAgentsWithDisabledTools(t *testing.T) {
@@ -917,15 +917,15 @@ func TestConfig_setupAgentsWithDisabledTools(t *testing.T) {
 	coderAgent, ok := cfg.Agents[AgentCoder]
 	require.True(t, ok)
 
-	assert.Equal(t, []string{"subagent", "shell", "question", "read", "write", "list_mcp_resources", "read_mcp_resource", "skill", "execute"}, coderAgent.AllowedTools)
+	assert.Equal(t, []string{"subagent", "shell", "question", "read", "write", "list_mcp_resources", "read_mcp_resource", "skill", "execute", "search"}, coderAgent.AllowedTools)
 
 	taskAgent, ok := cfg.Agents[AgentTask]
 	require.True(t, ok)
-	assert.Equal(t, []string{"shell", "read"}, taskAgent.AllowedTools)
+	assert.Equal(t, []string{"shell", "read", "search"}, taskAgent.AllowedTools)
 
 	planAgent, ok := cfg.Agents[AgentPlan]
 	require.True(t, ok)
-	assert.Equal(t, []string{"subagent", "question", "read"}, planAgent.AllowedTools)
+	assert.Equal(t, []string{"subagent", "question", "read", "search"}, planAgent.AllowedTools)
 }
 
 func TestConfig_setupAgentsWithSubagentsDisabled(t *testing.T) {
@@ -939,12 +939,12 @@ func TestConfig_setupAgentsWithSubagentsDisabled(t *testing.T) {
 	cfg.SetupAgents()
 	coderAgent, ok := cfg.Agents[AgentCoder]
 	require.True(t, ok)
-	assert.Equal(t, []string{"shell", "glob", "grep", "question", "read", "write", "list_mcp_resources", "read_mcp_resource", "skill", "execute"}, coderAgent.AllowedTools)
+	assert.Equal(t, []string{"shell", "glob", "grep", "question", "read", "write", "list_mcp_resources", "read_mcp_resource", "skill", "execute", "search"}, coderAgent.AllowedTools)
 	assert.Equal(t, []string{"edit"}, cfg.Options.DisabledTools)
 
 	planAgent, ok := cfg.Agents[AgentPlan]
 	require.True(t, ok)
-	assert.Equal(t, []string{"glob", "grep", "question", "read"}, planAgent.AllowedTools)
+	assert.Equal(t, []string{"glob", "grep", "question", "read", "search"}, planAgent.AllowedTools)
 }
 
 func TestConfig_setupAgentsWithEveryReadOnlyToolDisabled(t *testing.T) {
@@ -956,6 +956,7 @@ func TestConfig_setupAgentsWithEveryReadOnlyToolDisabled(t *testing.T) {
 				"glob",
 				"grep",
 				"read",
+				"search",
 			},
 		},
 	}
