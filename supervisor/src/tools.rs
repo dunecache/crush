@@ -110,6 +110,24 @@ pub const GLOB_TOOL_NAME: &str = "glob";
 pub const QUESTION_TOOL_NAME: &str = "question";
 /// Go `SkillToolName`.
 pub const SKILL_TOOL_NAME: &str = "skill";
+/// Go `skills.BuiltinPrefix`: embedded, never a workspace filesystem path.
+const BUILTIN_SKILL_PREFIX: &str = "crush://skills/";
+/// The Go skill documents are the single source of truth; embedding them
+/// directly keeps the supervisor binary self-contained without a second copy.
+const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    (
+        "crush-config/SKILL.md",
+        include_str!("../../internal/skills/builtin/crush-config/SKILL.md"),
+    ),
+    (
+        "crush-hooks/SKILL.md",
+        include_str!("../../internal/skills/builtin/crush-hooks/SKILL.md"),
+    ),
+    (
+        "jq/SKILL.md",
+        include_str!("../../internal/skills/builtin/jq/SKILL.md"),
+    ),
+];
 /// Go `ExecuteToolName`.
 pub const EXECUTE_TOOL_NAME: &str = "execute";
 /// First-party DuckDuckGo search tool name (no Go wrapper exists;
@@ -1084,6 +1102,9 @@ impl ToolRegistry {
         if params.path.is_empty() {
             return error_result(call, "file_path is required");
         }
+        if params.path.starts_with(BUILTIN_SKILL_PREFIX) {
+            return read_builtin_skill(call, &params);
+        }
         let file_path = self.resolve_path(ctx, &params.path);
         if ctx.session_id.is_empty() {
             return error_result(
@@ -1897,37 +1918,43 @@ impl ToolRegistry {
                 ),
             );
         };
-        // Builtin skills live in Go's embedded FS under `crush://`
-        // paths (`skills.BuiltinPrefix`); the supervisor has no
-        // embedded skill FS, so refuse them cleanly instead of
-        // resolving the scheme as a bogus relative filesystem path.
-        if state.path.starts_with("crush://") {
-            return error_result(
-                call,
-                &format!(
-                    "builtin skill {} is not available in the Rust supervisor",
-                    go_quote(&state.name)
-                ),
-            );
-        }
-        let resolved = self.resolve_path(ctx, &state.path);
-        let (file, dir) = if resolved.is_dir() {
-            (resolved.join("SKILL.md"), resolved.clone())
+        let (content, directory) = if state.path.starts_with(BUILTIN_SKILL_PREFIX) {
+            let path = state.path.trim_end_matches('/');
+            let file = if path.ends_with("/SKILL.md") {
+                path.to_string()
+            } else {
+                format!("{path}/SKILL.md")
+            };
+            let Some(content) = builtin_skill(&file) else {
+                return error_result(
+                    call,
+                    &format!(
+                        "builtin skill {} is not available in the Rust supervisor",
+                        go_quote(&state.name)
+                    ),
+                );
+            };
+            let dir = file.rsplit_once('/').map_or(path, |(dir, _)| dir);
+            (content.to_string(), dir.to_string())
         } else {
-            let parent = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
-            (resolved.clone(), parent)
-        };
-        let content = match std::fs::read_to_string(&file) {
-            Ok(content) => content,
-            Err(err) => {
-                return error_result(call, &format!("read skill {}: {err}", go_quote(id)));
+            let resolved = self.resolve_path(ctx, &state.path);
+            let (file, dir) = if resolved.is_dir() {
+                (resolved.join("SKILL.md"), resolved.clone())
+            } else {
+                let parent = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
+                (resolved.clone(), parent)
+            };
+            match std::fs::read_to_string(&file) {
+                Ok(content) => (content, dir.display().to_string()),
+                Err(err) => {
+                    return error_result(call, &format!("read skill {}: {err}", go_quote(id)));
+                }
             }
         };
         let instructions = match skill_instructions(&content) {
             Ok(instructions) => instructions,
             Err(err) => return error_result(call, &err),
         };
-        let directory = dir.display().to_string();
         let text = format!(
             "<skill_content name={}>\n# Skill: {}\n\n{}\n\nBase directory for this skill: {}\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\n</skill_content>",
             go_quote(&state.name),
@@ -2056,9 +2083,10 @@ impl ToolRegistry {
         match call.name.as_str() {
             READ_TOOL_NAME => {
                 let raw = get_str("path");
+                let builtin = raw.starts_with(BUILTIN_SKILL_PREFIX);
                 let resolved = self.resolve_path(ctx, &raw);
-                let outside =
-                    is_outside_root(&self.workspace_root_abs(ctx), &absolutize(&resolved));
+                let outside = !builtin
+                    && is_outside_root(&self.workspace_root_abs(ctx), &absolutize(&resolved));
                 let params = serde_json::json!({
                     "path": raw,
                     "offset": get_int("offset"),
@@ -2071,7 +2099,11 @@ impl ToolRegistry {
                         resolved.display()
                     ),
                     params,
-                    resolved.display().to_string(),
+                    if builtin {
+                        raw.clone()
+                    } else {
+                        resolved.display().to_string()
+                    },
                     !outside,
                 ))
             }
@@ -2287,6 +2319,94 @@ fn internal_answer_value(answer: &proto::QuestionResponse) -> Value {
 }
 
 // --- Skill content parsing (Go splitFrontmatter body) -------------------------
+
+/// Only exact embedded paths are exposed (Go `fs.ValidPath` also rejects
+/// traversal); a URI never becomes a relative workspace filesystem path.
+fn builtin_skill(path: &str) -> Option<&'static str> {
+    let relative = path.strip_prefix(BUILTIN_SKILL_PREFIX)?;
+    BUILTIN_SKILLS
+        .iter()
+        .find_map(|(name, content)| (*name == relative).then_some(*content))
+}
+
+/// Metadata fields for Go's builtin `ReadResourceSkill` response. Current
+/// builtin frontmatters use plain scalar fields; quoted scalars are accepted
+/// too, without interpreting user-supplied YAML as a path.
+fn builtin_skill_field(content: &str, key: &str) -> Option<String> {
+    let mut lines = content.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        if line.trim() == "---" {
+            break;
+        }
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        if field.trim() != key {
+            continue;
+        }
+        let value = value.trim();
+        let value = if (value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\''))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        return Some(value.to_string());
+    }
+    None
+}
+
+/// Go `readBuiltinFile`: embedded skill reads never prompt, preserve the
+/// virtual path, and carry skill metadata. Offsets count raw newline splits,
+/// including the final empty line when the file ends with a newline.
+fn read_builtin_skill(call: &ToolCall, params: &ReadParams) -> proto::ToolResult {
+    let Some(full_content) = builtin_skill(&params.path) else {
+        return error_result(call, &format!("Builtin file not found: {}", params.path));
+    };
+    let limit = if params.limit <= 0 {
+        1_000_000
+    } else {
+        params.limit
+    } as usize;
+    let lines: Vec<String> = full_content.split('\n').map(str::to_string).collect();
+    let offset = params.offset.max(0) as usize;
+    let offset = offset.min(lines.len());
+    let remaining = &lines[offset..];
+    let has_more = remaining.len() > limit;
+    let selected = &remaining[..remaining.len().min(limit)];
+    let content = selected.join("\n");
+    let mut output = String::from("<file>\n");
+    output.push_str(&add_line_numbers(selected, offset as i64 + 1));
+    if has_more {
+        output.push_str(&format!(
+            "\n\n(File has more lines. Use 'offset' parameter to read beyond line {})",
+            offset + selected.len()
+        ));
+    }
+    output.push_str("\n</file>\n");
+    let mut meta = Map::new();
+    meta.insert("path".to_string(), Value::String(params.path.clone()));
+    meta.insert("content".to_string(), Value::String(content));
+    if let (Some(name), Some(description)) = (
+        builtin_skill_field(full_content, "name"),
+        builtin_skill_field(full_content, "description"),
+    ) {
+        meta.insert(
+            "resource_type".to_string(),
+            Value::String("skill".to_string()),
+        );
+        meta.insert("resource_name".to_string(), Value::String(name));
+        meta.insert(
+            "resource_description".to_string(),
+            Value::String(description),
+        );
+    }
+    text_result(call, output, metadata_string(meta))
+}
 
 /// The sorted names of the active skills, or `none` (Go
 /// `availableSkillNames`).
@@ -6586,6 +6706,10 @@ struct Word {
     /// substitutions nested inside it: the arithmetic itself
     /// runs no command and must not preempt named matching.
     substitution_inners: Vec<String>,
+    /// Original character ranges for command/process substitutions so
+    /// explicit GPG paths inside them can be rewritten without touching
+    /// surrounding shell syntax.
+    substitution_spans: Vec<(usize, usize)>,
     /// Set when substitution nesting inside this word exceeded
     /// the harvest depth cap: the scan fails closed (a generic
     /// `dangerous` match) instead of recursing without bound on
@@ -6594,6 +6718,10 @@ struct Word {
     backslash: bool,
     quoted: bool,
     starts_quoted: bool,
+    /// Character offsets in the original shell input (for conservative
+    /// explicit-path GPG rewriting without touching surrounding syntax).
+    start: usize,
+    end: usize,
 }
 
 impl Word {
@@ -6678,6 +6806,12 @@ struct Lexer {
     word_active: bool,
     assign_open: bool,
     expect_redirect: bool,
+    /// Redirect targets can contain command substitutions; retain their
+    /// ranges separately because they are not argv words.
+    redirect_spans: Vec<(usize, usize)>,
+    /// Here-doc bodies are text, not shell commands; explicit-path
+    /// rewriting must leave them untouched.
+    heredoc: bool,
     /// Statement index at which each open subshell's inner
     /// statements begin (innermost last).
     subshell_starts: Vec<usize>,
@@ -6686,6 +6820,9 @@ struct Lexer {
     /// backgrounds the whole subshell) — cleared by any other
     /// meaningful token.
     closed_subshell: Option<(usize, usize)>,
+    /// Unquoted shell syntax that must retain bash's interpretation when
+    /// deciding whether a standalone GPG command can run in-process.
+    compound: bool,
 }
 
 impl Lexer {
@@ -6699,8 +6836,11 @@ impl Lexer {
             word_active: false,
             assign_open: true,
             expect_redirect: false,
+            redirect_spans: Vec::new(),
+            heredoc: false,
             subshell_starts: Vec::new(),
             closed_subshell: None,
+            compound: false,
         }
     }
 
@@ -6748,12 +6888,14 @@ impl Lexer {
         if !self.word_active {
             return;
         }
+        self.word.end = self.pos;
         let word = std::mem::take(&mut self.word);
         self.word_active = false;
         if self.expect_redirect {
             if word.substitution {
                 self.cur.redirect_substitution = true;
             }
+            self.redirect_spans.extend(word.substitution_spans);
             self.expect_redirect = false;
             return;
         }
@@ -6788,6 +6930,28 @@ impl Lexer {
                 return;
             }
             let keyword = first.text.clone();
+            if matches!(
+                keyword.as_str(),
+                "!" | "time"
+                    | "coproc"
+                    | "if"
+                    | "then"
+                    | "elif"
+                    | "else"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "{"
+                    | "}"
+                    | "fi"
+                    | "done"
+                    | "esac"
+                    | "for"
+                    | "select"
+                    | "case"
+            ) {
+                self.compound = true;
+            }
             match keyword.as_str() {
                 "!" => {
                     if self.cur.words.len() <= 1 {
@@ -6927,6 +7091,7 @@ impl Lexer {
         self.begin_word();
         match self.peek() {
             Some('(') => {
+                let start = self.pos + 1;
                 if self.peek_at(1) == Some('(') {
                     // `$((…))` arithmetic expansion: dynamic (its
                     // value depends on runtime state), and pure
@@ -6941,6 +7106,7 @@ impl Lexer {
                     // text itself (`$((curl))` is the variable
                     // `curl`, evaluating to 0).
                     let inner = self.consume_balanced_parens()?;
+                    self.word.substitution_spans.push((start + 1, self.pos - 2));
                     self.word.dynamic = true;
                     // Iterative textual harvest (never a recursive
                     // re-lex): substitutions nested at any
@@ -6955,6 +7121,7 @@ impl Lexer {
                     }
                 } else {
                     let inner = self.consume_balanced_parens()?;
+                    self.word.substitution_spans.push((start, self.pos - 1));
                     self.word.dynamic = true;
                     self.word.substitution = true;
                     self.word.substitution_inners.push(inner);
@@ -7147,6 +7314,7 @@ impl Lexer {
     /// current).
     fn parse_backticks(&mut self) -> Result<(), ()> {
         self.bump();
+        let start = self.pos;
         self.begin_word();
         let mut inner = String::new();
         while let Some(c) = self.bump() {
@@ -7160,6 +7328,7 @@ impl Lexer {
                 '`' => {
                     self.word.dynamic = true;
                     self.word.substitution = true;
+                    self.word.substitution_spans.push((start, self.pos - 1));
                     self.word.substitution_inners.push(inner);
                     return Ok(());
                 }
@@ -7242,6 +7411,9 @@ impl Lexer {
         } else {
             self.finish_word();
         }
+        if self.peek() == Some('<') && self.peek_at(1) == Some('<') {
+            self.heredoc = true;
+        }
         // Consume the operator run (`>`, `>>`, `>&`, `<<`, `&>`...).
         while matches!(self.peek(), Some('>' | '<' | '&')) {
             self.bump();
@@ -7250,8 +7422,16 @@ impl Lexer {
         self.expect_redirect = true;
     }
 
-    fn run(mut self) -> Result<Vec<SimpleCommand>, ()> {
+    fn run(&mut self) -> Result<Vec<SimpleCommand>, ()> {
         while let Some(c) = self.peek() {
+            if !self.word_active
+                && !matches!(
+                    c,
+                    ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '#'
+                )
+            {
+                self.word.start = self.pos;
+            }
             // A just-closed subshell only stays backgroundable
             // across whitespace until its `&`; any other
             // meaningful token (`;`, `|`, a word, …) spends it.
@@ -7260,10 +7440,12 @@ impl Lexer {
             }
             match c {
                 ' ' | '\t' | '\r' => {
-                    self.bump();
                     self.finish_word();
+                    self.bump();
                 }
                 '\n' | ';' => {
+                    self.compound = true;
+                    self.finish_word();
                     self.bump();
                     self.finish_stmt();
                 }
@@ -7281,11 +7463,15 @@ impl Lexer {
                     // own statements (Go judges them by their parts).
                     // Remember where they start so a following `&`
                     // can background the whole subshell.
+                    self.compound = true;
+                    self.finish_word();
                     self.bump();
                     self.finish_stmt();
                     self.subshell_starts.push(self.stmts.len());
                 }
                 ')' => {
+                    self.compound = true;
+                    self.finish_word();
                     self.bump();
                     self.finish_stmt();
                     let start = self
@@ -7296,7 +7482,9 @@ impl Lexer {
                     self.closed_subshell = (start < end).then_some((start, end));
                 }
                 '&' => {
+                    self.compound = true;
                     if self.peek_at(1) == Some('&') {
+                        self.finish_word();
                         self.bump();
                         self.bump();
                         self.closed_subshell = None;
@@ -7304,8 +7492,8 @@ impl Lexer {
                     } else if self.peek_at(1) == Some('>') {
                         self.parse_redirection();
                     } else {
-                        self.bump();
                         self.finish_word();
+                        self.bump();
                         if !self.cur.words.is_empty()
                             || !self.cur.assigns.is_empty()
                             || self.cur.has_redirection
@@ -7331,6 +7519,8 @@ impl Lexer {
                     }
                 }
                 '|' => {
+                    self.compound = true;
+                    self.finish_word();
                     self.bump();
                     if matches!(self.peek(), Some('|' | '&')) {
                         self.bump();
@@ -7340,10 +7530,12 @@ impl Lexer {
                 '<' | '>' if self.peek_at(1) == Some('(') => {
                     // Process substitution segment.
                     self.bump();
+                    let start = self.pos + 1;
                     self.begin_word();
                     let inner = self.consume_balanced_parens()?;
                     self.word.dynamic = true;
                     self.word.substitution = true;
+                    self.word.substitution_spans.push((start, self.pos - 1));
                     self.word.substitution_inners.push(inner);
                 }
                 '<' | '>' => {
@@ -7383,12 +7575,235 @@ impl Lexer {
             }
         }
         self.finish_stmt();
-        Ok(self.stmts)
+        Ok(std::mem::take(&mut self.stmts))
     }
 }
 
 fn lex_command(command: &str) -> Result<Vec<SimpleCommand>, ()> {
     Lexer::new(command).run()
+}
+
+/// A conservative PATH-shim hint for compound shell commands. The raw
+/// match preserves Git wrapper and explicitly named invocations; lexing
+/// also recognizes shell quote removal (`g\pg`, `g"p"g`, `$'gpg'`) and
+/// substitutions that hide a bare name from a simple substring search.
+pub(crate) fn shell_may_invoke_gpg(command: &str) -> bool {
+    fn scan(command: &str, depth: usize) -> bool {
+        if command.to_ascii_lowercase().contains("gpg") {
+            return true;
+        }
+        if depth >= MAX_SUBSTITUTION_DEPTH {
+            return false;
+        }
+        let mut lexer = Lexer::new(command);
+        let Ok(stmts) = lexer.run() else {
+            return false;
+        };
+        let boundaries: Vec<usize> = command
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(command.len()))
+            .collect();
+        if lexer.redirect_spans.iter().any(|&(start, end)| {
+            boundaries
+                .get(start)
+                .zip(boundaries.get(end))
+                .is_some_and(|(&start, &end)| scan(&command[start..end], depth + 1))
+        }) {
+            return true;
+        }
+        stmts.iter().any(|stmt| {
+            stmt.words.iter().chain(stmt.assigns.iter()).any(|word| {
+                matches!(word.literal().as_str(), "gpg" | "gpg2")
+                    || word
+                        .substitution_inners
+                        .iter()
+                        .any(|inner| scan(inner, depth + 1))
+            }) || stmt.words.first().is_some_and(|word| word.dynamic)
+        })
+    }
+    scan(command, 0)
+}
+
+/// A literal, standalone GPG command can bypass bash so the shell uses the
+/// in-process production runner (and its credential cache). Compound commands
+/// still execute in bash; their external GPG invocations are handled by the
+/// shell shim. Never reinterpret dynamic words, redirections, assignments or
+/// pipelines as direct argv: bash must retain its own expansion semantics.
+pub(crate) fn literal_direct_gpg(command: &str) -> Option<Vec<String>> {
+    let mut lexer = Lexer::new(command);
+    let stmts = lexer.run().ok()?;
+    if lexer.compound || stmts.len() != 1 {
+        return None;
+    }
+    let stmt = &stmts[0];
+    if stmt.has_redirection
+        || stmt.background
+        || stmt.negated
+        || stmt.header_only
+        || !stmt.assigns.is_empty()
+        || stmt.words.is_empty()
+        || stmt
+            .words
+            .iter()
+            .any(|word| word.dynamic || word.substitution || word_has_expansion(word))
+    {
+        return None;
+    }
+    let argv: Vec<String> = stmt.words.iter().map(Word::literal).collect();
+    crate::pinentry::should_intercept(&argv).then_some(argv)
+}
+
+/// Rewrites literal explicit GPG paths in compound commands to a private
+/// shim. PATH shims already cover bare names; explicit paths would otherwise
+/// bypass them. The original path is passed as argv[0] so the host resolves
+/// exactly what the shell would have executed, including relative paths.
+pub(crate) fn rewrite_compound_gpg_paths(command: &str, shim_dir: &Path) -> Option<String> {
+    rewrite_compound_gpg_paths_at(command, shim_dir, 0)
+}
+
+fn rewrite_compound_gpg_paths_at(command: &str, shim_dir: &Path, depth: usize) -> Option<String> {
+    if depth >= MAX_SUBSTITUTION_DEPTH {
+        return None;
+    }
+    let mut lexer = Lexer::new(command);
+    let stmts = lexer.run().ok()?;
+    // The lexer intentionally does not model case patterns or loop
+    // headers as executable words. Leave those constructs to bash rather
+    // than risk rewriting a pattern or declaration that resembles a path.
+    if lexer.heredoc || stmts.iter().any(|stmt| stmt.header_only) {
+        return None;
+    }
+    let boundaries: Vec<usize> = command
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(command.len()))
+        .collect();
+    let shim = shim_dir.join("gpg-path");
+    let shim = crate::pinentry::shell_quote(&shim.to_string_lossy());
+    let mut replacements = Vec::new();
+    // Bash allows slash-containing function names. Do not replace their
+    // invocations: the shell would call the function, not the executable.
+    for stmt in &stmts {
+        let Some(word) = stmt.words.first() else {
+            continue;
+        };
+        if word.literal() == "function"
+            && !word.quoted
+            && !word.dynamic
+            && stmt.words.get(1).is_some_and(|word| {
+                matches!(
+                    Path::new(&word.literal())
+                        .file_name()
+                        .and_then(|name| name.to_str()),
+                    Some("gpg" | "gpg2")
+                )
+            })
+        {
+            return None;
+        }
+        if matches!(
+            Path::new(&word.literal())
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("gpg" | "gpg2")
+        ) && boundaries
+            .get(word.end)
+            .is_some_and(|&end| command[end..].trim_start().starts_with('('))
+        {
+            return None;
+        }
+    }
+    for &(start, end) in &lexer.redirect_spans {
+        let (Some(&start), Some(&end)) = (boundaries.get(start), boundaries.get(end)) else {
+            continue;
+        };
+        if let Some(inner) =
+            rewrite_compound_gpg_paths_at(&command[start..end], shim_dir, depth + 1)
+        {
+            replacements.push((start, end, inner));
+        }
+    }
+    for stmt in &stmts {
+        for word in stmt.words.iter().chain(stmt.assigns.iter()) {
+            for &(start, end) in &word.substitution_spans {
+                let (Some(&start), Some(&end)) = (boundaries.get(start), boundaries.get(end))
+                else {
+                    continue;
+                };
+                if let Some(inner) =
+                    rewrite_compound_gpg_paths_at(&command[start..end], shim_dir, depth + 1)
+                {
+                    replacements.push((start, end, inner));
+                }
+            }
+        }
+        if stmt.header_only
+            || stmt
+                .words
+                .first()
+                .is_some_and(|word| word.literal() == "function")
+        {
+            continue;
+        }
+        let mut index = 0;
+        if stmt.words.first().is_some_and(|word| {
+            !word.dynamic && matches!(word.literal().as_str(), "command" | "exec")
+        }) {
+            index = 1;
+            if stmt
+                .words
+                .get(index)
+                .is_some_and(|word| !word.dynamic && matches!(word.literal().as_str(), "--" | "-p"))
+            {
+                index += 1;
+            }
+        }
+        let Some(word) = stmt.words.get(index) else {
+            continue;
+        };
+        if word.dynamic || word.substitution || word_has_expansion(word) {
+            continue;
+        }
+        let path = word.literal();
+        if !path.contains('/')
+            || !matches!(
+                Path::new(&path).file_name().and_then(|name| name.to_str()),
+                Some("gpg" | "gpg2")
+            )
+            || Path::new(&path).parent() == Some(shim_dir)
+        {
+            continue;
+        }
+        let (Some(&start), Some(&end)) = (boundaries.get(word.start), boundaries.get(word.end))
+        else {
+            continue;
+        };
+        if command[end..].trim_start().starts_with('(') {
+            continue;
+        }
+        replacements.push((
+            start,
+            end,
+            format!("{shim} {}", crate::pinentry::shell_quote(&path)),
+        ));
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    replacements.sort_by_key(|(start, _, _)| *start);
+    let mut rewritten = String::new();
+    let mut previous = 0;
+    for (start, end, replacement) in replacements {
+        if start < previous || end <= start {
+            return None;
+        }
+        rewritten.push_str(&command[previous..start]);
+        rewritten.push_str(&replacement);
+        previous = end;
+    }
+    rewritten.push_str(&command[previous..]);
+    Some(rewritten)
 }
 
 /// Arithmetic-nesting bound for the harvest below (mirrors
@@ -10118,6 +10533,199 @@ mod tests {
         // On-disk skills are unaffected.
         let ok = dispatch_skill(&h, "demo").await;
         assert!(!ok.is_error, "{ok:?}");
+    }
+
+    #[test]
+    fn literal_direct_gpg_rejects_shell_syntax_but_preserves_quoted_arguments() {
+        let args = super::literal_direct_gpg("gpg --sign 'two words'").expect("literal GPG");
+        assert_eq!(args, ["gpg", "--sign", "two words"]);
+        assert_eq!(
+            super::literal_direct_gpg("/usr/bin/gpg2 -bsd file").expect("explicit path"),
+            ["/usr/bin/gpg2", "-bsd", "file"]
+        );
+        for command in [
+            "gpg --sign &&",
+            "gpg --sign |",
+            "(gpg --sign)",
+            "if gpg --sign",
+            "time gpg --sign",
+            "gpg --sign;",
+            "gpg --sign > out",
+            "gpg --sign $file",
+            "gpg --sign *.asc",
+            "GPG=1 gpg --sign",
+            "gpg --list-keys",
+            "gpg --pinentry-mode=loopback --sign",
+        ] {
+            assert!(super::literal_direct_gpg(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn shell_gpg_hint_recognizes_quote_removal_and_substitutions() {
+        for command in [
+            r"printf 'before'; g\pg --sign",
+            "printf 'before'; g\"p\"g --sign",
+            "printf 'before'; $'gpg' --sign",
+            r"echo $(g\pg --sign)",
+            r"echo x >$(g\pg --sign)",
+            r"printf 'before'; g\pg2 --sign",
+            "printf 'before'; \"$CMD\" --sign",
+            "printf 'gpg:'; \"$GPG_WRAPPER\" --sign",
+        ] {
+            assert!(super::shell_may_invoke_gpg(command), "{command}");
+        }
+        for command in ["printf 'plain'", "echo x >$(mktemp)", "echo \"$CMD\""] {
+            assert!(!super::shell_may_invoke_gpg(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn compound_gpg_rewrites_only_explicit_command_paths() {
+        let shim = Path::new("/private/shim");
+        let rewritten =
+            super::rewrite_compound_gpg_paths("printf 'before'; '/tmp/a b/gpg' --sign x", shim)
+                .expect("quoted path");
+        assert_eq!(
+            rewritten,
+            "printf 'before'; '/private/shim/gpg-path' '/tmp/a b/gpg' --sign x"
+        );
+        let rewritten = super::rewrite_compound_gpg_paths("echo x | ./bin/gpg2 -d", shim)
+            .expect("relative path");
+        assert_eq!(
+            rewritten,
+            "echo x | '/private/shim/gpg-path' './bin/gpg2' -d"
+        );
+        let rewritten = super::rewrite_compound_gpg_paths(
+            "if command -- /usr/bin/gpg --sign; then :; fi",
+            shim,
+        )
+        .expect("command builtin");
+        assert!(rewritten.contains("command -- '/private/shim/gpg-path' '/usr/bin/gpg' --sign"));
+        let nested = super::rewrite_compound_gpg_paths("echo $(/usr/bin/gpg --sign)", shim)
+            .expect("command substitution");
+        assert_eq!(
+            nested,
+            "echo $('/private/shim/gpg-path' '/usr/bin/gpg' --sign)"
+        );
+        let redirect = super::rewrite_compound_gpg_paths("echo x >$(/usr/bin/gpg --sign)", shim)
+            .expect("redirect substitution");
+        assert_eq!(
+            redirect,
+            "echo x >$('/private/shim/gpg-path' '/usr/bin/gpg' --sign)"
+        );
+        let quoted = super::rewrite_compound_gpg_paths("printf '<<'; /usr/bin/gpg --sign", shim)
+            .expect("quoted heredoc marker");
+        assert!(quoted.contains("'/private/shim/gpg-path' '/usr/bin/gpg'"));
+        assert!(
+            super::rewrite_compound_gpg_paths(
+                "function /usr/bin/gpg { echo x; }; /usr/bin/gpg --sign",
+                shim
+            )
+            .is_none()
+        );
+        assert!(
+            super::rewrite_compound_gpg_paths("cat <<EOF\n/usr/bin/gpg --sign\nEOF", shim)
+                .is_none()
+        );
+        assert!(super::rewrite_compound_gpg_paths("printf '%s' /usr/bin/gpg", shim).is_none());
+        assert!(super::rewrite_compound_gpg_paths("/private/shim/gpg --sign", shim).is_none());
+    }
+
+    #[tokio::test]
+    async fn builtin_skills_load_by_name_and_virtual_path() {
+        let states = ["crush-config", "crush-hooks", "jq"]
+            .into_iter()
+            .map(|name| {
+                skill_state(
+                    name,
+                    Path::new(&format!("crush://skills/{name}/SKILL.md")),
+                    0,
+                )
+            })
+            .collect();
+        let h = harness_with("knownbuiltin", states, None);
+        for (name, marker) in [
+            ("crush-config", "Crush Configuration"),
+            ("crush-hooks", "Crush Hooks"),
+            ("jq", "Built-in JSON Processor"),
+        ] {
+            for id in [
+                name.to_string(),
+                format!("crush:{name}"),
+                format!("crush://skills/{name}/SKILL.md"),
+            ] {
+                let result = dispatch_skill(&h, &id).await;
+                assert!(!result.is_error, "{id}: {result:?}");
+                assert!(result.content.contains(marker), "{id}: {}", result.content);
+                assert!(result.content.contains(&format!(
+                    "Base directory for this skill: crush://skills/{name}"
+                )));
+                assert_eq!(
+                    metadata(&result)["directory"],
+                    format!("crush://skills/{name}")
+                );
+            }
+        }
+        let h = harness_with(
+            "builtin-directory",
+            vec![skill_state("jq", Path::new("crush://skills/jq"), 0)],
+            None,
+        );
+        assert!(!dispatch_skill(&h, "jq").await.is_error);
+    }
+
+    #[tokio::test]
+    async fn read_builtin_skill_metadata_offsets_and_safe_permission() {
+        let h = harness("readbuiltin");
+        let path = "crush://skills/crush-config/SKILL.md";
+        let call = file_call(
+            "read",
+            "c1",
+            serde_json::json!({"path": path, "offset": 5, "limit": 2}),
+        );
+        let check = h
+            .dispatcher
+            .permission_check(&ctx(&h), &call)
+            .expect("read permission check");
+        assert!(check.safe, "embedded skills never prompt");
+        assert_eq!(check.path, path);
+        let result = h.dispatcher.dispatch(&ctx(&h), &[call]).await.remove(0);
+        assert!(!result.is_error, "{result:?}");
+        assert!(result.content.contains("     6|"), "{}", result.content);
+        assert!(!result.content.contains("     1|"), "{}", result.content);
+        assert!(
+            result.content.contains("read beyond line 7"),
+            "{}",
+            result.content
+        );
+        let meta = metadata(&result);
+        assert_eq!(meta["path"], path);
+        assert_eq!(meta["resource_type"], "skill");
+        assert_eq!(meta["resource_name"], "crush-config");
+        assert!(
+            meta["resource_description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let missing = dispatch_tool(
+            &h,
+            "read",
+            serde_json::json!({"path": "crush://skills/nonexistent/SKILL.md"}),
+        )
+        .await;
+        assert!(missing.is_error, "{missing:?}");
+        assert_eq!(
+            missing.content,
+            "Builtin file not found: crush://skills/nonexistent/SKILL.md"
+        );
+        let traversal = dispatch_tool(
+            &h,
+            "read",
+            serde_json::json!({"path": "crush://skills/../jq/SKILL.md"}),
+        )
+        .await;
+        assert!(traversal.is_error, "{traversal:?}");
     }
 
     #[tokio::test]

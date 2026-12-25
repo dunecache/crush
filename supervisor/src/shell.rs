@@ -158,11 +158,12 @@ fn is_herdr_key(key: &str) -> bool {
 /// leave empty redirects (`SSH_ASKPASS=`) that ssh would still
 /// attempt to honour.
 #[cfg(unix)]
-const PINENTRY_ASKPASS_ENV_KEYS: [&str; 7] = [
+const PINENTRY_ASKPASS_ENV_KEYS: [&str; 8] = [
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_KEY_0",
     "GIT_CONFIG_VALUE_0",
     "CRUSH_PINENTRY_SOCK",
+    "CRUSH_PINENTRY_SHIM_DIR",
     "SSH_ASKPASS",
     "SSH_ASKPASS_REQUIRE",
     "CRUSH_SSH_SOCK",
@@ -308,6 +309,49 @@ impl Shell {
             std::env::var_os("PATH").map(|value| value.to_string_lossy().into_owned());
         let effective_path = effective_path_env(inherited_path.as_deref(), env);
         let path_env: &str = effective_path.as_deref().unwrap_or("");
+        if let (Some(integration), Some(args)) = (
+            self.pinentry.as_ref(),
+            crate::tools::literal_direct_gpg(command),
+        ) {
+            let child_env = child_environment(
+                env,
+                effective_path.as_deref(),
+                self.pinentry.as_deref(),
+                self.sshaskpass.as_deref(),
+            );
+            let stdin = stdin.map_or(crate::pinentry::StdinSource::Null, |bytes| {
+                crate::pinentry::StdinSource::Bytes(bytes.to_vec())
+            });
+            let result = integration
+                .runner()
+                .run(
+                    token,
+                    crate::pinentry::RunOptions {
+                        args,
+                        env: child_env,
+                        dir: cwd.to_path_buf(),
+                        stdin,
+                        stdout: crate::pinentry::OutputSink::Capped(stdout),
+                        stderr: crate::pinentry::OutputSink::Capped(stderr.clone()),
+                    },
+                )
+                .await;
+            return match result {
+                Ok(()) => ShellOutcome { exit_code: 0 },
+                Err(crate::pinentry::RunnerError::Cancelled) => ShellOutcome { exit_code: 2 },
+                Err(crate::pinentry::RunnerError::Exit { code, .. }) => {
+                    ShellOutcome { exit_code: code }
+                }
+                Err(crate::pinentry::RunnerError::Message(message)) => {
+                    stderr.write(format!("{message}\n").as_bytes());
+                    ShellOutcome { exit_code: 1 }
+                }
+            };
+        }
+        let rewritten = self.pinentry.as_ref().and_then(|integration| {
+            crate::tools::rewrite_compound_gpg_paths(command, integration.shim_dir())
+        });
+        let command = rewritten.as_deref().unwrap_or(command);
         let Some(shell) = resolve_shell(path_env, cwd) else {
             stderr.write(NO_SHELL_ERROR.as_bytes());
             return ShellOutcome { exit_code: -1 };
@@ -358,6 +402,19 @@ impl Shell {
             self.pinentry.as_deref(),
             self.sshaskpass.as_deref(),
         );
+        if crate::tools::shell_may_invoke_gpg(command)
+            && let Some(integration) = &self.pinentry
+        {
+            let path = match effective_path.as_deref() {
+                Some(path) => format!("{}:{path}", integration.shim_dir().display()),
+                None => format!(
+                    "{}:/usr/local/bin:/usr/bin:/bin",
+                    integration.shim_dir().display()
+                ),
+            };
+            cmd.env("PATH", path);
+            cmd.env("CRUSH_PINENTRY_SHIM_DIR", integration.shim_dir());
+        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -540,31 +597,45 @@ fn apply_child_env(
     // `bash -c` sources `$BASH_ENV` even non-interactively; Go's
     // interpreter never sources startup files.
     cmd.env_remove("BASH_ENV");
+    for (key, value) in child_environment(env, effective_path, pinentry, sshaskpass) {
+        cmd.env(key, value);
+    }
+}
+
+/// Full child environment used by the shell and direct GPG middleware.
+#[cfg(unix)]
+fn child_environment(
+    env: &[(String, String)],
+    effective_path: Option<&str>,
+    pinentry: Option<&crate::pinentry::PinentryIntegration>,
+    sshaskpass: Option<&crate::sshaskpass::SshAskpassIntegration>,
+) -> Vec<(String, String)> {
+    let mut values = std::collections::BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let key = key.to_string_lossy().into_owned();
+        if !is_herdr_key(&key) && !is_pinentry_askpass_key(&key) && key != "BASH_ENV" {
+            values.insert(key, value.to_string_lossy().into_owned());
+        }
+    }
     if let Some(path) = effective_path {
-        cmd.env("PATH", path);
+        values.insert("PATH".to_string(), path.to_string());
     }
     for (key, value) in env {
         if key != "PATH" && key != "BASH_ENV" && !is_herdr_key(key) && !is_pinentry_askpass_key(key)
         {
-            cmd.env(key, value);
+            values.insert(key.clone(), value.clone());
         }
     }
     for (key, value) in CRUSH_ENV_MARKERS.iter().chain(NONINTERACTIVE_ENV.iter()) {
-        cmd.env(key, value);
+        values.insert(key.to_string(), value.to_string());
     }
-    // Enabled integration replaces (never appends to) the stripped
-    // stale redirects — Go `withNonInteractiveEnv` override keys.
-    // Disabled/absent leaves the strip-only result exactly unchanged.
     if let Some(integration) = pinentry {
-        for (key, value) in integration.git_wrapper_env() {
-            cmd.env(key, value);
-        }
+        values.extend(integration.git_wrapper_env());
     }
     if let Some(integration) = sshaskpass {
-        for (key, value) in integration.askpass_env() {
-            cmd.env(key, value);
-        }
+        values.extend(integration.askpass_env());
     }
+    values.into_iter().collect()
 }
 
 /// Spawn failure written when no shell can be resolved. Shape matches
