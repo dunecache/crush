@@ -18,8 +18,9 @@ OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
 landed (OpenRouter/Vercel serve through the OpenAI-compatible client
 with gateway default bases). Thought signatures are carried and
 replayed (Google `thoughtSignature` verbatim on the next part,
-Anthropic thinking blocks with signature); the Bedrock
-profile/SSO/IMDS chain remains a follow-up (see limitations).
+Anthropic thinking blocks with signature); Bedrock profile/SSO/IMDS
+resolution landed (web-identity and assume-role residuals are listed
+below).
 CI (`supervisor` cargo/clippy + migration-drift workflow) and release
 packaging (sibling `crush-supervisor` assets + Linux embedded
 supervisor) have landed — packaging
@@ -198,12 +199,16 @@ Known limitations / follow-ons (honest status):
   parity), then re-set from the live integrations when enabled
   (hooks included, via the same shell core); when disabled or a
   start fails, shells stay strip-only (warn and continue, as in
-  Go). Residuals: the `pinentry_cache_timeout` consumer is not
-  yet wired in production (cache semantics are ported and the
-  timeout is plumbed into the integration; #126); the
-  terminal-handover watcher and direct shell `gpg` interception
-  are not ported (only the git `gpg.program` wrapper route works;
-  plain fallback uses the agent's external pinentry); **D4**: the
+  Go). Direct shell `gpg`/`gpg2` credential operations now use
+  the process-global runner and configured `pinentry_cache_timeout`:
+  standalone literal commands run in-process; compound commands
+  use private PATH shims that relay to the same host runner. Git's
+  `gpg.program` wrapper remains separate and zero-cache; explicit
+  caller-managed passphrase/pinentry options and non-credential
+  operations stay plain; literal explicit paths in compound commands
+  are rewritten to the same shim without changing argv. Residuals:
+  the terminal-handover watcher is not ported (plain fallback uses
+  the agent's external pinentry); **D4**: the
   zero-subscriber `ErrNoPrompter` gate counts live SSE subscribers
   on the workspace broker, whereas Go counts fan-in subscribers
   (the app subscription in `app.go`, present whenever the app is
@@ -278,18 +283,22 @@ Known limitations / follow-ons (honest status):
   silent stub, never a turn stop); tool calls run in the session's
   directory (the DB session `directory`, falling back to the
   workspace base) with per-agent filtering (subagent tool sets
-  landed in P5; the `question` non-interactive/subagent stripping
-  is still deferred); no LSP
+  landed in P5; `question` is stripped for headless and subagent
+  runs, and `subagent` cannot delegate recursively); no LSP
   diagnostics, filetracker, or history side effects are produced
   (in-memory read-tracking only enforces must-read-before-write/
   edit); skill discovery comes from the creation-time config
   snapshot (skills added/removed after workspace creation are not
   discovered), but a discovered skill's file content is re-read
-  fresh at call time; builtin `crush://` skills are unavailable; the edit
-  tool's whitespace fallback is a bounded port (exact-match paths
-  are faithful; the fallback does whole-line matching with Go's
-  indentation adaptation within bounded scans). Go's auto-continue
-  nudge for premature `end_turn` turns is not ported.
+  fresh at call time; builtin `crush://` skills are embedded and
+  readable via `skill` and virtual `read`; the edit tool's
+  whitespace fallback is a bounded port (exact-match paths are
+  faithful; the fallback does whole-line matching with Go's
+  indentation adaptation within bounded scans). Interactive
+  top-level turns now auto-continue short premature `end_turn`
+  narration after tool work or a continuation prompt (at most two
+  hidden nudges; when work is already queued, the nudge is appended
+  behind it without duplicating the run terminal).
 - Subagents + lifecycle + compaction landed in P5: the native
   `subagent` tool (read default / write / custom variants, sync and
   detached dispatch with parent-wake reports, `sessionID` resume,

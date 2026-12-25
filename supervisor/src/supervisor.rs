@@ -203,6 +203,10 @@ struct ActiveRun {
     run_token: CancellationToken,
     started_at: Instant,
     run_id: String,
+    /// Reservation sequence copied to an internally requeued continuation.
+    seq: u64,
+    /// Hidden continuations already issued for this logical run.
+    auto_continue_count: usize,
     /// Unique turn identity used for terminal-claim ownership.
     turn_uid: u64,
 }
@@ -216,6 +220,8 @@ struct QueuedCall {
     hidden_user_message: bool,
     attachments: Vec<proto::Attachment>,
     seq: u64,
+    /// A nonzero count marks a hidden continuation of the same run_id.
+    auto_continue_count: usize,
     /// Set when this queued call is a detached subagent's report
     /// delivered while the parent session was busy (Go
     /// `SessionAgentCall.Report`): the call folds into the active
@@ -1191,6 +1197,8 @@ pub struct Supervisor {
     provider_fixed: Arc<AtomicBool>,
     tool_dispatcher: Option<Arc<dyn ToolDispatcher>>,
     max_steps: usize,
+    /// Go `AutoContinue`: enabled for top-level interactive agents.
+    auto_continue: bool,
     /// Subagent dispatch state shared with the tool registry
     /// (entry registry, auto-background threshold, and the
     /// supervisor handle child runs dispatch through). The
@@ -1528,6 +1536,7 @@ impl Supervisor {
             provider_fixed: Arc::new(AtomicBool::new(false)),
             tool_dispatcher: Some(tool_dispatcher),
             max_steps: MAX_STEPS,
+            auto_continue: true,
             subagent: subagent.clone(),
             mcp: mcp.clone(),
         };
@@ -2090,6 +2099,14 @@ impl Supervisor {
         self
     }
 
+    /// Enables or disables the interactive auto-continue nudge. The
+    /// production default is enabled (Go coordinator `!isSubAgent`).
+    pub fn with_auto_continue(mut self, enabled: bool) -> Self {
+        self.auto_continue = enabled;
+        self.subagent.attach(self.clone());
+        self
+    }
+
     /// Returns a copy capped at `max_steps` provider steps per
     /// run (0 is normalized to 1 when a run starts; see
     /// [`MAX_STEPS`]). Tests use this to exercise the cap
@@ -2543,6 +2560,7 @@ impl Supervisor {
                         hidden_user_message: true,
                         attachments: Vec::new(),
                         seq: accepted.seq(),
+                        auto_continue_count: 0,
                         report_part: report_part.clone(),
                         channel: None,
                     });
@@ -2559,6 +2577,8 @@ impl Supervisor {
                         run_token: run_token.clone(),
                         started_at: Instant::now(),
                         run_id: String::new(),
+                        seq: accepted.seq(),
+                        auto_continue_count: 0,
                         turn_uid,
                     },
                 );
@@ -3352,10 +3372,12 @@ impl Supervisor {
         // result the model can adapt to, without stopping the
         // turn. Registered tools missing a permission check
         // still fail closed with stop_turn below.
-        if let Some(effective) = effective
-            && !effective.contains(&call.name)
+        if tool_excluded_for_mode(&call.name, self.is_interactive(), gated_ctx.is_subagent)
+            || effective.is_some_and(|effective| !effective.contains(&call.name))
         {
-            let reason = if def_names.contains(&call.name) {
+            let reason = if def_names.contains(&call.name)
+                || tool_excluded_for_mode(&call.name, self.is_interactive(), gated_ctx.is_subagent)
+            {
                 format!(
                     "tool {} is not available for agent {}",
                     call.name, agent_name
@@ -3594,6 +3616,12 @@ impl Supervisor {
                 &|name| dispatcher.mcp_route(name),
             ))
         };
+        let effective = effective.map(|mut names| {
+            names.retain(|name| {
+                !tool_excluded_for_mode(name, self.is_interactive(), ctx.is_subagent)
+            });
+            names
+        });
         let mut slots: Vec<Option<proto::ToolResult>> = vec![None; calls.len()];
         let mut halt_turn = false;
         let mut halt_text = String::new();
@@ -3834,7 +3862,7 @@ impl Supervisor {
         // Same admission as the step defs and the gate: dynamic
         // MCP tools enter the catalog only through the agent's
         // `allowed_mcp`, never through `allowed_tools` alone.
-        let effective: HashSet<String> = if def_names.is_empty() {
+        let mut effective: HashSet<String> = if def_names.is_empty() {
             HashSet::new()
         } else if let Some(allow) = &ctx.tool_allow {
             effective_tool_set_for_allow(
@@ -3850,6 +3878,8 @@ impl Supervisor {
                 dispatcher.mcp_route(name)
             })
         };
+        effective
+            .retain(|name| !tool_excluded_for_mode(name, self.is_interactive(), ctx.is_subagent));
         // Channel scoping (Go `filterToolsForChannel` parity):
         // a channel turn's catalog drops other active-channel
         // servers' tools exactly like its advertised defs, so the
@@ -4646,6 +4676,8 @@ impl Supervisor {
                     run_token: run_token.clone(),
                     started_at: Instant::now(),
                     run_id: call.run_id.clone(),
+                    seq,
+                    auto_continue_count: call.auto_continue_count,
                     turn_uid,
                 },
             );
@@ -5455,6 +5487,7 @@ impl Supervisor {
                         hidden_user_message,
                         attachments: attachments.clone(),
                         seq: accepted.seq(),
+                        auto_continue_count: 0,
                         report_part: None,
                         channel: channel.clone(),
                     },
@@ -5472,6 +5505,8 @@ impl Supervisor {
                         run_token: run_token.clone(),
                         started_at: Instant::now(),
                         run_id: run_id.clone(),
+                        seq: accepted.seq(),
+                        auto_continue_count: 0,
                         turn_uid,
                     },
                 );
@@ -5813,7 +5848,9 @@ impl Supervisor {
             slot.take().and_then(|pending| pending.next)
         };
         if let Some(next) = next {
-            Box::pin(self.execute_turn(
+            let continuation = next.call.auto_continue_count > 0 && !next.call.run_id.is_empty();
+            let next_run_id = next.call.run_id.clone();
+            let successor = Box::pin(self.execute_turn(
                 ctx_token,
                 next.accepted,
                 session_id,
@@ -5827,6 +5864,12 @@ impl Supervisor {
                 next.call.channel.clone(),
             ))
             .await;
+            if let Some(successor) = successor
+                && (continuation
+                    || (!successor.run_id.is_empty() && successor.run_id != next_run_id))
+            {
+                return Some(successor);
+            }
         }
         Some(rc)
     }
@@ -5904,6 +5947,8 @@ impl Supervisor {
                     run_token: run_token.clone(),
                     started_at: Instant::now(),
                     run_id: call.run_id.clone(),
+                    seq,
+                    auto_continue_count: call.auto_continue_count,
                     turn_uid,
                 },
             );
@@ -6212,7 +6257,7 @@ impl Supervisor {
                         .as_ref()
                         .and_then(|dispatcher| dispatcher.mcp_route(name))
                 };
-                let effective = match &opts.tool_allow {
+                let mut effective = match &opts.tool_allow {
                     Some(allow) => effective_tool_set_for_allow(
                         &snapshot,
                         &agent_label,
@@ -6225,6 +6270,9 @@ impl Supervisor {
                         effective_tool_set_with_mcp(&snapshot, &agent_label, &available, &route)
                     }
                 };
+                effective.retain(|name| {
+                    !tool_excluded_for_mode(name, self.is_interactive(), opts.is_subagent)
+                });
                 tool_defs
                     .into_iter()
                     .filter(|def| effective.contains(&def.name))
@@ -6287,6 +6335,16 @@ impl Supervisor {
         let mut step_messages: Vec<proto::Message> = Vec::new();
         let mut synthetic_user: Option<proto::Message> = None;
         let mut step_idx: usize = 0;
+        let mut step_start = 0usize;
+        let mut continuation_count = self
+            .inner
+            .lock()
+            .active
+            .get(session_id)
+            .filter(|active| Arc::ptr_eq(&active.run_token.inner, &run_token.inner))
+            .map_or(0, |active| active.auto_continue_count);
+        let mut turn_had_tool_calls = false;
+        let mut run_attachments = attachments.to_vec();
         // Auto-compaction already ran for this turn: a second
         // context overflow errors the run instead of compacting
         // again (brief: summarize(Auto) once, then rebuild and
@@ -6422,7 +6480,7 @@ impl Supervisor {
                     run_id: run_id.to_string(),
                     prompt: request_prompt,
                     messages: request_messages,
-                    attachments: attachments.to_vec(),
+                    attachments: run_attachments.clone(),
                     tools: tool_defs.clone(),
                     provider_defined_tools: Vec::new(),
                 };
@@ -6800,6 +6858,13 @@ impl Supervisor {
                     .await;
             };
             let mapped = map_finish_reason(&reason);
+            if assistant_msg
+                .parts
+                .iter()
+                .any(|part| matches!(part, proto::ContentPart::ToolCall(_)))
+            {
+                turn_had_tool_calls = true;
+            }
             if usage.input_tokens != 0 || usage.output_tokens != 0 || usage.total_tokens != 0 {
                 self.add_session_usage(session_id, &usage);
             }
@@ -6947,7 +7012,7 @@ impl Supervisor {
                         terminal_error: false,
                     };
                 }
-                if step_idx >= max_steps {
+                if step_idx.saturating_sub(step_start) >= max_steps {
                     return self
                         .finish_with_error_terminal(
                             session_id,
@@ -7143,6 +7208,89 @@ impl Supervisor {
             );
             self.update_and_publish(&assistant_msg);
 
+            // Go's `shouldAutoContinue`: a short end_turn after tool
+            // work (or a user/hidden continuation prompt) re-drives
+            // the interactive top-level agent at most twice. If work
+            // already queued, append the same logical run behind it so
+            // the handoff preserves FIFO order and terminal ownership.
+            if should_auto_continue(
+                self.auto_continue,
+                self.is_interactive(),
+                opts.is_subagent,
+                opts.channel.is_some(),
+                &mapped.reason,
+                &assistant_msg,
+                usage.output_tokens,
+                turn_had_tool_calls,
+                continuation_count,
+                is_continuation_prompt(prompt) || continuation_count > 0,
+            ) {
+                continuation_count += 1;
+                let queued = {
+                    let mut state = self.inner.lock();
+                    if state
+                        .queues
+                        .get(session_id)
+                        .is_some_and(|queue| !queue.is_empty())
+                    {
+                        let seq = state
+                            .active
+                            .get(session_id)
+                            .filter(|active| Arc::ptr_eq(&active.run_token.inner, &run_token.inner))
+                            .map_or(0, |active| active.seq);
+                        state
+                            .queues
+                            .entry(session_id.to_string())
+                            .or_default()
+                            .push_back(QueuedCall {
+                                session_id: session_id.to_string(),
+                                prompt: AUTO_CONTINUE_PROMPT.to_string(),
+                                run_id: run_id.to_string(),
+                                hidden_user_message: true,
+                                attachments: Vec::new(),
+                                seq,
+                                auto_continue_count: continuation_count,
+                                report_part: None,
+                                channel: None,
+                            });
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if queued {
+                    return proto::RunComplete {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        message_id: assistant_msg.id.clone(),
+                        text: message_text_content(&assistant_msg),
+                        error: mapped.error_text(&reason),
+                        cancelled: false,
+                        terminal_error: false,
+                    };
+                }
+                turn_had_tool_calls = false;
+                step_start = step_idx;
+                if step_idx == 1 {
+                    synthetic_user = Some(synthetic_user_message(&user_msg, &effective_prompt));
+                }
+                step_messages.push(assistant_msg);
+                let nudge = match self.persist_message(
+                    session_id,
+                    "user",
+                    user_message_parts(AUTO_CONTINUE_PROMPT, true, &[]),
+                    "",
+                    "",
+                ) {
+                    Ok(nudge) => nudge,
+                    Err(err) => return error_complete(session_id, run_id, &err),
+                };
+                self.publish_message(&nudge, true);
+                step_messages.push(nudge);
+                run_attachments.clear();
+                continue 'steps;
+            }
+
             return proto::RunComplete {
                 session_id: session_id.to_string(),
                 run_id: run_id.to_string(),
@@ -7191,6 +7339,8 @@ impl Supervisor {
                     run_token: run_token.clone(),
                     started_at: Instant::now(),
                     run_id: String::new(),
+                    seq: 0,
+                    auto_continue_count: 0,
                     turn_uid,
                 },
             );
@@ -9022,10 +9172,69 @@ async fn codemode_fetch(
 
 /// The plan agent's read-only tool surface (Go `resolvePlanTools`,
 /// `config.go`): delegation plus exploration, never mutation. The
-/// coordinator additionally strips `question` for subagents and
-/// non-interactive runs; that stripping is still deferred in
-/// Rust (noted, not ported).
+/// coordinator narrows it further for subagents and headless runs.
 const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read", "search"];
+
+/// Go auto-continue: short end_turn narration after real tool work,
+/// or a user/hidden continuation, is re-driven at most twice.
+const MAX_AUTO_CONTINUES: usize = 2;
+const AUTO_CONTINUE_MAX_OUTPUT_TOKENS: i64 = 80;
+const AUTO_CONTINUE_MAX_CHARS: usize = 320;
+const AUTO_CONTINUE_PROMPT_MARKER: &str = "you ended the previous turn";
+const AUTO_CONTINUE_PROMPT: &str = "You ended the previous turn before the task was complete: you described your next step but did not call a tool. Do not restate the plan. Continue the task now by calling the next tool in this same turn. Only stop when the task is genuinely complete.";
+
+fn is_continuation_prompt(prompt: &str) -> bool {
+    let prompt = prompt.trim().to_ascii_lowercase();
+    prompt.starts_with(AUTO_CONTINUE_PROMPT_MARKER)
+        || matches!(
+            prompt.as_str(),
+            "continue" | "continue." | "go on" | "go on." | "keep going" | "proceed" | "resume"
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_auto_continue(
+    enabled: bool,
+    interactive: bool,
+    is_subagent: bool,
+    channel: bool,
+    finish_reason: &str,
+    assistant: &proto::Message,
+    output_tokens: i64,
+    turn_had_tool_calls: bool,
+    continuation_count: usize,
+    continuation_prompt: bool,
+) -> bool {
+    if !enabled
+        || !interactive
+        || is_subagent
+        || channel
+        || finish_reason != "end_turn"
+        || continuation_count >= MAX_AUTO_CONTINUES
+        || assistant
+            .parts
+            .iter()
+            .any(|part| matches!(part, proto::ContentPart::ToolCall(_)))
+    {
+        return false;
+    }
+    let short = if output_tokens > 0 {
+        output_tokens <= AUTO_CONTINUE_MAX_OUTPUT_TOKENS
+    } else {
+        message_text_content(assistant).chars().count() <= AUTO_CONTINUE_MAX_CHARS
+    };
+    short && (turn_had_tool_calls || continuation_prompt)
+}
+
+/// Go `effectiveToolNames`: questions require an interactive top-level
+/// run; subagents can neither ask questions nor delegate recursively.
+fn tool_excluded_for_mode(name: &str, interactive: bool, is_subagent: bool) -> bool {
+    match name {
+        "question" => is_subagent || !interactive,
+        "subagent" => is_subagent,
+        _ => false,
+    }
+}
 
 /// Computes the effective tool set for `agent_name` (Go
 /// `SetupAgents` + coordinator filtering): the snapshot's
@@ -9664,7 +9873,8 @@ mod tests {
             .expect("create workspace");
         let broker = Broker::new();
         let mut supervisor =
-            Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider);
+            Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
+                .with_auto_continue(false);
         if fixed {
             supervisor = supervisor.with_fixed_provider();
         }
@@ -9697,7 +9907,8 @@ mod tests {
             .expect("create workspace");
         let broker = Broker::new();
         let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
-            .with_fixed_provider();
+            .with_fixed_provider()
+            .with_auto_continue(false);
         Harness {
             supervisor,
             registry,
@@ -9835,6 +10046,7 @@ mod tests {
                 hidden_user_message: false,
                 attachments: Vec::new(),
                 seq,
+                auto_continue_count: 0,
                 report_part: None,
                 channel: None,
             }
@@ -10715,10 +10927,19 @@ mod tests {
         repeat_last: bool,
         requests: Mutex<Vec<ProviderRequest>>,
         calls: AtomicU64,
+        first_gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl StepProvider {
         fn new(scripts: Vec<Vec<ProviderPart>>, repeat_last: bool) -> Arc<Self> {
+            Self::new_with_gate(scripts, repeat_last, None)
+        }
+
+        fn new_with_gate(
+            scripts: Vec<Vec<ProviderPart>>,
+            repeat_last: bool,
+            first_gate: Option<Arc<tokio::sync::Notify>>,
+        ) -> Arc<Self> {
             let first = scripts.first().cloned().unwrap_or_default();
             Arc::new(StepProvider {
                 scripts: Mutex::new(scripts.into_iter().collect()),
@@ -10726,6 +10947,7 @@ mod tests {
                 repeat_last,
                 requests: Mutex::new(Vec::new()),
                 calls: AtomicU64::new(0),
+                first_gate,
             })
         }
 
@@ -10748,8 +10970,9 @@ mod tests {
                 dyn std::future::Future<Output = Result<ProviderStream, ProviderError>> + Send + 'a,
             >,
         > {
-            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
             self.requests.lock().expect("requests mutex").push(req);
+            let gate = (n == 0).then(|| self.first_gate.clone()).flatten();
             let parts = {
                 let mut scripts = self.scripts.lock().expect("scripts mutex");
                 match scripts.pop_front() {
@@ -10761,7 +10984,12 @@ mod tests {
                     None => vec![ProviderPart::finish("end_turn")],
                 }
             };
-            Box::pin(async move { Ok(boxed_parts(parts)) })
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                Ok(boxed_parts(parts))
+            })
         }
     }
 
@@ -12948,6 +13176,115 @@ mod tests {
         );
     }
 
+    #[test]
+    fn question_and_delegation_surface_follows_run_mode() {
+        assert!(!tool_excluded_for_mode("question", true, false));
+        assert!(tool_excluded_for_mode("question", false, false));
+        assert!(tool_excluded_for_mode("question", true, true));
+        assert!(!tool_excluded_for_mode("subagent", true, false));
+        assert!(!tool_excluded_for_mode("subagent", false, false));
+        assert!(tool_excluded_for_mode("subagent", true, true));
+        assert!(!tool_excluded_for_mode("shell", false, true));
+    }
+
+    #[tokio::test]
+    async fn question_tool_filtered_and_refused_in_headless_and_child_runs() {
+        for (tag, interactive, child) in [
+            ("questionheadless", false, false),
+            ("questionchild", true, true),
+        ] {
+            let provider = StepProvider::new(
+                vec![
+                    vec![
+                        tool_part("q", "question", "{}"),
+                        ProviderPart::finish("tool_use"),
+                    ],
+                    vec![text("done"), ProviderPart::finish("end_turn")],
+                ],
+                false,
+            );
+            let h = harness_gated(tag, provider.clone(), None, "sysadmin");
+            seed_session(&h, "s1");
+            h.supervisor.set_interactive(interactive);
+            let dispatcher = Arc::new(CodemodeTestDispatcher::default());
+            let supervisor = h
+                .supervisor
+                .clone()
+                .with_tool_dispatcher(dispatcher.clone());
+            let opts = RunOptions {
+                is_subagent: child,
+                tool_allow: child.then(|| vec!["question".to_string(), "subagent".to_string()]),
+                ..Default::default()
+            };
+            let rc = tokio::time::timeout(
+                Duration::from_secs(5),
+                supervisor.run_active(
+                    &supervisor.workspace_token(),
+                    "s1",
+                    "run it",
+                    "run-question",
+                    false,
+                    &[],
+                    &opts,
+                ),
+            )
+            .await
+            .expect("question must not wait for a prompt");
+            assert_eq!(rc.text, "done", "{rc:?}");
+            assert_eq!(provider.call_count(), 2);
+            for req in provider.requests() {
+                assert!(!req.tools.iter().any(|tool| tool.name == "question"));
+                assert_eq!(req.tools.iter().any(|tool| tool.name == "subagent"), !child,);
+            }
+            let results = tool_results(&h, "s1");
+            assert_eq!(results.len(), 1, "{results:?}");
+            assert!(results[0].is_error, "{results:?}");
+            assert!(
+                results[0]
+                    .content
+                    .contains("tool question is not available")
+            );
+            assert!(dispatcher.seen.lock().expect("seen mutex").is_empty());
+            assert_eq!(supervisor.question_broker().pending_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn question_tool_advertised_and_dispatches_in_interactive_run() {
+        let provider = StepProvider::new(
+            vec![
+                vec![
+                    tool_part("q", "question", "{}"),
+                    ProviderPart::finish("tool_use"),
+                ],
+                vec![text("done"), ProviderPart::finish("end_turn")],
+            ],
+            false,
+        );
+        let h = harness_gated("questioninteractive", provider.clone(), None, "sysadmin");
+        seed_session(&h, "s1");
+        h.supervisor.set_interactive(true);
+        let dispatcher = Arc::new(CodemodeTestDispatcher::default());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_tool_dispatcher(dispatcher.clone());
+        let rc = tokio::time::timeout(Duration::from_secs(5), spawn_run(supervisor, "s1", "run-q"))
+            .await
+            .expect("run completes")
+            .expect("task ok")
+            .expect("terminal");
+        assert_eq!(rc.text, "done", "{rc:?}");
+        assert!(
+            provider
+                .requests()
+                .iter()
+                .all(|req| req.tools.iter().any(|tool| tool.name == "question"))
+        );
+        assert_eq!(dispatcher.seen.lock().expect("seen mutex").len(), 1);
+        assert!(!tool_results(&h, "s1")[0].is_error);
+    }
+
     #[tokio::test]
     async fn deferred_tool_name_errors_without_stopping_the_turn() {
         let provider = StepProvider::new(
@@ -13759,6 +14096,243 @@ mod tests {
                 permission_requests(&events).is_empty(),
                 "{command}: yolo must not prompt: {events:?}"
             );
+        }
+    }
+
+    #[test]
+    fn auto_continue_predicate_matches_go_bounds() {
+        for prompt in [
+            "continue",
+            "Continue.",
+            "go on",
+            "keep going",
+            "proceed",
+            "resume",
+            AUTO_CONTINUE_PROMPT,
+        ] {
+            assert!(is_continuation_prompt(prompt), "{prompt}");
+        }
+        for prompt in ["", "what is 2+2", "continue building", "please stop"] {
+            assert!(!is_continuation_prompt(prompt), "{prompt}");
+        }
+        let assistant = proto::Message {
+            parts: vec![proto::ContentPart::Text(proto::TextContent {
+                text: "Now writing.".into(),
+                hidden: false,
+            })],
+            ..Default::default()
+        };
+        assert!(should_auto_continue(
+            true, true, false, false, "end_turn", &assistant, 15, true, 0, false
+        ));
+        assert!(should_auto_continue(
+            true, true, false, false, "end_turn", &assistant, 15, false, 0, true
+        ));
+        assert!(!should_auto_continue(
+            true, true, false, false, "end_turn", &assistant, 15, false, 0, false
+        ));
+        assert!(!should_auto_continue(
+            true, false, false, false, "end_turn", &assistant, 15, true, 0, false
+        ));
+        assert!(!should_auto_continue(
+            true, true, true, false, "end_turn", &assistant, 15, true, 0, false
+        ));
+        assert!(!should_auto_continue(
+            true, true, false, true, "end_turn", &assistant, 15, true, 0, false
+        ));
+        assert!(!should_auto_continue(
+            true, true, false, false, "end_turn", &assistant, 81, true, 0, false
+        ));
+        assert!(!should_auto_continue(
+            true,
+            true,
+            false,
+            false,
+            "end_turn",
+            &assistant,
+            15,
+            true,
+            MAX_AUTO_CONTINUES,
+            false
+        ));
+        let mut call = assistant.clone();
+        call.parts
+            .push(proto::ContentPart::ToolCall(proto::ToolCall::default()));
+        assert!(!should_auto_continue(
+            true, true, false, false, "end_turn", &call, 15, true, 0, false
+        ));
+    }
+
+    #[tokio::test]
+    async fn auto_continue_re_drives_interactive_tool_narration_with_hidden_user_message() {
+        let provider = StepProvider::new(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+                vec![
+                    text("Now writing the fix."),
+                    ProviderPart::finish("end_turn"),
+                ],
+                vec![
+                    text("The fix is complete and all tests pass."),
+                    ProviderPart::Finish {
+                        reason: "end_turn".into(),
+                        usage: Usage {
+                            output_tokens: 81,
+                            ..Default::default()
+                        },
+                    },
+                ],
+            ],
+            false,
+        );
+        let h = harness("autocontinue", provider.clone());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_auto_continue(true)
+            .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+        seed_session(&h, "s1");
+        let rc = supervisor
+            .run(&supervisor.workspace_token(), "s1", "fix it", "run-nudge")
+            .await
+            .expect("terminal");
+        assert_eq!(rc.text, "The fix is complete and all tests pass.", "{rc:?}");
+        assert_eq!(provider.call_count(), 3);
+        let requests = provider.requests();
+        assert!(requests[2].messages.iter().any(|message| message.role == "user" && message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))), "{:?}", requests[2]);
+        assert!(messages(&h, "s1").iter().any(|message| message.role == "user" && message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))));
+    }
+
+    #[tokio::test]
+    async fn auto_continue_queues_behind_existing_work_and_preserves_the_cap() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let provider = StepProvider::new_with_gate(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+                vec![text("Now writing."), ProviderPart::finish("end_turn")],
+                vec![text("queued answer"), ProviderPart::finish("end_turn")],
+                vec![text("Still working."), ProviderPart::finish("end_turn")],
+                vec![text("Finished."), ProviderPart::finish("end_turn")],
+            ],
+            false,
+            Some(gate.clone()),
+        );
+        let h = harness("autocontinuequeue", provider.clone());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_auto_continue(true)
+            .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+        seed_session(&h, "s1");
+        let mut sub = h.broker.subscribe(&h.ws_id);
+        let sup = supervisor.clone();
+        let token = supervisor.workspace_token();
+        let first = supervisor.begin_accepted("s1");
+        let handle = tokio::spawn(async move {
+            sup.run_accepted(&token, first, "s1", "fix it", "run-a", false, Vec::new())
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while provider.call_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "first provider call never started"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let second = supervisor.begin_accepted("s1");
+        assert!(
+            supervisor
+                .run_accepted(
+                    &supervisor.workspace_token(),
+                    second,
+                    "s1",
+                    "queued work",
+                    "run-b",
+                    false,
+                    Vec::new()
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(supervisor.queued_prompts("s1"), 1);
+        gate.notify_one();
+        let rc = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("run completes")
+            .expect("task joins")
+            .expect("terminal");
+        assert_eq!(rc.run_id, "run-a");
+        assert_eq!(rc.text, "Finished.", "{rc:?}");
+        assert_eq!(provider.call_count(), 5);
+        assert_eq!(supervisor.queued_prompts("s1"), 0);
+        let prompts: Vec<String> = messages(&h, "s1")
+            .iter()
+            .filter(|message| message.role == "user")
+            .filter_map(|message| {
+                message.parts.iter().find_map(|part| match part {
+                    proto::ContentPart::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(
+            prompts,
+            [
+                "fix it",
+                "queued work",
+                AUTO_CONTINUE_PROMPT,
+                AUTO_CONTINUE_PROMPT
+            ]
+        );
+        let requests = provider.requests();
+        assert!(!requests[2].messages.iter().any(|message| message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(text) if text.text == AUTO_CONTINUE_PROMPT))));
+        assert_eq!(requests[3].prompt, AUTO_CONTINUE_PROMPT);
+        assert!(requests[4].messages.iter().any(|message| message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(text) if text.hidden && text.text == AUTO_CONTINUE_PROMPT))));
+        let mut events = collect_until(&mut sub, Duration::from_secs(5), |events| {
+            !run_completes(events, "run-a").is_empty() && !run_completes(events, "run-b").is_empty()
+        })
+        .await;
+        drain_more(&mut sub, &mut events, Duration::from_millis(50)).await;
+        assert_eq!(run_completes(&events, "run-a").len(), 1);
+        assert_eq!(run_completes(&events, "run-b").len(), 1);
+        let order: Vec<&str> = events
+            .iter()
+            .filter(|event| event.payload_type == events::payload_type::RUN_COMPLETE)
+            .filter_map(|event| event.payload["payload"]["run_id"].as_str())
+            .collect();
+        assert_eq!(order, ["run-b", "run-a"]);
+    }
+
+    #[tokio::test]
+    async fn auto_continue_headless_and_fresh_answers_do_not_nudge() {
+        for (tag, interactive, prompt, with_tool) in [
+            ("headless", false, "fix it", true),
+            ("fresh", true, "what is 2+2", false),
+        ] {
+            let mut script = Vec::new();
+            if with_tool {
+                script.push(vec![
+                    shell_tool_call("c1"),
+                    ProviderPart::finish("tool_use"),
+                ]);
+            }
+            script.push(vec![text("4"), ProviderPart::finish("end_turn")]);
+            let provider = StepProvider::new(script, false);
+            let h = harness(tag, provider.clone());
+            let supervisor = h
+                .supervisor
+                .clone()
+                .with_auto_continue(true)
+                .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+            supervisor.set_interactive(interactive);
+            seed_session(&h, "s1");
+            let rc = supervisor
+                .run(&supervisor.workspace_token(), "s1", prompt, "run-no-nudge")
+                .await
+                .expect("terminal");
+            assert_eq!(rc.text, "4", "{rc:?}");
+            assert_eq!(provider.call_count(), if with_tool { 2 } else { 1 });
         }
     }
 
@@ -15829,6 +16403,7 @@ mod tests {
             hidden_user_message: false,
             attachments: Vec::new(),
             seq: 0,
+            auto_continue_count: 0,
             report_part: None,
             channel: None,
         };
@@ -20608,7 +21183,8 @@ mod tests {
             .expect("create workspace");
         let broker = Broker::new();
         let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
-            .with_fixed_provider();
+            .with_fixed_provider()
+            .with_auto_continue(false);
         Harness {
             supervisor,
             registry,
@@ -22253,7 +22829,8 @@ mod tests {
             .expect("create workspace");
         let broker = Broker::new();
         let supervisor = Supervisor::new(ws.id.clone(), registry.clone(), broker.clone(), provider)
-            .with_fixed_provider();
+            .with_fixed_provider()
+            .with_auto_continue(false);
         Harness {
             supervisor,
             registry,

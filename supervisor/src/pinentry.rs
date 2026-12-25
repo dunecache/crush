@@ -41,6 +41,45 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go `statusCaptureLimit` (`gpg.go:350`).
 const STATUS_CAPTURE_LIMIT: usize = 8192;
 
+/// Go `ShouldIntercept`: only direct GPG credential operations without their
+/// own pinentry management are routed through the production cache.
+pub fn should_intercept(args: &[String]) -> bool {
+    let Some(binary) = args.first() else {
+        return false;
+    };
+    if !["gpg", "gpg2"].iter().any(|name| {
+        Path::new(binary)
+            .file_name()
+            .is_some_and(|file| file == *name)
+    }) {
+        return false;
+    }
+    if args.iter().skip(1).any(|arg| {
+        arg.starts_with("--passphrase")
+            || arg == "--pinentry-mode"
+            || arg.starts_with("--pinentry-mode=")
+    }) {
+        return false;
+    }
+    args.iter().skip(1).any(|arg| {
+        if arg.starts_with("--") {
+            matches!(
+                arg.as_str(),
+                "--sign"
+                    | "--clearsign"
+                    | "--clear-sign"
+                    | "--detach-sign"
+                    | "--decrypt"
+                    | "--symmetric"
+            )
+        } else if let Some(short) = arg.strip_prefix('-') {
+            short.chars().any(|ch| matches!(ch, 's' | 'b' | 'c' | 'd'))
+        } else {
+            false
+        }
+    })
+}
+
 /// How collecting a credential failed, mirroring Go's prompt returns:
 /// `(secret, nil)`, `ErrCancelled`, `ErrNoPrompter`, or any other
 /// error (context death, socket failure). The `Message` variant
@@ -161,7 +200,47 @@ struct SocketRequest<'a> {
 /// Server-side decode of [`SocketRequest`].
 #[derive(Deserialize)]
 struct SocketRequestWire {
-    request: PinentryPromptRequest,
+    #[serde(default)]
+    request: Option<PinentryPromptRequest>,
+    #[serde(default)]
+    direct: Option<DirectGpgRequest>,
+}
+
+/// Internal shell-shim RPC: GPG runs in the host so compound commands
+/// share the same credential cache as standalone commands. The Git helper
+/// keeps its separate, zero-cache prompt protocol above.
+#[derive(Serialize, Deserialize)]
+struct DirectGpgRequest {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    dir: String,
+    #[serde(default, with = "base64_bytes")]
+    stdin: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DirectGpgResponse {
+    code: i32,
+    #[serde(default, with = "base64_bytes")]
+    stdout: Vec<u8>,
+    #[serde(default, with = "base64_bytes")]
+    stderr: Vec<u8>,
+    #[serde(default)]
+    error: String,
+}
+
+mod base64_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        STANDARD.decode(value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// JSON the host sends back (`server.go:24-28`).
@@ -366,9 +445,12 @@ pub enum StdinSource {
 
 /// Where a finished attempt's captured output is replayed (Go
 /// `attemptIO.replay`, deferred to the end of `Run`).
+#[derive(Clone)]
 pub enum OutputSink {
     /// Append to an in-memory buffer (tests).
     Memory(Arc<Mutex<Vec<u8>>>),
+    /// Append to the shell's capped stream buffer.
+    Capped(Arc<crate::capped_buffer::CappedBuffer>),
     /// This process's stdout.
     Stdout,
     /// This process's stderr.
@@ -384,6 +466,7 @@ impl OutputSink {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend_from_slice(bytes);
             }
+            OutputSink::Capped(buf) => buf.write(bytes),
             OutputSink::Stdout => {
                 let _ = std::io::stdout().lock().write_all(bytes);
             }
@@ -569,12 +652,14 @@ impl Runner {
         }
         let bin = match &self.gpg_path {
             Some(path) => PathBuf::from(path),
-            None => look_path(&opts.args[0], &env_path(&opts.env)).ok_or_else(|| {
-                RunnerError::Message(format!(
-                    "exec: {:?}: executable file not found in $PATH",
-                    opts.args[0]
-                ))
-            })?,
+            None => {
+                look_path_in(&opts.args[0], &env_path(&opts.env), &opts.dir).ok_or_else(|| {
+                    RunnerError::Message(format!(
+                        "exec: {:?}: executable file not found in $PATH",
+                        opts.args[0]
+                    ))
+                })?
+            }
         };
         let spool = spool_stdin(&opts.stdin).await?;
         let mut io = AttemptIo {
@@ -894,19 +979,23 @@ fn is_executable_file(path: &Path) -> bool {
 /// containing `/` is used directly; otherwise PATH entries are
 /// searched (empty/relative entries resolve against the cwd).
 fn look_path(name: &str, path_env: &str) -> Option<PathBuf> {
+    look_path_in(name, path_env, &std::env::current_dir().ok()?)
+}
+
+fn look_path_in(name: &str, path_env: &str, cwd: &Path) -> Option<PathBuf> {
     if name.contains('/') {
-        let path = PathBuf::from(name);
+        let path = cwd.join(name);
         return is_executable_file(&path).then_some(path);
     }
     for entry in path_env.split(':') {
         let candidate = if entry.is_empty() || entry == "." {
-            std::env::current_dir().ok()?.join(name)
+            cwd.join(name)
         } else {
             let dir = Path::new(entry);
             if dir.is_absolute() {
                 dir.join(name)
             } else {
-                std::env::current_dir().ok()?.join(dir).join(name)
+                cwd.join(dir).join(name)
             }
         };
         if is_executable_file(&candidate) {
@@ -1397,6 +1486,34 @@ pub fn write_gpg_wrapper(executable: &Path) -> std::io::Result<(PathBuf, PathBuf
     Ok((path, dir))
 }
 
+/// The shell's compound-command shims keep direct GPG inside the host
+/// process, so the production credential cache is shared with standalone
+/// commands and Git's separate wrapper remains zero-cache.
+#[cfg(unix)]
+fn write_direct_gpg_shims(executable: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    for name in ["gpg", "gpg2", "gpg-path"] {
+        let forwarded = if name == "gpg-path" { "\"$@\"" } else { name };
+        let script = if name == "gpg-path" {
+            format!(
+                "#!/bin/sh\nexport CRUSH_PINENTRY_SHIM_DIR={}\nexec {} __pinentry-gpg-direct {forwarded}\n",
+                shell_quote(&dir.to_string_lossy()),
+                shell_quote(&executable.to_string_lossy()),
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nexport CRUSH_PINENTRY_SHIM_DIR={}\nexec {} __pinentry-gpg-direct {forwarded} \"$@\"\n",
+                shell_quote(&dir.to_string_lossy()),
+                shell_quote(&executable.to_string_lossy()),
+            )
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, script)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 /// Non-Unix stub: no POSIX shell wrapper (Go disables on Windows).
 #[cfg(not(unix))]
 pub fn write_gpg_wrapper(_executable: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
@@ -1415,6 +1532,7 @@ pub struct PinentryIntegration {
     socket_path: PathBuf,
     wrapper_path: PathBuf,
     cache_timeout: Duration,
+    runner: Arc<Runner>,
     shutdown: CancellationToken,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1443,9 +1561,15 @@ pub fn global_integration() -> Option<Arc<PinentryIntegration>> {
 /// Installs/clears the process-global integration (server startup
 /// and shutdown).
 pub fn set_global_integration(integration: Option<Arc<PinentryIntegration>>) {
-    *GLOBAL_INTEGRATION
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = integration;
+    let previous = std::mem::replace(
+        &mut *GLOBAL_INTEGRATION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        integration,
+    );
+    if let Some(previous) = previous {
+        previous.runner.clear_cache();
+    }
 }
 
 impl PinentryIntegration {
@@ -1463,6 +1587,10 @@ impl PinentryIntegration {
         prompt_timeout: Duration,
     ) -> std::io::Result<Arc<Self>> {
         let (wrapper_path, wrapper_dir) = write_gpg_wrapper(executable)?;
+        if let Err(e) = write_direct_gpg_shims(executable, &wrapper_dir) {
+            let _ = std::fs::remove_dir_all(&wrapper_dir);
+            return Err(e);
+        }
         let socket_dir = match make_temp_dir_0700("crush-pinentry-sock-") {
             Ok(dir) => dir,
             Err(e) => {
@@ -1490,8 +1618,25 @@ impl PinentryIntegration {
             }
         }
         let shutdown = CancellationToken::new();
+        let prompt_provider = provider.clone();
+        let prompt_timeout_for_runner = prompt_timeout;
+        let runner = Arc::new(Runner::with_prompter(
+            Some(Arc::new(move |req, token| {
+                let services = prompt_provider();
+                Box::pin(async move {
+                    let prompt = prompt_via_services(&services, req, &token);
+                    match tokio::time::timeout(prompt_timeout_for_runner, prompt).await {
+                        Ok(result) => result,
+                        Err(_) => Err(PromptError::Message(CONTEXT_CANCELLED_MESSAGE.to_string())),
+                    }
+                })
+            })),
+            cache_timeout,
+        ));
         let accept_task = {
             let shutdown = shutdown.clone();
+            let runner = runner.clone();
+            let shim_dir = wrapper_dir.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1501,8 +1646,10 @@ impl PinentryIntegration {
                             Ok((stream, _)) => {
                                 let provider = provider.clone();
                                 let conn_shutdown = shutdown.clone();
+                                let runner = runner.clone();
+                                let shim_dir = shim_dir.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, provider, prompt_timeout, conn_shutdown).await;
+                                    handle_connection(stream, provider, prompt_timeout, conn_shutdown, runner, shim_dir).await;
                                 });
                             }
                             Err(_) => break,
@@ -1517,6 +1664,7 @@ impl PinentryIntegration {
             socket_path,
             wrapper_path,
             cache_timeout,
+            runner,
             shutdown,
             accept_task: Mutex::new(Some(accept_task)),
         }))
@@ -1546,10 +1694,22 @@ impl PinentryIntegration {
         &self.wrapper_path
     }
 
+    /// Directory containing the direct `gpg`/`gpg2` PATH shims.
+    pub fn shim_dir(&self) -> &Path {
+        &self.wrapper_dir
+    }
+
     /// Configured credential-cache TTL (snapshot
     /// `pinentry_cache_timeout`; zero disables).
     pub fn cache_timeout(&self) -> Duration {
         self.cache_timeout
+    }
+
+    /// In-process runner used for direct shell GPG commands. Unlike the
+    /// hidden Git wrapper (a separate process), this shares the production
+    /// cache across commands and clears it when the integration is disabled.
+    pub fn runner(&self) -> &Runner {
+        &self.runner
     }
 
     /// Environment redirecting git's gpg program to the wrapper for
@@ -1574,6 +1734,7 @@ impl PinentryIntegration {
     /// untracked; in-flight prompts end via their token, a child of
     /// the shutdown token.
     pub fn shutdown(&self) {
+        self.runner.clear_cache();
         self.shutdown.cancel();
         if let Some(task) = self
             .accept_task
@@ -1606,6 +1767,8 @@ async fn handle_connection(
     provider: ServicesProvider,
     prompt_timeout: Duration,
     shutdown: CancellationToken,
+    runner: Arc<Runner>,
+    shim_dir: PathBuf,
 ) {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(read_half);
@@ -1622,7 +1785,7 @@ async fn handle_connection(
     // Child of server shutdown: cancelling the server token cancels
     // every in-flight prompt, exactly like Go's ctx tree.
     let token = shutdown.child();
-    {
+    if wire.request.is_some() {
         let timer = token.clone();
         tokio::spawn(async move {
             tokio::time::sleep(prompt_timeout).await;
@@ -1646,8 +1809,17 @@ async fn handle_connection(
         });
     }
 
+    if let Some(direct) = wire.direct {
+        let response = run_direct_gpg_host(&runner, direct, &shim_dir, &token).await;
+        let mut out = serde_json::to_string(&response).expect("direct GPG response serializes");
+        out.push('\n');
+        let _ = write_half.write_all(out.as_bytes()).await;
+        let _ = write_half.shutdown().await;
+        return;
+    }
+    let Some(request) = wire.request else { return };
     let services = provider();
-    let resp = match prompt_via_services(&services, wire.request, &token).await {
+    let resp = match prompt_via_services(&services, request, &token).await {
         Ok(secret) => SocketResponse {
             secret,
             cancelled: false,
@@ -1675,6 +1847,185 @@ async fn handle_connection(
     let _ = write_half.shutdown().await;
 }
 
+/// Removes only our own shim directory; empty and relative PATH entries
+/// remain meaningful and user-provided executable paths stay untouched.
+#[cfg(unix)]
+fn without_shim(path: &str, shim_dir: &Path) -> String {
+    path.split(':')
+        .filter(|entry| Path::new(entry) != shim_dir)
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[cfg(unix)]
+fn direct_env_without_shim(env: &mut Vec<(String, String)>, shim_dir: &Path) {
+    env.retain(|(key, _)| key != "CRUSH_PINENTRY_SHIM_DIR");
+    for (key, value) in env {
+        if key == "PATH" {
+            *value = without_shim(value, shim_dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_direct_gpg_host(
+    runner: &Runner,
+    mut request: DirectGpgRequest,
+    shim_dir: &Path,
+    token: &CancellationToken,
+) -> DirectGpgResponse {
+    if !should_intercept(&request.args) {
+        return DirectGpgResponse {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            error: "pinentry: invalid direct GPG command".to_string(),
+        };
+    }
+    direct_env_without_shim(&mut request.env, shim_dir);
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let result = runner
+        .run(
+            token,
+            RunOptions {
+                args: request.args,
+                env: request.env,
+                dir: PathBuf::from(request.dir),
+                stdin: StdinSource::Bytes(request.stdin),
+                stdout: OutputSink::Memory(stdout.clone()),
+                stderr: OutputSink::Memory(stderr.clone()),
+            },
+        )
+        .await;
+    let (code, error) = match result {
+        Ok(()) => (0, String::new()),
+        Err(RunnerError::Cancelled) => (2, String::new()),
+        Err(RunnerError::Exit { code, .. }) => (code, String::new()),
+        Err(RunnerError::Message(message)) => (1, message),
+    };
+    DirectGpgResponse {
+        code,
+        stdout: std::mem::take(
+            &mut *stdout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        ),
+        stderr: std::mem::take(
+            &mut *stderr
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        ),
+        error,
+    }
+}
+
+/// Hidden direct-shell shim: credential operations go through the host
+/// runner; non-credential and caller-managed invocations stay plain.
+#[cfg(unix)]
+pub async fn run_direct_gpg(
+    args: Vec<String>,
+    socket: Option<PathBuf>,
+    mut env: Vec<(String, String)>,
+    stdin: StdinSource,
+    stdout: OutputSink,
+    stderr: OutputSink,
+    token: &CancellationToken,
+) -> i32 {
+    if args.is_empty() {
+        return 1;
+    }
+    // Keep the original PATH for the host: it removes only its own known
+    // shim directory. The plain fallback must remove it itself to avoid
+    // recursively executing this helper.
+    let request_env = env.clone();
+    if let Some(shim_dir) = env
+        .iter()
+        .find(|(key, _)| key == "CRUSH_PINENTRY_SHIM_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+    {
+        direct_env_without_shim(&mut env, &shim_dir);
+    }
+    if !should_intercept(&args) || socket.is_none() {
+        return plain_gpg(&args, &env, &stdin, &stdout, &stderr, token).await;
+    }
+    let socket = socket.expect("presence checked");
+    let bytes = match stdin {
+        StdinSource::Null => Vec::new(),
+        StdinSource::Bytes(bytes) => bytes,
+        StdinSource::Inherit => {
+            let mut bytes = Vec::new();
+            let mut input = tokio::io::stdin();
+            let read = tokio::select! {
+                biased;
+                _ = token.cancelled() => return 130,
+                result = input.read_to_end(&mut bytes) => result,
+            };
+            if let Err(error) = read {
+                stderr.write_all(format!("{error}\n").as_bytes());
+                return 1;
+            }
+            bytes
+        }
+    };
+    let request = DirectGpgRequest {
+        args: args.clone(),
+        env: request_env,
+        dir: std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned(),
+        stdin: bytes.clone(),
+    };
+    let mut stream = match UnixStream::connect(socket).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            return plain_gpg(
+                &args,
+                &env,
+                &StdinSource::Bytes(bytes),
+                &stdout,
+                &stderr,
+                token,
+            )
+            .await;
+        }
+    };
+    let mut line = serde_json::to_string(&serde_json::json!({"direct": &request}))
+        .expect("direct GPG request serializes");
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).await.is_err() {
+        return 1;
+    }
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut response = Vec::new();
+    let read = tokio::select! {
+        biased;
+        _ = token.cancelled() => return 130,
+        result = reader.read_until(b'\n', &mut response) => result,
+    };
+    match read {
+        Ok(0) | Err(_) => {
+            stderr.write_all(b"pinentry: direct GPG host disconnected\n");
+            return 1;
+        }
+        Ok(_) => {}
+    }
+    let response: DirectGpgResponse = match serde_json::from_slice(&response) {
+        Ok(response) => response,
+        Err(error) => {
+            stderr.write_all(format!("pinentry: direct GPG response: {error}\n").as_bytes());
+            return 1;
+        }
+    };
+    stdout.write_all(&response.stdout);
+    stderr.write_all(&response.stderr);
+    if !response.error.is_empty() {
+        stderr.write_all(format!("{}\n", response.error).as_bytes());
+    }
+    response.code
+}
+
 /// Runs the hidden `__pinentry-gpg` wrapper body (Go
 /// `runPinentryGpg`, `cmd/pinentry_gpg.go:35-58`): with no socket
 /// env it execs plain `gpg`; otherwise it drives the real gpg
@@ -1690,6 +2041,20 @@ pub async fn run_pinentry_gpg(
     stderr: OutputSink,
     token: &CancellationToken,
 ) -> i32 {
+    // Git's separate, zero-cache wrapper must not resolve a direct-GPG
+    // shim from the shell's PATH and recursively invoke itself.
+    #[cfg(unix)]
+    let env = {
+        let mut env = env;
+        if let Some(shim_dir) = env
+            .iter()
+            .find(|(key, _)| key == "CRUSH_PINENTRY_SHIM_DIR")
+            .map(|(_, value)| PathBuf::from(value))
+        {
+            direct_env_without_shim(&mut env, &shim_dir);
+        }
+        env
+    };
     let mut gpg_args = vec!["gpg".to_string()];
     gpg_args.extend(args);
     let Some(socket_path) = socket.filter(|p| !p.as_os_str().is_empty()) else {
@@ -1708,7 +2073,7 @@ pub async fn run_pinentry_gpg(
                     dir,
                     stdin,
                     stdout,
-                    stderr,
+                    stderr: stderr.clone(),
                 },
             )
             .await
@@ -1717,7 +2082,7 @@ pub async fn run_pinentry_gpg(
             Err(e) => {
                 let code = e.wrapper_exit_code();
                 if matches!(e, RunnerError::Message(_)) {
-                    eprintln!("{e}");
+                    stderr.write_all(format!("{e}\n").as_bytes());
                 }
                 code
             }
@@ -1725,7 +2090,7 @@ pub async fn run_pinentry_gpg(
     }
     #[cfg(not(unix))]
     {
-        let _ = (env, stdin, stdout, stderr);
+        let _ = stdin;
         plain_gpg(&gpg_args, &env, &StdinSource::Null, &stdout, &stderr, token).await
     }
 }
@@ -1742,8 +2107,17 @@ async fn plain_gpg(
     stderr: &OutputSink,
     token: &CancellationToken,
 ) -> i32 {
-    let Some(bin) = look_path(&args[0], &env_path(env)) else {
-        eprintln!("exec: {:?}: executable file not found in $PATH", args[0]);
+    let Some(bin) = args
+        .first()
+        .and_then(|name| look_path(name, &env_path(env)))
+    else {
+        stderr.write_all(
+            format!(
+                "exec: {:?}: executable file not found in $PATH\n",
+                args.first().map(String::as_str).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
         return 1;
     };
     #[cfg(unix)]
@@ -1759,7 +2133,7 @@ async fn plain_gpg(
         let spool = match spool_stdin(stdin).await {
             Ok(spool) => spool,
             Err(e) => {
-                eprintln!("{e}");
+                stderr.write_all(format!("{e}\n").as_bytes());
                 return 1;
             }
         };
@@ -1776,7 +2150,7 @@ async fn plain_gpg(
         stdout.write_all(&outcome.stdout);
         stderr.write_all(&outcome.stderr);
         if let Some(message) = &outcome.spawn_error {
-            eprintln!("{message}");
+            stderr.write_all(format!("{message}\n").as_bytes());
             return 1;
         }
         outcome
@@ -2692,6 +3066,109 @@ esac
             !log.contains("--pinentry-mode"),
             "no loopback flags on plain path: {log}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_gpg_interception_matches_go_operation_filter() {
+        let argv = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for args in [
+            vec!["gpg", "--sign", "f"],
+            vec!["gpg2", "-s", "f"],
+            vec!["/usr/bin/gpg", "--decrypt"],
+            vec!["gpg", "-bsd"],
+            vec!["gpg", "--symmetric"],
+        ] {
+            assert!(super::should_intercept(&argv(&args)), "{args:?}");
+        }
+        for args in [
+            vec![],
+            vec!["git", "commit", "-S"],
+            vec!["gpg", "--list-keys"],
+            vec!["gpg"],
+            vec!["gpg", "--passphrase-fd", "0", "-s"],
+            vec!["gpg", "--pinentry-mode", "loopback", "-s"],
+            vec!["gpg", "--pinentry-mode=loopback", "-s"],
+        ] {
+            assert!(!super::should_intercept(&argv(&args)), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pinentry_direct_shell_and_host_rpc_share_production_cache() {
+        let root = temp_root("directcache");
+        let fake = write_fake_gpg(&root);
+        let (svc, broker) = service("ws-direct");
+        let _subscription = broker.subscribe("ws-direct");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::from_secs(300),
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let shell = crate::shell::Shell::with_pinentry(Some(integ.clone()));
+        let token = CancellationToken::new();
+        let answerer = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while svc.pending_pinentry().is_none() {
+                    assert!(std::time::Instant::now() < deadline, "prompt registered");
+                    tokio::task::yield_now().await;
+                }
+                let req = svc.pending_pinentry().expect("pending");
+                assert!(svc.answer_pinentry(&req.id, "good"));
+            })
+        };
+        let (out, err) = (
+            Arc::new(crate::capped_buffer::CappedBuffer::new(4096)),
+            Arc::new(crate::capped_buffer::CappedBuffer::new(4096)),
+        );
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg --sign payload",
+                &root,
+                &fake_env(&fake, "need"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        answerer.await.expect("answerer");
+        assert_eq!(outcome.exit_code, 0, "{}", err.string());
+        assert!(out.string().contains("signed-output"), "{}", out.string());
+        let mut env = fake_env(&fake, "need");
+        env.push((
+            "CRUSH_PINENTRY_SHIM_DIR".into(),
+            integ.shim_dir().display().to_string(),
+        ));
+        if let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH") {
+            *path = format!("{}:{path}", integ.shim_dir().display());
+        }
+        let (stdout, stdout_buf) = mem_sink();
+        let (stderr, _) = mem_sink();
+        let code = super::run_direct_gpg(
+            vec!["gpg".into(), "--sign".into()],
+            Some(integ.socket_path().to_path_buf()),
+            env,
+            StdinSource::Bytes(b"payload".to_vec()),
+            stdout,
+            stderr,
+            &token,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&stdout_buf.lock().expect("stdout")).contains("signed-output")
+        );
+        assert!(
+            svc.pending_pinentry().is_none(),
+            "second direct command used the shared cache"
+        );
+        let log = log_text(&fake);
+        assert_eq!(log.matches("PW:<good>").count(), 2, "{log}");
+        integ.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 

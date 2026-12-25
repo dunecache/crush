@@ -3454,13 +3454,14 @@ mod tests {
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert_eq!(reports[0]["output"], "late report answer");
 
-        // No new user prompt was submitted: the only text user
-        // message is the original "delegate".
+        // No new user prompt was submitted: the only visible text
+        // user message is the original "delegate"; auto-continue may
+        // append hidden nudges behind the queued report.
         let text_prompts: Vec<String> = db_messages(&h, &h.parent_session)
             .iter()
             .filter(|row| row.role == "user")
             .flat_map(parts_of)
-            .filter(|part| part["type"] == "text")
+            .filter(|part| part["type"] == "text" && part["data"]["hidden"] != true)
             .map(|part| {
                 part["data"]["text"]
                     .as_str()
