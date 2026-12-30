@@ -587,6 +587,20 @@ pub struct PinentryResolvedNotification {
     pub request_id: String,
 }
 
+/// Terminal pinentry watcher state, published on state change while a
+/// shell command runs. Mirrors Go `pinentry.Event`
+/// (`internal/pinentry/pinentry.go:31-44`) JSON exactly: `active` and
+/// `touch_pending` always emitted, `ctrl_l_redraw` omitted when false.
+/// (Go's server drops this event for SSE today; Rust publishes it
+/// additively under the `pinentry_watcher` payload type.)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinentryWatcherEvent {
+    pub active: bool,
+    pub touch_pending: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub ctrl_l_redraw: bool,
+}
+
 /// SSE wire format for an integrated SSH askpass prompt: an
 /// authentication password or key passphrase, or a confirmation
 /// question (security key touch, host key acceptance). The resolved

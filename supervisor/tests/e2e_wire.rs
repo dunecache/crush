@@ -25,6 +25,42 @@ use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Seeds config-discovery isolation for spawned supervisors. Post
+/// cutover-flip, workspace create file-loads crush.json and reads
+/// the catalog cache under the ambient HOME/XDG dirs, so an
+/// un-isolated spawn inherits the developer's real config (the
+/// flip-exposed e2e failures). Caller-set envs applied AFTER this
+/// helper still win (e.g. spawn_import_server's HOME).
+fn apply_config_isolation(cmd: &mut Command, seed_root: &std::path::Path) {
+    for sub in [
+        "home",
+        "xdg-config",
+        "xdg-data",
+        "global-cfg",
+        "global-data",
+    ] {
+        std::fs::create_dir_all(seed_root.join(sub)).expect("create config isolation dir");
+    }
+    cmd.env("HOME", seed_root.join("home"))
+        .env("XDG_CONFIG_HOME", seed_root.join("xdg-config"))
+        .env("XDG_DATA_HOME", seed_root.join("xdg-data"))
+        .env("CRUSH_GLOBAL_CONFIG", seed_root.join("global-cfg"))
+        .env("CRUSH_GLOBAL_DATA", seed_root.join("global-data"))
+        .env("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+        .env_remove("CRUSH_DATA_DIR")
+        .env_remove("CRUSH_SUPERVISOR_CONFIG_FILE")
+        .env_remove("CRUSH_DISABLE_DEFAULT_PROVIDERS")
+        .env_remove("CRUSH_SKILLS_DIR")
+        .env_remove("CRUSH_AGENTS_DIR")
+        .env_remove("CATWALK_URL")
+        .env_remove("HYPER_URL")
+        .env_remove("TERM_PROGRAM");
+}
+
+fn cleanup_config_isolation(seed_root: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(seed_root);
+}
+
 struct Server {
     child: Child,
     sock: PathBuf,
@@ -47,6 +83,25 @@ impl Server {
         ])
     }
 
+    /// Snapshot-mode spawn for tests whose subject is carried-config
+    /// echo semantics (pre-flip wire contract): pins
+    /// CRUSH_SUPERVISOR_CONFIG_FILE=0 in the supervisor process env
+    /// so create payloads are the config source, deterministically
+    /// on any machine.
+    fn spawn_snapshot() -> Server {
+        Server::spawn_with_envs(&[("CRUSH_SUPERVISOR_CONFIG_FILE", "0")])
+    }
+
+    fn spawn_stub_snapshot(script_json: &str, delay_ms: u64) -> Server {
+        let delay_s = delay_ms.to_string();
+        Server::spawn_with_envs(&[
+            ("CRUSH_SUPERVISOR_STUB", "1"),
+            ("CRUSH_SUPERVISOR_STUB_SCRIPT", script_json),
+            ("CRUSH_SUPERVISOR_STUB_DELAY_MS", delay_s.as_str()),
+            ("CRUSH_SUPERVISOR_CONFIG_FILE", "0"),
+        ])
+    }
+
     fn spawn_with_envs(envs: &[(&str, &str)]) -> Server {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let base = std::env::temp_dir().join(format!("crush-sup-e2e-{}-{}", std::process::id(), n));
@@ -56,6 +111,7 @@ impl Server {
         let _ = std::fs::remove_file(&sock);
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+        apply_config_isolation(&mut cmd, &base.with_extension("cfghome"));
         cmd.env("CRUSH_SPAWNED_SERVER", "1")
             .env_remove("CRUSH_SUPERVISOR_STUB")
             .env_remove("CRUSH_SUPERVISOR_STUB_SCRIPT")
@@ -171,6 +227,7 @@ impl Drop for Server {
         let _ = std::fs::remove_file(&self.sock);
         let _ = std::fs::remove_file(lock_path_for(&self.sock));
         let _ = std::fs::remove_dir_all(&self.data_dir);
+        cleanup_config_isolation(&self.sock.with_extension("cfghome"));
     }
 }
 
@@ -189,8 +246,9 @@ fn spawn_abstract(name: &str) -> Child {
         name
     ));
     std::fs::create_dir_all(&data_dir).expect("create data dir");
-    Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
-        .env("CRUSH_SPAWNED_SERVER", "1")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+    apply_config_isolation(&mut cmd, &data_dir.with_extension("cfghome"));
+    cmd.env("CRUSH_SPAWNED_SERVER", "1")
         .arg("--host")
         .arg(format!("unix://@{name}"))
         .arg("--data-dir")
@@ -473,7 +531,7 @@ fn shutdown_if_idle_is_409_until_registry_drains() {
 
 #[test]
 fn workspace_create_get_and_first_wins_duplicate() {
-    let mut server = Server::spawn();
+    let mut server = Server::spawn_snapshot();
     let path = server.data_dir.display().to_string();
 
     let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
@@ -741,7 +799,7 @@ fn workspace_session_and_messages_round_trip() {
 
 #[test]
 fn workspace_config_set_get_remove_and_model() {
-    let mut server = Server::spawn();
+    let mut server = Server::spawn_snapshot();
     let path = server.data_dir.display().to_string();
     let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
     assert_eq!(status, 200, "create workspace: {ws}");
@@ -2929,7 +2987,9 @@ fn explicit_server_refuses_idle_shutdown_and_keeps_workspaces() {
     std::fs::create_dir_all(&data_dir).expect("create data dir");
     let sock = base.with_extension("sock");
     let _ = std::fs::remove_file(&sock);
-    let child = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+    apply_config_isolation(&mut cmd, &base.with_extension("cfghome"));
+    let child = cmd
         .arg("--host")
         .arg(format!("unix://{}", sock.display()))
         .arg("--data-dir")
@@ -3142,7 +3202,9 @@ fn stale_socket_file_is_cleaned_before_bind() {
     }
     assert!(sock.exists(), "stale socket file must exist before spawn");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+    apply_config_isolation(&mut cmd, &base.with_extension("cfghome"));
+    let mut child = cmd
         .env("CRUSH_SPAWNED_SERVER", "1")
         .arg("--host")
         .arg(format!("unix://{}", sock.display()))
@@ -3211,7 +3273,9 @@ fn live_socket_is_not_unlinked() {
     // be refused rather than unlinking the live socket.
     let live = std::os::unix::net::UnixListener::bind(&sock).expect("bind live sock");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+    apply_config_isolation(&mut cmd, &base.with_extension("cfghome"));
+    let mut child = cmd
         .env("CRUSH_SPAWNED_SERVER", "1")
         .arg("--host")
         .arg(format!("unix://{}", sock.display()))
@@ -3272,7 +3336,9 @@ impl TcpServer {
             .expect("bind ephemeral tcp")
             .local_addr()
             .expect("local addr");
-        let child = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+        apply_config_isolation(&mut cmd, &data_dir.with_extension("cfghome"));
+        let child = cmd
             .env("CRUSH_SPAWNED_SERVER", "1")
             .arg("--host")
             .arg(format!("tcp://{addr}"))
@@ -3304,7 +3370,9 @@ impl TcpServer {
             .expect("bind ephemeral tcp")
             .local_addr()
             .expect("local addr");
-        let child = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+        apply_config_isolation(&mut cmd, &data_dir.with_extension("cfghome"));
+        let child = cmd
             .env("CRUSH_SPAWNED_SERVER", "1")
             .env("CRUSH_SUPERVISOR_TOKEN", token)
             .arg("--host")
@@ -3387,6 +3455,7 @@ impl Drop for TcpServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.data_dir);
+        cleanup_config_isolation(&self.data_dir.with_extension("cfghome"));
     }
 }
 
@@ -4348,7 +4417,7 @@ fn agent_retry_publishes_agent_retry_event_and_exhausts_once() {
     // retry budget of 2 the supervisor must publish an agent_retry
     // status for attempt 1, clear it on attempt 2, and surface the
     // provider error exactly once when the budget is exhausted.
-    let mut server = Server::spawn_stub(
+    let mut server = Server::spawn_stub_snapshot(
         r#"[{"error":{"status":429,"message":"rate limited","headers":{"retry-after-ms":"1"}}}]"#,
         0,
     );
@@ -4733,7 +4802,7 @@ fn agent_endpoints_validation_info_init_main_background() {
 
 #[test]
 fn agent_update_and_default_small_model_endpoints() {
-    let mut server = Server::spawn_stub(r#"["ok",{"finish":"end_turn"}]"#, 0);
+    let mut server = Server::spawn_stub_snapshot(r#"["ok",{"finish":"end_turn"}]"#, 0);
     let path = server.data_dir.display().to_string();
     let body = format!(
         r#"{{"path":{path:?},"client_id":{CLIENT_ID:?},"config":{{"models":{{"large":{{"provider":"mock","model":"gpt-large"}},"small":{{"provider":"mock","model":"gpt-small"}}}}}},"agents":{{"coder":{{"id":"coder","model":"large"}}}}}}"#
@@ -5774,6 +5843,7 @@ fn tcp_bind_gate_refuses_non_loopback_and_allows_with_env() {
 
     let spawn = |allow: bool| -> Child {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_crush-supervisor"));
+        apply_config_isolation(&mut cmd, &data_dir.with_extension("cfghome"));
         cmd.env("CRUSH_SPAWNED_SERVER", "1")
             .env_remove("CRUSH_ALLOW_UNAUTHENTICATED_TCP")
             .arg("--host")
@@ -6428,7 +6498,7 @@ fn mcp_management_surface_states_prompts_resources_and_errors() {
     {
         return;
     }
-    let mut server = Server::spawn();
+    let mut server = Server::spawn_snapshot();
     let path = server.data_dir.display().to_string();
     let config = serde_json::json!({
         "mcp": {
@@ -6749,7 +6819,7 @@ fn mcp_toggles_config_start_and_repository_disabled() {
     {
         return;
     }
-    let mut server = Server::spawn();
+    let mut server = Server::spawn_snapshot();
     let path = server.data_dir.display().to_string();
     let (status, ws) =
         create_workspace_with_mcp(&server, &path, CLIENT_ID, &mcp_mock_only_config());

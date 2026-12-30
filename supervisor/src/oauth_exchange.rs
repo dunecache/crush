@@ -32,6 +32,11 @@ pub(crate) static COPILOT_TOKEN_ENV_LOCK: tokio::sync::Mutex<()> =
 pub const OPENAI_ISSUER: &str = "https://auth.openai.com";
 /// OpenAI OAuth client id (Go `openai.ClientID`).
 pub const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// xAI OAuth client id (Go `grok.ClientID`, `grok/oauth.go:32`).
+pub const XAI_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+/// GitHub OAuth client id for the Copilot device flow
+/// (Go `copilot.clientID`, `copilot/oauth.go:18`).
+pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 /// Go `oauth.SetExpiresAt` validity window: `expires_in` seconds from
 /// now when positive.
 fn set_expires_at(expires_in: i64, expires_at: i64) -> i64 {
@@ -63,7 +68,7 @@ fn env_or(name: &str, default: &str) -> String {
     }
 }
 
-fn openai_token_endpoint() -> String {
+pub(crate) fn openai_token_endpoint() -> String {
     env_or(
         "CRUSH_OPENAI_TOKEN_URL",
         &format!("{OPENAI_ISSUER}/oauth/token"),
@@ -72,7 +77,7 @@ fn openai_token_endpoint() -> String {
     .to_string()
 }
 
-fn xai_token_endpoint() -> String {
+pub(crate) fn xai_token_endpoint() -> String {
     env_or("CRUSH_XAI_TOKEN_URL", "https://auth.x.ai/oauth2/token")
         .trim_end_matches('/')
         .to_string()
@@ -98,7 +103,7 @@ fn hyper_base_url() -> String {
 /// `expires_in`, and `expires_at` are always present; `refresh_token`,
 /// `id_token`, `account_id`, and `client` are `omitempty` and dropped
 /// when empty. Field order follows the Go struct declaration.
-fn token_value(
+pub(crate) fn token_value(
     access_token: &str,
     refresh_token: &str,
     id_token: &str,
@@ -187,7 +192,7 @@ fn client() -> reqwest::Client {
 /// `openai/oauth.go:165`; hyper `read response: %w`).
 const MAX_TOKEN_BODY: usize = 1 << 20;
 
-async fn read_body(resp: reqwest::Response) -> Result<String, String> {
+pub(crate) async fn read_body(resp: reqwest::Response) -> Result<String, String> {
     let mut buf = Vec::new();
     let mut stream = resp.bytes_stream();
     use futures_util::StreamExt;
@@ -419,7 +424,7 @@ async fn hyper_exchange(refresh_token: &str) -> Result<Value, String> {
 /// `ErrNotAvailable` ("github copilot not available"); other
 /// non-200s wrap in `TokenExchangeError` as `copilot token request
 /// failed: %w`.
-async fn copilot_exchange(github_token: &str) -> Result<Value, String> {
+pub(crate) async fn copilot_exchange(github_token: &str) -> Result<Value, String> {
     let mut req = client()
         .get(copilot_token_url())
         .header("Accept", "application/json")
@@ -543,15 +548,95 @@ pub async fn exchange_with_provider(
         )
         .await
         .map_err(|e| format!("refresh token: {e}")),
-        "xai" => form_refresh(
-            &xai_token_endpoint(),
-            "b1a00492-073a-47ea-816f-4c329264a828",
-            refresh_token,
-            false,
-        )
-        .await
-        .map_err(|e| format!("refresh token: {e}")),
+        "xai" => form_refresh(&xai_token_endpoint(), XAI_CLIENT_ID, refresh_token, false)
+            .await
+            .map_err(|e| format!("refresh token: {e}")),
         "hyper" => hyper_exchange(refresh_token).await,
         other => Err(format!("OAuth refresh not supported for provider {other}")),
     }
+}
+
+/// Authorization-code exchange for the Task 4 login flows (Go
+/// `openai.ExchangeCode` / `grok.ExchangeCode`):
+/// `application/x-www-form-urlencoded` POST with `grant_type=
+/// authorization_code`, `code`, `redirect_uri`, `client_id`,
+/// `code_verifier`; the `{access_token, refresh_token, id_token,
+/// expires_in}` response becomes the stored `oauth.Token` value
+/// (openai additionally extracts `account_id` from JWT claims,
+/// exactly as `requestToken` does). Errors carry Go's wrap:
+/// `exchange authorization code: %w` over the `requestToken`
+/// inner texts (`token exchange failed: status %d body %q`,
+/// `decode token response: ...`, `token response contained no
+/// access token`). No refresh-token keeper here (unlike refresh,
+/// an authorization-code response's refresh token is taken as-is,
+/// Go `ExchangeCode` parity).
+pub(crate) async fn exchange_authorization_code(
+    provider_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<Value, String> {
+    let (endpoint, client_id, extract_account) = match provider_id {
+        "openai" => (openai_token_endpoint(), OPENAI_CLIENT_ID, true),
+        "xai" => (xai_token_endpoint(), XAI_CLIENT_ID, false),
+        other => return Err(format!("OAuth refresh not supported for provider {other}")),
+    };
+    let wrap = |e: String| format!("exchange authorization code: {e}");
+    let pairs: [(&str, &str); 5] = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", client_id),
+        ("code_verifier", verifier),
+    ];
+    let mut form = String::new();
+    for (k, v) in pairs {
+        if !form.is_empty() {
+            form.push('&');
+        }
+        form.push_str(&form_encode(k));
+        form.push('=');
+        form.push_str(&form_encode(v));
+    }
+    let resp = client()
+        .post(&endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| wrap(e.to_string()))?;
+    let status = resp.status().as_u16();
+    let body = read_body(resp).await.map_err(wrap)?;
+    if status != 200 {
+        return Err(wrap(exchange_error(status, &body)));
+    }
+    let v: Value =
+        serde_json::from_str(&body).map_err(|e| wrap(format!("decode token response: {e}")))?;
+    let str_field = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let access_token = str_field("access_token");
+    if access_token.is_empty() {
+        return Err(wrap("token response contained no access token".to_string()));
+    }
+    let refresh_token = str_field("refresh_token");
+    let id_token = str_field("id_token");
+    let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+    let expires_at = set_expires_at(expires_in, 0);
+    let account_id = if extract_account {
+        extract_openai_account_id(&id_token, &access_token)
+    } else {
+        String::new()
+    };
+    Ok(token_value(
+        &access_token,
+        &refresh_token,
+        &id_token,
+        &account_id,
+        expires_in,
+        expires_at,
+    ))
 }

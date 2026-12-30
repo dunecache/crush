@@ -119,6 +119,11 @@ pub struct HookRunner {
     /// working directory — distinct from the per-session hook
     /// cwd). Empty falls back to the hook cwd.
     project_dir: PathBuf,
+    /// Owning workspace's pinentry watcher, when wired by the
+    /// supervisor: each hook execution is tracked like Go's
+    /// `shell.Run` `TrackCommand` (run.go:83), so a hook command
+    /// that triggers a gpg dialog keeps the watcher polling.
+    pinentry_watcher: Option<crate::pinentry_watcher::PinentryWatcher>,
 }
 
 impl HookRunner {
@@ -126,7 +131,18 @@ impl HookRunner {
         HookRunner {
             hooks,
             project_dir: PathBuf::new(),
+            pinentry_watcher: None,
         }
+    }
+
+    /// Wires the owning workspace's pinentry watcher so hook
+    /// executions track like shell executions (see the field docs).
+    pub fn with_pinentry_watcher(
+        mut self,
+        watcher: crate::pinentry_watcher::PinentryWatcher,
+    ) -> Self {
+        self.pinentry_watcher = Some(watcher);
+        self
     }
 
     /// Sets the workspace base directory reported as
@@ -144,6 +160,7 @@ impl HookRunner {
         HookRunner {
             hooks: Self::hooks_for_event(snapshot, "PreToolUse"),
             project_dir: PathBuf::new(),
+            pinentry_watcher: None,
         }
     }
 
@@ -155,6 +172,7 @@ impl HookRunner {
         HookRunner {
             hooks: Self::hooks_for_event(snapshot, event),
             project_dir: PathBuf::new(),
+            pinentry_watcher: None,
         }
     }
 
@@ -280,7 +298,15 @@ impl HookRunner {
         };
         let mut any_patch = false;
         for hook in hooks {
-            let result = run_one(hook, cwd, &env, &payload, token).await;
+            let result = run_one(
+                hook,
+                cwd,
+                &env,
+                &payload,
+                token,
+                self.pinentry_watcher.as_ref(),
+            )
+            .await;
             match result.decision {
                 HookDecision::Deny => {
                     decision = HookDecision::Deny;
@@ -364,7 +390,15 @@ impl HookRunner {
         let mut halt = false;
         let mut reasons: Vec<String> = Vec::new();
         for hook in hooks {
-            let result = run_one(hook, cwd, &env, &payload, token).await;
+            let result = run_one(
+                hook,
+                cwd,
+                &env,
+                &payload,
+                token,
+                self.pinentry_watcher.as_ref(),
+            )
+            .await;
             match result.decision {
                 HookDecision::Deny => {
                     decision = HookDecision::Deny;
@@ -1454,7 +1488,12 @@ async fn run_one(
     env: &[(String, String)],
     payload: &[u8],
     token: &CancellationToken,
+    pinentry_watcher: Option<&crate::pinentry_watcher::PinentryWatcher>,
 ) -> HookResult {
+    // Track the hook execution for the watcher (Go `shell.Run`
+    // TrackCommand parity); held for the whole execution, released
+    // on every return path below.
+    let _pinentry_track = pinentry_watcher.map(|watcher| watcher.track_command());
     let child_token = token.child();
     let stdout = Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT));
     let stderr = Arc::new(CappedBuffer::new(MAX_KEPT_OUTPUT));
@@ -2023,6 +2062,51 @@ mod tests {
         assert!(matcher_matches("read|write", "read"));
         assert!(matcher_matches("read|write", "write"));
         assert!(!matcher_matches("read|write", "edit"));
+    }
+
+    /// I1: hook executions track on the owning workspace's pinentry
+    /// watcher for their whole execution (Go `shell.Run`
+    /// TrackCommand parity), releasing afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinentry_watcher_tracks_hook_execution() {
+        let dir = temp_dir("hooktrack");
+        let watcher =
+            crate::pinentry_watcher::PinentryWatcher::new("ws1", crate::broker::Broker::new());
+        let runner = HookRunner::new(vec![HookConfig {
+            name: String::new(),
+            matcher: String::new(),
+            command: crate::shell::sigint_default_sleep(30),
+            timeout_secs: 0,
+        }])
+        .with_pinentry_watcher(watcher.clone());
+        let token = CancellationToken::new();
+        let run_token = token.clone();
+        let handle = tokio::spawn(async move {
+            runner
+                .run_pre_tool_use("sess-1", "shell", "call-1", json!({}), &dir, &run_token)
+                .await
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while watcher.tracked_count() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            watcher.tracked_count(),
+            1,
+            "hook execution must track on the pinentry watcher"
+        );
+
+        token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("hook run settles after cancel");
+        assert_eq!(
+            watcher.tracked_count(),
+            0,
+            "track released when the hook execution ends"
+        );
     }
 
     #[test]

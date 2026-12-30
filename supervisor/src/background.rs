@@ -202,9 +202,14 @@ impl Drop for JobCompletionGuard {
     }
 }
 
+/// Notified synchronously after a job for the keyed owner starts
+/// (the owning workspace's pinentry watcher poke).
+pub type StartHook = Arc<dyn Fn() + Send + Sync>;
+
 struct ManagerState {
     shells: HashMap<String, Arc<BackgroundShell>>,
     detach: HashMap<String, CancellationToken>,
+    start_hooks: HashMap<String, StartHook>,
 }
 
 /// Manages background shell instances. One instance serves the
@@ -239,6 +244,7 @@ impl BackgroundShellManager {
             state: Arc::new(Mutex::new(ManagerState {
                 shells: HashMap::new(),
                 detach: HashMap::new(),
+                start_hooks: HashMap::new(),
             })),
         }
     }
@@ -337,7 +343,26 @@ impl BackgroundShellManager {
         });
         *BackgroundShell::buffer_lock(&shell.task) = Some(handle);
 
+        // Owner start hook (pinentry watcher poke): fired after the
+        // job is tracked and its runner spawned, outside the state
+        // lock. `Supervisor::new` registers one per workspace so
+        // shell activity wakes that workspace's watcher even between
+        // turns, when no tracked-command guard is held.
+        let hook = self.lock().start_hooks.get(owner).cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
+
         Ok(shell)
+    }
+
+    /// Registers (or replaces) the start hook for `owner`'s jobs:
+    /// invoked synchronously after each of owner's jobs starts (see
+    /// [`start_with_env`](Self::start_with_env)). One hook per owner;
+    /// the process-global manager routes by owner tag, so workspaces
+    /// never poke each other's watchers.
+    pub fn register_start_hook(&self, owner: impl Into<String>, hook: StartHook) {
+        self.lock().start_hooks.insert(owner.into(), hook);
     }
 
     /// Retrieves a background shell by ID.
@@ -348,6 +373,18 @@ impl BackgroundShellManager {
     /// All background shell IDs currently tracked.
     pub fn list(&self) -> Vec<String> {
         self.lock().shells.keys().cloned().collect()
+    }
+
+    /// How many of `owner`'s jobs are still running (started but not
+    /// completed). The per-workspace pinentry watcher's activity
+    /// probe samples this: Go's watcher polls while shell commands
+    /// tracked for the workspace execute.
+    pub fn running_count_for_owner(&self, owner: &str) -> usize {
+        self.lock()
+            .shells
+            .values()
+            .filter(|shell| shell.owner == owner && shell.completed_at.load(Ordering::SeqCst) == 0)
+            .count()
     }
 
     /// Removes and returns the shell with the given ID.

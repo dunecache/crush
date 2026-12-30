@@ -199,16 +199,28 @@ Known limitations / follow-ons (honest status):
   parity), then re-set from the live integrations when enabled
   (hooks included, via the same shell core); when disabled or a
   start fails, shells stay strip-only (warn and continue, as in
-  Go). Direct shell `gpg`/`gpg2` credential operations now use
-  the process-global runner and configured `pinentry_cache_timeout`:
-  standalone literal commands run in-process; compound commands
-  use private PATH shims that relay to the same host runner. Git's
-  `gpg.program` wrapper remains separate and zero-cache; explicit
-  caller-managed passphrase/pinentry options and non-credential
-  operations stay plain; literal explicit paths in compound commands
-  are rewritten to the same shim without changing argv. Residuals:
-  the terminal-handover watcher is not ported (plain fallback uses
-  the agent's external pinentry); **D4**: the
+  Go). Landed since: the terminal-handover **watcher** (step 3a —
+  `/proc` polling gated on tracked shell/prompt activity, publishing
+  the Go `Event{active, touch_pending, ctrl_l_redraw}` shape over
+  SSE; the Go TUI does not consume the events yet); direct shell
+  **`gpg`/`gpg2` interception** (step 3b — credential operations
+  use the process-global runner and configured
+  `pinentry_cache_timeout`: standalone literal commands run
+  in-process; compound commands use private PATH shims that relay
+  to the same host runner. Git's `gpg.program` wrapper remains
+  separate and zero-cache; explicit caller-managed
+  passphrase/pinentry options and non-credential operations stay
+  plain; literal explicit paths in compound commands are rewritten
+  to the same shim without changing argv). The
+  **`pinentry_cache_timeout` consumer** (#126 closes with this PR's
+  merge: the credential cache lives in the long-lived host runner
+  with the configured TTL, keyed on the relay-conveyed status cache
+  key (fingerprint‖key_id‖holder, Go parity — never the `-u`
+  display fallback; empty status key never caches)). Queued next:
+  the Go-side deletions for steps 0–3 (Go config loader/enrichment,
+  Go pinentry watcher + in-process interception middleware, replaced
+  by the Rust supervisor paths above) and Go TUI consumption of the
+  watcher events. **D4**: the
   zero-subscriber `ErrNoPrompter` gate counts live SSE subscribers
   on the workspace broker, whereas Go counts fan-in subscribers
   (the app subscription in `app.go`, present whenever the app is

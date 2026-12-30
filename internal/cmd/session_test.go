@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/config"
@@ -41,9 +42,12 @@ func TestSessionSetupFromSubdirectoryUsesProjectDataDir(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(sub, ".crush"))
 }
 
-// TestUseClientServer_HostFlag covers --host being ignored unless
-// CRUSH_CLIENT_SERVER was set too: naming a server must connect to it.
+// TestUseClientServer_HostFlag covers --host naming a server: it must
+// connect to it. With neither --host nor CRUSH_CLIENT_SERVER the
+// unset default applies (client/server on off Windows, local on
+// Windows).
 func TestUseClientServer_HostFlag(t *testing.T) {
+	// Not parallel: it sets env vars the helper reads.
 	t.Setenv("CRUSH_CLIENT_SERVER", "")
 
 	useServer := func(args ...string) bool {
@@ -59,7 +63,8 @@ func TestUseClientServer_HostFlag(t *testing.T) {
 		return use
 	}
 
-	require.False(t, useServer(), "without --host or CRUSH_CLIENT_SERVER Crush must run locally")
+	require.Equal(t, runtime.GOOS != "windows", useServer(),
+		"without --host or CRUSH_CLIENT_SERVER the default applies")
 	require.True(t, useServer("--host", "tcp://127.0.0.1:1"), "--host must connect to the server it names")
 	t.Setenv("CRUSH_CLIENT_SERVER", "1")
 	require.True(t, useServer(), "CRUSH_CLIENT_SERVER must connect to the default server")

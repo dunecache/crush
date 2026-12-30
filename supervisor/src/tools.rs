@@ -8273,6 +8273,7 @@ mod tests {
             .create(crate::proto::Workspace {
                 path: dir.display().to_string(),
                 client_id: CLIENT_ID.to_string(),
+                env: vec!["CRUSH_SUPERVISOR_CONFIG_FILE=0".to_string()],
                 config,
                 skills,
                 ..Default::default()
