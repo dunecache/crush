@@ -2739,6 +2739,7 @@ mod tests {
         assert!(!qb.answer("", Vec::new()), "nothing resolvable after abort");
     }
 
+    #[allow(unknown_lints, clippy::unnecessary_box_pin)]
     #[tokio::test]
     async fn question_dropped_first_guard_does_not_free_reused_id() {
         // Go Ask compares pending-batch identity because an id may be
@@ -2793,6 +2794,7 @@ mod tests {
         }
     }
 
+    #[allow(unknown_lints, clippy::unnecessary_box_pin)]
     #[tokio::test]
     async fn question_token_cancel_does_not_free_reused_id() {
         use std::future::Future as _;
