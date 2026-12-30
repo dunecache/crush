@@ -330,6 +330,10 @@ pub struct Workspace {
     /// Config file watcher (file-mode workspaces only): cancelled and
     /// abort-joined in `shutdown` so no task leaks past teardown.
     config_watch: Option<ConfigWatchHandle>,
+    /// One-shot background catalog/discovery refresh (file-mode
+    /// workspaces only): cancelled in `shutdown` so a refresh that
+    /// completes late never reloads a torn-down workspace.
+    config_refresh: Option<ConfigRefreshHandle>,
     /// Model choices made in this instance via `config_apply_model`,
     /// re-applied over reloaded snapshots (Go `pinPreferredModelLocked`
     /// parity in `ReloadFromDisk`).
@@ -345,8 +349,14 @@ struct ConfigWatchHandle {
     finished: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Handle to one workspace's background catalog refresh task.
+struct ConfigRefreshHandle {
+    cancel: crate::supervisor::CancellationToken,
+}
+
 /// Everything one workspace's config watcher needs to re-run the
 /// enriched load on each poll.
+#[derive(Clone)]
 struct ConfigWatchCtx {
     working: PathBuf,
     data_dir: PathBuf,
@@ -359,6 +369,15 @@ struct ConfigWatchCtx {
     /// Fingerprint seeded synchronously at create time, so an edit
     /// landing before the task's first poll is still detected.
     fingerprint: Vec<crate::config_file::FileFingerprint>,
+}
+
+#[derive(Clone)]
+struct ConfigRefreshCtx {
+    working: PathBuf,
+    data_dir: PathBuf,
+    discovery: crate::config_file::DiscoveryEnv,
+    enrich: crate::config_enrich::EnrichEnv,
+    pinned_models: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -418,6 +437,9 @@ impl Workspace {
         if let Some(watch) = self.config_watch.take() {
             watch.cancel.cancel();
             watch.handle.abort();
+        }
+        if let Some(refresh) = self.config_refresh.take() {
+            refresh.cancel.cancel();
         }
         let cancels: Vec<Box<dyn FnOnce() + Send>> = std::mem::take(&mut self.run_cancels);
         for cancel in cancels {
@@ -537,7 +559,13 @@ pub struct Registry {
     /// as in Go. Set by the server at startup; a leaf lock, never
     /// held while acquiring the registry lock.
     shutdown_fn: Arc<Mutex<Option<ShutdownCallback>>>,
+    /// Publishes `config_changed` after a background reload (Go
+    /// `announceConfigChanged`); wired by the server to its broker.
+    config_changed_callback: Arc<Mutex<Option<ConfigChangedCallback>>>,
 }
+
+/// Callback used to announce a workspace config change.
+type ConfigChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -595,6 +623,7 @@ impl Registry {
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             refresh_flights: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
+            config_changed_callback: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -622,6 +651,25 @@ impl Registry {
 
     fn has_shutdown_fn(&self) -> bool {
         self.shutdown_fn().is_some()
+    }
+
+    /// Registers the callback invoked to publish `config_changed` for
+    /// a workspace after a background config reload.
+    pub fn set_config_changed_callback<F>(&self, callback: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        *self
+            .config_changed_callback
+            .lock()
+            .expect("config changed callback mutex poisoned") = Some(Arc::new(callback));
+    }
+
+    fn config_changed_callback(&self) -> Option<ConfigChangedCallback> {
+        self.config_changed_callback
+            .lock()
+            .expect("config changed callback mutex poisoned")
+            .clone()
     }
 
     /// Registers the graceful-shutdown callback the idle timer
@@ -982,12 +1030,14 @@ impl Registry {
         let mut effective_args = args.clone();
         let file_mode = crate::config_file::config_file_mode_enabled_for_workspace_env(&args.env);
         let mut watch_ctx: Option<ConfigWatchCtx> = None;
+        let mut refresh_ctx: Option<ConfigRefreshCtx> = None;
+        let mut refresh_plan: Option<crate::config_enrich::RefreshPlan> = None;
         let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let config = if file_mode {
             let discovery = crate::config_file::DiscoveryEnv::from_process_env();
             let enrich = crate::config_enrich::EnrichEnv::from_process(&args.env, &discovery);
-            let loaded = match crate::config_enrich::load_workspace_config_enriched(
+            let (loaded, plan) = match crate::config_enrich::load_workspace_config_enriched_with_plan(
                 Path::new(key),
                 Path::new(&args.data_dir),
                 &discovery,
@@ -995,12 +1045,20 @@ impl Registry {
                 &HashMap::new(),
                 true,
             ) {
-                Ok(loaded) => loaded,
+                Ok(pair) => pair,
                 Err(e) => return (Err(RegistryError::InvalidConfig(e.to_string())), Vec::new()),
             };
             for warning in &loaded.warnings {
                 eprintln!("Config warning: {warning}");
             }
+            refresh_ctx = Some(ConfigRefreshCtx {
+                working: PathBuf::from(key),
+                data_dir: PathBuf::from(&args.data_dir),
+                discovery: discovery.clone(),
+                enrich: enrich.clone(),
+                pinned_models: pinned_models.clone(),
+            });
+            refresh_plan = Some(plan);
             watch_ctx = Some(ConfigWatchCtx {
                 working: PathBuf::from(key),
                 data_dir: PathBuf::from(&args.data_dir),
@@ -1055,6 +1113,7 @@ impl Registry {
             claim_ended_hooks: Vec::new(),
             auto_approved_sessions: HashSet::new(),
             config_watch: None,
+            config_refresh: None,
             pinned_models: pinned_models.clone(),
         };
 
@@ -1105,7 +1164,87 @@ impl Registry {
         if let Some(ctx) = watch_ctx {
             self.spawn_config_watcher(&workspace_id, ctx, watch_interval);
         }
+        if let (Some(ctx), Some(plan)) = (refresh_ctx, refresh_plan) {
+            self.spawn_config_refresh(&workspace_id, ctx, plan);
+        }
         (Ok(out), arm.into_iter().collect())
+    }
+
+    /// Starts the one-shot background catalog/discovery refresh for a
+    /// file-mode workspace (Go `app.refreshCatalogs` parity): the
+    /// initial load served cache/embedded/local immediately, and this
+    /// task revalidates catalogs and cached discovery in the
+    /// background. When something changed it reloads the workspace
+    /// config and announces `config_changed`.
+    fn spawn_config_refresh(
+        &self,
+        workspace_id: &str,
+        ctx: ConfigRefreshCtx,
+        plan: crate::config_enrich::RefreshPlan,
+    ) {
+        if !ctx.enrich.allow_network || !plan.has_work() {
+            return;
+        }
+        // Only in a running server (tokio context); synchronous
+        // embedders/tests skip the background network pass.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let token = crate::supervisor::CancellationToken::new();
+        let registry = self.clone();
+        let ws_id = workspace_id.to_string();
+        let token2 = token.clone();
+        // A detached OS thread, not a tokio blocking task: the pass
+        // may wait up to the catalog timeout on an unreachable host,
+        // and must never hold up runtime shutdown. Workspace teardown
+        // cancels `token`, which gates the reload.
+        let spawned = std::thread::Builder::new()
+            .name("crush-config-refresh".to_string())
+            .spawn(move || {
+                let enrich = ctx.enrich.clone();
+                let changed = crate::config_enrich::revalidate_refresh_plan(&enrich, &plan);
+                if !changed || token2.is_cancelled() {
+                    return;
+                }
+                let pins = ctx
+                    .pinned_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let reloaded = crate::config_enrich::load_workspace_config_enriched(
+                    &ctx.working,
+                    &ctx.data_dir,
+                    &ctx.discovery,
+                    &ctx.enrich,
+                    &pins,
+                    false,
+                );
+                if token2.is_cancelled() {
+                    return;
+                }
+                match reloaded {
+                    Ok(loaded) => {
+                        let current_pins = ctx
+                            .pinned_models
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if current_pins == pins {
+                            registry.apply_config_reload_and_announce(&ws_id, loaded);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Config warning: catalog refresh reload failed: {e}");
+                    }
+                }
+            });
+        if spawned.is_err() {
+            return;
+        }
+        let mut inner = self.lock();
+        if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
+            ws.config_refresh = Some(ConfigRefreshHandle { cancel: token });
+        }
     }
 
     /// Starts the per-workspace config file watcher (file mode only):
@@ -1237,6 +1376,30 @@ impl Registry {
             // `resolveSelectedModels`); no post-hoc overlay here.
             ws.config = ConfigSnapshot::from_value(loaded.value);
             ws.proto.agents = loaded.agents.clone();
+        }
+    }
+
+    /// Applies one background reload and announces `config_changed`
+    /// when the workspace is still live (Go `announceConfigChanged`).
+    pub fn apply_config_reload_and_announce(
+        &self,
+        workspace_id: &str,
+        loaded: crate::config_file::LoadedConfig,
+    ) {
+        let applied = {
+            let mut inner = self.lock();
+            if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
+                ws.config = ConfigSnapshot::from_value(loaded.value);
+                ws.proto.agents = loaded.agents.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if applied
+            && let Some(callback) = self.config_changed_callback()
+        {
+            callback(workspace_id);
         }
     }
 
@@ -3676,6 +3839,7 @@ mod tests {
                 claim_ended_hooks: Vec::new(),
                 auto_approved_sessions: HashSet::new(),
                 config_watch: None,
+                config_refresh: None,
                 pinned_models: Arc::new(Mutex::new(HashMap::new())),
             };
             inner.path_index.insert(key.clone(), x_id.clone());

@@ -186,6 +186,7 @@ impl AppState {
     fn for_network_data_dir(network: &str, addr: &str, data_dir: PathBuf) -> Self {
         let registry = Registry::new(data_dir);
         let broker = Broker::new();
+        attach_config_changed(&registry, &broker);
         AppState {
             inner: Arc::new(AppStateInner {
                 closing: AtomicBool::new(false),
@@ -226,6 +227,7 @@ impl AppState {
     pub fn explicit_for_host_with_data_dir(host: &Host, data_dir: PathBuf) -> Self {
         let mut state = Self::for_host_with_data_dir(host, data_dir);
         state.registry = Registry::explicit(state.registry.data_dir().to_path_buf());
+        attach_config_changed(&state.registry, &state.broker);
         state.rebuild_login_flows();
         state
     }
@@ -242,6 +244,7 @@ impl AppState {
     #[allow(dead_code)]
     pub fn with_registry(mut self, registry: Registry) -> Self {
         self.registry = registry;
+        attach_config_changed(&self.registry, &self.broker);
         self.rebuild_login_flows();
         self
     }
@@ -250,6 +253,7 @@ impl AppState {
     #[allow(dead_code)]
     pub fn with_broker(mut self, broker: Broker) -> Self {
         self.broker = broker;
+        attach_config_changed(&self.registry, &self.broker);
         self.rebuild_login_flows();
         self
     }
@@ -3504,19 +3508,32 @@ fn error_response(status: StatusCode, message: &str) -> Response {
     res
 }
 
-/// Publishes `config_changed` for a workspace after a successful
-/// config mutation, mirroring Go's `announceConfigChanged`.
-fn publish_config_changed(state: &AppState, workspace_id: &str) {
+fn publish_config_changed_broker(broker: &Broker, workspace_id: &str) {
     let payload = events::ConfigChanged {
         workspace_id: workspace_id.to_string(),
     }
     .as_value();
-    state.broker.publish(
+    broker.publish(
         workspace_id,
         events::payload_type::CONFIG_CHANGED,
         events::event_type::UPDATED,
         payload,
     );
+}
+
+/// Wires the registry's background config reloads to publish
+/// `config_changed` on the server's event broker.
+fn attach_config_changed(registry: &Registry, broker: &Broker) {
+    let broker = broker.clone();
+    registry.set_config_changed_callback(move |workspace_id| {
+        publish_config_changed_broker(&broker, workspace_id);
+    });
+}
+
+/// Publishes `config_changed` for a workspace after a successful
+/// config mutation, mirroring Go's `announceConfigChanged`.
+fn publish_config_changed(state: &AppState, workspace_id: &str) {
+    publish_config_changed_broker(&state.broker, workspace_id);
 }
 
 /// Registry-backed root-session resolver for [`events::deliver_to_client`].

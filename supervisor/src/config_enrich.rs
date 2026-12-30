@@ -42,11 +42,11 @@ pub struct EnrichEnv {
     pub global_data_path: PathBuf,
     /// User home directory (AWS shared-credentials file probe).
     pub home_dir: PathBuf,
-    /// Whether catalog/discovery network fetches are allowed. Go's cold
-    /// `Get` never fetches (background `Revalidate` does); the Rust load
-    /// fetches synchronously when allowed so a cold cache converges in
-    /// one load. Tests set this false for offline determinism, or true
-    /// against loopback mock servers.
+    /// Whether catalog/discovery network fetches are allowed. The
+    /// initial load serves cache/embedded/local without touching the
+    /// network; background revalidation fetches when allowed. Tests
+    /// set this false for offline determinism, or true against
+    /// loopback mock servers.
     pub allow_network: bool,
     /// Catalog fetch timeout.
     pub catalog_timeout: Duration,
@@ -114,16 +114,39 @@ pub fn load_workspace_config_enriched(
     pinned_models: &HashMap<String, Value>,
     persist_fallbacks: bool,
 ) -> Result<LoadedConfig, ConfigError> {
+    load_workspace_config_enriched_with_plan(
+        working_dir,
+        data_dir,
+        discovery,
+        enrich,
+        pinned_models,
+        persist_fallbacks,
+    )
+    .map(|(loaded, _)| loaded)
+}
+
+/// Like [`load_workspace_config_enriched`], also returning the
+/// background refresh plan (catalog revalidation flag and the
+/// discovery-cache entries that a background pass should re-probe,
+/// mirroring Go's `cachedDiscovery` + `RefreshCatalogs`).
+pub fn load_workspace_config_enriched_with_plan(
+    working_dir: &Path,
+    data_dir: &Path,
+    discovery: &DiscoveryEnv,
+    enrich: &EnrichEnv,
+    pinned_models: &HashMap<String, Value>,
+    persist_fallbacks: bool,
+) -> Result<(LoadedConfig, RefreshPlan), ConfigError> {
     let mut loaded =
         crate::config_file::load_workspace_config_with_env(working_dir, data_dir, discovery)?;
-    enrich_loaded_config(
+    let plan = enrich_loaded_config_with_plan(
         &mut loaded,
         discovery,
         enrich,
         pinned_models,
         persist_fallbacks,
     )?;
-    Ok(loaded)
+    Ok((loaded, plan))
 }
 
 /// Applies Go `Load`'s post-pure-core stages to an already-loaded
@@ -137,6 +160,23 @@ pub fn enrich_loaded_config(
     pinned_models: &HashMap<String, Value>,
     persist_fallbacks: bool,
 ) -> Result<(), ConfigError> {
+    enrich_loaded_config_with_plan(
+        loaded,
+        discovery,
+        enrich,
+        pinned_models,
+        persist_fallbacks,
+    )
+    .map(|_| ())
+}
+
+fn enrich_loaded_config_with_plan(
+    loaded: &mut LoadedConfig,
+    discovery: &DiscoveryEnv,
+    enrich: &EnrichEnv,
+    pinned_models: &HashMap<String, Value>,
+    persist_fallbacks: bool,
+) -> Result<RefreshPlan, ConfigError> {
     let _ = discovery;
     // Deep typed gates for every field enrichment reads (Go gates these
     // at `json.Unmarshal`, `load.go:1181`). Null entries/fields load as
@@ -150,7 +190,7 @@ pub fn enrich_loaded_config(
     let catalog = if disable_defaults {
         Vec::new()
     } else {
-        load_catalog(enrich, &loaded.value, autoupdate, &mut loaded.warnings)
+        load_catalog(enrich)
     };
 
     // `applyEnv` (Go `load.go:353`): sorted keys resolved against the
@@ -159,6 +199,8 @@ pub fn enrich_loaded_config(
     let mut vars = enrich.vars.clone();
     apply_env(&loaded.value, &mut vars, &mut loaded.warnings);
     push_pop_crush_env(&mut vars);
+    let hyper_bearer = resolved_hyper_bearer(&vars, &loaded.value);
+    let mut cached_jobs: Vec<DiscoveryRefreshJob> = Vec::new();
 
     configure_providers(
         &mut loaded.value,
@@ -166,6 +208,7 @@ pub fn enrich_loaded_config(
         &vars,
         enrich,
         &mut loaded.warnings,
+        &mut cached_jobs,
     )?;
 
     // Pinned model choices enter resolution exactly like Go's
@@ -186,9 +229,16 @@ pub fn enrich_loaded_config(
         }
     }
 
+    let plan = RefreshPlan {
+        autoupdate,
+        catalog_enabled: !disable_defaults,
+        hyper_bearer,
+        discovery_jobs: cached_jobs,
+    };
+
     if !is_configured(&loaded.value) {
         loaded.agents = None;
-        return Ok(());
+        return Ok(plan);
     }
     resolve_selected_models(
         &mut loaded.value,
@@ -198,7 +248,7 @@ pub fn enrich_loaded_config(
         persist_fallbacks,
     )?;
     setup_agents(loaded);
-    Ok(())
+    Ok(plan)
 }
 
 // --- Small value helpers -----------------------------------------------------
@@ -992,7 +1042,7 @@ fn fetch_bytes(
 ) -> Option<(u16, Vec<u8>)> {
     let mut headers: Vec<(String, String)> = Vec::new();
     if let Some(tag) = etag {
-        headers.push(("If-None-Match".into(), tag.to_string()));
+        headers.push(("If-None-Match".into(), format!("\"{tag}\"")));
     }
     if let Some(key) = bearer.filter(|s| !s.is_empty()) {
         headers.push(("Authorization".into(), format!("Bearer {key}")));
@@ -1009,6 +1059,18 @@ fn http_get_threaded(
     headers: &[(String, String)],
     timeout: Duration,
 ) -> Option<(u16, Vec<u8>)> {
+    http_request_threaded("GET", url, headers, None, timeout)
+}
+
+/// Blocking HTTP request on a plain thread (see [`http_get_threaded`]).
+fn http_request_threaded(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Option<(u16, Vec<u8>)> {
+    let method = method.to_string();
     let url = url.to_string();
     let headers = headers.to_vec();
 
@@ -1017,9 +1079,13 @@ fn http_get_threaded(
             .timeout(timeout)
             .build()
             .ok()?;
-        let mut req = client.get(&url);
+        let method = reqwest::Method::from_bytes(method.as_bytes()).ok()?;
+        let mut req = client.request(method, &url);
         for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(body) = body {
+            req = req.body(body);
         }
         let resp = req.send().ok()?;
         let status = resp.status().as_u16();
@@ -1045,119 +1111,55 @@ fn store_cache(path: &Path, bytes: &[u8], warnings: &mut Vec<String>) {
 fn cache_etag(bytes: &[u8]) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(bytes);
-    format!(
-        "\"{}\"",
-        digest
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    )
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn load_catalog(
-    enrich: &EnrichEnv,
-    config_value: &Value,
-    autoupdate: bool,
-    warnings: &mut Vec<String>,
-) -> Vec<Value> {
+/// Loads the provider catalog locally, never touching the network:
+/// cached `hyper.json` / `providers.json` when valid, else the
+/// embedded copies. Network freshness arrives through
+/// [`revalidate_refresh_plan`] in the background (Go syncer `Get`
+/// parity), so workspace create never blocks on catalog fetches.
+fn load_catalog(enrich: &EnrichEnv) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     // Hyper first (Go `provider.go:182`).
     let hyper_cache = enrich.cache_dir.join("hyper.json");
-    let hyper_cached = std::fs::read(&hyper_cache).ok();
-    let hyper_from_cache = hyper_cached
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-        .filter(valid_hyper_ref);
-    let hyper_value = match hyper_from_cache {
-        Some(v) => v,
-        None => {
-            let fetched = if enrich.allow_network && autoupdate {
-                let bearer = enrich
-                    .vars
-                    .get("HYPER_API_KEY")
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .or_else(|| {
-                        let raw = config_value["providers"]["hyper"]["api_key"]
-                            .as_str()
-                            .unwrap_or("");
-                        (!raw.is_empty()).then(|| raw.to_string())
-                    });
-                let etag = hyper_cached.as_deref().map(cache_etag);
-                let url = format!("{}/api/v1/provider/v3", enrich.hyper_base());
-                fetch_bytes(
-                    &url,
-                    etag.as_deref(),
-                    bearer.as_deref(),
-                    enrich.catalog_timeout,
-                )
-                .and_then(|(status, bytes)| {
-                    if status == 200 {
-                        let parsed: Option<Value> =
-                            serde_json::from_slice(&bytes).ok().filter(valid_hyper_ref);
-                        if parsed.is_some() {
-                            store_cache(&hyper_cache, &bytes, warnings);
-                        }
-                        parsed
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
-            fetched.unwrap_or_else(|| embedded_hyper(enrich))
-        }
-    };
+    let hyper_value = std::fs::read(&hyper_cache)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(valid_hyper)
+        .unwrap_or_else(|| embedded_hyper(enrich));
     if valid_hyper(&hyper_value) {
         out.push(hyper_value);
     }
 
     let providers_cache = enrich.cache_dir.join("providers.json");
-    let catwalk_cached = std::fs::read(&providers_cache).ok();
-    let catwalk_from_cache = catwalk_cached
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-        .filter(valid_catalog_ref);
-    let catwalk_value = match catwalk_from_cache {
-        Some(v) => v,
-        None => {
-            let fetched = if enrich.allow_network && autoupdate {
-                let etag = catwalk_cached.as_deref().map(cache_etag);
-                let url = format!("{}/v3/providers", enrich.catalog_base());
-                fetch_bytes(&url, etag.as_deref(), None, enrich.catalog_timeout).and_then(
-                    |(status, bytes)| {
-                        if status == 200 {
-                            let parsed: Option<Value> = serde_json::from_slice(&bytes)
-                                .ok()
-                                .filter(valid_catalog_ref);
-                            if parsed.is_some() {
-                                store_cache(&providers_cache, &bytes, warnings);
-                            }
-                            parsed
-                        } else {
-                            None
-                        }
-                    },
-                )
-            } else {
-                None
-            };
-            fetched.unwrap_or_else(|| Value::Array(embedded_providers()))
-        }
-    };
+    let catwalk_value = std::fs::read(&providers_cache)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(valid_catalog)
+        .unwrap_or_else(|| Value::Array(embedded_providers()));
     if let Some(list) = catwalk_value.as_array() {
         out.extend(list.iter().cloned());
     }
     out
 }
 
-fn valid_hyper_ref(value: &Value) -> bool {
-    valid_hyper(value)
-}
-
-fn valid_catalog_ref(value: &Value) -> bool {
-    valid_catalog(value)
+/// Resolved Hyper bearer for background catalog revalidation: env
+/// `HYPER_API_KEY` first, else the configured `providers.hyper.api_key`
+/// template resolved against the load env.
+fn resolved_hyper_bearer(vars: &HashMap<String, String>, value: &Value) -> Option<String> {
+    if let Some(key) = vars.get("HYPER_API_KEY").filter(|s| !s.is_empty()) {
+        return Some(key.clone());
+    }
+    let raw = value["providers"]["hyper"]["api_key"]
+        .as_str()
+        .unwrap_or("");
+    if raw.is_empty() {
+        return None;
+    }
+    resolve_template(vars, raw)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 // --- configureProviders ------------------------------------------------------------
@@ -1300,6 +1302,7 @@ fn configure_providers(
     vars: &HashMap<String, String>,
     enrich: &EnrichEnv,
     warnings: &mut Vec<String>,
+    cached_jobs: &mut Vec<DiscoveryRefreshJob>,
 ) -> Result<(), ConfigError> {
     let disable_defaults = opt_bool(value, &["options", "disable_default_providers"]);
     let known_entries: Vec<Value> = if disable_defaults {
@@ -1452,7 +1455,7 @@ fn configure_providers(
     }
 
     // Model discovery for custom providers (Go `discovery.go`).
-    let discovered = resolve_discovered(value, &known_ids, vars, enrich, warnings);
+    let discovered = resolve_discovered(value, &known_ids, vars, enrich, warnings, cached_jobs);
 
     // Custom-provider loop.
     let custom_ids: Vec<String> = {
@@ -1620,12 +1623,103 @@ fn store_discovery_cache(
     store_cache(&discovery_cache_path(enrich, id), &bytes, warnings);
 }
 
+#[derive(Debug, Clone)]
+pub struct RefreshPlan {
+    autoupdate: bool,
+    catalog_enabled: bool,
+    hyper_bearer: Option<String>,
+    discovery_jobs: Vec<DiscoveryRefreshJob>,
+}
+
+impl RefreshPlan {
+    /// Whether a background refresh pass has any network work to do.
+    pub fn has_work(&self) -> bool {
+        (self.autoupdate && self.catalog_enabled) || !self.discovery_jobs.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveryRefreshJob {
+    id: String,
+    raw_base_url: String,
+    probe: ProbeConfig,
+    provider_entry: Value,
+}
+
+#[derive(Debug, Clone)]
+struct ProbeConfig {
+    provider_type: String,
+    base_url: String,
+    api_key: String,
+    headers: Vec<(String, String)>,
+}
+
+fn build_probe_config(entry: &Value, vars: &HashMap<String, String>) -> Option<ProbeConfig> {
+    let raw_base = str_field(entry, "base_url");
+    if raw_base.is_empty() {
+        return None;
+    }
+    let base_url = resolve_template(vars, raw_base).ok()?;
+    if base_url.is_empty() {
+        return None;
+    }
+    let api_key = resolve_template(vars, str_field(entry, "api_key")).unwrap_or_default();
+    let mut headers = Vec::new();
+    for (k, v) in string_map_value(entry, "extra_headers") {
+        if let Ok(resolved) = resolve_template(vars, v.as_str().unwrap_or(""))
+            && !resolved.is_empty()
+        {
+            headers.push((k, resolved));
+        }
+    }
+    let mut provider_type = normalize_provider_type(str_field(entry, "type"));
+    if provider_type.is_empty() {
+        provider_type = "completions".to_string();
+    }
+    Some(ProbeConfig {
+        provider_type,
+        base_url,
+        api_key,
+        headers,
+    })
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, key: &str, value: String) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+    headers.push((key.to_string(), value));
+}
+
+fn request_headers(cfg: &ProbeConfig, json: bool) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if json {
+        set_header(&mut headers, "Content-Type", "application/json".to_string());
+    }
+    if !cfg.api_key.is_empty() {
+        set_header(
+            &mut headers,
+            "Authorization",
+            format!("Bearer {}", cfg.api_key),
+        );
+    }
+    for (k, v) in &cfg.headers {
+        set_header(&mut headers, k, v.clone());
+    }
+    headers
+}
+
+enum DiscoverProbe {
+    Failed,
+    Empty,
+    Models(Vec<Value>),
+}
+
 fn resolve_discovered(
     value: &Value,
     known_ids: &HashSet<String>,
     vars: &HashMap<String, String>,
     enrich: &EnrichEnv,
     warnings: &mut Vec<String>,
+    cached_jobs: &mut Vec<DiscoveryRefreshJob>,
 ) -> HashMap<String, Vec<Value>> {
     let mut found: HashMap<String, Vec<Value>> = HashMap::new();
     let Some(providers) = providers_obj(value) else {
@@ -1653,6 +1747,7 @@ fn resolve_discovered(
         if !wanted {
             continue;
         }
+        let probe_cfg = build_probe_config(entry, vars);
         // Cache first (entry keyed by the raw, unresolved base_url).
         let cache_path = discovery_cache_path(enrich, id);
         if let Ok(bytes) = std::fs::read(&cache_path)
@@ -1664,6 +1759,14 @@ fn resolve_discovered(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            if let Some(cfg) = probe_cfg {
+                cached_jobs.push(DiscoveryRefreshJob {
+                    id: id.clone(),
+                    raw_base_url: raw_base.to_string(),
+                    probe: cfg,
+                    provider_entry: entry.clone(),
+                });
+            }
             found.insert(id.clone(), models);
             continue;
         }
@@ -1671,12 +1774,16 @@ fn resolve_discovered(
             store_discovery_cache(enrich, id, raw_base, None, warnings);
             continue;
         }
-        match probe_discovered(entry, vars, enrich) {
-            Some(models) if !models.is_empty() => {
+        let Some(cfg) = probe_cfg else {
+            store_discovery_cache(enrich, id, raw_base, None, warnings);
+            continue;
+        };
+        match probe_models(&cfg, entry, enrich.discovery_timeout) {
+            DiscoverProbe::Models(models) => {
                 store_discovery_cache(enrich, id, raw_base, Some(&models), warnings);
                 found.insert(id.clone(), models);
             }
-            _ => {
+            DiscoverProbe::Failed | DiscoverProbe::Empty => {
                 store_discovery_cache(enrich, id, raw_base, None, warnings);
             }
         }
@@ -1684,61 +1791,570 @@ fn resolve_discovered(
     found
 }
 
-fn probe_discovered(
-    entry: &Value,
-    vars: &HashMap<String, String>,
-    enrich: &EnrichEnv,
-) -> Option<Vec<Value>> {
-    let raw_base = str_field(entry, "base_url");
-    let base = resolve_template(vars, raw_base).ok()?;
-    if base.is_empty() {
-        return None;
+/// Probes the provider's `/models` endpoint, maps each entry onto
+/// the snapshot model shape, and applies the provider type's
+/// enricher (mutating in place; the enricher may drop models, e.g.
+/// Ollama models that cannot call tools). `Empty`/`Failed` never
+/// overwrite the discovery cache.
+fn probe_models(
+    cfg: &ProbeConfig,
+    provider_entry: &Value,
+    timeout: Duration,
+) -> DiscoverProbe {
+    let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
+    let headers = request_headers(cfg, false);
+    let Some((status, bytes)) = http_get_threaded(&url, &headers, timeout) else {
+        return DiscoverProbe::Failed;
+    };
+    if status != 200 {
+        return DiscoverProbe::Failed;
     }
-    let url = format!("{}/models", base.trim_end_matches('/'));
-    let key = resolve_template(vars, str_field(entry, "api_key")).unwrap_or_default();
-    let mut headers: Vec<(String, String)> = Vec::new();
-    if !key.is_empty() {
-        headers.push(("Authorization".into(), format!("Bearer {key}")));
-    }
-    for (k, v) in string_map_value(entry, "extra_headers") {
-        if let Ok(resolved) = resolve_template(vars, v.as_str().unwrap_or(""))
-            && !resolved.is_empty()
-        {
-            headers.push((k, resolved));
-        }
-    }
-    let (status, bytes) = http_get_threaded(&url, &headers, enrich.discovery_timeout)?;
-    if !(200..300).contains(&status) {
-        return None;
-    }
-    let body: Value = serde_json::from_slice(&bytes).ok()?;
-    let data = body.get("data").and_then(Value::as_array)?;
-    let existing: Vec<Value> = entry
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut existing_ids: HashSet<String> = HashSet::new();
-    for m in &existing {
-        if let Some(mid) = m.get("id").and_then(Value::as_str) {
-            existing_ids.insert(mid.to_string());
-        }
-    }
-    let mut out = existing;
+    let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+        return DiscoverProbe::Failed;
+    };
+    let Some(data) = body.get("data").and_then(Value::as_array) else {
+        return DiscoverProbe::Failed;
+    };
+    let mut out = Vec::new();
     for discovered_entry in data {
         if !discovered_entry.is_object() {
-            return None;
+            return DiscoverProbe::Failed;
         }
-        let mid = discovered_entry
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if existing_ids.contains(mid) {
+        out.push(discovered_model(discovered_entry, provider_entry));
+    }
+    if out.is_empty() {
+        return DiscoverProbe::Empty;
+    }
+    apply_enricher(cfg, &mut out, timeout);
+    DiscoverProbe::Models(out)
+}
+
+// --- Per-type model enrichers (Go internal/discover) -------------------------------
+
+fn strip_v1_suffix(base_url: &str) -> &str {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed)
+}
+
+fn value_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+fn value_f64(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_i64().map(|i| i as f64))
+}
+
+fn model_str(model: &Value, key: &str) -> String {
+    model.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn set_model_str(model: &mut Value, key: &str, value: &str) {
+    if let Some(obj) = model.as_object_mut() {
+        obj.insert(key.to_string(), Value::String(value.to_string()));
+    }
+}
+
+fn model_i64(model: &Value, key: &str) -> i64 {
+    model.get(key).and_then(value_i64).unwrap_or(0)
+}
+
+fn set_model_i64(model: &mut Value, key: &str, value: i64) {
+    if let Some(obj) = model.as_object_mut() {
+        obj.insert(key.to_string(), Value::from(value));
+    }
+}
+
+fn model_f64_path(model: &Value, path: &[&str]) -> f64 {
+    let mut cur = model;
+    for key in path {
+        let Some(next) = cur.get(*key) else {
+            return 0.0;
+        };
+        cur = next;
+    }
+    value_f64(cur).unwrap_or(0.0)
+}
+
+fn set_model_f64_path(model: &mut Value, path: &[&str], value: f64) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    let Some(obj) = model.as_object_mut() else {
+        return;
+    };
+    if rest.is_empty() {
+        let num = serde_json::Number::from_f64(value).unwrap_or_else(|| 0.into());
+        obj.insert((*first).to_string(), Value::Number(num));
+        return;
+    }
+    let child = obj
+        .entry((*first).to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !child.is_object() {
+        *child = Value::Object(Map::new());
+    }
+    set_model_f64_path(child, rest, value);
+}
+
+fn model_vision(model: &Value) -> bool {
+    model
+        .get("capabilities")
+        .and_then(|c| c.get("vision"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn set_model_vision(model: &mut Value, vision: bool) {
+    let Some(obj) = model.as_object_mut() else {
+        return;
+    };
+    let caps = obj
+        .entry("capabilities".to_string())
+        .or_insert_with(|| serde_json::json!({"vision": false, "audio": false}));
+    if let Some(caps_obj) = caps.as_object_mut() {
+        caps_obj.insert("vision".to_string(), Value::Bool(vision));
+    } else {
+        *caps = serde_json::json!({"vision": vision, "audio": false});
+    }
+}
+
+fn fetch_json(cfg: &ProbeConfig, url: &str, timeout: Duration) -> Option<Value> {
+    let headers = request_headers(cfg, false);
+    let (status, bytes) = http_get_threaded(url, &headers, timeout)?;
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn apply_enricher(cfg: &ProbeConfig, models: &mut Vec<Value>, timeout: Duration) {
+    match cfg.provider_type.as_str() {
+        "litellm" => enrich_litellm(cfg, models, timeout),
+        "llamacpp" => enrich_llamacpp(cfg, models, timeout),
+        "lmstudio" => enrich_lmstudio(cfg, models, timeout),
+        "ollama" => enrich_ollama(cfg, models, timeout),
+        "omlx" => enrich_omlx(cfg, models, timeout),
+        _ => {}
+    }
+}
+
+fn enrich_litellm(cfg: &ProbeConfig, models: &mut [Value], timeout: Duration) {
+    let url = format!("{}/model/info", strip_v1_suffix(&cfg.base_url));
+    let Some(body) = fetch_json(cfg, &url, timeout) else {
+        return;
+    };
+    let Some(data) = body.get("data").and_then(Value::as_array) else {
+        return;
+    };
+    let mut meta: HashMap<String, Value> = HashMap::new();
+    for entry in data {
+        let Some(name) = entry.get("model_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let info = entry.get("model_info").cloned().unwrap_or(Value::Null);
+        meta.insert(name.to_string(), info);
+    }
+    for model in models.iter_mut() {
+        let id = model_str(model, "id");
+        let Some(info) = meta.get(&id) else {
+            continue;
+        };
+        if model_i64(model, "context_window") == 0
+            && let Some(n) = info.get("max_input_tokens").and_then(value_i64)
+        {
+            set_model_i64(model, "context_window", n);
+        }
+        if model_i64(model, "default_max_tokens") == 0
+            && let Some(n) = info.get("max_output_tokens").and_then(value_i64)
+        {
+            set_model_i64(model, "default_max_tokens", n);
+        }
+        if model_f64_path(model, &["pricing", "input"]) == 0.0
+            && let Some(cost) = info.get("input_cost_per_token").and_then(value_f64)
+        {
+            set_model_f64_path(model, &["pricing", "input"], cost * 1_000_000.0);
+        }
+        if model_f64_path(model, &["pricing", "output"]) == 0.0
+            && let Some(cost) = info.get("output_cost_per_token").and_then(value_f64)
+        {
+            set_model_f64_path(model, &["pricing", "output"], cost * 1_000_000.0);
+        }
+    }
+}
+
+fn enrich_llamacpp(cfg: &ProbeConfig, models: &mut [Value], timeout: Duration) {
+    let url = format!("{}/v1/models", strip_v1_suffix(&cfg.base_url));
+    let Some(body) = fetch_json(cfg, &url, timeout) else {
+        return;
+    };
+    let Some(data) = body.get("data").and_then(Value::as_array) else {
+        return;
+    };
+    let mut meta: HashMap<String, Value> = HashMap::new();
+    for entry in data {
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            meta.insert(
+                id.to_string(),
+                entry.get("meta").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    for model in models.iter_mut() {
+        let id = model_str(model, "id");
+        let Some(meta) = meta.get(&id) else {
+            continue;
+        };
+        if model_i64(model, "context_window") == 0 {
+            let n_ctx = meta.get("n_ctx").and_then(value_i64).unwrap_or(0);
+            let n_ctx_train = meta.get("n_ctx_train").and_then(value_i64).unwrap_or(0);
+            if n_ctx > 0 {
+                set_model_i64(model, "context_window", n_ctx);
+            } else if n_ctx_train > 0 {
+                set_model_i64(model, "context_window", n_ctx_train);
+            }
+        }
+    }
+}
+
+fn enrich_lmstudio(cfg: &ProbeConfig, models: &mut [Value], timeout: Duration) {
+    let url = format!("{}/api/v1/models", strip_v1_suffix(&cfg.base_url));
+    let Some(body) = fetch_json(cfg, &url, timeout) else {
+        return;
+    };
+    let Some(list) = body.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    let mut meta: HashMap<String, Value> = HashMap::new();
+    for entry in list {
+        if let Some(key) = entry.get("key").and_then(Value::as_str) {
+            meta.insert(key.to_string(), entry.clone());
+        }
+    }
+    for model in models.iter_mut() {
+        let id = model_str(model, "id");
+        let Some(meta) = meta.get(&id) else {
+            continue;
+        };
+        if model_i64(model, "context_window") == 0 {
+            let loaded = meta
+                .get("loaded_instances")
+                .and_then(Value::as_array)
+                .and_then(|instances| instances.first())
+                .and_then(|instance| instance.get("config"))
+                .and_then(|config| config.get("context_length"))
+                .and_then(value_i64)
+                .unwrap_or(0);
+            if loaded > 0 {
+                set_model_i64(model, "context_window", loaded);
+            } else if let Some(max) = meta.get("max_context_length").and_then(value_i64)
+                && max > 0
+            {
+                set_model_i64(model, "context_window", max);
+            }
+        }
+        if model_str(model, "name") == id {
+            let display = meta
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !display.is_empty() {
+                set_model_str(model, "name", display);
+            }
+        }
+        if !model_vision(model) {
+            let vision = meta
+                .get("capabilities")
+                .and_then(|c| c.get("vision"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            set_model_vision(model, vision);
+        }
+    }
+}
+
+fn enrich_omlx(cfg: &ProbeConfig, models: &mut [Value], timeout: Duration) {
+    let url = format!("{}/models/status", cfg.base_url.trim_end_matches('/'));
+    let Some(body) = fetch_json(cfg, &url, timeout) else {
+        return;
+    };
+    let Some(list) = body.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    let mut meta: HashMap<String, Value> = HashMap::new();
+    for entry in list {
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            meta.insert(id.to_string(), entry.clone());
+        }
+    }
+    for model in models.iter_mut() {
+        let id = model_str(model, "id");
+        let Some(meta) = meta.get(&id) else {
+            continue;
+        };
+        if model_i64(model, "context_window") == 0
+            && let Some(n) = meta.get("max_context_window").and_then(value_i64)
+        {
+            set_model_i64(model, "context_window", n);
+        }
+        if model_i64(model, "default_max_tokens") == 0
+            && let Some(n) = meta.get("max_tokens").and_then(value_i64)
+        {
+            set_model_i64(model, "default_max_tokens", n);
+        }
+    }
+}
+
+fn extract_ollama_context(info: &Value) -> i64 {
+    let Some(obj) = info.as_object() else {
+        return 0;
+    };
+    let mut keys: Vec<&String> = obj
+        .keys()
+        .filter(|key| key.ends_with(".context_length"))
+        .collect();
+    keys.sort();
+    for key in keys {
+        if let Some(n) = obj.get(key).and_then(value_i64) {
+            return n;
+        }
+    }
+    0
+}
+
+fn enrich_ollama(cfg: &ProbeConfig, models: &mut Vec<Value>, timeout: Duration) {
+    let need: Vec<(usize, String)> = models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| model_i64(model, "context_window") == 0)
+        .map(|(idx, model)| (idx, model_str(model, "id")))
+        .collect();
+    if need.is_empty() {
+        return;
+    }
+    let url = format!("{}/api/show", strip_v1_suffix(&cfg.base_url));
+    let headers = request_headers(cfg, true);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, i64, bool)>();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = need.len().min(5);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let need = &need;
+            let next = &next;
+            let url = &url;
+            let headers = &headers;
+            scope.spawn(move || {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if k >= need.len() {
+                        break;
+                    }
+                    let (idx, model_id) = &need[k];
+                    let body = serde_json::to_vec(&serde_json::json!({"model": model_id}))
+                        .unwrap_or_default();
+                    let Some((_, bytes)) =
+                        http_request_threaded("POST", url, headers, Some(body), timeout)
+                    else {
+                        continue;
+                    };
+                    let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    let context_length = parsed
+                        .get("model_info")
+                        .map(extract_ollama_context)
+                        .unwrap_or(0);
+                    let no_tools = parsed
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| {
+                            !caps.is_empty()
+                                && !caps.iter().any(|cap| cap.as_str() == Some("tools"))
+                        });
+                    let _ = tx.send((*idx, context_length, no_tools));
+                }
+            });
+        }
+        drop(tx);
+    });
+    let mut dropped: HashSet<usize> = HashSet::new();
+    for (idx, context_length, no_tools) in rx {
+        if no_tools {
+            dropped.insert(idx);
             continue;
         }
-        out.push(discovered_model(discovered_entry, entry));
+        if context_length > 0
+            && let Some(model) = models.get_mut(idx)
+        {
+            set_model_i64(model, "context_window", context_length);
+        }
     }
-    Some(out)
+    if dropped.is_empty() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(models.len());
+    for (idx, model) in std::mem::take(models).into_iter().enumerate() {
+        if !dropped.contains(&idx) {
+            kept.push(model);
+        }
+    }
+    *models = kept;
+}
+
+// --- Background catalog/discovery revalidation -------------------------------------
+
+fn revalidate_catalog(
+    url: &str,
+    cache_path: &Path,
+    bearer: Option<&str>,
+    timeout: Duration,
+    valid: fn(&Value) -> bool,
+) -> bool {
+    let cached = std::fs::read(cache_path).ok();
+    let etag = cached
+        .as_deref()
+        .filter(|bytes| {
+            serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .is_some_and(|v| valid(&v))
+        })
+        .map(cache_etag);
+    let Some((status, bytes)) = fetch_bytes(url, etag.as_deref(), bearer, timeout) else {
+        return false;
+    };
+    if status != 200 {
+        return false;
+    }
+    let Some(parsed) = serde_json::from_slice::<Value>(&bytes).ok() else {
+        return false;
+    };
+    if !valid(&parsed) {
+        return false;
+    }
+    if cached.as_deref() == Some(bytes.as_slice()) {
+        return false;
+    }
+    let mut warnings = Vec::new();
+    store_cache(cache_path, &bytes, &mut warnings);
+    true
+}
+
+fn revalidate_discovery_jobs(enrich: &EnrichEnv, jobs: &[DiscoveryRefreshJob]) -> bool {
+    let mut changed = false;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|job| {
+                scope.spawn(move || {
+                    let path = discovery_cache_path(enrich, &job.id);
+                    let before: Vec<Value> = std::fs::read(&path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .filter(|value| {
+                            value.get("base_url").and_then(Value::as_str)
+                                == Some(job.raw_base_url.as_str())
+                        })
+                        .and_then(|value| value.get("models").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    match probe_models(
+                        &job.probe,
+                        &job.provider_entry,
+                        enrich.discovery_timeout,
+                    ) {
+                        DiscoverProbe::Models(models) => {
+                            let mutated = models != before;
+                            let mut warnings = Vec::new();
+                            store_discovery_cache(
+                                enrich,
+                                &job.id,
+                                &job.raw_base_url,
+                                Some(&models),
+                                &mut warnings,
+                            );
+                            mutated
+                        }
+                        DiscoverProbe::Failed | DiscoverProbe::Empty => false,
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            if handle.join().unwrap_or(false) {
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Revalidates cached catalogs (Hyper and Catwalk in parallel, with
+/// `If-None-Match` when a cache file exists) and re-probes providers
+/// whose models came from the discovery cache, applying per-type
+/// enrichers. Returns true when any persisted document or discovered
+/// model list changed, so the caller can reload the config and
+/// announce `config_changed`. Failures leave caches untouched.
+pub fn revalidate_refresh_plan(enrich: &EnrichEnv, plan: &RefreshPlan) -> bool {
+    if !enrich.allow_network || !plan.has_work() {
+        return false;
+    }
+    let catalog_enabled = plan.autoupdate && plan.catalog_enabled;
+    let mut catalog_changed = false;
+    let mut discovery_changed = false;
+    std::thread::scope(|scope| {
+        let hyper_cache = enrich.cache_dir.join("hyper.json");
+        let providers_cache = enrich.cache_dir.join("providers.json");
+        let hyper = if catalog_enabled {
+            Some(scope.spawn(move || {
+                let url = format!("{}/api/v1/provider/v3", enrich.hyper_base());
+                revalidate_catalog(
+                    &url,
+                    &hyper_cache,
+                    plan.hyper_bearer.as_deref(),
+                    enrich.catalog_timeout,
+                    valid_hyper,
+                )
+            }))
+        } else {
+            None
+        };
+        let catwalk = if catalog_enabled {
+            Some(scope.spawn(move || {
+                let url = format!("{}/v3/providers", enrich.catalog_base());
+                revalidate_catalog(
+                    &url,
+                    &providers_cache,
+                    None,
+                    enrich.catalog_timeout,
+                    valid_catalog,
+                )
+            }))
+        } else {
+            None
+        };
+        let discovery = if plan.discovery_jobs.is_empty() {
+            None
+        } else {
+            Some(scope.spawn(move || revalidate_discovery_jobs(enrich, &plan.discovery_jobs)))
+        };
+        if let Some(handle) = hyper
+            && handle.join().unwrap_or(false)
+        {
+            catalog_changed = true;
+        }
+        if let Some(handle) = catwalk
+            && handle.join().unwrap_or(false)
+        {
+            catalog_changed = true;
+        }
+        if let Some(handle) = discovery
+            && handle.join().unwrap_or(false)
+        {
+            discovery_changed = true;
+        }
+    });
+    catalog_changed || discovery_changed
 }
 
 fn entry_context_window(entry: &Value) -> i64 {
@@ -2553,6 +3169,92 @@ mod tests {
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
+    struct RouteServer {
+        base: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RouteServer {
+        fn serve<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str) -> String + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let base = format!("http://{}", listener.local_addr().expect("addr"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop2.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 8192];
+                            loop {
+                                let n = stream.read(&mut chunk).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                                let text = String::from_utf8_lossy(&buf);
+                                if let Some(head_end) = text.find("\r\n\r\n") {
+                                    let mut need = 0usize;
+                                    for line in text.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.eq_ignore_ascii_case("content-length")
+                                        {
+                                            need = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                    if buf.len() >= head_end + 4 + need {
+                                        break;
+                                    }
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&buf).to_string();
+                            let path = req
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .to_string();
+                            let body = req
+                                .find("\r\n\r\n")
+                                .map(|i| req[i + 4..].to_string())
+                                .unwrap_or_default();
+                            let resp_body = handler(&path, &body);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            RouteServer {
+                base,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for RouteServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     impl MockServer {
         fn serve_delayed(status: u16, body: String, delay: Duration) -> Self {
             Self::serve_inner(status, body, delay)
@@ -2675,7 +3377,9 @@ mod tests {
         env.catalog_url = Some(server.base.clone());
         // Hyper fetch must not escape to the real network in tests.
         env.hyper_url = Some("http://127.0.0.1:1".to_string());
-        let loaded = load_workspace_config_enriched(
+        // Initial load never blocks on the network: embedded catalog
+        // answers and the refresh plan carries the revalidation work.
+        let (loaded, plan) = load_workspace_config_enriched_with_plan(
             &fx.working,
             Path::new(""),
             &fx.discovery,
@@ -2683,14 +3387,63 @@ mod tests {
             &HashMap::new(),
             true,
         )
-        .expect("fetch load");
+        .expect("initial load");
+        assert!(loaded.value["providers"].get("testai").is_none());
+        assert!(!fx.cache("providers.json").exists());
+        assert!(revalidate_refresh_plan(&env, &plan));
+        let cached = std::fs::read_to_string(fx.cache("providers.json"))
+            .expect("cache file stored after revalidation");
+        assert!(cached.contains("testai"), "{cached}");
+        // The next load serves the persisted catalog.
+        let loaded = load_workspace_config_enriched(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &fx.enrich_env(&[("TESTAI_API_KEY", "sekrit")], false),
+            &HashMap::new(),
+            true,
+        )
+        .expect("cached load");
         assert_eq!(
             provider(&loaded, "testai")["base_url"],
             json!("https://api.testai.example/v1")
         );
-        let cached = std::fs::read_to_string(fx.cache("providers.json"))
-            .expect("cache file stored after fetch");
-        assert!(cached.contains("testai"), "{cached}");
+
+        // Cached catalog revalidation: an unchanged response is a no-op.
+        let (_, plan) = load_workspace_config_enriched_with_plan(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &env,
+            &HashMap::new(),
+            true,
+        )
+        .expect("cached plan");
+        assert!(!revalidate_refresh_plan(&env, &plan));
+
+        // A changed response replaces the persisted cache; the reload
+        // that follows observes the fresh catalog.
+        let updated = MockServer::serve(200, TESTAI_CATALOG.replace("Test AI", "Test AI v2"));
+        let mut fresh_env = fx.enrich_env(&[("TESTAI_API_KEY", "sekrit")], true);
+        fresh_env.catalog_url = Some(updated.base.clone());
+        fresh_env.hyper_url = Some("http://127.0.0.1:1".to_string());
+        let (stale_loaded, plan) = load_workspace_config_enriched_with_plan(
+            &fx.working,
+            Path::new(""),
+            &fx.discovery,
+            &fresh_env,
+            &HashMap::new(),
+            true,
+        )
+        .expect("stale cached load");
+        assert_eq!(
+            provider(&stale_loaded, "testai")["name"],
+            json!("Test AI"),
+            "initial load serves the cached catalog"
+        );
+        assert!(revalidate_refresh_plan(&fresh_env, &plan));
+        let cached = std::fs::read_to_string(fx.cache("providers.json")).expect("cache read");
+        assert!(cached.contains("Test AI v2"), "{cached}");
     }
 
     #[test]
@@ -2854,6 +3607,99 @@ mod tests {
             .filter_map(|m| m["id"].as_str())
             .collect();
         assert_eq!(ids, vec!["m1", "m2"]);
+    }
+
+    #[test]
+    fn config_enrich_discovery_per_type_enrichers_apply_and_cache() {
+        let server = RouteServer::serve(|path, body| match path {
+            "/v1/models" => {
+                r#"{"data":[{"id":"m1","meta":{"n_ctx":0,"n_ctx_train":8192}}]}"#.to_string()
+            }
+            "/model/info" => r#"{"data":[{"model_name":"m1","model_info":{
+                "max_input_tokens":32000,"max_output_tokens":4096,
+                "input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}]}"#
+                .to_string(),
+            "/api/v1/models" => r#"{"models":[{"key":"m1","display_name":"Friendly Model",
+                "max_context_length":1000,
+                "loaded_instances":[{"config":{"context_length":4096}}],
+                "capabilities":{"vision":true}}]}"#
+                .to_string(),
+            "/v1/models/status" => {
+                r#"{"models":[{"id":"m1","max_context_window":65536,"max_tokens":2048}]}"#
+                    .to_string()
+            }
+            "/api/show" => {
+                if body.contains("\"m1\"") {
+                    r#"{"model_info":{"llama.context_length":16384},"capabilities":["tools"]}"#
+                        .to_string()
+                } else {
+                    "{}".to_string()
+                }
+            }
+            _ => "{}".to_string(),
+        });
+        let cases = [
+            ("litellm", 32000, 4096, "m1", false),
+            ("llamacpp", 8192, 0, "m1", false),
+            ("lmstudio", 4096, 0, "Friendly Model", true),
+            ("ollama", 16384, 0, "m1", false),
+            ("omlx", 65536, 2048, "m1", false),
+        ];
+        for (ptype, ctx_window, max_tokens, name, vision) in cases {
+            let fx = fixture(&format!("enrich-{ptype}"));
+            fx.write(
+                &fx.working.join("crush.json"),
+                &format!(
+                    r#"{{"providers":{{"local":{{"type":"{ptype}","base_url":"{}/v1","api_key":"k"}}}}}}"#,
+                    server.base
+                ),
+            );
+            let env = fx.enrich_env(&[], true);
+            let loaded = load_workspace_config_enriched(
+                &fx.working,
+                Path::new(""),
+                &fx.discovery,
+                &env,
+                &HashMap::new(),
+                true,
+            )
+            .expect("enriched discovery load");
+            let models = provider(&loaded, "local")["models"]
+                .as_array()
+                .expect("discovered models");
+            let m1 = models
+                .iter()
+                .find(|m| m["id"] == json!("m1"))
+                .expect("m1 present");
+            assert_eq!(m1["context_window"], json!(ctx_window), "{ptype}: {m1}");
+            assert_eq!(
+                m1["default_max_tokens"],
+                json!(max_tokens),
+                "{ptype}: {m1}"
+            );
+            assert_eq!(m1["name"], json!(name), "{ptype}: {m1}");
+            assert_eq!(m1["capabilities"]["vision"], json!(vision), "{ptype}: {m1}");
+            if ptype == "litellm" {
+                let input = m1["pricing"]["input"].as_f64().expect("input price");
+                let output = m1["pricing"]["output"].as_f64().expect("output price");
+                assert!((input - 1.0).abs() < 1e-6, "{m1}");
+                assert!((output - 2.0).abs() < 1e-6, "{m1}");
+            }
+            let cached: Value = serde_json::from_str(
+                &std::fs::read_to_string(discovery_cache_path(&env, "local"))
+                    .expect("discovery cache written"),
+            )
+            .expect("cache parses");
+            let cached_m1 = cached["models"]
+                .as_array()
+                .and_then(|models| models.iter().find(|m| m["id"] == json!("m1")))
+                .expect("cached m1");
+            assert_eq!(
+                cached_m1["context_window"],
+                json!(ctx_window),
+                "{ptype} cache must store enriched models"
+            );
+        }
     }
 
     #[test]
