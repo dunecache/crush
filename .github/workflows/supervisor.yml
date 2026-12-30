@@ -1,0 +1,76 @@
+name: supervisor
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supervisor-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  supervisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Install Rust stable (minimal)
+        shell: bash
+        run: |
+          command -v rustup >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add clippy
+          cargo --version
+          rustc --version
+          cargo clippy --version
+          version="$(cargo --version | awk '{print $2}')"
+          major="${version%%.*}"
+          minor="${version#*.}"
+          minor="${minor%%.*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 85 ]; }; then
+            echo "::error::Rust ${version} is too old: edition 2024 requires cargo >= 1.85"
+            exit 1
+          fi
+      - name: Cargo test
+        shell: bash
+        run: cargo test --locked --manifest-path supervisor/Cargo.toml
+      - name: Cargo clippy
+        shell: bash
+        run: cargo clippy --locked --manifest-path supervisor/Cargo.toml --all-targets -- -D warnings
+      - name: Migration drift check
+        shell: bash
+        run: diff -r internal/db/migrations supervisor/src/migrations
+      - name: Release build smoke
+        shell: bash
+        run: cargo build --release --locked --manifest-path supervisor/Cargo.toml
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # Cross-vet the embed stub for Windows: the release job's
+      # goreleaser builds compile with -tags=embedsupervisor on every
+      # platform, and the stub (Available()=false; Windows uses the
+      # Go server by design) must typecheck there. Cross-vet from
+      # linux is enough, and no embed files exist on this runner,
+      # which is the point: windows picks embed_stub.go, never the
+      # linux embed files.
+      - name: Windows embedsupervisor vet
+        shell: bash
+        run: GOOS=windows go vet -tags embedsupervisor ./internal/supervisorbin/

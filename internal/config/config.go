@@ -563,7 +563,7 @@ func (o *Options) GetCoreutils() CoreutilsMode {
 // ExperimentalOptions holds unfinished features. Each mirrors an environment
 // variable, which wins over the config value when set.
 type ExperimentalOptions struct {
-	ClientServer       *bool `json:"client_server,omitempty" jsonschema:"description=Run the agent in a background server that the TUI attaches to. Overridden by CRUSH_CLIENT_SERVER.,default=false"`
+	ClientServer       *bool `json:"client_server,omitempty" jsonschema:"description=Run the agent in a background server that the TUI attaches to. On by default off Windows (local in-process mode on Windows); set false to run locally. Overridden by CRUSH_CLIENT_SERVER.,default=true"`
 	ServerReadyTimeout *int  `json:"server_ready_timeout,omitempty" jsonschema:"description=Seconds a client waits for the server to become ready. Overridden by CRUSH_SERVER_READY_TIMEOUT.,example=30"`
 	ServerIdleTimeout  *int  `json:"server_idle_timeout,omitempty" jsonschema:"description=Seconds the server stays alive after its last workspace closes. 0 shuts it down at once. Overridden by CRUSH_SERVER_IDLE_TIMEOUT.,default=60"`
 	ServerDetachGrace  *int  `json:"server_detach_grace,omitempty" jsonschema:"description=Seconds a workspace survives after a client's connection drops. 0 tears it down at once. Overridden by CRUSH_SERVER_DETACH_GRACE.,default=10"`
@@ -1112,6 +1112,7 @@ func allToolNames() []string {
 		"read_mcp_resource",
 		"skill",
 		"execute",
+		"search",
 	}
 }
 
@@ -1205,7 +1206,7 @@ func resolveAllowedTools(allTools []string, disabledTools []string) []string {
 }
 
 func resolveReadOnlyTools(tools []string) []string {
-	readOnlyTools := []string{"glob", "grep", "read"}
+	readOnlyTools := []string{"glob", "grep", "read", "search"}
 	// filter to only include tools that are in allowedtools (include mode)
 	return filterSlice(tools, readOnlyTools, true)
 }
@@ -1220,6 +1221,7 @@ func resolvePlanTools(tools []string) []string {
 		"grep",
 		"question",
 		"read",
+		"search",
 	}
 	return filterSlice(tools, planTools, true)
 }

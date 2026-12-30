@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	stdpath "path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/crush/internal/config"
@@ -29,6 +31,29 @@ type Client struct {
 	network  string
 	addr     string
 	clientID string
+	// token is the TCP bearer token resolved at construction from
+	// CRUSH_SUPERVISOR_TOKEN (or CRUSH_SUPERVISOR_TOKEN_FILE); empty
+	// means no authentication (unix sockets, tokenless loopback).
+	token string
+}
+
+// supervisorToken resolves the TCP bearer token: the
+// CRUSH_SUPERVISOR_TOKEN env var first, then the file named by
+// CRUSH_SUPERVISOR_TOKEN_FILE. Whitespace is trimmed; unreadable or
+// empty sources resolve to no token.
+func supervisorToken() string {
+	if v := strings.TrimSpace(os.Getenv("CRUSH_SUPERVISOR_TOKEN")); v != "" {
+		return v
+	}
+	path := strings.TrimSpace(os.Getenv("CRUSH_SUPERVISOR_TOKEN_FILE"))
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // DefaultClient creates a new [Client] connected to the default server address.
@@ -48,6 +73,7 @@ func NewClient(path, network, address string) (*Client, error) {
 	c.network = network
 	c.addr = address
 	c.clientID = uuid.New().String()
+	c.token = supervisorToken()
 	p := &http.Protocols{}
 	p.SetHTTP1(true)
 	p.SetUnencryptedHTTP2(true)
@@ -287,6 +313,12 @@ func (c *Client) buildReq(ctx context.Context, method, url string, body io.Reade
 
 	for k, v := range headers {
 		r.Header[http.CanonicalHeaderKey(k)] = v
+	}
+
+	// TCP bearer auth: attach the supervisor token when configured
+	// (never on unix/npipe, where the server does not consult it).
+	if c.token != "" && c.network != "unix" && c.network != "npipe" && r.Header.Get("Authorization") == "" {
+		r.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
 	r.URL.Scheme = "http"

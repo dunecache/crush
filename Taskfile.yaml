@@ -38,6 +38,59 @@ tasks:
     env:
       GOEXPERIMENT: null
 
+  supervisor:build:
+    desc: Build the Rust supervisor (release, locked) and stage it in dist/
+    cmds:
+      - |
+        set -e
+        GOOS=$(go env GOOS)
+        GOARCH=$(go env GOARCH)
+        case "$GOOS/$GOARCH" in
+          linux/amd64) TRIPLE=x86_64-unknown-linux-gnu ;;
+          linux/arm64) TRIPLE=aarch64-unknown-linux-gnu ;;
+          *) echo "supervisor:build: no embed target for $GOOS/$GOARCH; skipping cargo build"; exit 0 ;;
+        esac
+        if command -v rustup >/dev/null 2>&1; then
+          rustup target add "$TRIPLE"
+        fi
+        scripts/build-supervisor.sh "$TRIPLE"
+    sources:
+      - supervisor/src/**/*.rs
+      - supervisor/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+    generates:
+      - dist/crush-supervisor
+
+  build:embedded:
+    desc: Build crush with the Rust supervisor embedded (Linux; plain build elsewhere)
+    deps: [supervisor:build]
+    env:
+      GOFLAGS: "-tags=embedsupervisor"
+    vars:
+      LDFLAGS: '-s -w -buildid= {{if .VERSION}}-X github.com/charmbracelet/crush/internal/version.Version={{.VERSION}}{{end}}'
+      ARCH:
+        sh: go env GOARCH
+    cmds:
+      - |
+        set -e
+        if [ "$(go env GOOS)" = "linux" ]; then
+          cp dist/crush-supervisor "internal/supervisorbin/crush-supervisor_linux_{{.ARCH}}"
+        fi
+        go build -trimpath -buildvcs=false -ldflags="{{.LDFLAGS}}" .
+    sources:
+      - ./**/*.go
+      - go.mod
+      - internal/agent/**/*.md
+      - internal/agent/**/*.md.tpl
+      - internal/agent/hyper/provider.json
+      - supervisor/src/**/*.rs
+      - supervisor/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+    generates:
+      - crush{{exeExt}}
+
   build:
     desc: Run build
     vars:

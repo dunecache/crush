@@ -2,11 +2,52 @@ package cmd
 
 import (
 	"bytes"
+	"os"
 	"testing"
 
+	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/stretchr/testify/require"
 )
+
+// TestSupervisorConfigFileMode pins the step-1b cutover switch:
+// CRUSH_SUPERVISOR_CONFIG_FILE uses strconv.ParseBool semantics on
+// both sides (Go gate here, Rust loader in the supervisor), and
+// the default — unset, empty, or unparseable — is now file mode;
+// only an explicit false restores snapshot mode.
+func TestSupervisorConfigFileMode(t *testing.T) {
+	// Not parallel: it sets the env var the helper reads.
+	for _, tt := range []struct {
+		value string
+		want  bool
+	}{
+		{"", true},
+		{"0", false},
+		{"false", false},
+		{"False", false},
+		{"FALSE", false},
+		{"f", false},
+		{"F", false},
+		{"bogus", true},
+		{"1", true},
+		{"true", true},
+		{"True", true},
+		{"TRUE", true},
+		{"t", true},
+		{"T", true},
+	} {
+		t.Setenv("CRUSH_SUPERVISOR_CONFIG_FILE", tt.value)
+		require.Equal(t, tt.want, supervisorConfigFileMode(), "value %q", tt.value)
+	}
+
+	// Unset entirely defaults to file mode.
+	if old, ok := os.LookupEnv("CRUSH_SUPERVISOR_CONFIG_FILE"); ok {
+		t.Cleanup(func() { os.Setenv("CRUSH_SUPERVISOR_CONFIG_FILE", old) })
+	}
+	os.Unsetenv("CRUSH_SUPERVISOR_CONFIG_FILE")
+	defer os.Unsetenv("CRUSH_SUPERVISOR_CONFIG_FILE")
+	require.True(t, supervisorConfigFileMode(), "unset must default to file mode")
+}
 
 func TestHasTerminal(t *testing.T) {
 	t.Parallel()
@@ -65,4 +106,26 @@ func TestWarnPermissionMode(t *testing.T) {
 			require.Equal(t, tt.wantSysadmin, bytes.Contains(out.Bytes(), []byte(sysadminModeWarning)), out.String())
 		})
 	}
+}
+
+// TestShouldEnableMetrics_NilConfigHonorsEnvOptOuts guards the env
+// opt-outs applying before the nil-config branch: a nil config must
+// not re-enable metrics the user explicitly disabled.
+func TestShouldEnableMetrics_NilConfigHonorsEnvOptOuts(t *testing.T) {
+	// Not parallel: it sets env vars the helper reads.
+	t.Setenv("CRUSH_DISABLE_METRICS", "")
+	t.Setenv("DO_NOT_TRACK", "")
+	require.True(t, shouldEnableMetrics(nil), "no opt-out means metrics on")
+
+	t.Setenv("CRUSH_DISABLE_METRICS", "1")
+	require.False(t, shouldEnableMetrics(nil), "CRUSH_DISABLE_METRICS disables with nil config")
+	t.Setenv("CRUSH_DISABLE_METRICS", "")
+
+	t.Setenv("DO_NOT_TRACK", "true")
+	require.False(t, shouldEnableMetrics(nil), "DO_NOT_TRACK disables with nil config")
+	t.Setenv("DO_NOT_TRACK", "")
+
+	require.False(t, shouldEnableMetrics(&config.Config{Options: &config.Options{DisableMetrics: true}}),
+		"config opt-out still applies")
+	require.True(t, shouldEnableMetrics(&config.Config{}), "nil Options must not panic")
 }
