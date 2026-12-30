@@ -18,8 +18,9 @@ OpenAI, OpenAI Responses, and AWS Bedrock InvokeModel clients have
 landed (OpenRouter/Vercel serve through the OpenAI-compatible client
 with gateway default bases). Thought signatures are carried and
 replayed (Google `thoughtSignature` verbatim on the next part,
-Anthropic thinking blocks with signature); the Bedrock
-profile/SSO/IMDS chain remains a follow-up (see limitations).
+Anthropic thinking blocks with signature); Bedrock profile/SSO/IMDS
+resolution landed (web-identity and assume-role residuals are listed
+below).
 CI (`supervisor` cargo/clippy + migration-drift workflow) and release
 packaging (sibling `crush-supervisor` assets + Linux embedded
 supervisor) have landed — packaging
@@ -202,32 +203,23 @@ Known limitations / follow-ons (honest status):
   `/proc` polling gated on tracked shell/prompt activity, publishing
   the Go `Event{active, touch_pending, ctrl_l_redraw}` shape over
   SSE; the Go TUI does not consume the events yet); direct shell
-  **`gpg` interception** (step 3b — a `BASH_ENV` function shim in
-  supervisor-spawned shells implementing Go's `ShouldIntercept`
-  conditions: credential ops run the `__pinentry-gpg` relay as a
-  plain function-tail command (no `exec` — compound commands
-  continue and EXIT traps fire, as under Go's middleware), misses
-  run plain gpg; the shim unsets `BASH_ENV` after sourcing so
-  descendant bashes do not re-source it, and `gpg2` conveys its
-  argv0 to the relay for `LookPath` parity. Deviations:
-  absolute-path `gpg` and `sh`-resolved shells bypass the shim;
-  `command -v`/`type gpg` report the function; explicit
-  `command gpg` bypasses the function (bash semantics); env-prefix
-  assignments (`GNUPGHOME=… gpg`) reach gpg/relay via bash's native
-  prefix export (test-pinned)); and the
+  **`gpg`/`gpg2` interception** (step 3b — credential operations
+  use the process-global runner and configured
+  `pinentry_cache_timeout`: standalone literal commands run
+  in-process; compound commands use private PATH shims that relay
+  to the same host runner. Git's `gpg.program` wrapper remains
+  separate and zero-cache; explicit caller-managed
+  passphrase/pinentry options and non-credential operations stay
+  plain; literal explicit paths in compound commands are rewritten
+  to the same shim without changing argv). The
   **`pinentry_cache_timeout` consumer** (#126 closes with this PR's
-  merge: the credential cache lives server-side in the pinentry
-  socket host with the configured TTL, keyed on the relay-conveyed
-  status cache key (fingerprint‖key_id‖holder, Go parity —
-  never the `-u` display fallback; empty status key never caches);
-  consulted pre-prompt, populated on prompt answer (Go populates
-  on gpg-accept instead — a rejected secret can sit in the host
-  cache until the relay's retry-forget or TTL expiry), forgotten
-  on retry/rejection, cancelled never cached; the relay keeps
-  Go's zero-TTL wrapper parity). Queued next: the Go-side
-  deletions for steps 0–3 (Go config loader/enrichment, Go pinentry
-  watcher + in-process interception middleware, replaced by the
-  Rust supervisor paths above) and Go TUI consumption of the
+  merge: the credential cache lives in the long-lived host runner
+  with the configured TTL, keyed on the relay-conveyed status cache
+  key (fingerprint‖key_id‖holder, Go parity — never the `-u`
+  display fallback; empty status key never caches)). Queued next:
+  the Go-side deletions for steps 0–3 (Go config loader/enrichment,
+  Go pinentry watcher + in-process interception middleware, replaced
+  by the Rust supervisor paths above) and Go TUI consumption of the
   watcher events. **D4**: the
   zero-subscriber `ErrNoPrompter` gate counts live SSE subscribers
   on the workspace broker, whereas Go counts fan-in subscribers
@@ -303,18 +295,22 @@ Known limitations / follow-ons (honest status):
   silent stub, never a turn stop); tool calls run in the session's
   directory (the DB session `directory`, falling back to the
   workspace base) with per-agent filtering (subagent tool sets
-  landed in P5; the `question` non-interactive/subagent stripping
-  is still deferred); no LSP
+  landed in P5; `question` is stripped for headless and subagent
+  runs, and `subagent` cannot delegate recursively); no LSP
   diagnostics, filetracker, or history side effects are produced
   (in-memory read-tracking only enforces must-read-before-write/
   edit); skill discovery comes from the creation-time config
   snapshot (skills added/removed after workspace creation are not
   discovered), but a discovered skill's file content is re-read
-  fresh at call time; builtin `crush://` skills are unavailable; the edit
-  tool's whitespace fallback is a bounded port (exact-match paths
-  are faithful; the fallback does whole-line matching with Go's
-  indentation adaptation within bounded scans). Go's auto-continue
-  nudge for premature `end_turn` turns is not ported.
+  fresh at call time; builtin `crush://` skills are embedded and
+  readable via `skill` and virtual `read`; the edit tool's
+  whitespace fallback is a bounded port (exact-match paths are
+  faithful; the fallback does whole-line matching with Go's
+  indentation adaptation within bounded scans). Interactive
+  top-level turns now auto-continue short premature `end_turn`
+  narration after tool work or a continuation prompt (at most two
+  hidden nudges; when work is already queued, the nudge is appended
+  behind it without duplicating the run terminal).
 - Subagents + lifecycle + compaction landed in P5: the native
   `subagent` tool (read default / write / custom variants, sync and
   detached dispatch with parent-wake reports, `sessionID` resume,

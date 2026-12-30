@@ -41,6 +41,45 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go `statusCaptureLimit` (`gpg.go:350`).
 const STATUS_CAPTURE_LIMIT: usize = 8192;
 
+/// Go `ShouldIntercept`: only direct GPG credential operations without their
+/// own pinentry management are routed through the production cache.
+pub fn should_intercept(args: &[String]) -> bool {
+    let Some(binary) = args.first() else {
+        return false;
+    };
+    if !["gpg", "gpg2"].iter().any(|name| {
+        Path::new(binary)
+            .file_name()
+            .is_some_and(|file| file == *name)
+    }) {
+        return false;
+    }
+    if args.iter().skip(1).any(|arg| {
+        arg.starts_with("--passphrase")
+            || arg == "--pinentry-mode"
+            || arg.starts_with("--pinentry-mode=")
+    }) {
+        return false;
+    }
+    args.iter().skip(1).any(|arg| {
+        if arg.starts_with("--") {
+            matches!(
+                arg.as_str(),
+                "--sign"
+                    | "--clearsign"
+                    | "--clear-sign"
+                    | "--detach-sign"
+                    | "--decrypt"
+                    | "--symmetric"
+            )
+        } else if let Some(short) = arg.strip_prefix('-') {
+            short.chars().any(|ch| matches!(ch, 's' | 'b' | 'c' | 'd'))
+        } else {
+            false
+        }
+    })
+}
+
 /// How collecting a credential failed, mirroring Go's prompt returns:
 /// `(secret, nil)`, `ErrCancelled`, `ErrNoPrompter`, or any other
 /// error (context death, socket failure). The `Message` variant
@@ -161,7 +200,47 @@ struct SocketRequest<'a> {
 /// Server-side decode of [`SocketRequest`].
 #[derive(Deserialize)]
 struct SocketRequestWire {
-    request: PinentryPromptRequest,
+    #[serde(default)]
+    request: Option<PinentryPromptRequest>,
+    #[serde(default)]
+    direct: Option<DirectGpgRequest>,
+}
+
+/// Internal shell-shim RPC: GPG runs in the host so compound commands
+/// share the same credential cache as standalone commands. The Git helper
+/// keeps its separate, zero-cache prompt protocol above.
+#[derive(Serialize, Deserialize)]
+struct DirectGpgRequest {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    dir: String,
+    #[serde(default, with = "base64_bytes")]
+    stdin: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DirectGpgResponse {
+    code: i32,
+    #[serde(default, with = "base64_bytes")]
+    stdout: Vec<u8>,
+    #[serde(default, with = "base64_bytes")]
+    stderr: Vec<u8>,
+    #[serde(default)]
+    error: String,
+}
+
+mod base64_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        STANDARD.decode(value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// JSON the host sends back (`server.go:24-28`).
@@ -366,9 +445,12 @@ pub enum StdinSource {
 
 /// Where a finished attempt's captured output is replayed (Go
 /// `attemptIO.replay`, deferred to the end of `Run`).
+#[derive(Clone)]
 pub enum OutputSink {
     /// Append to an in-memory buffer (tests).
     Memory(Arc<Mutex<Vec<u8>>>),
+    /// Append to the shell's capped stream buffer.
+    Capped(Arc<crate::capped_buffer::CappedBuffer>),
     /// This process's stdout.
     Stdout,
     /// This process's stderr.
@@ -384,6 +466,7 @@ impl OutputSink {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend_from_slice(bytes);
             }
+            OutputSink::Capped(buf) => buf.write(bytes),
             OutputSink::Stdout => {
                 let _ = std::io::stdout().lock().write_all(bytes);
             }
@@ -569,12 +652,14 @@ impl Runner {
         }
         let bin = match &self.gpg_path {
             Some(path) => PathBuf::from(path),
-            None => look_path(&opts.args[0], &env_path(&opts.env)).ok_or_else(|| {
-                RunnerError::Message(format!(
-                    "exec: {:?}: executable file not found in $PATH",
-                    opts.args[0]
-                ))
-            })?,
+            None => {
+                look_path_in(&opts.args[0], &env_path(&opts.env), &opts.dir).ok_or_else(|| {
+                    RunnerError::Message(format!(
+                        "exec: {:?}: executable file not found in $PATH",
+                        opts.args[0]
+                    ))
+                })?
+            }
         };
         let spool = spool_stdin(&opts.stdin).await?;
         let mut io = AttemptIo {
@@ -744,12 +829,6 @@ impl Runner {
             }
         }
         let kind = classify_kind(status_raw);
-        // Go cache identity comes from the status lines alone
-        // (`status.cacheKey()`, `gpg.go:394-397`); the `-u` fallback
-        // below folds into the DISPLAY key only and must not become
-        // the cache key. Convey the status key to the socket host
-        // so its cache keys match Go's.
-        let status_cache_key = cache_key(&key);
         let mut req_key = key;
         // Security keys report no key ID in the status output, so
         // fall back to the key the caller asked to sign with.
@@ -763,7 +842,6 @@ impl Runner {
             kind: kind.to_string(),
             retry_count: (attempt - 1) as i64,
             error: last_err.map(|e| e.to_string()).unwrap_or_default(),
-            cache_key: status_cache_key,
         };
         match &self.prompter {
             None => Err(PromptError::NoPrompter),
@@ -901,19 +979,23 @@ fn is_executable_file(path: &Path) -> bool {
 /// containing `/` is used directly; otherwise PATH entries are
 /// searched (empty/relative entries resolve against the cwd).
 fn look_path(name: &str, path_env: &str) -> Option<PathBuf> {
+    look_path_in(name, path_env, &std::env::current_dir().ok()?)
+}
+
+fn look_path_in(name: &str, path_env: &str, cwd: &Path) -> Option<PathBuf> {
     if name.contains('/') {
-        let path = PathBuf::from(name);
+        let path = cwd.join(name);
         return is_executable_file(&path).then_some(path);
     }
     for entry in path_env.split(':') {
         let candidate = if entry.is_empty() || entry == "." {
-            std::env::current_dir().ok()?.join(name)
+            cwd.join(name)
         } else {
             let dir = Path::new(entry);
             if dir.is_absolute() {
                 dir.join(name)
             } else {
-                std::env::current_dir().ok()?.join(dir).join(name)
+                cwd.join(dir).join(name)
             }
         };
         if is_executable_file(&candidate) {
@@ -1404,6 +1486,34 @@ pub fn write_gpg_wrapper(executable: &Path) -> std::io::Result<(PathBuf, PathBuf
     Ok((path, dir))
 }
 
+/// The shell's compound-command shims keep direct GPG inside the host
+/// process, so the production credential cache is shared with standalone
+/// commands and Git's separate wrapper remains zero-cache.
+#[cfg(unix)]
+fn write_direct_gpg_shims(executable: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    for name in ["gpg", "gpg2", "gpg-path"] {
+        let forwarded = if name == "gpg-path" { "\"$@\"" } else { name };
+        let script = if name == "gpg-path" {
+            format!(
+                "#!/bin/sh\nexport CRUSH_PINENTRY_SHIM_DIR={}\nexec {} __pinentry-gpg-direct {forwarded}\n",
+                shell_quote(&dir.to_string_lossy()),
+                shell_quote(&executable.to_string_lossy()),
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nexport CRUSH_PINENTRY_SHIM_DIR={}\nexec {} __pinentry-gpg-direct {forwarded} \"$@\"\n",
+                shell_quote(&dir.to_string_lossy()),
+                shell_quote(&executable.to_string_lossy()),
+            )
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, script)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 /// Non-Unix stub: no POSIX shell wrapper (Go disables on Windows).
 #[cfg(not(unix))]
 pub fn write_gpg_wrapper(_executable: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
@@ -1421,17 +1531,8 @@ pub struct PinentryIntegration {
     socket_dir: PathBuf,
     socket_path: PathBuf,
     wrapper_path: PathBuf,
-    gpg_shim_path: PathBuf,
     cache_timeout: Duration,
-    /// Server-side credential cache (the single cross-call
-    /// authority, spec ruling for #126): the wrapper relay is a
-    /// per-invocation process with a zero-TTL `Runner` cache (Go
-    /// wrapper parity, `pinentry_gpg.go:47-49`), so the TTL from
-    /// `pinentry_cache_timeout` is consumed here in the long-lived
-    /// host — mirroring Go, where the cache lives in the long-lived
-    /// in-process runner feeding the shell middleware. Disabled
-    /// when `cache_timeout` is zero (Go nil-cache parity).
-    cache: Arc<PassphraseCache>,
+    runner: Arc<Runner>,
     shutdown: CancellationToken,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1441,88 +1542,9 @@ impl std::fmt::Debug for PinentryIntegration {
         f.debug_struct("PinentryIntegration")
             .field("socket_path", &self.socket_path)
             .field("wrapper_path", &self.wrapper_path)
-            .field("gpg_shim_path", &self.gpg_shim_path)
             .field("cache_timeout", &self.cache_timeout)
             .finish_non_exhaustive()
     }
-}
-
-/// Shell function-shim script sourced via `BASH_ENV` in
-/// supervisor-spawned shells (the Rust real-bash seam for Go's
-/// in-process `gpgHandler` middleware, `internal/shell/gpg.go`).
-/// Implements Go's `ShouldIntercept`/`hasCredentialOperation`
-/// (`gpg.go:515-563`) in POSIX shell: credential operations without
-/// their own pinentry management run the `__pinentry-gpg` relay
-/// with verbatim argv; everything else falls through to
-/// `command gpg` (plain exec, byte-identical argv/exit/stderr).
-/// The relay runs WITHOUT `exec` (plain function-tail command), so
-/// the calling shell survives: compound commands continue and EXIT
-/// traps fire, exactly as under Go's middleware, which returns an
-/// exit status to the script (`gpg.go:39-56`). The script ends by
-/// unsetting `BASH_ENV`: the functions stay defined in this shell,
-/// but descendant non-interactive bashes no longer re-source the
-/// shim (Go's middleware cannot see child processes either,
-/// `run.go:368-373`), and `BASH_ENV` does not leak into the child
-/// environment. `__CRUSH_EXE__` is replaced with the shell-quoted
-/// supervisor binary path.
-#[cfg(unix)]
-const GPG_SHIM_SCRIPT: &str = r#"# Crush integrated-pinentry gpg interception shim, sourced via
-# BASH_ENV in supervisor-spawned shells. Mirrors Go's
-# pinentry.ShouldIntercept/hasCredentialOperation (gpg.go:515-563):
-# credential ops without own pinentry management run the
-# __pinentry-gpg relay; everything else runs plain gpg.
-__crush_gpg_cred_op() {
-  local a rest ch cred=0
-  for a in "$@"; do
-    case "$a" in
-      --passphrase*|--pinentry-mode|--pinentry-mode=*) return 1 ;;
-    esac
-    case "$a" in
-      --sign|--clearsign|--clear-sign|--detach-sign|--decrypt|--symmetric)
-        cred=1 ;;
-      -[!-]*)
-        rest=${a#-}
-        while [ -n "$rest" ]; do
-          ch=${rest%"${rest#?}"}
-          case "$ch" in
-            s|b|c|d) cred=1; break ;;
-          esac
-          rest=${rest#?}
-        done
-        ;;
-    esac
-  done
-  [ "$cred" = 1 ]
-}
-gpg() {
-  if __crush_gpg_cred_op "$@"; then
-    __CRUSH_EXE__ __pinentry-gpg "$@"
-    return $?
-  fi
-  command gpg "$@"
-}
-gpg2() {
-  if __crush_gpg_cred_op "$@"; then
-    CRUSH_GPG_ARGV0=gpg2 __CRUSH_EXE__ __pinentry-gpg "$@"
-    return $?
-  fi
-  command gpg2 "$@"
-}
-# Functions stay defined in this shell; BASH_ENV must not leak to
-# descendant shells (they would re-source the shim) or child env.
-unset BASH_ENV
-"#;
-
-/// Writes the `gpg`/`gpg2` BASH_ENV function shim (see
-/// [`GPG_SHIM_SCRIPT`]) to `path` with mode `0644` (sourced, never
-/// exec'd; the enclosing `0700` temp dir restricts access).
-#[cfg(unix)]
-fn write_gpg_shim(path: &Path, executable: &Path) -> std::io::Result<()> {
-    let script =
-        GPG_SHIM_SCRIPT.replace("__CRUSH_EXE__", &shell_quote(&executable.to_string_lossy()));
-    std::fs::write(path, script)?;
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
 }
 
 static GLOBAL_INTEGRATION: Mutex<Option<Arc<PinentryIntegration>>> = Mutex::new(None);
@@ -1539,9 +1561,15 @@ pub fn global_integration() -> Option<Arc<PinentryIntegration>> {
 /// Installs/clears the process-global integration (server startup
 /// and shutdown).
 pub fn set_global_integration(integration: Option<Arc<PinentryIntegration>>) {
-    *GLOBAL_INTEGRATION
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = integration;
+    let previous = std::mem::replace(
+        &mut *GLOBAL_INTEGRATION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        integration,
+    );
+    if let Some(previous) = previous {
+        previous.runner.clear_cache();
+    }
 }
 
 impl PinentryIntegration {
@@ -1559,12 +1587,10 @@ impl PinentryIntegration {
         prompt_timeout: Duration,
     ) -> std::io::Result<Arc<Self>> {
         let (wrapper_path, wrapper_dir) = write_gpg_wrapper(executable)?;
-        let gpg_shim_path = wrapper_dir.join("gpg-shim.sh");
-        if let Err(e) = write_gpg_shim(&gpg_shim_path, executable) {
+        if let Err(e) = write_direct_gpg_shims(executable, &wrapper_dir) {
             let _ = std::fs::remove_dir_all(&wrapper_dir);
             return Err(e);
         }
-        let cache = Arc::new(PassphraseCache::new(cache_timeout));
         let socket_dir = match make_temp_dir_0700("crush-pinentry-sock-") {
             Ok(dir) => dir,
             Err(e) => {
@@ -1592,9 +1618,25 @@ impl PinentryIntegration {
             }
         }
         let shutdown = CancellationToken::new();
+        let prompt_provider = provider.clone();
+        let prompt_timeout_for_runner = prompt_timeout;
+        let runner = Arc::new(Runner::with_prompter(
+            Some(Arc::new(move |req, token| {
+                let services = prompt_provider();
+                Box::pin(async move {
+                    let prompt = prompt_via_services(&services, req, &token);
+                    match tokio::time::timeout(prompt_timeout_for_runner, prompt).await {
+                        Ok(result) => result,
+                        Err(_) => Err(PromptError::Message(CONTEXT_CANCELLED_MESSAGE.to_string())),
+                    }
+                })
+            })),
+            cache_timeout,
+        ));
         let accept_task = {
             let shutdown = shutdown.clone();
-            let cache = cache.clone();
+            let runner = runner.clone();
+            let shim_dir = wrapper_dir.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1604,9 +1646,10 @@ impl PinentryIntegration {
                             Ok((stream, _)) => {
                                 let provider = provider.clone();
                                 let conn_shutdown = shutdown.clone();
-                                let conn_cache = cache.clone();
+                                let runner = runner.clone();
+                                let shim_dir = shim_dir.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, provider, prompt_timeout, conn_shutdown, conn_cache).await;
+                                    handle_connection(stream, provider, prompt_timeout, conn_shutdown, runner, shim_dir).await;
                                 });
                             }
                             Err(_) => break,
@@ -1620,9 +1663,8 @@ impl PinentryIntegration {
             socket_dir,
             socket_path,
             wrapper_path,
-            gpg_shim_path,
             cache_timeout,
-            cache,
+            runner,
             shutdown,
             accept_task: Mutex::new(Some(accept_task)),
         }))
@@ -1652,16 +1694,22 @@ impl PinentryIntegration {
         &self.wrapper_path
     }
 
-    /// BASH_ENV function-shim path for direct shell `gpg`
-    /// interception (see [`GPG_SHIM_SCRIPT`]).
-    pub fn gpg_shim_path(&self) -> &Path {
-        &self.gpg_shim_path
+    /// Directory containing the direct `gpg`/`gpg2` PATH shims.
+    pub fn shim_dir(&self) -> &Path {
+        &self.wrapper_dir
     }
 
     /// Configured credential-cache TTL (snapshot
     /// `pinentry_cache_timeout`; zero disables).
     pub fn cache_timeout(&self) -> Duration {
         self.cache_timeout
+    }
+
+    /// In-process runner used for direct shell GPG commands. Unlike the
+    /// hidden Git wrapper (a separate process), this shares the production
+    /// cache across commands and clears it when the integration is disabled.
+    pub fn runner(&self) -> &Runner {
+        &self.runner
     }
 
     /// Environment redirecting git's gpg program to the wrapper for
@@ -1686,9 +1734,7 @@ impl PinentryIntegration {
     /// untracked; in-flight prompts end via their token, a child of
     /// the shutdown token.
     pub fn shutdown(&self) {
-        // Go `DisableIntegration` zeroes cached credentials on
-        // teardown (`integration.go:51-59` via `ClearCache`).
-        self.cache.clear();
+        self.runner.clear_cache();
         self.shutdown.cancel();
         if let Some(task) = self
             .accept_task
@@ -1715,20 +1761,14 @@ impl Drop for PinentryIntegration {
 /// The wrapper sends nothing after its request, so the read side
 /// only returns at hangup — that cancels the prompt (Go's watcher
 /// goroutine), never resolving it with a fabricated answer.
-///
-/// Server-side credential cache (#126): consulted before prompting
-/// (attempt-1 / `retry_count == 0` requests only, Go
-/// `collectCredential` parity) and populated on a successful prompt
-/// answer; a retry request proves the previous secret was rejected
-/// by gpg, so its entry is forgotten first (Go `Runner.Run`
-/// forget-on-reject parity). Cancelled prompts never populate.
 #[cfg(unix)]
 async fn handle_connection(
     stream: UnixStream,
     provider: ServicesProvider,
     prompt_timeout: Duration,
     shutdown: CancellationToken,
-    cache: Arc<PassphraseCache>,
+    runner: Arc<Runner>,
+    shim_dir: PathBuf,
 ) {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(read_half);
@@ -1742,34 +1782,10 @@ async fn handle_connection(
         Err(_) => return,
     };
 
-    // Cache identity is the relay-conveyed status key (Go
-    // `status.cacheKey()`), NOT the request's display key with its
-    // `-u` fallback folded in; empty means gpg status named no key
-    // and Go would never cache (set/get on "" are no-ops there).
-    let cache_key_str = wire.request.cache_key.clone();
-    if wire.request.retry_count > 0 {
-        if !cache_key_str.is_empty() {
-            cache.forget(&cache_key_str);
-        }
-    } else if !cache_key_str.is_empty()
-        && let Some(cached_secret) = cache.get(&cache_key_str)
-    {
-        let resp = SocketResponse {
-            secret: cached_secret,
-            cancelled: false,
-            error: String::new(),
-        };
-        let mut out = serde_json::to_string(&resp).expect("socket response serializes");
-        out.push('\n');
-        let _ = write_half.write_all(out.as_bytes()).await;
-        let _ = write_half.shutdown().await;
-        return;
-    }
-
     // Child of server shutdown: cancelling the server token cancels
     // every in-flight prompt, exactly like Go's ctx tree.
     let token = shutdown.child();
-    {
+    if wire.request.is_some() {
         let timer = token.clone();
         tokio::spawn(async move {
             tokio::time::sleep(prompt_timeout).await;
@@ -1793,25 +1809,22 @@ async fn handle_connection(
         });
     }
 
+    if let Some(direct) = wire.direct {
+        let response = run_direct_gpg_host(&runner, direct, &shim_dir, &token).await;
+        let mut out = serde_json::to_string(&response).expect("direct GPG response serializes");
+        out.push('\n');
+        let _ = write_half.write_all(out.as_bytes()).await;
+        let _ = write_half.shutdown().await;
+        return;
+    }
+    let Some(request) = wire.request else { return };
     let services = provider();
-    // The conveyed cache key is Rust relay↔host plumbing, not part
-    // of the published prompt (Go's wire has no such field): strip
-    // it before the request reaches the prompt service/SSE.
-    let mut request = wire.request;
-    request.cache_key.clear();
     let resp = match prompt_via_services(&services, request, &token).await {
-        Ok(secret) => {
-            // Populate before answering (cancelled/error outcomes
-            // below never reach this arm, so cancelled is never
-            // cached); the next attempt-1 request for this key is
-            // served from cache without prompting.
-            cache.set(&cache_key_str, &secret);
-            SocketResponse {
-                secret,
-                cancelled: false,
-                error: String::new(),
-            }
-        }
+        Ok(secret) => SocketResponse {
+            secret,
+            cancelled: false,
+            error: String::new(),
+        },
         Err(PromptError::Cancelled) => SocketResponse {
             secret: String::new(),
             cancelled: true,
@@ -1834,6 +1847,185 @@ async fn handle_connection(
     let _ = write_half.shutdown().await;
 }
 
+/// Removes only our own shim directory; empty and relative PATH entries
+/// remain meaningful and user-provided executable paths stay untouched.
+#[cfg(unix)]
+fn without_shim(path: &str, shim_dir: &Path) -> String {
+    path.split(':')
+        .filter(|entry| Path::new(entry) != shim_dir)
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[cfg(unix)]
+fn direct_env_without_shim(env: &mut Vec<(String, String)>, shim_dir: &Path) {
+    env.retain(|(key, _)| key != "CRUSH_PINENTRY_SHIM_DIR");
+    for (key, value) in env {
+        if key == "PATH" {
+            *value = without_shim(value, shim_dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_direct_gpg_host(
+    runner: &Runner,
+    mut request: DirectGpgRequest,
+    shim_dir: &Path,
+    token: &CancellationToken,
+) -> DirectGpgResponse {
+    if !should_intercept(&request.args) {
+        return DirectGpgResponse {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            error: "pinentry: invalid direct GPG command".to_string(),
+        };
+    }
+    direct_env_without_shim(&mut request.env, shim_dir);
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let result = runner
+        .run(
+            token,
+            RunOptions {
+                args: request.args,
+                env: request.env,
+                dir: PathBuf::from(request.dir),
+                stdin: StdinSource::Bytes(request.stdin),
+                stdout: OutputSink::Memory(stdout.clone()),
+                stderr: OutputSink::Memory(stderr.clone()),
+            },
+        )
+        .await;
+    let (code, error) = match result {
+        Ok(()) => (0, String::new()),
+        Err(RunnerError::Cancelled) => (2, String::new()),
+        Err(RunnerError::Exit { code, .. }) => (code, String::new()),
+        Err(RunnerError::Message(message)) => (1, message),
+    };
+    DirectGpgResponse {
+        code,
+        stdout: std::mem::take(
+            &mut *stdout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        ),
+        stderr: std::mem::take(
+            &mut *stderr
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        ),
+        error,
+    }
+}
+
+/// Hidden direct-shell shim: credential operations go through the host
+/// runner; non-credential and caller-managed invocations stay plain.
+#[cfg(unix)]
+pub async fn run_direct_gpg(
+    args: Vec<String>,
+    socket: Option<PathBuf>,
+    mut env: Vec<(String, String)>,
+    stdin: StdinSource,
+    stdout: OutputSink,
+    stderr: OutputSink,
+    token: &CancellationToken,
+) -> i32 {
+    if args.is_empty() {
+        return 1;
+    }
+    // Keep the original PATH for the host: it removes only its own known
+    // shim directory. The plain fallback must remove it itself to avoid
+    // recursively executing this helper.
+    let request_env = env.clone();
+    if let Some(shim_dir) = env
+        .iter()
+        .find(|(key, _)| key == "CRUSH_PINENTRY_SHIM_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+    {
+        direct_env_without_shim(&mut env, &shim_dir);
+    }
+    if !should_intercept(&args) || socket.is_none() {
+        return plain_gpg(&args, &env, &stdin, &stdout, &stderr, token).await;
+    }
+    let socket = socket.expect("presence checked");
+    let bytes = match stdin {
+        StdinSource::Null => Vec::new(),
+        StdinSource::Bytes(bytes) => bytes,
+        StdinSource::Inherit => {
+            let mut bytes = Vec::new();
+            let mut input = tokio::io::stdin();
+            let read = tokio::select! {
+                biased;
+                _ = token.cancelled() => return 130,
+                result = input.read_to_end(&mut bytes) => result,
+            };
+            if let Err(error) = read {
+                stderr.write_all(format!("{error}\n").as_bytes());
+                return 1;
+            }
+            bytes
+        }
+    };
+    let request = DirectGpgRequest {
+        args: args.clone(),
+        env: request_env,
+        dir: std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned(),
+        stdin: bytes.clone(),
+    };
+    let mut stream = match UnixStream::connect(socket).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            return plain_gpg(
+                &args,
+                &env,
+                &StdinSource::Bytes(bytes),
+                &stdout,
+                &stderr,
+                token,
+            )
+            .await;
+        }
+    };
+    let mut line = serde_json::to_string(&serde_json::json!({"direct": &request}))
+        .expect("direct GPG request serializes");
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).await.is_err() {
+        return 1;
+    }
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut response = Vec::new();
+    let read = tokio::select! {
+        biased;
+        _ = token.cancelled() => return 130,
+        result = reader.read_until(b'\n', &mut response) => result,
+    };
+    match read {
+        Ok(0) | Err(_) => {
+            stderr.write_all(b"pinentry: direct GPG host disconnected\n");
+            return 1;
+        }
+        Ok(_) => {}
+    }
+    let response: DirectGpgResponse = match serde_json::from_slice(&response) {
+        Ok(response) => response,
+        Err(error) => {
+            stderr.write_all(format!("pinentry: direct GPG response: {error}\n").as_bytes());
+            return 1;
+        }
+    };
+    stdout.write_all(&response.stdout);
+    stderr.write_all(&response.stderr);
+    if !response.error.is_empty() {
+        stderr.write_all(format!("{}\n", response.error).as_bytes());
+    }
+    response.code
+}
+
 /// Runs the hidden `__pinentry-gpg` wrapper body (Go
 /// `runPinentryGpg`, `cmd/pinentry_gpg.go:35-58`): with no socket
 /// env it execs plain `gpg`; otherwise it drives the real gpg
@@ -1849,21 +2041,21 @@ pub async fn run_pinentry_gpg(
     stderr: OutputSink,
     token: &CancellationToken,
 ) -> i32 {
-    // The shell shim's `gpg2` function passes its argv0 intent via
-    // env (the relay's own argv is fixed by dispatch); the git
-    // wrapper route never sets it and keeps Go's hardcoded `gpg`.
-    // Stripped from the env handed to the real gpg below.
-    let argv0 = env
-        .iter()
-        .find(|(key, _)| key == "CRUSH_GPG_ARGV0")
-        .map(|(_, value)| value.clone())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "gpg".to_string());
-    let env: Vec<(String, String)> = env
-        .into_iter()
-        .filter(|(key, _)| key != "CRUSH_GPG_ARGV0")
-        .collect();
-    let mut gpg_args = vec![argv0];
+    // Git's separate, zero-cache wrapper must not resolve a direct-GPG
+    // shim from the shell's PATH and recursively invoke itself.
+    #[cfg(unix)]
+    let env = {
+        let mut env = env;
+        if let Some(shim_dir) = env
+            .iter()
+            .find(|(key, _)| key == "CRUSH_PINENTRY_SHIM_DIR")
+            .map(|(_, value)| PathBuf::from(value))
+        {
+            direct_env_without_shim(&mut env, &shim_dir);
+        }
+        env
+    };
+    let mut gpg_args = vec!["gpg".to_string()];
     gpg_args.extend(args);
     let Some(socket_path) = socket.filter(|p| !p.as_os_str().is_empty()) else {
         return plain_gpg(&gpg_args, &env, &stdin, &stdout, &stderr, token).await;
@@ -1881,7 +2073,7 @@ pub async fn run_pinentry_gpg(
                     dir,
                     stdin,
                     stdout,
-                    stderr,
+                    stderr: stderr.clone(),
                 },
             )
             .await
@@ -1890,7 +2082,7 @@ pub async fn run_pinentry_gpg(
             Err(e) => {
                 let code = e.wrapper_exit_code();
                 if matches!(e, RunnerError::Message(_)) {
-                    eprintln!("{e}");
+                    stderr.write_all(format!("{e}\n").as_bytes());
                 }
                 code
             }
@@ -1898,7 +2090,7 @@ pub async fn run_pinentry_gpg(
     }
     #[cfg(not(unix))]
     {
-        let _ = (env, stdin, stdout, stderr);
+        let _ = stdin;
         plain_gpg(&gpg_args, &env, &StdinSource::Null, &stdout, &stderr, token).await
     }
 }
@@ -1915,8 +2107,17 @@ async fn plain_gpg(
     stderr: &OutputSink,
     token: &CancellationToken,
 ) -> i32 {
-    let Some(bin) = look_path(&args[0], &env_path(env)) else {
-        eprintln!("exec: {:?}: executable file not found in $PATH", args[0]);
+    let Some(bin) = args
+        .first()
+        .and_then(|name| look_path(name, &env_path(env)))
+    else {
+        stderr.write_all(
+            format!(
+                "exec: {:?}: executable file not found in $PATH\n",
+                args.first().map(String::as_str).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
         return 1;
     };
     #[cfg(unix)]
@@ -1932,7 +2133,7 @@ async fn plain_gpg(
         let spool = match spool_stdin(stdin).await {
             Ok(spool) => spool,
             Err(e) => {
-                eprintln!("{e}");
+                stderr.write_all(format!("{e}\n").as_bytes());
                 return 1;
             }
         };
@@ -1949,7 +2150,7 @@ async fn plain_gpg(
         stdout.write_all(&outcome.stdout);
         stderr.write_all(&outcome.stderr);
         if let Some(message) = &outcome.spawn_error {
-            eprintln!("{message}");
+            stderr.write_all(format!("{message}\n").as_bytes());
             return 1;
         }
         outcome
@@ -2043,7 +2244,7 @@ mod tests {
 
     use super::{
         OutputSink, PassphraseCache, PinentryIntegration, PromptError, PrompterFn, Runner,
-        RunnerError, StdinSource, ask_credential_over_socket, cache_key, prompt_via_services,
+        RunnerError, StdinSource, ask_credential_over_socket, prompt_via_services,
         run_pinentry_gpg, shell_quote, write_gpg_wrapper,
     };
 
@@ -2082,9 +2283,6 @@ mod tests {
             kind: "passphrase".to_string(),
             retry_count: 0,
             error: String::new(),
-            // Status-derived cache identity (matches the
-            // fingerprint above, as the relay would convey).
-            cache_key: "FPR123".to_string(),
         }
     }
 
@@ -2871,6 +3069,109 @@ esac
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn direct_gpg_interception_matches_go_operation_filter() {
+        let argv = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for args in [
+            vec!["gpg", "--sign", "f"],
+            vec!["gpg2", "-s", "f"],
+            vec!["/usr/bin/gpg", "--decrypt"],
+            vec!["gpg", "-bsd"],
+            vec!["gpg", "--symmetric"],
+        ] {
+            assert!(super::should_intercept(&argv(&args)), "{args:?}");
+        }
+        for args in [
+            vec![],
+            vec!["git", "commit", "-S"],
+            vec!["gpg", "--list-keys"],
+            vec!["gpg"],
+            vec!["gpg", "--passphrase-fd", "0", "-s"],
+            vec!["gpg", "--pinentry-mode", "loopback", "-s"],
+            vec!["gpg", "--pinentry-mode=loopback", "-s"],
+        ] {
+            assert!(!super::should_intercept(&argv(&args)), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pinentry_direct_shell_and_host_rpc_share_production_cache() {
+        let root = temp_root("directcache");
+        let fake = write_fake_gpg(&root);
+        let (svc, broker) = service("ws-direct");
+        let _subscription = broker.subscribe("ws-direct");
+        let integ = PinentryIntegration::start(
+            Path::new("/bin/crush"),
+            Duration::from_secs(300),
+            provider(vec![svc.clone()]),
+            Duration::from_secs(10),
+        )
+        .expect("integration starts");
+        let shell = crate::shell::Shell::with_pinentry(Some(integ.clone()));
+        let token = CancellationToken::new();
+        let answerer = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while svc.pending_pinentry().is_none() {
+                    assert!(std::time::Instant::now() < deadline, "prompt registered");
+                    tokio::task::yield_now().await;
+                }
+                let req = svc.pending_pinentry().expect("pending");
+                assert!(svc.answer_pinentry(&req.id, "good"));
+            })
+        };
+        let (out, err) = (
+            Arc::new(crate::capped_buffer::CappedBuffer::new(4096)),
+            Arc::new(crate::capped_buffer::CappedBuffer::new(4096)),
+        );
+        let outcome = shell
+            .exec_stream(
+                &token,
+                "gpg --sign payload",
+                &root,
+                &fake_env(&fake, "need"),
+                out.clone(),
+                err.clone(),
+            )
+            .await;
+        answerer.await.expect("answerer");
+        assert_eq!(outcome.exit_code, 0, "{}", err.string());
+        assert!(out.string().contains("signed-output"), "{}", out.string());
+        let mut env = fake_env(&fake, "need");
+        env.push((
+            "CRUSH_PINENTRY_SHIM_DIR".into(),
+            integ.shim_dir().display().to_string(),
+        ));
+        if let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH") {
+            *path = format!("{}:{path}", integ.shim_dir().display());
+        }
+        let (stdout, stdout_buf) = mem_sink();
+        let (stderr, _) = mem_sink();
+        let code = super::run_direct_gpg(
+            vec!["gpg".into(), "--sign".into()],
+            Some(integ.socket_path().to_path_buf()),
+            env,
+            StdinSource::Bytes(b"payload".to_vec()),
+            stdout,
+            stderr,
+            &token,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&stdout_buf.lock().expect("stdout")).contains("signed-output")
+        );
+        assert!(
+            svc.pending_pinentry().is_none(),
+            "second direct command used the shared cache"
+        );
+        let log = log_text(&fake);
+        assert_eq!(log.matches("PW:<good>").count(), 2, "{log}");
+        integ.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn pinentry_integration_env_modes_and_cleanup() {
         let root = temp_root("integ");
@@ -2911,477 +3212,6 @@ esac
         drop(integ);
         assert!(!wrapper_path.exists(), "wrapper removed on drop");
         assert!(!socket_path.exists(), "socket removed on drop");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Spawns a task that answers the next prompt `svc` registers
-    /// with `secret` (or cancels it when `secret` is `None`).
-    fn spawn_pinentry_answerer(
-        svc: Arc<PromptService>,
-        secret: Option<&'static str>,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while svc.pending_pinentry().is_none() {
-                assert!(std::time::Instant::now() < deadline, "prompt registered");
-                tokio::task::yield_now().await;
-            }
-            let req = svc.pending_pinentry().expect("pending");
-            match secret {
-                Some(secret) => assert!(svc.answer_pinentry(&req.id, secret)),
-                None => assert!(svc.cancel_pinentry(&req.id)),
-            }
-        })
-    }
-
-    /// #126 close-out: a second request for the same key within the
-    /// TTL is answered from the host cache WITHOUT publishing a
-    /// prompt (Go `collectCredential` attempt-1 cache consult,
-    /// `gpg.go:184-190`).
-    #[tokio::test]
-    async fn pinentry_cache_host_hit_skips_second_prompt() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::from_secs(60),
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("s1-secret"));
-        let first = ask_credential_over_socket(&sock, prompt_req("cache-1"), &token)
-            .await
-            .expect("first request prompts");
-        assert_eq!(first, "s1-secret");
-        answerer.await.expect("answerer");
-
-        // No answerer spawned: a cache miss would publish a prompt
-        // and hang, so the timeout makes a miss fail loudly.
-        let second = tokio::time::timeout(
-            Duration::from_secs(3),
-            ask_credential_over_socket(&sock, prompt_req("cache-2"), &token),
-        )
-        .await
-        .expect("cache hit answers without prompting (no hang)")
-        .expect("second request served from cache");
-        assert_eq!(second, "s1-secret", "cached secret returned verbatim");
-        assert!(
-            svc.pending_pinentry().is_none(),
-            "cache hit must not register a prompt"
-        );
-    }
-
-    /// After the TTL expires the host prompts again (Go `get` drops
-    /// expired entries, `prompt.go:262-278`).
-    #[tokio::test]
-    async fn pinentry_cache_host_expiry_reprompts() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::from_millis(60),
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("first-secret"));
-        let first = ask_credential_over_socket(&sock, prompt_req("exp-1"), &token)
-            .await
-            .expect("first request prompts");
-        assert_eq!(first, "first-secret");
-        answerer.await.expect("answerer");
-
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("second-secret"));
-        let second = ask_credential_over_socket(&sock, prompt_req("exp-2"), &token)
-            .await
-            .expect("expired entry re-prompts");
-        assert_eq!(second, "second-secret", "fresh prompt after expiry");
-        answerer.await.expect("answerer");
-    }
-
-    /// A cancelled prompt is never cached (Go: no successful exec →
-    /// no `storeCredential`): the next request for the same key
-    /// prompts afresh.
-    #[tokio::test]
-    async fn pinentry_cache_host_cancel_never_cached() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::from_secs(60),
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        let canceller = spawn_pinentry_answerer(svc.clone(), None);
-        let cancelled = ask_credential_over_socket(&sock, prompt_req("can-1"), &token).await;
-        assert_eq!(cancelled, Err(PromptError::Cancelled));
-        canceller.await.expect("canceller");
-
-        // Timeout-wrapped: if the cancel had populated the cache the
-        // ask would return instantly with a bogus secret instead of
-        // the freshly answered one asserted here.
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("fresh-secret"));
-        let second = tokio::time::timeout(
-            Duration::from_secs(3),
-            ask_credential_over_socket(&sock, prompt_req("can-2"), &token),
-        )
-        .await
-        .expect("post-cancel request prompts (no hang)")
-        .expect("post-cancel request answered");
-        assert_eq!(second, "fresh-secret");
-        answerer.await.expect("answerer");
-    }
-
-    /// A retry request (`retry_count > 0`) means the previous secret
-    /// was rejected by gpg: the host forgets the cached entry before
-    /// prompting (Go `Runner.Run` forget-on-reject, `gpg.go:173-175`),
-    /// and the newly accepted secret replaces it.
-    #[tokio::test]
-    async fn pinentry_cache_host_retry_forgets_cached() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::from_secs(60),
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("bad-secret"));
-        let first = ask_credential_over_socket(&sock, prompt_req("rej-1"), &token)
-            .await
-            .expect("first request prompts");
-        assert_eq!(first, "bad-secret");
-        answerer.await.expect("answerer");
-
-        // Retry: must prompt (not replay the rejected cache entry).
-        let mut retry_req = prompt_req("rej-2");
-        retry_req.retry_count = 1;
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("good-secret"));
-        let second = ask_credential_over_socket(&sock, retry_req, &token)
-            .await
-            .expect("retry request prompts");
-        assert_eq!(second, "good-secret", "rejected secret forgotten");
-        answerer.await.expect("answerer");
-
-        // Fresh attempt now serves the accepted secret from cache.
-        let third = tokio::time::timeout(
-            Duration::from_secs(3),
-            ask_credential_over_socket(&sock, prompt_req("rej-3"), &token),
-        )
-        .await
-        .expect("accepted secret cached (no hang)")
-        .expect("third request served from cache");
-        assert_eq!(third, "good-secret");
-    }
-
-    /// Zero TTL disables the host cache entirely (Go: cache exists
-    /// only when `CacheTimeout > 0`, `gpg.go:81-85`): every request
-    /// prompts.
-    #[tokio::test]
-    async fn pinentry_cache_host_zero_ttl_prompts_every_time() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::ZERO,
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        for (id, secret) in [("zero-1", "secret-one"), ("zero-2", "secret-two")] {
-            let answerer = spawn_pinentry_answerer(svc.clone(), Some(secret));
-            let got = ask_credential_over_socket(&sock, prompt_req(id), &token)
-                .await
-                .expect("zero TTL always prompts");
-            assert_eq!(got, secret);
-            answerer.await.expect("answerer");
-        }
-    }
-
-    /// Go `status.cacheKey()` precedence (`gpg.go:394-397`):
-    /// fingerprint ‖ key_id ‖ holder, first non-empty.
-    #[test]
-    fn pinentry_cache_key_precedence_rows() {
-        let key = |fingerprint: &str, key_id: &str, holder: &str| PinentryKey {
-            fingerprint: fingerprint.to_string(),
-            key_id: key_id.to_string(),
-            holder: holder.to_string(),
-            ..Default::default()
-        };
-        assert_eq!(cache_key(&key("FPR", "KID", "Holder")), "FPR");
-        assert_eq!(cache_key(&key("", "KID", "Holder")), "KID");
-        assert_eq!(cache_key(&key("", "", "Holder Name")), "Holder Name");
-        assert_eq!(cache_key(&key("", "", "")), "");
-    }
-
-    /// The relay conveys the STATUS-derived cache key (Go
-    /// `status.cacheKey()`), never the `-u`-folded display key:
-    /// with no key status lines the conveyed key is empty while the
-    /// prompt request still folds `localUser` into `key.key_id`
-    /// for display (`gpg.go:198-200`).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pinentry_cache_relay_conveys_status_key_not_localuser() {
-        const NO_KEY_GPG: &str = r#"#!/bin/sh
-pw=""
-eval "IFS= read -r pw <&3" || pw=""
-printf '[GNUPG:] CARDCTRL 3 SERIAL123\n' >&2
-if [ -n "$pw" ]; then
-  printf 'signed-output\n'
-  exit 0
-fi
-printf 'gpg: signing failed: Bad PIN\n' >&2
-exit 2
-"#;
-        let root = temp_root("statuskey");
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).expect("bin dir");
-        let script = bin.join("gpg");
-        std::fs::write(&script, NO_KEY_GPG).expect("fake gpg");
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runner = Runner::with_prompter(
-            Some(recording_prompter(
-                vec![Ok("good".to_string())],
-                calls.clone(),
-            )),
-            Duration::ZERO,
-        );
-        let (so, _) = mem_sink();
-        let (se, _) = mem_sink();
-        let token = CancellationToken::new();
-        runner
-            .run(
-                &token,
-                super::RunOptions {
-                    args: vec![
-                        "gpg".to_string(),
-                        "--detach-sign".to_string(),
-                        "--local-user".to_string(),
-                        "LOCALKEY999".to_string(),
-                    ],
-                    env: vec![("PATH".to_string(), path)],
-                    dir: root.clone(),
-                    stdin: StdinSource::Null,
-                    stdout: so,
-                    stderr: se,
-                },
-            )
-            .await
-            .expect("second attempt succeeds");
-        let calls = calls.lock().expect("calls");
-        assert_eq!(calls.len(), 1, "one prompt");
-        assert_eq!(
-            calls[0].key.key_id, "LOCALKEY999",
-            "-u folds into the DISPLAY key (Go parity)"
-        );
-        assert_eq!(
-            calls[0].cache_key, "",
-            "status key empty (CARDCTRL only) => conveyed cache key empty, never the -u value"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Host cache is keyed ONLY on the conveyed status key: a
-    /// second request with a different `-u`-folded display key but
-    /// the same status key hits; the same display key with a
-    /// different status key misses (Go `status.cacheKey()` parity).
-    #[tokio::test]
-    async fn pinentry_cache_host_keyed_on_conveyed_status_key() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::from_secs(60),
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        let mut req1 = prompt_req("sk-1");
-        req1.cache_key = "STATUSFPR".to_string();
-        req1.key.key_id = "LOCALUSER1".to_string();
-        req1.key.fingerprint.clear();
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("s1-secret"));
-        assert_eq!(
-            ask_credential_over_socket(&sock, req1, &token)
-                .await
-                .expect("first prompts"),
-            "s1-secret"
-        );
-        answerer.await.expect("answerer");
-
-        // Same status key, different folded -u display key: hit.
-        let mut req2 = prompt_req("sk-2");
-        req2.cache_key = "STATUSFPR".to_string();
-        req2.key.key_id = "LOCALUSER2".to_string();
-        req2.key.fingerprint.clear();
-        let hit = tokio::time::timeout(
-            Duration::from_secs(3),
-            ask_credential_over_socket(&sock, req2, &token),
-        )
-        .await
-        .expect("same status key hits without prompting")
-        .expect("served from cache");
-        assert_eq!(hit, "s1-secret");
-
-        // Same display key, different status key: miss, prompts.
-        let mut req3 = prompt_req("sk-3");
-        req3.cache_key = "OTHERFPR".to_string();
-        req3.key.key_id = "LOCALUSER1".to_string();
-        req3.key.fingerprint.clear();
-        let answerer = spawn_pinentry_answerer(svc.clone(), Some("s2-secret"));
-        assert_eq!(
-            ask_credential_over_socket(&sock, req3, &token)
-                .await
-                .expect("different status key prompts"),
-            "s2-secret"
-        );
-        answerer.await.expect("answerer");
-    }
-
-    /// Empty conveyed status key => host never caches (Go: cache
-    /// key "" is never stored, `set` no-op) even within TTL.
-    #[tokio::test]
-    async fn pinentry_cache_host_empty_status_key_never_caches() {
-        let (svc, broker) = service("ws1");
-        let _sub = broker.subscribe("ws1");
-        let integ = PinentryIntegration::start(
-            Path::new("/bin/crush"),
-            Duration::from_secs(60),
-            provider(vec![svc.clone()]),
-            Duration::from_secs(10),
-        )
-        .expect("integration starts");
-        let sock = integ.socket_path().to_path_buf();
-        let token = CancellationToken::new();
-
-        for (id, secret) in [("nokey-1", "secret-a"), ("nokey-2", "secret-b")] {
-            let mut req = prompt_req(id);
-            req.cache_key.clear();
-            let answerer = spawn_pinentry_answerer(svc.clone(), Some(secret));
-            let got = ask_credential_over_socket(&sock, req, &token)
-                .await
-                .expect("empty status key always prompts");
-            assert_eq!(got, secret);
-            answerer.await.expect("answerer");
-        }
-    }
-
-    /// `CRUSH_GPG_ARGV0=gpg2` (shim `gpg2` function) makes the relay
-    /// resolve/spawn `gpg2`: with only `gpg2` on PATH the probe-run
-    /// succeeds; with only `gpg` it fails LookPath like Go
-    /// (`gpg.go:110` uses `argv[0]`). Default (var unset) is `gpg`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pinentry_gpg2_argv0_relay_resolves_intended_binary() {
-        let root = temp_root("gpg2argv0");
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).expect("bin dir");
-        for name in ["gpg", "gpg2"] {
-            let script = bin.join(name);
-            std::fs::write(&script, FAKE_GPG).expect("fake gpg");
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
-        let only2 = root.join("only2");
-        std::fs::create_dir_all(&only2).expect("only2 dir");
-        std::fs::rename(bin.join("gpg2"), only2.join("gpg2")).expect("move gpg2");
-        let only_gpg = root.join("onlygpg");
-        std::fs::create_dir_all(&only_gpg).expect("onlygpg dir");
-        std::fs::rename(bin.join("gpg"), only_gpg.join("gpg")).expect("move gpg");
-        let log = root.join("fake.log");
-
-        let env_for = |dir: &Path, argv0: Option<&str>| {
-            let mut env = vec![
-                ("PATH".to_string(), dir.display().to_string()),
-                ("FAKE_GPG_MODE".to_string(), "unprotected".to_string()),
-                ("FAKE_GPG_LOG".to_string(), log.display().to_string()),
-            ];
-            if let Some(argv0) = argv0 {
-                env.push(("CRUSH_GPG_ARGV0".to_string(), argv0.to_string()));
-            }
-            env
-        };
-        let token = CancellationToken::new();
-        let sock = Some(PathBuf::from("/nonexistent-pinentry.sock"));
-
-        // gpg2 intent + only gpg2 on PATH: probe succeeds.
-        let (so, _) = mem_sink();
-        let (se, _) = mem_sink();
-        let code = run_pinentry_gpg(
-            vec!["--detach-sign".to_string()],
-            sock.clone(),
-            env_for(&only2, Some("gpg2")),
-            StdinSource::Null,
-            so,
-            se,
-            &token,
-        )
-        .await;
-        assert_eq!(code, 0, "gpg2-only PATH resolves gpg2 via argv0 intent");
-
-        // gpg2 intent + only gpg on PATH: LookPath fails => exit 1.
-        let (so, _) = mem_sink();
-        let (se, _) = mem_sink();
-        let code = run_pinentry_gpg(
-            vec!["--detach-sign".to_string()],
-            sock.clone(),
-            env_for(&only_gpg, Some("gpg2")),
-            StdinSource::Null,
-            so,
-            se,
-            &token,
-        )
-        .await;
-        assert_eq!(code, 1, "gpg2 intent must not fall back to gpg");
-
-        // Default argv0 (no env intent) + only gpg2: LookPath fails.
-        let (so, _) = mem_sink();
-        let (se, _) = mem_sink();
-        let code = run_pinentry_gpg(
-            vec!["--detach-sign".to_string()],
-            sock,
-            env_for(&only2, None),
-            StdinSource::Null,
-            so,
-            se,
-            &token,
-        )
-        .await;
-        assert_eq!(code, 1, "default argv0 is gpg (git-wrapper parity)");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

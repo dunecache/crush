@@ -1089,7 +1089,8 @@ mod tests {
 
     use super::{
         AskpassError, SshAskpassIntegration, answer, ask_credential_over_socket, classify_prompt,
-        parse_prompt, run_ssh_askpass, ssh_prompt_via_services, write_ssh_askpass_wrapper,
+        current_username, parse_prompt, run_ssh_askpass, ssh_prompt_via_services, tidy,
+        write_ssh_askpass_wrapper,
     };
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1153,6 +1154,16 @@ mod tests {
     }
 
     #[test]
+    fn sshaskpass_tidy_abbreviates_current_home() {
+        if let Some(user) = current_username() {
+            assert_eq!(
+                tidy(&format!("/home/{user}/.ssh/id_ed25519")),
+                "~/.ssh/id_ed25519"
+            );
+        }
+    }
+
+    #[test]
     fn sshaskpass_classify_prompt_rows() {
         let cases: &[(&str, &str, &str)] = &[
             (
@@ -1166,9 +1177,9 @@ mod tests {
                 "Deploy@Example.com",
             ),
             (
-                "Enter passphrase for key '/home/user/.ssh/id_ed25519': ",
+                "Enter passphrase for key '/srv/crush-test-keys/.ssh/id_ed25519': ",
                 "password",
-                "/home/user/.ssh/id_ed25519",
+                "/srv/crush-test-keys/.ssh/id_ed25519",
             ),
             (
                 "Confirm user presence for key ECDSA-SK SHA256:abcdef",
@@ -1186,7 +1197,7 @@ mod tests {
                 "",
             ),
             (
-                "Allow use of key /home/user/.ssh/id_ed25519?\nKey fingerprint: SHA256:abcdef",
+                "Allow use of key /srv/crush-test-keys/.ssh/id_ed25519?\nKey fingerprint: SHA256:abcdef",
                 "confirm",
                 "",
             ),
@@ -1217,16 +1228,16 @@ mod tests {
                 message: "OpenSSH needs the password for deploy@example.com.",
             },
             Row {
-                prompt: "Enter passphrase for key '/home/user/.ssh/id_ed25519': ",
+                prompt: "Enter passphrase for key '/srv/crush-test-keys/.ssh/id_ed25519': ",
                 kind: "password",
-                key_info: "/home/user/.ssh/id_ed25519",
+                key_info: "/srv/crush-test-keys/.ssh/id_ed25519",
                 title: "SSH Passphrase",
-                message: "Unlock the SSH key at /home/user/.ssh/id_ed25519.",
+                message: "Unlock the SSH key at /srv/crush-test-keys/.ssh/id_ed25519.",
             },
             Row {
-                prompt: "Enter PIN for key '/home/user/.ssh/id_ed25519_sk': ",
+                prompt: "Enter PIN for key '/srv/crush-test-keys/.ssh/id_ed25519_sk': ",
                 kind: "password",
-                key_info: "/home/user/.ssh/id_ed25519_sk",
+                key_info: "/srv/crush-test-keys/.ssh/id_ed25519_sk",
                 title: "Security Key PIN",
                 message: "Please enter the PIN for your security key:",
             },
@@ -1258,11 +1269,11 @@ mod tests {
                 message: "OpenSSH has not seen github.com (140.82.114.3) before. Trust its ED25519 key?",
             },
             Row {
-                prompt: "Allow use of key /home/user/.ssh/id_ed25519?\nKey fingerprint: SHA256:abcdef",
+                prompt: "Allow use of key /srv/crush-test-keys/.ssh/id_ed25519?\nKey fingerprint: SHA256:abcdef",
                 kind: "confirm",
-                key_info: "/home/user/.ssh/id_ed25519",
+                key_info: "/srv/crush-test-keys/.ssh/id_ed25519",
                 title: "Use SSH Key",
-                message: "Something wants to use the SSH key at /home/user/.ssh/id_ed25519.",
+                message: "Something wants to use the SSH key at /srv/crush-test-keys/.ssh/id_ed25519.",
             },
             Row {
                 prompt: "Confirm user presence for key ECDSA-SK SHA256:abcdef",
