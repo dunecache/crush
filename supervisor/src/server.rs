@@ -15,7 +15,7 @@ use axum::http::header::{AUTHORIZATION, HOST, HeaderName, ORIGIN};
 use axum::middleware;
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
@@ -930,6 +930,16 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/workspaces/{id}/mcp/start", post(mcp_start_server))
         .route("/v1/clients/{client_id}", delete(delete_client))
+        // Routes that exist in Go and have no Rust implementation yet stay
+        // explicitly 501 rather than falling through to 404: the path is
+        // part of the contract, and a client can tell "not ported" from
+        // "does not exist". Everything below answers the Go fallback.
+        .route("/v1/config", any(not_implemented))
+        .route(
+            "/v1/workspaces/{id}/theme",
+            get(not_implemented).post(not_implemented),
+        )
+        .route("/v1/workspaces/{id}/providers", get(not_implemented))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(

@@ -434,6 +434,32 @@ fn version_has_go_version_info_keys() {
 }
 
 #[test]
+fn unmigrated_routes_stay_501_while_unknown_paths_404() {
+    let mut server = Server::spawn();
+
+    // The four Go routes with no Rust implementation keep an explicit 501
+    // so a client can tell "not ported" from "does not exist"; the
+    // differential suite compares everything else.
+    for (method, path) in [
+        ("GET", "/v1/config"),
+        ("GET", "/v1/workspaces/nope/theme"),
+        ("POST", "/v1/workspaces/nope/theme"),
+        ("GET", "/v1/workspaces/nope/providers"),
+    ] {
+        let (status, body) =
+            http(&server, method, path, None).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+        assert_eq!(status, 501, "{method} {path} must stay 501: {body}");
+        assert_eq!(
+            json(&body).get("message").and_then(|m| m.as_str()),
+            Some("not implemented in rust supervisor"),
+            "{method} {path} 501 body must carry the supervisor message: {body}"
+        );
+    }
+
+    server.shutdown_and_wait();
+}
+
+#[test]
 fn unknown_route_answers_404_text() {
     let mut server = Server::spawn();
 

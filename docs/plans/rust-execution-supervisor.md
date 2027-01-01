@@ -1209,7 +1209,7 @@ token divergences.
 
 | Finding from the differential | Class | Status |
 | --- | --- | --- |
-| Unrouted path answered `501` instead of Go's `404 page not found` | Rust defect | Fixed; `unknown_route_answers_404_text` |
+| Unrouted path answered `501` instead of Go's `404 page not found` | Rust defect | Fixed; `unknown_route_answers_404_text`. The four Go-only routes (`/v1/config`, the two `/theme` methods, `/providers`) now carry explicit 501 stubs — `unmigrated_routes_stay_501_while_unknown_paths_404` — so "not ported" stays distinguishable from "does not exist". |
 | Known path, wrong method answered `501` instead of Go's `405 Method Not Allowed` | Rust defect | Fixed; `wrong_method_answers_405_text` |
 | `GET workspace` echoed `client_id` and `agents`, omitted `permission_mode` | Rust defect | Fixed; responses use `to_wire` (no agent snapshot) and `to_proto` reports the enforced mode, mirroring Go's `workspaceToProto`. `workspace_create_get_and_first_wins_duplicate` and the two `subagent` tests are updated with it: the first was asserting the echoed snapshot, the others need the internal one. |
 | Missing `client_id` answered "invalid client_id" instead of "client_id is required" | Rust defect | Fixed; `require_client_id` mirrors Go's `requireClientID` |
