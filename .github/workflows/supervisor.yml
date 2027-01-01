@@ -64,6 +64,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      # The Go implementation is the behavioral reference for the port.
+      # Run its suites for the migrated packages in the same job as
+      # `cargo test`, so both implementations are executed side by side
+      # and a Rust-vs-Go claim never rests on source review alone.
+      - name: Go reference tests (skills, worktree, proto, filetracker)
+        shell: bash
+        run: |
+          go test ./internal/skills/... ./internal/worktree/...
+          go test ./internal/proto/... ./internal/filetracker/... ./internal/gitutil/...
       # Cross-vet the embed stub for Windows: the release job's
       # goreleaser builds compile with -tags=embedsupervisor on every
       # platform, and the stub (Available()=false; Windows uses the
