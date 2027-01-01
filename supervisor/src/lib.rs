@@ -7,6 +7,7 @@ pub mod capped_buffer;
 pub mod codemode;
 pub mod config_enrich;
 pub mod config_file;
+pub mod config_schema;
 pub mod config_sync;
 pub mod db;
 pub mod events;

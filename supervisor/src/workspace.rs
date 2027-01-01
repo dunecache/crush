@@ -526,6 +526,15 @@ impl Workspace {
             out.permission_mode = crate::gate::PermissionMode::default().as_str().to_string();
         }
         out.client_id.clear();
+        // Go `workspaceToProto`: `Debug: cfg.Options.Debug`, a top-level
+        // field of the workspace response (not a config field).
+        out.debug = self
+            .config
+            .as_value()
+            .get("options")
+            .and_then(|options| options.get("debug"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let snapshot_nonempty = match self.config.as_value() {
             Value::Object(map) => !map.is_empty(),
             Value::Null => false,
@@ -565,7 +574,13 @@ impl Workspace {
 /// omits the key and omitting the two model sub-objects Go always
 /// sends.
 pub fn wire_config(value: &Value) -> Value {
-    let mut out = value.clone();
+    // Go's response is the marshal of typed structs, so anything those
+    // structs do not declare — and every field sitting at its `omitempty`
+    // zero — is absent from it. `config_schema` carries those structs as
+    // data; the differential suite is what proved the raw snapshot was
+    // answering with keys (`options.tui.max_items`) and `null`s Go never
+    // produces.
+    let mut out = crate::config_schema::project_config(value);
     let Some(root) = out.as_object_mut() else {
         return out;
     };
@@ -2050,9 +2065,40 @@ impl Registry {
             .get_mut(client_id)
             .filter(|c| c.streams > 0)
             .ok_or(RegistryError::ClientNotAttached)?;
+        // Go publishes a `client_session` event only when the value
+        // actually changes (`internal/backend/backend.go:1240`), so a
+        // repeated report is silent; the flag is how the caller knows.
+        let changed = entry.current_session_id != session_id;
         entry.current_session_id = session_id.to_string();
         entry.session_reported = true;
-        Ok(())
+        Ok(changed)
+    }
+
+    /// The session each attached client of the workspace views: Go
+    /// `ClientSessions` (`internal/backend/backend.go:1010`), which the
+    /// event stream replays to a client that just connected
+    /// (`replayClientSessions`, `internal/server/proto.go:86`). Only clients
+    /// with a session are listed. Sorted by client id, so the replay order
+    /// does not depend on a map's iteration order (Go iterates
+    /// `ws.clients`, a map) — the wire order is unspecified there, the
+    /// supervisor's is stable.
+    pub fn client_sessions(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(String, String)>, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let mut out: Vec<(String, String)> = ws
+            .clients
+            .iter()
+            .filter(|(_, client)| !client.current_session_id.is_empty())
+            .map(|(id, client)| (id.clone(), client.current_session_id.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     /// Returns the session `client_id` is viewing, plus whether it
@@ -3145,6 +3191,30 @@ impl Registry {
         disabled: bool,
     ) -> Result<Vec<proto::SkillState>, RegistryError> {
         self.update_config_list(workspace_id, "options.disabled_skills", name, disabled)?;
+        // Go `SetSkillDisabledConfig(ScopeGlobal, …)` persists the list to the
+        // global config file and reloads (`internal/config/skills.go:25`), so
+        // a later reload of the workspace snapshot keeps it. Without this the
+        // toggle lived only in memory and the next `config/set` — which
+        // reloads from disk — silently dropped it; the differential caught
+        // that as `options.disabled_skills` going missing.
+        let list = self
+            .lock()
+            .workspaces
+            .get(workspace_id)
+            .map(|ws| {
+                ws.config
+                    .as_value()
+                    .get("options")
+                    .and_then(|options| options.get("disabled_skills"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()))
+            })
+            .ok_or(RegistryError::NotFound)?;
+        self.config_persist(
+            workspace_id,
+            crate::config_sync::SCOPE_GLOBAL,
+            &[ConfigOp::Set("options.disabled_skills", list)],
+        )?;
         self.refresh_skills(workspace_id)
     }
 
@@ -3153,16 +3223,26 @@ impl Registry {
     pub fn set_compact_mode(
         &self,
         workspace_id: &str,
+        scope: i64,
         enabled: bool,
     ) -> Result<(), RegistryError> {
-        let mut inner = self.lock();
-        let ws = inner
-            .workspaces
-            .get_mut(workspace_id)
-            .ok_or(RegistryError::NotFound)?;
-        ws.config
-            .apply_set("options.tui.compact_mode", Value::Bool(enabled));
-        Ok(())
+        {
+            let mut inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            ws.config
+                .apply_set("options.tui.compact_mode", Value::Bool(enabled));
+        }
+        // Go `SetCompactMode` persists the value at the request's scope
+        // (`internal/config/store.go:592`) and reloads; the supervisor had
+        // been keeping it in memory only, which the next reload discarded.
+        self.config_persist(
+            workspace_id,
+            scope,
+            &[ConfigOp::Set("options.tui.compact_mode", Value::Bool(enabled))],
+        )
     }
 
     /// Adds `name` to or removes it from the string list at `key` in
@@ -3199,6 +3279,9 @@ impl Registry {
         if present {
             list.push(name.to_string());
         }
+        // Go sorts the list before writing it (`slices.Sort`), so the wire
+        // order does not depend on the order the toggles happened.
+        list.sort();
         let value = Value::Array(list.into_iter().map(Value::String).collect());
         ws.config.apply_set(key, value);
         Ok(())

@@ -1695,7 +1695,23 @@ async fn set_current_session_handler(
         .registry
         .set_current_session(&id, &q.client_id, &body.session_id)
     {
-        Ok(()) => {
+        Ok(changed) => {
+            // Go `SetCurrentSession` publishes the changed session to the
+            // workspace's client-session broker (`backend.go:1240`), which
+            // is what the event stream's connect-time replay and the live
+            // stream both carry; a client that re-reports the same session
+            // publishes nothing.
+            if changed {
+                state.broker.publish(
+                    &id,
+                    events::payload_type::CLIENT_SESSION,
+                    events::event_type::UPDATED,
+                    serde_json::json!({
+                        "client_id": q.client_id,
+                        "session_id": body.session_id,
+                    }),
+                );
+            }
             // Republishing matches Go's switch handling: a prompt
             // raised while this client viewed another session is
             // republished now that it views the owning (or root)
@@ -4021,7 +4037,10 @@ async fn post_config_compact(
     if !valid_scope(body.scope) {
         return error_response(StatusCode::BAD_REQUEST, "invalid scope");
     }
-    match state.registry.set_compact_mode(&id, body.enabled) {
+    match state
+        .registry
+        .set_compact_mode(&id, body.scope, body.enabled)
+    {
         Ok(()) => {
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
@@ -4490,7 +4509,7 @@ async fn handle_workspace_events(
     // host set its theme would otherwise keep its own colors until the
     // next change. It runs after the subscribe/attach above, so a theme
     // set while attaching is also delivered by the stream (clients drop
-    // the duplicate). The client-session replay stays unimplemented.
+    // the duplicate).
     let theme_replay = state
         .registry
         .get_host_theme(&id)
@@ -4504,6 +4523,30 @@ async fn handle_workspace_events(
             );
             sse_frame(&payload)
         });
+
+    // Client-session replay (Go `replayClientSessions`,
+    // `internal/server/proto.go:86`): one `client_session` frame per client
+    // of the workspace that is viewing a session, so a client attaching
+    // late learns what the others are looking at. Go replays it after the
+    // theme and iterates a map; the supervisor sorts, so its order is
+    // stable (the wire contract leaves the order open).
+    let session_replay: Vec<bytes::Bytes> = state
+        .registry
+        .client_sessions(&id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(session_client, session_id)| {
+            let payload = events::wrap(
+                events::payload_type::CLIENT_SESSION,
+                events::event_type::UPDATED,
+                serde_json::json!({
+                    "client_id": session_client,
+                    "session_id": session_id,
+                }),
+            );
+            bytes::Bytes::from(sse_frame(&payload))
+        })
+        .collect();
 
     let stream = EventStream {
         sub,
@@ -4546,6 +4589,9 @@ async fn handle_workspace_events(
         yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::new());
         if let Some(frame) = theme_replay {
             yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(frame));
+        }
+        for frame in session_replay {
+            yield Ok::<bytes::Bytes, std::io::Error>(frame);
         }
         let mut stream = stream;
         use futures_util::StreamExt as _;

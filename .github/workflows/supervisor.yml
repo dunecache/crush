@@ -104,6 +104,20 @@ jobs:
           cargo test --locked --manifest-path supervisor/Cargo.toml \
             --test parity_http -- --nocapture --test-threads=1 \
             2>&1 | tee "$RUNNER_TEMP/parity-http.log"
+      # The event stream is not a request/response pair, so it has its own
+      # suite: two real servers, both streams attached at the same points in
+      # the same script, frames compared in order. Same reference binary,
+      # same requirement switch.
+      - name: Go/Rust SSE differential suite
+        shell: bash
+        env:
+          CRUSH_SUPERVISOR_GO_BIN: ${{ runner.temp }}/crush-reference
+          CRUSH_DIFF_REQUIRE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path supervisor/Cargo.toml \
+            --test parity_sse -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/parity-sse.log"
       # The report names the endpoint, the method, both statuses and
       # bodies, and the normalizations that applied, so a mismatch can be
       # triaged from the artifact alone without re-running the job.
@@ -112,5 +126,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: parity-http-log
-          path: ${{ runner.temp }}/parity-http.log
+          path: |
+            ${{ runner.temp }}/parity-http.log
+            ${{ runner.temp }}/parity-sse.log
           if-no-files-found: warn

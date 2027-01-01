@@ -1052,6 +1052,218 @@ fn workspace_session_and_messages_round_trip() {
     server.shutdown_and_wait();
 }
 
+/// Go's config response is a marshal of **typed structs**, so a key its
+/// structs do not declare never reaches a client, and `omitempty` hides
+/// every field at its zero value. The supervisor keeps a JSON snapshot and
+/// used to answer with whatever it held, which the differential caught:
+/// `options.tui.max_items` (no such field — `max_items` lives under
+/// `tui.completions`) and `options.differential_probe` came back from the
+/// supervisor and never from Go, and a cleared `options.debug` came back as
+/// `null` where Go omits it.
+/// `GET …/providers` serves the vendored Hyper + Catwalk catalog, from
+/// embedded copies, with no network access — the product decision recorded
+/// in the ledger. Go answers `config.Providers(cfg)`, i.e. only what the
+/// config configures, which is `null` on a workspace with none; Go's own UI
+/// needs the catalog before anything is configured, so the supervisor serves
+/// it unconditionally. The differential pins the divergence; this test pins
+/// the shape it is diverging to.
+#[test]
+fn providers_route_serves_the_vendored_catalog() {
+    let mut server = Server::spawn_snapshot();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let catalog_path = format!("/v1/workspaces/{ws_id}/providers");
+
+    let (status, body) = http(&server, "GET", &catalog_path, None).expect("providers");
+    assert_eq!(status, 200, "providers: {body}");
+    let catalog = json(&body);
+    let entries = catalog.as_array().expect("providers is an array");
+    assert!(
+        entries.len() > 1,
+        "the catalog carries Hyper and Catwalk, not just a configured set: {body}"
+    );
+    assert_eq!(
+        entries[0]["id"], "hyper",
+        "Hyper's provider comes first, as Go orders it: {body}"
+    );
+    for entry in entries {
+        assert!(
+            entry["id"].as_str().is_some_and(|id| !id.is_empty()),
+            "every catalog entry has an id: {entry}"
+        );
+    }
+
+    // Configuring one provider does not narrow the catalog back to the
+    // configured set.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/set"),
+        Some(r#"{"scope":1,"key":"providers.anthropic.api_key","value":"sk-ant"}"#),
+    )
+    .expect("config set");
+    assert_eq!(status, 200, "config set: {status} {resp}");
+    let (status, body) = http(&server, "GET", &catalog_path, None).expect("providers again");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body).as_array().map(Vec::len),
+        Some(entries.len()),
+        "the catalog is independent of what is configured: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn config_wire_matches_the_go_typed_projection() {
+    let mut server = Server::spawn_snapshot();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let cfg_path = format!("/v1/workspaces/{ws_id}/config");
+    let set_path = format!("/v1/workspaces/{ws_id}/config/set");
+
+    // Two keys Go has no field for, one it does.
+    for (key, value) in [
+        ("options.tui.max_items", "42"),
+        ("options.differential_probe", r#""probe""#),
+        ("options.debug", "true"),
+        ("options.tui.compact_mode", "true"),
+    ] {
+        let body = format!(r#"{{"scope":1,"key":"{key}","value":{value}}}"#);
+        let (status, resp) = http(&server, "POST", &set_path, Some(&body)).expect("config set");
+        assert_eq!(status, 200, "set {key}: {status} {resp}");
+    }
+
+    let (status, body) = http(&server, "GET", &cfg_path, None).expect("get config");
+    assert_eq!(status, 200, "get config: {body}");
+    let cfg = json(&body);
+    assert!(
+        cfg["options"]["tui"].get("max_items").is_none(),
+        "Go has no options.tui.max_items field, so the response cannot carry it: {body}"
+    );
+    assert!(
+        cfg["options"].get("differential_probe").is_none(),
+        "unmodelled options keys never reach the wire: {body}"
+    );
+    assert_eq!(
+        cfg["options"]["debug"], true,
+        "a modelled field is reported: {body}"
+    );
+    assert_eq!(
+        cfg["options"]["tui"]["compact_mode"], true,
+        "a modelled nested field is reported: {body}"
+    );
+
+    // The workspace itself carries `debug` at the top level, from
+    // `options.debug` (Go `workspaceToProto`).
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{ws_id}"),
+        None,
+    )
+    .expect("get workspace");
+    assert_eq!(status, 200, "get workspace: {body}");
+    assert_eq!(json(&body)["debug"], true, "workspace debug: {body}");
+
+    // Clearing the value is Go's "back to the zero value": `omitempty`
+    // drops it, so `debug` disappears rather than becoming `null`.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &set_path,
+        Some(r#"{"scope":1,"key":"options.debug","value":null}"#),
+    )
+    .expect("clear debug");
+    assert_eq!(status, 200, "clear debug: {status} {resp}");
+    let (status, body) = http(&server, "GET", &cfg_path, None).expect("get config after clear");
+    assert_eq!(status, 200);
+    assert!(
+        json(&body)["options"].get("debug").is_none(),
+        "a zeroed omitempty field is omitted, not null: {body}"
+    );
+    let (status, body) = http(&server, "GET", &format!("/v1/workspaces/{ws_id}"), None)
+        .expect("get workspace after clear");
+    assert_eq!(status, 200);
+    assert!(
+        json(&body).get("debug").is_none(),
+        "the workspace omits a false debug: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+/// `POST …/config/compact` and `POST …/skills/config-disabled` both persist
+/// in Go (`ConfigStore.SetCompactMode`, `SetSkillDisabledConfig`), and the
+/// skill list is written sorted. The supervisor kept both in memory only, so
+/// the next reload — every `config/set` triggers one — silently dropped
+/// them; the differential saw `options.disabled_skills` disappear between
+/// two reads.
+#[test]
+fn config_toggles_persist_across_a_reload() {
+    // File mode on purpose: the subject is what survives a reload, and a
+    // snapshot-mode workspace has no file to reload from (the write is a
+    // no-op there, which would make this test pass vacuously).
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    let base = format!("/v1/workspaces/{ws_id}");
+
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("{base}/config/compact"),
+        Some(r#"{"scope":1,"enabled":true}"#),
+    )
+    .expect("compact mode");
+    assert_eq!(status, 200, "compact mode: {status} {resp}");
+
+    // Two toggles, in an order that is not sorted, to pin the sort.
+    for name in ["pair", "charmtone"] {
+        let body = format!(r#"{{"name":"{name}","disabled":true}}"#);
+        let (status, resp) = http(
+            &server,
+            "POST",
+            &format!("{base}/skills/config-disabled"),
+            Some(&body),
+        )
+        .expect("skill toggle");
+        assert_eq!(status, 200, "toggle {name}: {status} {resp}");
+    }
+
+    // An unrelated write reloads the snapshot from disk: anything that was
+    // only in memory is gone from here on.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("{base}/config/set"),
+        Some(r#"{"scope":1,"key":"options.retry_initial_delay","value":5}"#),
+    )
+    .expect("config set");
+    assert_eq!(status, 200, "config set: {status} {resp}");
+
+    let (status, body) = http(&server, "GET", &format!("{base}/config"), None).expect("get config");
+    assert_eq!(status, 200, "get config: {body}");
+    let cfg = json(&body);
+    assert_eq!(
+        cfg["options"]["disabled_skills"],
+        serde_json::json!(["charmtone", "pair"]),
+        "the skill list survives a reload, sorted as Go writes it: {body}"
+    );
+    assert_eq!(
+        cfg["options"]["tui"]["compact_mode"], true,
+        "compact mode survives a reload: {body}"
+    );
+
+    // And the values the rest of the config still carries are intact.
+    assert_eq!(cfg["options"]["retry_initial_delay"], 5, "set value: {body}");
+
+    server.shutdown_and_wait();
+}
+
 #[test]
 fn workspace_config_set_get_remove_and_model() {
     let mut server = Server::spawn_snapshot();

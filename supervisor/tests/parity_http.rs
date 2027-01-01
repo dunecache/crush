@@ -1483,6 +1483,28 @@ struct Divergence {
 
 const DIVERGENCES: &[Divergence] = &[
     Divergence {
+        case: "providers",
+        // Go `config.Providers(cfg)` (`internal/config/provider.go:137`,
+        // reached from `handleGetWorkspaceProviders`,
+        // `internal/server/proto.go:199`) answers the *configured* provider
+        // set plus its catalogues, which on a workspace with no provider
+        // configured marshals as `null`. The supervisor serves the vendored
+        // Hyper+Catwalk catalog because a client cannot offer a provider
+        // without it and Go's UI never needs the route on an empty config.
+        // An intentional product decision, recorded in the ledger; the
+        // whole body is exempt but the pin below still requires Go to carry
+        // no first entry and the supervisor to carry one, so the divergence
+        // cannot rot into a blanket exemption.
+        ignore: &["/"],
+        statuses: Some((200, 200)),
+        presence: &[("/0", false, true)],
+        ignore_length: &[],
+        dedup_arrays: &[],
+        ledger: "ledger: `/providers` serves the vendored catalog where Go \
+                 answers the configured set, so on an unconfigured workspace \
+                 Go answers `null` and the supervisor answers an array",
+    },
+    Divergence {
         case: "version",
         ignore: &["/supervisor"],
         statuses: None,
