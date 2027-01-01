@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -338,6 +339,17 @@ pub struct Workspace {
     /// workspaces only): cancelled in `shutdown` so a refresh that
     /// completes late never reloads a torn-down workspace.
     config_refresh: Option<ConfigRefreshHandle>,
+    /// File-side context for config mutations (file-mode workspaces
+    /// only): the paths Go's store writes and the environments its
+    /// follow-up reload re-derives from. `None` in snapshot mode,
+    /// where there is no config file to write.
+    config_io: Option<ConfigIo>,
+    /// Counts config writes this process made, shared with the file
+    /// watcher: a tick that observes one of our own writes adopts the
+    /// new fingerprint instead of reloading and announcing a second
+    /// time (Go `updateLocked` → `captureStalenessSnapshot`,
+    /// `internal/config/store.go:492`).
+    config_self_writes: Arc<AtomicU64>,
     /// Model choices made in this instance via `config_apply_model`,
     /// re-applied over reloaded snapshots (Go `pinPreferredModelLocked`
     /// parity in `ReloadFromDisk`).
@@ -371,6 +383,8 @@ struct ConfigWatchCtx {
     data_dir: PathBuf,
     discovery: crate::config_file::DiscoveryEnv,
     enrich: crate::config_enrich::EnrichEnv,
+    /// Shared with the workspace's `config_self_writes`; see there.
+    self_writes: Arc<AtomicU64>,
     discovered_paths: Vec<PathBuf>,
     /// Shared pinned-model map (same Arc as the Workspace's); each
     /// tick snapshots it so resolution validates current pins.
@@ -388,6 +402,33 @@ struct ConfigRefreshCtx {
     enrich: crate::config_enrich::EnrichEnv,
     pinned_models: Arc<Mutex<HashMap<String, Value>>>,
 }
+
+/// What a persisted config mutation needs (file-mode workspaces): the
+/// workspace root and request data directory the reload re-loads from,
+/// the resolved `options.data_directory` whose `crush.json` is the
+/// workspace-scope file (Go `ConfigStore.workspacePath`,
+/// `internal/config/store.go:259`), and the discovery/enrichment
+/// environments the reload derives paths and providers from.
+#[derive(Clone)]
+struct ConfigIo {
+    working: PathBuf,
+    data_dir: PathBuf,
+    data_directory: PathBuf,
+    discovery: crate::config_file::DiscoveryEnv,
+    enrich: crate::config_enrich::EnrichEnv,
+}
+
+/// One config-file mutation, mirroring the Go store primitives: a
+/// `sjson.Set` per key (`SetConfigFields`) or a `sjson.Delete`
+/// (`RemoveConfigField`).
+enum ConfigOp<'a> {
+    Set(&'a str, Value),
+    Remove(&'a str),
+}
+
+/// `proto.ConfigScope` workspace value (`internal/config/store.go:250`).
+/// `0` is the global data config (`GlobalConfigData()`).
+const SCOPE_WORKSPACE: i64 = 1;
 
 impl std::fmt::Debug for Workspace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1137,6 +1178,8 @@ impl Registry {
         let mut watch_ctx: Option<ConfigWatchCtx> = None;
         let mut refresh_ctx: Option<ConfigRefreshCtx> = None;
         let mut refresh_plan: Option<crate::config_enrich::RefreshPlan> = None;
+        let mut config_io: Option<ConfigIo> = None;
+        let config_self_writes: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let config = if file_mode {
@@ -1164,9 +1207,20 @@ impl Registry {
                 pinned_models: pinned_models.clone(),
             });
             refresh_plan = Some(plan);
+            // Retained for config mutations: Go's store writes
+            // `GlobalConfigData()` or `<data_directory>/crush.json`
+            // and then reloads this same chain.
+            config_io = Some(ConfigIo {
+                working: PathBuf::from(key),
+                data_dir: PathBuf::from(&args.data_dir),
+                data_directory: loaded.data_directory.clone(),
+                discovery: discovery.clone(),
+                enrich: enrich.clone(),
+            });
             watch_ctx = Some(ConfigWatchCtx {
                 working: PathBuf::from(key),
                 data_dir: PathBuf::from(&args.data_dir),
+                self_writes: config_self_writes.clone(),
                 discovery,
                 enrich,
                 discovered_paths: loaded.discovered_paths.clone(),
@@ -1232,6 +1286,8 @@ impl Registry {
             auto_approved_sessions: HashSet::new(),
             config_watch: None,
             config_refresh: None,
+            config_io,
+            config_self_writes,
             pinned_models: pinned_models.clone(),
         };
 
@@ -1391,6 +1447,7 @@ impl Registry {
             let _guard = FinishGuard(finished2);
             let mut paths = ctx.discovered_paths.clone();
             let mut fingerprint = ctx.fingerprint.clone();
+            let self_writes = ctx.self_writes.clone();
             loop {
                 tokio::select! {
                     biased;
@@ -1434,6 +1491,14 @@ impl Registry {
                     Err(_) => break,
                 };
                 fingerprint = next;
+                // Our own config write (config_persist) already reloaded
+                // the snapshot and announced the change; adopting the new
+                // fingerprint without a second reload is Go's
+                // `captureStalenessSnapshot` at write time. A write that
+                // raced this tick is swallowed exactly as Go swallows it.
+                if self_writes.swap(0, Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 // Pin drift during the load (a model choice landed
                 // after our snapshot): discard a reload resolved
                 // against the stale pins instead of applying it, and
@@ -1527,6 +1592,124 @@ impl Registry {
         {
             callback(workspace_id);
         }
+    }
+
+    /// The retained file-side context of a file-mode workspace
+    /// (`None` in snapshot mode, where there is no config file).
+    fn config_io_for(&self, workspace_id: &str) -> Result<Option<ConfigIo>, RegistryError> {
+        let inner = self.lock();
+        Ok(inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?
+            .config_io
+            .clone())
+    }
+
+    /// The file Go's store writes for `scope`: `GlobalConfigData()`
+    /// (`$CRUSH_GLOBAL_DATA/crush.json`, `internal/config/load.go:1338`)
+    /// for the global scope, the resolved `options.data_directory`'s
+    /// `crush.json` for the workspace scope (`store.go:259`). The
+    /// handler rejects an out-of-range scope before this is reached;
+    /// the global file is the fallback Go's own `configPath` uses.
+    fn config_file_path(io: &ConfigIo, scope: i64) -> PathBuf {
+        if scope == SCOPE_WORKSPACE {
+            io.data_directory.join("crush.json")
+        } else {
+            io.discovery.global_data.clone()
+        }
+    }
+
+    /// Writes one config mutation to disk in a single atomic write,
+    /// without touching the snapshot. Atomicity, `0o600` mode and the
+    /// read-modify-write come from [`crate::config_file`]'s writer
+    /// (Go `ConfigStore.atomicWrite`, `store.go:1576`'s counterpart).
+    /// Snapshot-mode workspaces have no file and report success.
+    fn config_write(
+        &self,
+        workspace_id: &str,
+        scope: i64,
+        ops: &[ConfigOp<'_>],
+    ) -> Result<(), RegistryError> {
+        let Some(io) = self.config_io_for(workspace_id)? else {
+            return Ok(());
+        };
+        let path = Self::config_file_path(&io, scope);
+        let written = match ops {
+            [ConfigOp::Remove(key)] => crate::config_file::remove_config_field(&path, *key),
+            [ConfigOp::Set(key, value)] => {
+                crate::config_file::write_config_field(&path, *key, value)
+            }
+            _ => {
+                let fields: Vec<(&str, &Value)> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        ConfigOp::Set(key, value) => Some((*key, value)),
+                        ConfigOp::Remove(_) => None,
+                    })
+                    .collect();
+                crate::config_file::write_config_fields(&path, &fields)
+            }
+        };
+        written.map_err(|e| {
+            RegistryError::Io(format!(
+                "failed to write config file {}: {e}",
+                path.display()
+            ))
+        })?;
+        let inner = self.lock();
+        if let Some(ws) = inner.workspaces.get(workspace_id) {
+            ws.config_self_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// Persists `ops` at `scope` and then refreshes the snapshot from
+    /// the config chain, mirroring Go's `autoReload` after a successful
+    /// write (`store.go:1576`): the reload replaces the in-memory
+    /// config, re-applying this instance's pinned model choices, and
+    /// announces `config_changed`. A failed reload is a warning, never
+    /// an error — the write already landed, exactly as Go logs and
+    /// returns success there.
+    fn config_persist(
+        &self,
+        workspace_id: &str,
+        scope: i64,
+        ops: &[ConfigOp<'_>],
+    ) -> Result<(), RegistryError> {
+        self.config_write(workspace_id, scope, ops)?;
+        let Some(io) = self.config_io_for(workspace_id)? else {
+            return Ok(());
+        };
+        let pins = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            ws.pinned_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        match crate::config_enrich::load_workspace_config_enriched(
+            &io.working,
+            &io.data_dir,
+            &io.discovery,
+            &io.enrich,
+            &pins,
+            false,
+        ) {
+            // The route handler publishes `config_changed` after this
+            // returns (one event, as in Go's backend), so the reload
+            // only swaps the snapshot and refreshes skills.
+            Ok(loaded) => self.apply_config_reload(workspace_id, loaded),
+            Err(e) => {
+                eprintln!("Config warning: config file updated but failed to reload: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// Test observability: the watch task's finished flag, when a
@@ -1904,6 +2087,27 @@ impl Registry {
         key: &str,
         value: Value,
     ) -> Result<(), RegistryError> {
+        self.config_apply_set_at(workspace_id, None, key, value)
+    }
+
+    /// [`Registry::config_apply_set`] for the `config/set` route: with
+    /// `scope` set the mutation is persisted to that scope's config
+    /// file and the snapshot is reloaded from it (Go
+    /// `ConfigStore.SetConfigFields` → `autoReload`,
+    /// `internal/config/store.go:402`, `:1576`). Internal callers pass
+    /// `None` and keep the snapshot-only behaviour.
+    pub fn config_apply_set_at(
+        &self,
+        workspace_id: &str,
+        scope: Option<i64>,
+        key: &str,
+        value: Value,
+    ) -> Result<(), RegistryError> {
+        let write_value = if scope.is_some() {
+            Some(value.clone())
+        } else {
+            None
+        };
         let mut inner = self.lock();
         let ws = inner
             .workspaces
@@ -1936,6 +2140,10 @@ impl Registry {
             for (kind, model) in pin {
                 pins.insert(kind, model);
             }
+        }
+        drop(inner);
+        if let (Some(scope), Some(write_value)) = (scope, write_value) {
+            self.config_persist(workspace_id, scope, &[ConfigOp::Set(key, write_value)])?;
         }
         Ok(())
     }
@@ -1982,12 +2190,31 @@ impl Registry {
 
     /// Applies a `config/remove` mutation to the workspace snapshot.
     pub fn config_apply_remove(&self, workspace_id: &str, key: &str) -> Result<(), RegistryError> {
+        self.config_apply_remove_at(workspace_id, None, key)
+    }
+
+    /// [`Registry::config_apply_remove`] for the `config/remove` route:
+    /// with `scope` set the key is deleted from that scope's config file
+    /// (Go `ConfigStore.RemoveConfigField`, `store.go:534`) and the
+    /// snapshot is reloaded from it. Removing a key the file does not
+    /// carry is not an error in Go (`sjson.Delete` is a no-op) and is
+    /// not one here.
+    pub fn config_apply_remove_at(
+        &self,
+        workspace_id: &str,
+        scope: Option<i64>,
+        key: &str,
+    ) -> Result<(), RegistryError> {
         let mut inner = self.lock();
         let ws = inner
             .workspaces
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
         ws.config.apply_remove(key);
+        drop(inner);
+        if let Some(scope) = scope {
+            self.config_persist(workspace_id, scope, &[ConfigOp::Remove(key)])?;
+        }
         Ok(())
     }
 
@@ -2403,16 +2630,56 @@ impl Registry {
         model_type: &str,
         model: &Value,
     ) -> Result<(), RegistryError> {
-        let mut inner = self.lock();
-        let ws = inner
-            .workspaces
-            .get_mut(workspace_id)
-            .ok_or(RegistryError::NotFound)?;
-        ws.pinned_models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(model_type.to_string(), model.clone());
-        ws.config.apply_model(model_type, model);
+        self.config_apply_model_at(workspace_id, None, model_type, model)
+    }
+
+    /// [`Registry::config_apply_model`] for the `config/model` route:
+    /// with `scope` set, `models.<type>` and the `recent_models.<type>`
+    /// list are written together in one config write (Go
+    /// `UpdatePreferredModel` → `updatePreferredModelFields`,
+    /// `store.go:568`, which deliberately skips the reload). No reload
+    /// here either: the snapshot already carries the chosen model.
+    pub fn config_apply_model_at(
+        &self,
+        workspace_id: &str,
+        scope: Option<i64>,
+        model_type: &str,
+        model: &Value,
+    ) -> Result<(), RegistryError> {
+        let (chosen, recent) = {
+            let mut inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            ws.pinned_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model_type.to_string(), model.clone());
+            ws.config.apply_model(model_type, model);
+            (
+                ws.config
+                    .get_path(&format!("models.{model_type}"))
+                    .cloned(),
+                ws.config
+                    .get_path(&format!("recent_models.{model_type}"))
+                    .cloned(),
+            )
+        };
+        if let Some(scope) = scope {
+            let model_key = format!("models.{model_type}");
+            let recent_key = format!("recent_models.{model_type}");
+            let mut ops: Vec<ConfigOp<'_>> = Vec::new();
+            if let Some(value) = chosen {
+                ops.push(ConfigOp::Set(&model_key, value));
+            }
+            if let Some(value) = recent {
+                ops.push(ConfigOp::Set(&recent_key, value));
+            }
+            if !ops.is_empty() {
+                self.config_write(workspace_id, scope, &ops)?;
+            }
+        }
         Ok(())
     }
 
@@ -4721,6 +4988,8 @@ mod tests {
                 auto_approved_sessions: HashSet::new(),
                 config_watch: None,
                 config_refresh: None,
+                config_io: None,
+                config_self_writes: Arc::new(AtomicU64::new(0)),
                 pinned_models: Arc::new(Mutex::new(HashMap::new())),
             };
             inner.path_index.insert(key.clone(), x_id.clone());

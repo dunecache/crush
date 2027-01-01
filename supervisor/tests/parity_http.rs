@@ -1076,11 +1076,62 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
             json!({"scope": 1, "key": "options.debug", "value": true}),
         );
         runner.get("config_get_after_set", &urls.at("/config"));
+        // A second write at a different known key must not disturb the
+        // first: both land in the workspace config file, and each write
+        // reloads the chain before the next read.
+        runner.post(
+            "config_set_unrelated",
+            &urls.at("/config/set"),
+            json!({"scope": 1, "key": "options.tui.max_items", "value": 42}),
+        );
+        runner.get("config_get_after_second_set", &urls.at("/config"));
+        // Removal followed by a read: the key is gone from the file.
         runner.post(
             "config_remove",
             &urls.at("/config/remove"),
             json!({"scope": 1, "key": "options.debug"}),
         );
+        runner.get("config_get_after_remove", &urls.at("/config"));
+        // Removing a key neither side ever set is a no-op, not an error.
+        runner.post(
+            "config_remove_missing",
+            &urls.at("/config/remove"),
+            json!({"scope": 1, "key": "options.auto_lsp"}),
+        );
+        runner.get("config_get_after_remove_missing", &urls.at("/config"));
+        // A nested key set to JSON null: Go's typed reload drops the key,
+        // the supervisor's JSON snapshot keeps it (pinned divergence).
+        runner.post(
+            "config_set_null",
+            &urls.at("/config/set"),
+            json!({"scope": 1, "key": "options.debug", "value": null}),
+        );
+        runner.get("config_get_after_set_null", &urls.at("/config"));
+        // A key outside the Go config schema: preserved here, dropped by
+        // Go's typed reload (pinned divergence).
+        runner.post(
+            "config_set_unknown_key",
+            &urls.at("/config/set"),
+            json!({"scope": 1, "key": "options.differential_probe", "value": "probe"}),
+        );
+        runner.get("config_get_after_unknown_key", &urls.at("/config"));
+        // Preferred model: `models.<type>` and `recent_models.<type>` in
+        // one write, and no reload on either side.
+        runner.post(
+            "config_model",
+            &urls.at("/config/model"),
+            json!({"scope": 1, "model_type": "large",
+                   "model": {"provider": "diff", "model": "diff-model"}}),
+        );
+        runner.get("config_get_after_model", &urls.at("/config"));
+        // Global scope writes the global data config, which the reload
+        // chain reads back for both implementations.
+        runner.post(
+            "config_set_global",
+            &urls.at("/config/set"),
+            json!({"scope": 0, "key": "options.tui.max_items", "value": 7}),
+        );
+        runner.get("config_get_after_global_set", &urls.at("/config"));
         runner.post(
             "config_compact",
             &urls.at("/config/compact"),
@@ -1090,6 +1141,34 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
             "config_set_bad_scope",
             &urls.at("/config/set"),
             json!({"scope": 9, "key": "options.debug", "value": true}),
+        );
+        runner.post(
+            "config_remove_bad_scope",
+            &urls.at("/config/remove"),
+            json!({"scope": 9, "key": "options.debug"}),
+        );
+        // Malformed bodies: the decoder rejects both before any state
+        // change, with the same 400 text.
+        runner.call(
+            "config_set_malformed",
+            "POST",
+            &urls.at("/config/set"),
+            Some(json!({"scope": 1, "key": 7, "value": true})),
+            &[],
+        );
+        runner.call(
+            "config_remove_malformed",
+            "POST",
+            &urls.at("/config/remove"),
+            Some(json!([1, 2, 3])),
+            &[],
+        );
+        runner.call(
+            "config_model_malformed",
+            "POST",
+            &urls.at("/config/model"),
+            Some(json!({"scope": 1, "model_type": 5})),
+            &[],
         );
 
         // --- host context, current session, permissions ---
@@ -1133,6 +1212,131 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
 
     server.stop();
     exchanges
+}
+
+/// The persistence script: write at both config scopes, stop the server,
+/// start a fresh one on the same directories, and read the config back.
+/// Go's store writes the workspace scope to `<options.data_directory>/crush.json`
+/// and the global scope to `GlobalConfigData()`; a second process must see
+/// both, which is the part a single-process exchange cannot prove.
+#[allow(unused_must_use)]
+fn run_persistence_script(
+    implementation: Implementation,
+    root: &Path,
+    env: &[(&str, &str)],
+) -> Vec<Exchange> {
+    let fixture = Fixture::build(root);
+    let project = fixture.project().display().to_string();
+    let mut exchanges = Vec::new();
+
+    // Pass 1: create, write at both scopes, read back, shut down.
+    {
+        let server = Server::start(implementation, &fixture, env);
+        let pass = {
+            let mut runner = Runner::new(&server);
+            let created = runner.post_binding(
+                "persist_workspace_create",
+                "/v1/workspaces",
+                json!({"path": project, "client_id": CLIENT_ID}),
+                "<ws1>",
+            );
+            let workspace = id_of(&created);
+            assert!(!workspace.is_empty(), "workspace create must return an id");
+            let base = format!("/v1/workspaces/{workspace}");
+            runner.get("persist_config_before", &format!("{base}/config"));
+            runner.post(
+                "persist_config_set_workspace",
+                &format!("{base}/config/set"),
+                json!({"scope": 1, "key": "options.debug", "value": true}),
+            );
+            runner.post(
+                "persist_config_set_global",
+                &format!("{base}/config/set"),
+                json!({"scope": 0, "key": "options.tui.max_items", "value": 42}),
+            );
+            // Named for the shared `config_get_after_*` divergence row:
+            // this read follows the same reload sequence as the main
+            // script's reads, so Go's twice-decorated path lists show up
+            // here too.
+            runner.get(
+                "config_get_after_persist_write",
+                &format!("{base}/config"),
+            );
+            runner.exchanges
+        };
+        server.stop();
+        exchanges.extend(pass);
+    }
+
+    // Pass 2: a fresh process on the same directories must see both writes.
+    {
+        let server = Server::start(implementation, &fixture, env);
+        let pass = {
+            let mut runner = Runner::new(&server);
+            let created = runner.post_binding(
+                "persist_workspace_recreate",
+                "/v1/workspaces",
+                json!({"path": project, "client_id": CLIENT_ID}),
+                "<ws2>",
+            );
+            let workspace = id_of(&created);
+            assert!(!workspace.is_empty(), "workspace recreate must return an id");
+            let base = format!("/v1/workspaces/{workspace}");
+            runner.get("persist_config_after_restart", &format!("{base}/config"));
+            // The removal has to survive a restart too.
+            runner.post(
+                "persist_config_remove",
+                &format!("{base}/config/remove"),
+                json!({"scope": 1, "key": "options.debug"}),
+            );
+            runner.exchanges
+        };
+        server.stop();
+        exchanges.extend(pass);
+    }
+
+    // Pass 3: the removed key stays removed; the global-scope value stays.
+    {
+        let server = Server::start(implementation, &fixture, env);
+        let pass = {
+            let mut runner = Runner::new(&server);
+            let created = runner.post_binding(
+                "persist_workspace_recreate_after_remove",
+                "/v1/workspaces",
+                json!({"path": project, "client_id": CLIENT_ID}),
+                "<ws3>",
+            );
+            let workspace = id_of(&created);
+            assert!(
+                !workspace.is_empty(),
+                "workspace recreate must return an id"
+            );
+            let base = format!("/v1/workspaces/{workspace}");
+            runner.get(
+                "persist_config_after_removal_restart",
+                &format!("{base}/config"),
+            );
+            runner.exchanges
+        };
+        server.stop();
+        exchanges.extend(pass);
+    }
+
+    exchanges
+}
+
+#[test]
+fn differential_config_persistence_across_restart() {
+    if !differential_enabled() {
+        return;
+    }
+    let root = scratch_root("parity-persist");
+    let go = run_persistence_script(Implementation::Go, &root, &[]);
+    let rust = run_persistence_script(Implementation::Rust, &root, &[]);
+    let _ = std::fs::remove_dir_all(&root);
+    if let Err(report) = compare(&go, &rust) {
+        panic!("{report}");
+    }
 }
 
 /// The authentication script: same server, token configured on both.
@@ -1279,6 +1483,19 @@ const DIVERGENCES: &[Divergence] = &[
                  the Go behaviour is recorded, not reproduced",
     },
     Divergence {
+        case: "config_remove_bad_scope",
+        ignore: &["/"],
+        statuses: Some((200, 400)),
+        presence: &[],
+        ignore_length: &[],
+        dedup_arrays: &[],
+        ledger: "ledger: the `config/set` scope mismatch on its `config/remove` \
+                 counterpart: Go's `RemoveConfigField` accepts scope 9, resolves \
+                 it to the global config file and answers 200, where the \
+                 supervisor rejects it with `invalid scope`. The Go behaviour is \
+                 recorded, not reproduced",
+    },
+    Divergence {
         case: "config_get_after_set",
         ignore: &[],
         ignore_length: &[],
@@ -1286,13 +1503,30 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: None,
         presence: &[],
         ledger: "ledger: Go's config write re-runs its load, and `Load` appends \
-                 the project skill/agent directories unconditionally, so after \
+                 the project skill/agent directories unconditionally; the merge \
+                 step of `reloadFromDiskLocked` then runs `setDefaults` a second \
+                 time (`internal/config/store.go:1486`, `:1499`), so after \
                  `POST …/config/set` Go lists the project block twice (12 skills \
-                 paths where 8 are distinct, 3 agent paths where 2 are) and would \
-                 grow by that block on every further write. The supervisor \
-                 mutates its snapshot without re-deriving, so its lists stay at \
-                 the loaded value. The lists are compared after collapsing \
+                 paths where 8 are distinct, 3 agent paths where 2 are). The \
+                 supervisor persists the write and reloads the same chain \
+                 synchronously, deriving the defaults once, so its lists carry \
+                 the 8 distinct entries. The lists are compared after collapsing \
                  repeats, so a missing, extra, or reordered entry still fails",
+    },
+    Divergence {
+        case: "config_get_after_*",
+        ignore: &[],
+        ignore_length: &[],
+        dedup_arrays: &["/options/skills_paths", "/options/agents_paths"],
+        statuses: None,
+        presence: &[],
+        ledger: "ledger: the same project-block duplication as \
+                 `config_get_after_set`, on every later config read: Go's store \
+                 keeps the twice-decorated lists in memory from its last reload, \
+                 so each read after a write carries them until the next reload. \
+                 The explicit `config_get_after_set` row pins the first read; \
+                 this row pins the same root cause for the rest, with the same \
+                 repetition-honesty check and element comparison",
     },
     Divergence {
         case: "skills_after_disable",
@@ -1322,8 +1556,16 @@ const DIVERGENCES: &[Divergence] = &[
     },
 ];
 
+/// The divergence recorded for one exchange case, if any. A row whose
+/// `case` ends in `*` matches every case with that prefix: used where one
+/// root cause shows up on every read of the same family (each config read
+/// after a write), so the normalisation and its honesty pin live in one
+/// place instead of being copied per case name.
 fn divergence_for(case: &str) -> Option<&'static Divergence> {
-    DIVERGENCES.iter().find(|d| d.case == case)
+    DIVERGENCES.iter().find(|d| match d.case.strip_suffix('*') {
+        Some(prefix) => case.starts_with(prefix),
+        None => d.case == case,
+    })
 }
 
 // --- comparison ----------------------------------------------------------

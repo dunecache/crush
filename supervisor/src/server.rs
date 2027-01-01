@@ -1645,7 +1645,10 @@ async fn post_config_set(
     if !valid_scope(body.scope) {
         return error_response(StatusCode::BAD_REQUEST, "invalid scope");
     }
-    match state.registry.config_apply_set(&id, &body.key, body.value) {
+    match state
+        .registry
+        .config_apply_set_at(&id, Some(body.scope), &body.key, body.value)
+    {
         Ok(()) => {
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
@@ -1666,7 +1669,10 @@ async fn post_config_remove(
     if !valid_scope(body.scope) {
         return error_response(StatusCode::BAD_REQUEST, "invalid scope");
     }
-    match state.registry.config_apply_remove(&id, &body.key) {
+    match state
+        .registry
+        .config_apply_remove_at(&id, Some(body.scope), &body.key)
+    {
         Ok(()) => {
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
@@ -1696,7 +1702,7 @@ async fn post_config_model(
     };
     match state
         .registry
-        .config_apply_model(&id, &body.model_type, &value)
+        .config_apply_model_at(&id, Some(body.scope), &body.model_type, &value)
     {
         Ok(()) => {
             publish_config_changed(&state, &id);
