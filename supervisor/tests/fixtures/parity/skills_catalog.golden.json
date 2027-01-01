@@ -1,0 +1,171 @@
+{
+  "resolved_paths": [
+    "\u003croot\u003e/user",
+    "\u003croot\u003e/project/skills"
+  ],
+  "states": [
+    {
+      "name": "delta",
+      "path": "\u003croot\u003e/project/skills/deep/delta/SKILL.md",
+      "state": 0,
+      "error": ""
+    },
+    {
+      "name": "gamma",
+      "path": "\u003croot\u003e/project/skills/gamma/SKILL.md",
+      "state": 0,
+      "error": ""
+    },
+    {
+      "name": "jq",
+      "path": "\u003croot\u003e/project/skills/jq/SKILL.md",
+      "state": 0,
+      "error": ""
+    },
+    {
+      "name": "alpha",
+      "path": "\u003croot\u003e/user/alpha/SKILL.md",
+      "state": 0,
+      "error": ""
+    },
+    {
+      "name": "beta",
+      "path": "\u003croot\u003e/user/beta/SKILL.md",
+      "state": 0,
+      "error": ""
+    },
+    {
+      "name": "",
+      "path": "\u003croot\u003e/user/broken/SKILL.md",
+      "state": 1,
+      "error": "no YAML frontmatter found"
+    },
+    {
+      "name": "not-the-dir",
+      "path": "\u003croot\u003e/user/mismatch/SKILL.md",
+      "state": 1,
+      "error": "name \"not-the-dir\" must match directory \"mismatch\""
+    },
+    {
+      "name": "crush-config",
+      "path": "crush://skills/crush-config/SKILL.md",
+      "state": 0,
+      "error": ""
+    },
+    {
+      "name": "crush-hooks",
+      "path": "crush://skills/crush-hooks/SKILL.md",
+      "state": 0,
+      "error": ""
+    }
+  ],
+  "all": [
+    {
+      "name": "crush-config",
+      "description": "Use when the user needs help configuring Crush — writing crushrc (the Bash config format) or crush.json, setting up providers, models, MCP servers, hooks, skills, permissions, or changing Crush behavior.",
+      "path": "crush://skills/crush-config",
+      "skill_file_path": "crush://skills/crush-config/SKILL.md",
+      "builtin": true
+    },
+    {
+      "name": "crush-hooks",
+      "description": "Use when the user wants to add, write, debug, or configure a Crush hook — gating or blocking tool calls, approving or rewriting tool input before execution, injecting context into tool results, or troubleshooting hook behavior in crush.json.",
+      "path": "crush://skills/crush-hooks",
+      "skill_file_path": "crush://skills/crush-hooks/SKILL.md",
+      "builtin": true
+    },
+    {
+      "name": "delta",
+      "description": "nested project delta",
+      "path": "\u003croot\u003e/project/skills/deep/delta",
+      "skill_file_path": "\u003croot\u003e/project/skills/deep/delta/SKILL.md",
+      "builtin": false
+    },
+    {
+      "name": "gamma",
+      "description": "project gamma",
+      "path": "\u003croot\u003e/project/skills/gamma",
+      "skill_file_path": "\u003croot\u003e/project/skills/gamma/SKILL.md",
+      "builtin": false
+    },
+    {
+      "name": "jq",
+      "description": "project jq (shadows the builtin of the same name)",
+      "path": "\u003croot\u003e/project/skills/jq",
+      "skill_file_path": "\u003croot\u003e/project/skills/jq/SKILL.md",
+      "builtin": false
+    },
+    {
+      "name": "alpha",
+      "description": "user alpha",
+      "path": "\u003croot\u003e/user/alpha",
+      "skill_file_path": "\u003croot\u003e/user/alpha/SKILL.md",
+      "builtin": false
+    },
+    {
+      "name": "beta",
+      "description": "user beta (disabled in the parity config)",
+      "path": "\u003croot\u003e/user/beta",
+      "skill_file_path": "\u003croot\u003e/user/beta/SKILL.md",
+      "builtin": false
+    }
+  ],
+  "active": [
+    "crush-config",
+    "crush-hooks",
+    "delta",
+    "gamma",
+    "jq",
+    "alpha"
+  ],
+  "catalog": [
+    {
+      "id": "crush://skills/crush-config/SKILL.md",
+      "name": "crush-config",
+      "description": "Use when the user needs help configuring Crush — writing crushrc (the Bash config format) or crush.json, setting up providers, models, MCP servers, hooks, skills, permissions, or changing Crush behavior.",
+      "label": "system:crush-config",
+      "source": "system",
+      "user_invocable": false
+    },
+    {
+      "id": "crush://skills/crush-hooks/SKILL.md",
+      "name": "crush-hooks",
+      "description": "Use when the user wants to add, write, debug, or configure a Crush hook — gating or blocking tool calls, approving or rewriting tool input before execution, injecting context into tool results, or troubleshooting hook behavior in crush.json.",
+      "label": "system:crush-hooks",
+      "source": "system",
+      "user_invocable": false
+    },
+    {
+      "id": "\u003croot\u003e/project/skills/deep/delta/SKILL.md",
+      "name": "delta",
+      "description": "nested project delta",
+      "label": "project:delta",
+      "source": "project",
+      "user_invocable": false
+    },
+    {
+      "id": "\u003croot\u003e/project/skills/gamma/SKILL.md",
+      "name": "gamma",
+      "description": "project gamma",
+      "label": "project:gamma",
+      "source": "project",
+      "user_invocable": true
+    },
+    {
+      "id": "\u003croot\u003e/project/skills/jq/SKILL.md",
+      "name": "jq",
+      "description": "project jq (shadows the builtin of the same name)",
+      "label": "project:jq",
+      "source": "project",
+      "user_invocable": false
+    },
+    {
+      "id": "\u003croot\u003e/user/alpha/SKILL.md",
+      "name": "alpha",
+      "description": "user alpha",
+      "label": "user:alpha",
+      "source": "user",
+      "user_invocable": false
+    }
+  ]
+}

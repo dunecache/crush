@@ -1,0 +1,126 @@
+{
+  "valid_branch_names": [
+    {
+      "name": "main",
+      "valid": true
+    },
+    {
+      "name": "feature/x",
+      "valid": true
+    },
+    {
+      "name": "topic-1",
+      "valid": true
+    },
+    {
+      "name": "release-1.2.3",
+      "valid": true
+    },
+    {
+      "name": "feat/ümlaut/x",
+      "valid": true
+    },
+    {
+      "name": "a.b",
+      "valid": true
+    },
+    {
+      "name": "",
+      "valid": false
+    },
+    {
+      "name": "-dash",
+      "valid": false
+    },
+    {
+      "name": "trailing/",
+      "valid": false
+    },
+    {
+      "name": "trailing.",
+      "valid": false
+    },
+    {
+      "name": "a..b",
+      "valid": false
+    },
+    {
+      "name": "a b",
+      "valid": false
+    },
+    {
+      "name": "a~b",
+      "valid": false
+    },
+    {
+      "name": "a^b",
+      "valid": false
+    },
+    {
+      "name": "a:b",
+      "valid": false
+    },
+    {
+      "name": "a?b",
+      "valid": false
+    },
+    {
+      "name": "a*b",
+      "valid": false
+    },
+    {
+      "name": "a[b",
+      "valid": false
+    },
+    {
+      "name": "a\\b",
+      "valid": false
+    },
+    {
+      "name": ".hidden",
+      "valid": false
+    },
+    {
+      "name": "dir/.hidden",
+      "valid": false
+    },
+    {
+      "name": "x.lock",
+      "valid": false
+    },
+    {
+      "name": "dir/x.lock",
+      "valid": false
+    },
+    {
+      "name": "double//slash",
+      "valid": false
+    },
+    {
+      "name": "tab\there",
+      "valid": false
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    }
+  ],
+  "default_worktree_dir": [
+    {
+      "root": "/repo/project",
+      "dir": "/repo/project-worktrees"
+    },
+    {
+      "root": "/project",
+      "dir": "/project-worktrees"
+    },
+    {
+      "root": "/repo/nested/name",
+      "dir": "/repo/nested/name-worktrees"
+    }
+  ]
+}
