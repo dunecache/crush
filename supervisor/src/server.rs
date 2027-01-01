@@ -4154,10 +4154,12 @@ fn publish_config_changed_broker(broker: &Broker, workspace_id: &str) {
 /// (Go announces config changes and publishes skill discovery results).
 fn attach_config_changed(registry: &Registry, broker: &Broker) {
     let broker = broker.clone();
-    let registry = registry.clone();
+    // One clone registers the callback, the other is moved into it: the
+    // receiver cannot also be the value the closure captures.
+    let callback_registry = registry.clone();
     registry.set_config_changed_callback(move |workspace_id| {
         publish_config_changed_broker(&broker, workspace_id);
-        if let Ok(snapshot) = registry.skills_snapshot(workspace_id) {
+        if let Ok(snapshot) = callback_registry.skills_snapshot(workspace_id) {
             let states = snapshot.proto_states();
             broker.publish(
                 workspace_id,
