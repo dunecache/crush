@@ -1997,3 +1997,157 @@ Producing them needs a model provider; the fixture's provider points at
 sides emit before an error would manufacture the appearance of parity. These
 frames remain covered by the Rust-only SSE tests (`sse_inprocess.rs`), by
 `e2e_wire`'s streaming tests, and by Go's own tests — not by a differential.
+
+### The event stream, compared: what the first run found
+
+The first executed run of the SSE suite (`d319152`, supervisor run
+`53209414292`) compared every frame of every window and found **one**
+divergence:
+
+| Frame | Go | Supervisor | Reading |
+| --- | --- | --- | --- |
+| `update_available` in the connect window | present (`{"current_version":"0.0.0-20270101222820-…","latest_version":"1.2.1","is_development":false}`, `type: updated`) | absent | Go publishes its own release check's result on a workspace stream (`app.UpdateAvailableMsg` → `PayloadTypeUpdateAvailable`, `internal/server/events.go:210`). The supervisor has no release check and no such payload type, so no client ever sees an update banner from it. |
+
+Everything else matched frame for frame on that run: the quiet connect
+window, the live `client_session` frame, the attach-time replay, the same
+frame delivered to two attached clients, `host_theme` `updated` and
+`deleted` (payload included, `workspace_id` normalized by correspondence),
+the late attach's replay **order** (theme first, then sessions), the
+`config_changed` frame to both clients, the workspace still serving one
+client after the other's socket was dropped, and the three pre-stream
+refusals (`400 client_id is required`, `400 client_id is not a valid UUID`,
+`404 workspace not found`) byte for byte.
+
+The `update_available` frame is now excluded from the frame comparison and
+*re-asserted* (`66729bf`): the supervisor must publish none, and a Go frame,
+when the reference build sends one, must still carry
+`current_version`/`latest_version`/`is_development` under an `updated`
+payload. Whether Go emits it depends on the reference binary's version — the
+CI build is `0.0.0-<timestamp>-<sha>`, so it always sees one — which is why
+the assertion is directional rather than symmetric. A supervisor-side
+`update_available` fails the suite and forces the entry to be revisited.
+
+Worth recording about shutdown: `POST /v1/control {"command":"shutdown"}`
+with a client attached answers **409 on both sides** and neither process
+exits, which the suite asserts as equal. Shutdown with no client attached is
+the HTTP differential's `differential_graceful_shutdown`.
+
+### Independent reviews (read-only, 2027-01-01)
+
+Three review passes over the diff from `94ac284` to `66729bf`. No reviewer
+changed code; every finding below was either fixed by the implementer or
+recorded with a disposition.
+
+#### 1. Correctness review
+
+| # | Severity | Location | Failure scenario | Disposition |
+| --- | --- | --- | --- | --- |
+| C1 | **High** | `supervisor/src/workspace.rs` `to_proto` / `to_wire` | The typed projection was applied in `to_proto`, which is the *internal* view: `Registry::get` returns it, `Supervisor::config_snapshot_value` reads `agents` out of it for custom-agent discovery, and the config watchers read keys Go does not model. Sixteen unit tests failed (custom agents, MCP admission, config-enrich pins) — CI run `53207514028` → `53208365647`. | **Fixed** (`f091c0e`): `to_proto` keeps the snapshot verbatim, `to_wire` and `GET …/config` project. Re-verified: 978 unit tests pass. |
+| C2 | Medium | `supervisor/src/workspace.rs` `set_current_session`, `supervisor/src/server.rs` handler | The handler needed to know whether the session **changed** (Go publishes only on a change); the function still returned `()`, so the crate did not compile. | **Fixed** (`08e09d9`): returns `Result<bool, _>`. |
+| C3 | Low | `supervisor/src/config_schema.rs` `project_fields` | A modelled field carrying the wrong JSON type (`"debug": "yes"`) is treated as its zero value and dropped, where Go's typed unmarshal would have rejected the file. The response therefore looks valid where Go would have refused to load. | **Recorded, not fixed**: unreachable from the wire contract (`config/set` writes what it is given in both implementations) and not exercised by any differential exchange. Listed under unverified below. |
+| C4 | Low | `supervisor/src/server.rs` `attach_config_changed` | The `last_states` cache is keyed by workspace id and never pruned, so a deleted workspace leaves one small entry behind per process. | **Accepted**: bounded by workspaces ever created in one process; the alternative (a delete hook into the callback) is more machinery than the leak is worth. Noted for a follow-up. |
+| C5 | Low | `supervisor/src/workspace.rs` `client_sessions` | The replay is sorted by client id; Go iterates `ws.clients`, a Go map, so its order is unspecified. Two reported sessions could replay in a different order. | **Accepted and contained**: the differential keeps one reported session per replay so the order is defined on both sides, and the ledger records that a multi-client replay order is not compared. |
+| C6 | Medium | `supervisor/src/server.rs`, no `update_available` publisher | A client never sees an update banner from the supervisor, where Go publishes one when its release check finds a newer version. | **Documented divergence, pinned** by the SSE suite (above). Implementing a release check is out of this task's scope (it needs network access and a release feed). |
+
+#### 2. Architecture review
+
+| # | Severity | Location | Failure scenario | Disposition |
+| --- | --- | --- | --- | --- |
+| A1 | Medium | `supervisor/src/workspace.rs` | The internal/wire boundary now carries semantics. A future handler that serializes `Registry::get(...)` directly to a response would leak internal-only config (`agents`, arbitrary unmodelled keys) that Go's marshal would never produce. | **Accepted, documented**: `wire_workspace` is the only response builder for a workspace and both workspace-returning handlers use it; `to_wire`'s doc comment states the contract. |
+| A2 | Medium | `supervisor/src/config_schema.rs` | The Go struct tables are hand-transcribed (the generator that produced them was a one-off script, not committed), so a field Go adds is silently dropped from responses until someone notices. | **Accepted, recorded**: the differential compares whole config objects, so a key Go starts emitting fails the suite as a missing field. A Go-side golden test that marshals an all-zero `Config` and compares the key set would close it; named as follow-up. |
+| A3 | Low | `supervisor/tests/parity_sse.rs` | ~400 lines of harness bootstrap duplicate `parity_http.rs` (fixture, isolation, HTTP client, normalizer). | **Accepted for this PR**: extracting a shared `tests/common` module means editing the HTTP harness, which this task forbids weakening. Named as follow-up. |
+| A4 | Low | `supervisor/tests/parity_sse.rs` `Record` | 27 fields compared by a macro; a new case has to be added in three places (record, normalization, comparison). | **Accepted**: the harness's failure output is its documentation, and a missed wiring shows up as a trivially-passing field rather than a false failure. |
+
+#### 3. Security review
+
+| # | Severity | Location | Failure scenario | Disposition |
+| --- | --- | --- | --- | --- |
+| S1 | Low | `GET …/events` (`supervisor/src/server.rs` `handle_workspace_events`) | A connecting client now learns the `client_id` and `session_id` of other clients in the same workspace. | **Accepted**: exactly Go's `replayClientSessions`; the list is workspace-scoped (`Registry::client_sessions` takes the workspace id), so nothing crosses workspaces, and the bearer token still gates the route in supervisor mode. |
+| S2 | Low | same route | The route could silently start serving an unauthenticated stream on a token-configured server. | **Pinned**: `go_and_rust_event_streams_diverge_on_the_bearer_token` asserts `(200, 401)` exactly and fails if either side moves. |
+| S3 | Low | `supervisor/src/config_schema.rs` | A projection could *add* a secret to a response. | **Not possible by construction**: the projection only removes keys and zero values; it never invents or copies values, and `providers` (where credentials live) is passed through untouched. |
+| S4 | Info | `supervisor/tests/parity_sse.rs` | Test-only sockets and child processes. | **Accepted**: loopback only, children killed on drop; the provider catalog stays offline (`CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1` in both harnesses), and the only outbound check in the picture is the Go reference's own release check, which the supervisor does not perform. |
+
+### Verification on the final candidate (`66729bf`)
+
+All four Linux workflows are green on `66729bf`:
+
+| Workflow | Run | Result |
+| --- | --- | --- |
+| `supervisor` | `53210894169` | **success** — Cargo test, clippy `-D warnings`, migration drift, release smoke, Go reference tests, Windows embedsupervisor vet, **Go/Rust HTTP differential suite**, **Go/Rust SSE differential suite** |
+| `build` (ubuntu-latest) | `53210894172` | **success** |
+| `lint` | `53210894273` | **success** |
+| `security` | `53210894157` | **success** |
+
+Two flakes were hit on the way and are recorded rather than papered over:
+
+* `workspace::tests::config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops`
+  failed in run `53208365647` and passed on that run's rerun with the same
+  commit (`gh run rerun --failed`). It is timing-sensitive (a config watcher
+  debounce) and mutates process environment variables while the suite runs in
+  parallel, which the earlier ledger entry already noted.
+* `TestDispatch_ShebangFallbackUsesRunnerPath` (`internal/shell`, Go) failed
+  in build run `53210894172` with `text file busy` — `ETXTBSY`, the classic
+  "exec a file the process still holds open" race — and passed on that job's
+  rerun. No Go file in this PR touches `internal/shell`.
+
+Neither is a regression from this work, and neither is claimed as a fix; the
+gate is green on rerun, and the flakes are named so a future failure is
+recognised rather than re-diagnosed. Local execution was not available in the
+authoring environment (no `cargo`, no `go`), so **every executed result above
+comes from CI**, not from a local run.
+
+Exchange counts on this candidate: HTTP differential **5/5 tests** (95
+`run_script` exchanges + 10 persistence + 5 auth + the shutdown/startup
+pairs); SSE differential **2/2 tests** (13 compared windows per
+implementation + the auth case); Rust unit tests **978 + 33 + 7**; wire tests
+**129**; streaming/provider tests **106**; in-process SSE **4**.
+
+### Unverified by differential evidence
+
+Stated plainly, because the acceptance contract says no full-parity claim
+without evidence:
+
+1. **A run's frames** — `message`, `agent_event`, `tool_progress`,
+   `run_complete`. Producing them needs a model provider; the fixture's
+   provider points at `https://diff.invalid/v1` and there is no Go-side stub
+   provider (the supervisor has `CRUSH_SUPERVISOR_STUB`). Covered by
+   Rust-only tests (`sse_inprocess.rs`, `e2e_wire`'s run tests, the 106
+   streaming tests) and by Go's own tests, but **not compared across
+   implementations**. This is the one item of the task's SSE/run scope that
+   this PR does not satisfy.
+2. **Unmodelled config subtrees** — `providers`, `models`, `mcp`,
+   `permissions`, `tools`, `hooks`, `env`, and `secrets`-shaped keys inside
+   them. Go types them too, but no differential exchange exercises an
+   unknown key inside them, so the projection deliberately passes them
+   through unprojected rather than guessing.
+3. **Config values of the wrong JSON type** (finding C3): dropped as zero
+   rather than rejected as Go's unmarshal would.
+4. **Multi-client replay order** (finding C5): a replay carrying several
+   reported sessions is not compared in order.
+5. **`update_available`** (finding C6): pinned as a divergence, not
+   implemented.
+
+### Supervisor acceptance
+
+**CONDITIONALLY ACCEPTED.**
+
+Accepted evidence, all CI-executed on `66729bf`: the four config differences
+are resolved with the mechanism named (Go's typed structs versus a raw
+snapshot) and regression tests in both unit and wire form; `/providers` is a
+documented, pinned product decision rather than an exemption; the event
+stream now has real Go/Rust differential coverage of connection, framing,
+replay, live delivery, late attach, theme and config events, disconnects,
+refusals and shutdown; previous coverage is intact and green (HTTP
+differential 5/5, 129 wire tests, 978 unit tests, provider catalog and theme
+lifecycle suites); three reviews are recorded with dispositions, and both
+blocking findings (C1, C2) are fixed.
+
+The condition is item 1 of *Unverified* above: the acceptance contract asks
+for SSE **and run** differential coverage, and the run-frame stream
+(`message`/`agent_event`/`tool_progress`/`run_complete`) is covered only by
+single-implementation tests. Closing it needs a deterministic model stub the
+Go server can be pointed at — either a Go-side `CRUSH_SUPERVISOR_STUB`
+equivalent or a recording HTTP provider both sides can replay — which is
+implementation work this PR does not contain. Until then this branch does
+**not** claim full SSE/run parity, and the ledger says so in the same place
+it says everything else is green.
