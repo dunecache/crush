@@ -38,8 +38,22 @@
 //!
 //! # Documented divergences
 //!
-//! The bearer token is a supervisor feature with no Go counterpart (recorded
-//! in the ledger, same as the HTTP harness's auth exchange): a Go server
+//! **`update_available`.** Go publishes one of these on a workspace stream
+//! when its own release check finds a newer version
+//! (`app.UpdateAvailableMsg` → `PayloadTypeUpdateAvailable`,
+//! `internal/server/events.go:210`). The supervisor has no release check and
+//! no such payload type, so a client never sees an update banner from it.
+//! The frame is excluded from the frame comparison and *re-asserted*: the
+//! supervisor must publish none, and a Go frame, when there is one, must
+//! still carry `current_version`/`latest_version`/`is_development` under an
+//! `updated` payload. Whether Go emits it at all depends on the reference
+//! binary's version (a `0.0.0-<timestamp>` dev build always sees one), which
+//! is why the assertion is "the supervisor never does", not "Go always
+//! does". If the supervisor grows an update check, the assertion fails and
+//! this entry has to go with it.
+//!
+//! **The bearer token** is a supervisor feature with no Go counterpart
+//! (recorded in the ledger, same as the HTTP harness's auth exchange): a Go server
 //! configured with `CRUSH_SUPERVISOR_TOKEN` serves the stream
 //! unauthenticated, the supervisor answers 401. The
 //! `go_and_rust_event_streams_diverge_on_the_bearer_token` test holds that
@@ -833,6 +847,30 @@ impl Normalizer {
     }
 }
 
+/// The update check's frame type. Not part of the event stream's delivery
+/// contract; see the module docs for why it is excluded and how it is
+/// re-asserted.
+const UPDATE_AVAILABLE: &str = "update_available";
+
+fn is_update_frame(frame: &Value) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some(UPDATE_AVAILABLE)
+}
+
+/// Normalizes a stream's frames and separates the update-check frames out.
+fn normalize_stream(norm: &Normalizer, frames: Vec<Frame>) -> (Vec<Frame>, Vec<Frame>) {
+    let mut kept = Vec::new();
+    let mut updates = Vec::new();
+    for frame in frames {
+        let frame = norm.json(&frame);
+        if is_update_frame(&frame) {
+            updates.push(frame);
+        } else {
+            kept.push(frame);
+        }
+    }
+    (kept, updates)
+}
+
 // --- the script ----------------------------------------------------------
 
 /// Everything one run observed, in the order it observed it.
@@ -866,6 +904,9 @@ struct Record {
     unknown_workspace: (u16, String),
     shutdown_status: u16,
     shutdown_exited: bool,
+    /// `update_available` frames, set aside from every stream's window and
+    /// asserted on their own (see the module docs).
+    update_frames: Vec<Frame>,
 }
 
 fn id_of(value: &HttpResponse) -> String {
@@ -1056,19 +1097,28 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     drop(server);
 
     // Normalize the frames last: the ids they carry are only known now.
-    record.initial = record.initial.iter().map(|f| norm.json(f)).collect();
-    record.session_frame = record.session_frame.iter().map(|f| norm.json(f)).collect();
-    record.replay = record.replay.iter().map(|f| norm.json(f)).collect();
-    record.concurrent_a = record.concurrent_a.iter().map(|f| norm.json(f)).collect();
-    record.concurrent_b = record.concurrent_b.iter().map(|f| norm.json(f)).collect();
-    record.theme_a = record.theme_a.iter().map(|f| norm.json(f)).collect();
-    record.theme_b = record.theme_b.iter().map(|f| norm.json(f)).collect();
-    record.late = record.late.iter().map(|f| norm.json(f)).collect();
-    record.delete_a = record.delete_a.iter().map(|f| norm.json(f)).collect();
-    record.delete_b = record.delete_b.iter().map(|f| norm.json(f)).collect();
-    record.config_frames = record.config_frames.iter().map(|f| norm.json(f)).collect();
-    record.config_b = record.config_b.iter().map(|f| norm.json(f)).collect();
-    record.after_disconnect_b = record.after_disconnect_b.iter().map(|f| norm.json(f)).collect();
+    // `update_available` frames are set aside here, from every window, and
+    // asserted separately in `compare`.
+    macro_rules! normalize {
+        ($field:ident) => {{
+            let (kept, updates) = normalize_stream(&norm, std::mem::take(&mut record.$field));
+            record.$field = kept;
+            record.update_frames.extend(updates);
+        }};
+    }
+    normalize!(initial);
+    normalize!(session_frame);
+    normalize!(replay);
+    normalize!(concurrent_a);
+    normalize!(concurrent_b);
+    normalize!(theme_a);
+    normalize!(theme_b);
+    normalize!(late);
+    normalize!(delete_a);
+    normalize!(delete_b);
+    normalize!(config_frames);
+    normalize!(config_b);
+    normalize!(after_disconnect_b);
     record
 }
 
@@ -1142,6 +1192,30 @@ fn compare(go: &Record, rust: &Record) -> Result<(), String> {
     same!(unknown_workspace);
     same!(shutdown_status);
     same!(shutdown_exited);
+
+    // The pinned `update_available` divergence: the supervisor must publish
+    // none (it has no release check), and a Go frame, when the reference
+    // build decides to send one, must still have its documented shape.
+    if !rust.update_frames.is_empty() {
+        problems.push(format!(
+            "the supervisor now publishes `{UPDATE_AVAILABLE}` ({} frame(s): {:?}); \
+             that is the documented gap — remove the exclusion and update the ledger",
+            rust.update_frames.len(),
+            rust.update_frames
+        ));
+    }
+    for frame in &go.update_frames {
+        let inner = &frame["payload"]["payload"];
+        let shaped = frame["payload"]["type"] == json!("updated")
+            && inner.get("current_version").is_some()
+            && inner.get("latest_version").is_some()
+            && inner.get("is_development").is_some();
+        if !shaped {
+            problems.push(format!(
+                "go `{UPDATE_AVAILABLE}` frame has an unexpected shape: {frame}"
+            ));
+        }
+    }
 
     if problems.is_empty() {
         Ok(())
