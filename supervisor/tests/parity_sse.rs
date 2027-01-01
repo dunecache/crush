@@ -1094,9 +1094,8 @@ fn run_auth_case(implementation: Implementation, root: &Path) -> u16 {
     let workspace = id_of(&created);
     assert!(!workspace.is_empty(), "[{}] workspace id", implementation.label());
     // No Authorization header on purpose.
-    let status = request_status(server.addr, &events_target(&workspace, CLIENT_B), &[])
-        .unwrap_or_else(|e| panic!("[{}] unauthenticated stream: {e}", implementation.label()));
-    status
+    request_status(server.addr, &events_target(&workspace, CLIENT_B), &[])
+        .unwrap_or_else(|e| panic!("[{}] unauthenticated stream: {e}", implementation.label()))
 }
 
 // --- comparison ----------------------------------------------------------
