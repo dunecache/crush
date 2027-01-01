@@ -8249,6 +8249,40 @@ impl Supervisor {
                 value,
             )
             .await;
+        self.apply_queued_directory_move(&rc.session_id);
+    }
+
+    /// Applies a directory move queued while the session was busy (Go
+    /// `App.applyPendingMove` on run end). A queued follow-up prompt that
+    /// already started another turn leaves the move queued for the next
+    /// completion, exactly as in Go.
+    fn apply_queued_directory_move(&self, session_id: &str) {
+        if !self
+            .inner
+            .registry
+            .has_pending_move(&self.inner.workspace_id, session_id)
+        {
+            return;
+        }
+        if self.inner.lock().is_busy_session(session_id) {
+            return;
+        }
+        let Some(dir) = self
+            .inner
+            .registry
+            .take_pending_move(&self.inner.workspace_id, session_id)
+        else {
+            return;
+        };
+        if let Err(err) = self
+            .inner
+            .registry
+            .set_session_directory(&self.inner.workspace_id, session_id, &dir)
+        {
+            eprintln!(
+                "Failed to apply queued session move for session {session_id}: {err}"
+            );
+        }
     }
 
     /// Settles dropped queued calls claimed under the state lock

@@ -158,6 +158,9 @@ pub enum RegistryError {
     ClientNotAttached,
     /// Opening the workspace DB failed.
     Db(String),
+    /// A server-side filesystem operation failed (init flag writes,
+    /// reading a configured prompt override).
+    Io(String),
     /// A synced-config mutation failed validation (currently: an
     /// invalid hook matcher regex, mirroring Go `ValidateHooks`).
     /// The string names the bad pattern; the mutation is not
@@ -184,6 +187,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::SessionNotFound => write!(f, "session not found"),
             RegistryError::ClientNotAttached => write!(f, "client not attached"),
             RegistryError::Db(msg) => write!(f, "{msg}"),
+            RegistryError::Io(msg) => write!(f, "{msg}"),
             RegistryError::InvalidConfig(msg) => write!(f, "{msg}"),
         }
     }
@@ -338,6 +342,11 @@ pub struct Workspace {
     /// re-applied over reloaded snapshots (Go `pinPreferredModelLocked`
     /// parity in `ReloadFromDisk`).
     pinned_models: Arc<Mutex<HashMap<String, Value>>>,
+    /// Skill discovery snapshot for this workspace (Go's per-workspace
+    /// `skills.Manager`): the full and active sets plus per-file states.
+    /// `proto.skills` mirrors `states` on the wire, and reloads refresh
+    /// both (see [`Registry::refresh_skills`]).
+    skills: crate::skills::Discovery,
 }
 
 /// Handle to one workspace's config-watch task.
@@ -562,6 +571,11 @@ pub struct Registry {
     /// Publishes `config_changed` after a background reload (Go
     /// `announceConfigChanged`); wired by the server to its broker.
     config_changed_callback: Arc<Mutex<Option<ConfigChangedCallback>>>,
+    /// Directory moves requested while a session was busy, keyed by
+    /// `(workspace_id, session_id)` (Go `app.pendingMoves`). The newest
+    /// destination wins and the move is applied when the turn ends
+    /// (`Supervisor::publish_run_complete` drains it). A leaf lock.
+    pending_moves: Arc<Mutex<HashMap<(String, String), String>>>,
 }
 
 /// Callback used to announce a workspace config change.
@@ -624,6 +638,7 @@ impl Registry {
             refresh_flights: Arc::new(Mutex::new(HashMap::new())),
             shutdown_fn: Arc::new(Mutex::new(None)),
             config_changed_callback: Arc::new(Mutex::new(None)),
+            pending_moves: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1079,6 +1094,14 @@ impl Registry {
             }
             config
         };
+        // Skill discovery (Go `skills.DiscoverFromConfig` in
+        // `backend.CreateWorkspace`): the supervisor owns discovery
+        // because the client sends no skill snapshot in the default
+        // file-config mode. The discovered states replace any carried
+        // in the create request, exactly as the Go server ignores the
+        // incoming field and reports its own manager's states.
+        let skills = discover_workspace_skills(config.as_value(), key);
+        effective_args.skills = skills.proto_states();
         // Per-workspace data directory (Go parity: `config.Init`
         // resolves it from the workspace path, the client's
         // `--data-dir`, and the config snapshot). Opening goes
@@ -1107,6 +1130,7 @@ impl Registry {
             clients: HashMap::new(),
             host_context: proto::HostContext::default(),
             host_theme: String::new(),
+            skills,
             db_dir: Some(db_key),
             db_pool: Some(self.db_pool.clone()),
             run_cancels: Vec::new(),
@@ -1369,14 +1393,19 @@ impl Registry {
         for warning in &loaded.warnings {
             eprintln!("Config warning: {warning}");
         }
-        let mut inner = self.lock();
-        if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
-            // Pins were already applied pre-resolution during the
-            // reload's enrichment (Go `maps.Copy` before
-            // `resolveSelectedModels`); no post-hoc overlay here.
-            ws.config = ConfigSnapshot::from_value(loaded.value);
-            ws.proto.agents = loaded.agents.clone();
+        {
+            let mut inner = self.lock();
+            if let Some(ws) = inner.workspaces.get_mut(workspace_id) {
+                // Pins were already applied pre-resolution during the
+                // reload's enrichment (Go `maps.Copy` before
+                // `resolveSelectedModels`); no post-hoc overlay here.
+                ws.config = ConfigSnapshot::from_value(loaded.value);
+                ws.proto.agents = loaded.agents.clone();
+            }
         }
+        // Rediscovery walks the filesystem, so it runs outside the
+        // registry lock (see [`Registry::refresh_skills`]).
+        let _ = self.refresh_skills(workspace_id);
     }
 
     /// Applies one background reload and announces `config_changed`
@@ -1396,6 +1425,9 @@ impl Registry {
                 false
             }
         };
+        if applied {
+            let _ = self.refresh_skills(workspace_id);
+        }
         if applied
             && let Some(callback) = self.config_changed_callback()
         {
@@ -2516,6 +2548,510 @@ impl Registry {
     /// Internal: only process-exit paths (explicit server stop) call
     /// this; the control endpoint routes both spellings through
     /// [`Registry::shutdown_if_idle`] as Go does.
+    // --- Skills -----------------------------------------------------------
+
+    /// The workspace view with its current config snapshot applied
+    /// (the same value `GET .../workspaces/{id}` returns).
+    pub fn workspace_view(&self, workspace_id: &str) -> Result<proto::Workspace, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let mut view = ws.proto.clone();
+        view.config = Some(ws.config.as_value().clone());
+        Ok(view)
+    }
+
+    /// The workspace's current skill discovery snapshot (Go's
+    /// per-workspace `skills.Manager`). Unknown workspaces 404.
+    pub fn skills_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<crate::skills::Discovery, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(ws.skills.clone())
+    }
+
+    /// Re-discovers the workspace's skills from its current config
+    /// snapshot and returns the states now in effect, so the caller can
+    /// publish a `skills_event`.
+    pub fn refresh_skills(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<proto::SkillState>, RegistryError> {
+        // Discovery walks the filesystem, so it must not hold the
+        // registry lock: snapshot the inputs, walk, then store (the
+        // workspace may have been deleted in between — that is the same
+        // race Go's reload has with workspace teardown).
+        let (config, resolved_path) = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            (ws.config.as_value().clone(), ws.resolved_path.clone())
+        };
+        let discovery = discover_workspace_skills(&config, &resolved_path);
+        let states = discovery.proto_states();
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.proto.skills = states.clone();
+        ws.skills = discovery;
+        Ok(states)
+    }
+
+    /// Skill names disabled for the workspace's repository (Go
+    /// `Backend.SkillsDisabled`, a repository-scoped DB override).
+    pub fn skills_disabled(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_skills_disabled()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Skill names with a repository-scoped enabled override (Go
+    /// `Backend.SkillsEnabled`).
+    pub fn skills_enabled(&self, workspace_id: &str) -> Result<Vec<String>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_skills_enabled()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Toggles a repository-scoped skill override (Go
+    /// `Backend.SetSkillDisabled`): disabling records a disabled row,
+    /// enabling removes it and — when the config disables the skill —
+    /// records an enabled override so the choice survives restarts.
+    /// Discovery itself only consults `options.disabled_skills`, as in
+    /// Go; the overrides are frontend toggle state.
+    pub fn set_skill_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        disabled: bool,
+    ) -> Result<(), RegistryError> {
+        let config_disabled = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            skill_config_disabled(ws.config.as_value(), name)
+        };
+        self.with_db(workspace_id, |db| {
+            db.set_skill_disabled_row(name, disabled)
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+            db.set_skill_enabled_row(name, !disabled && config_disabled)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Toggles a skill's `options.disabled_skills` entry (Go
+    /// `Backend.SetSkillConfigDisabled`), re-discovers the workspace's
+    /// skills, and returns the resulting states for a `skills_event`.
+    pub fn set_skill_config_disabled(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        disabled: bool,
+    ) -> Result<Vec<proto::SkillState>, RegistryError> {
+        self.update_config_list(workspace_id, "options.disabled_skills", name, disabled)?;
+        self.refresh_skills(workspace_id)
+    }
+
+    /// Applies `options.tui.compact_mode` (Go `SetCompactMode`, which
+    /// writes exactly this key and persists it).
+    pub fn set_compact_mode(
+        &self,
+        workspace_id: &str,
+        enabled: bool,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        ws.config
+            .apply_set("options.tui.compact_mode", Value::Bool(enabled));
+        Ok(())
+    }
+
+    /// Adds `name` to or removes it from the string list at `key` in
+    /// the workspace snapshot, preserving the rest of the list.
+    fn update_config_list(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        name: &str,
+        present: bool,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let mut list: Vec<String> = ws
+            .config
+            .as_value()
+            .get("options")
+            .and_then(|options| {
+                options.get(key.rsplit('.').next().unwrap_or_default())
+            })
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.retain(|entry| entry != name);
+        if present {
+            list.push(name.to_string());
+        }
+        let value = Value::Array(list.into_iter().map(Value::String).collect());
+        ws.config.apply_set(key, value);
+        Ok(())
+    }
+
+    // --- Sessions, directories, and file tracking -------------------------
+
+    /// The directory a session operates in (Go `SessionDir`): the
+    /// session row's `directory` when set, else the workspace path.
+    pub fn session_dir(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<PathBuf, RegistryError> {
+        let workspace_dir = self.workspace_path(workspace_id)?;
+        let session = self.with_db(workspace_id, |db| {
+            db.get_session(session_id)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })?;
+        Ok(match session.and_then(|s| s.directory) {
+            Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+            _ => workspace_dir,
+        })
+    }
+
+    /// Queues a directory move for a busy session, newest wins (Go
+    /// `App.queuePendingMove`). The move is applied by
+    /// [`Registry::take_pending_move`]'s caller when the turn ends.
+    pub fn queue_pending_move(&self, workspace_id: &str, session_id: &str, dir: &str) {
+        if session_id.is_empty() || dir.is_empty() {
+            return;
+        }
+        if let Ok(mut moves) = self.pending_moves.lock() {
+            moves.insert(
+                (workspace_id.to_string(), session_id.to_string()),
+                dir.to_string(),
+            );
+        }
+    }
+
+    /// Removes and returns a queued directory move (Go
+    /// `App.takePendingMove`).
+    pub fn take_pending_move(&self, workspace_id: &str, session_id: &str) -> Option<String> {
+        self.pending_moves
+            .lock()
+            .ok()?
+            .remove(&(workspace_id.to_string(), session_id.to_string()))
+    }
+
+    /// Whether a directory move is queued for the session (Go
+    /// `App.peekPendingMove`).
+    pub fn has_pending_move(&self, workspace_id: &str, session_id: &str) -> bool {
+        match self.pending_moves.lock() {
+            Ok(moves) => moves.contains_key(&(workspace_id.to_string(), session_id.to_string())),
+            Err(_) => false,
+        }
+    }
+
+    /// Moves one session to another directory (Go
+    /// `Backend.SetSessionDirectory` / `App.SetSessionDirectory`): an
+    /// empty directory moves it back to the workspace base, a move that
+    /// changes the location records a hidden user message so the model
+    /// learns about it, and the updated row is returned.
+    pub fn set_session_directory(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        directory: &str,
+    ) -> Result<db::Session, RegistryError> {
+        let workspace_dir = self.workspace_path(workspace_id)?;
+        let target = if directory.trim().is_empty() {
+            workspace_dir.clone()
+        } else {
+            absolutize_path(Path::new(directory))
+        };
+        let current = self.session_dir(workspace_id, session_id)?;
+        // Go's `SetSessionDirectory` returns early when the target *is*
+        // the current directory, and queues the move when the session is
+        // busy (a live turn's tool base must not move underneath it).
+        if crate::git::clean_dir(&current.display().to_string())
+            == crate::git::clean_dir(&target.display().to_string())
+        {
+            return self.with_db(workspace_id, |db| {
+                db.get_session(session_id)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .ok_or(RegistryError::SessionNotFound)
+            });
+        }
+        if self.is_session_busy(workspace_id, session_id) {
+            self.queue_pending_move(
+                workspace_id,
+                session_id,
+                &target.display().to_string(),
+            );
+            return self.with_db(workspace_id, |db| {
+                db.get_session(session_id)
+                    .map_err(|e| RegistryError::Db(e.to_string()))?
+                    .ok_or(RegistryError::SessionNotFound)
+            });
+        }
+        let stored = if target == workspace_dir {
+            None
+        } else {
+            Some(target.display().to_string())
+        };
+        let session = self.with_db(workspace_id, |db| {
+            db.set_session_directory(session_id, stored.as_deref())
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })?;
+        if current != target && stored.is_some() {
+            self.record_directory_switch(workspace_id, session_id, &target);
+        }
+        Ok(session)
+    }
+
+    /// Writes the hidden `system_reminder` message Go's
+    /// `recordDirectorySwitch` appends on a real location change.
+    fn record_directory_switch(&self, workspace_id: &str, session_id: &str, dir: &Path) {
+        let text = format!(
+            "<system_reminder>The session working directory changed to {}. File and shell tools now operate there; use paths relative to this directory.</system_reminder>",
+            dir.display()
+        );
+        let parts = serde_json::json!([{ "type": "text", "text": text, "hidden": true }]);
+        let params = db::CreateMessageParams {
+            id: new_uuid(),
+            session_id: session_id.to_string(),
+            role: "user".to_string(),
+            parts: parts.to_string(),
+            model: None,
+            model_name: None,
+            provider: None,
+            is_summary_message: 0,
+        };
+        // Best effort, like Go: a failure logs and the move stands.
+        let _ = self.with_db(workspace_id, |db| {
+            db.create_message(&params)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        });
+    }
+
+    /// A session's user-role messages, newest first (Go
+    /// `Backend.ListUserMessages`).
+    pub fn list_user_messages(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<db::Message>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_user_messages(session_id)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Every top-level session's user-role messages, newest first (Go
+    /// `Backend.ListAllUserMessages`).
+    pub fn list_all_user_messages(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<db::Message>, RegistryError> {
+        self.with_db(workspace_id, |db| {
+            db.list_all_user_messages()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Records a file read for a session, stored relative to the
+    /// session's directory (Go `filetracker.RecordRead`).
+    pub fn file_tracker_record_read(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        path: &str,
+    ) -> Result<(), RegistryError> {
+        let dir = self.session_dir(workspace_id, session_id)?;
+        let relative = relative_to(&dir, Path::new(path));
+        self.with_db(workspace_id, |db| {
+            db.record_file_read(session_id, &relative)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// Records a read against an explicit base directory, used by the
+    /// tool dispatcher (which already resolved the session's directory
+    /// for the tool call) so a read never re-reads the session row.
+    pub fn file_tracker_record_read_from(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        base_dir: &Path,
+        path: &str,
+    ) -> Result<(), RegistryError> {
+        let relative = relative_to(base_dir, Path::new(path));
+        self.with_db(workspace_id, |db| {
+            db.record_file_read(session_id, &relative)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+    }
+
+    /// The files read in a session, absolute and newest first (Go
+    /// `filetracker.ListReadFiles`).
+    pub fn file_tracker_read_files(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<String>, RegistryError> {
+        let dir = self.session_dir(workspace_id, session_id)?;
+        let rows = self.with_db(workspace_id, |db| {
+            db.list_session_read_files(session_id)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, _)| join_to_dir(&dir, &path))
+            .collect())
+    }
+
+    /// When `path` was last read in a session, as the RFC3339 string
+    /// Go's `time.Time` marshals to (zero time when never read) — Go
+    /// `filetracker.LastReadTime`.
+    pub fn file_tracker_last_read(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        path: &str,
+    ) -> Result<String, RegistryError> {
+        let dir = self.session_dir(workspace_id, session_id)?;
+        let relative = relative_to(&dir, Path::new(path));
+        let read_at = self.with_db(workspace_id, |db| {
+            db.file_read_at(session_id, &relative)
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })?;
+        Ok(rfc3339_utc(read_at.unwrap_or(0)))
+    }
+
+    // --- Git --------------------------------------------------------------
+
+    /// The current branch of `dir` (or of the workspace base when `dir`
+    /// is empty), empty outside a repository or on a detached HEAD —
+    /// Go `Backend.GitBranch`. Read from the filesystem, not by running
+    /// Git, as in Go.
+    pub fn git_branch(&self, workspace_id: &str, dir: &str) -> Result<String, RegistryError> {
+        let base = if dir.trim().is_empty() {
+            self.workspace_path(workspace_id)?
+        } else {
+            PathBuf::from(dir)
+        };
+        Ok(crate::git::current_branch(&base.display().to_string()))
+    }
+
+    // --- Project lifecycle ------------------------------------------------
+
+    /// Whether the workspace's project still needs initialization (Go
+    /// `config.ProjectNeedsInitialization`): no `init` flag in the data
+    /// directory, no context file at the workspace root, and at least
+    /// one non-ignored entry to document.
+    pub fn project_needs_initialization(
+        &self,
+        workspace_id: &str,
+    ) -> Result<bool, RegistryError> {
+        let (data_dir, workspace_dir) = self.project_dirs(workspace_id)?;
+        if data_dir.join(PROJECT_INIT_FLAG).exists() {
+            return Ok(false);
+        }
+        if context_file_exists(&workspace_dir) {
+            return Ok(false);
+        }
+        Ok(!dir_has_visible_entries(&workspace_dir))
+    }
+
+    /// Creates the `init` flag in the workspace's data directory (Go
+    /// `config.MarkProjectInitialized`).
+    pub fn mark_project_initialized(&self, workspace_id: &str) -> Result<(), RegistryError> {
+        let (data_dir, _) = self.project_dirs(workspace_id)?;
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            RegistryError::Io(format!(
+                "failed to create init flag file: {} ({e})",
+                data_dir.join(PROJECT_INIT_FLAG).display()
+            ))
+        })?;
+        let flag = data_dir.join(PROJECT_INIT_FLAG);
+        std::fs::File::create(&flag).map_err(|e| {
+            RegistryError::Io(format!(
+                "failed to create init flag file: {} ({e})",
+                flag.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// The rendered project-initialization prompt (Go
+    /// `agent.InitializePrompt`): a configured override file when one is
+    /// set, else the built-in `initialize` prompt with `initialize_as`
+    /// substituted.
+    pub fn initialize_prompt(&self, workspace_id: &str) -> Result<String, RegistryError> {
+        let (override_path, initialize_as) = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            let override_path = ws
+                .proto
+                .prompts
+                .get("initialize")
+                .filter(|path| !path.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    ws.config
+                        .as_value()
+                        .get("options")
+                        .and_then(|options| options.get("prompts"))
+                        .and_then(|prompts| prompts.get("initialize"))
+                        .and_then(Value::as_str)
+                        .filter(|path| !path.trim().is_empty())
+                        .map(str::to_string)
+                });
+            (override_path, initialize_as(ws.config.as_value()))
+        };
+        let template = match override_path {
+            Some(path) => std::fs::read_to_string(&path).map_err(|e| {
+                RegistryError::Io(format!("reading initialize prompt: {path} ({e})"))
+            })?,
+            None => INITIALIZE_PROMPT.to_string(),
+        };
+        Ok(render_initialize_prompt(&template, &initialize_as))
+    }
+
+    /// The workspace's data and working directories.
+    fn project_dirs(&self, workspace_id: &str) -> Result<(PathBuf, PathBuf), RegistryError> {
+        let data_dir = self.workspace_data_dir(workspace_id)?;
+        let workspace_dir = self.workspace_path(workspace_id)?;
+        Ok((data_dir, workspace_dir))
+    }
+
     pub fn shutdown_all(&self) {
         let owned: Vec<Workspace> = {
             let mut inner = self.lock();
@@ -2711,6 +3247,245 @@ pub(crate) fn smart_join(one: &Path, two: &str) -> PathBuf {
 /// already resolved absolute), else `SmartJoin(path, args.data_dir)`
 /// when the client passed one, else `<path>/.crush`. `key` is the
 /// resolved absolute workspace path used as the join base.
+/// Go `config.InitFlagFilename`: the marker file that records a
+/// workspace project as initialized.
+const PROJECT_INIT_FLAG: &str = "init";
+
+/// The built-in `initialize` prompt (Go
+/// `internal/agent/templates/initialize.md.tpl`, embedded in the Go
+/// binary the same way).
+const INITIALIZE_PROMPT: &str =
+    include_str!("../../internal/agent/templates/initialize.md.tpl");
+
+/// Default value of `options.initialize_as` (Go `config` default): the
+/// context file the initialization prompt asks the model to write.
+const DEFAULT_INITIALIZE_AS: &str = "CRUSH.md";
+
+/// Go `config.defaultContextPaths`: the context files whose presence at
+/// a workspace root means the project already documents itself. Only
+/// the file name matters for the containment check, exactly as Go
+/// compares base names.
+const DEFAULT_CONTEXT_PATHS: &[&str] = &[
+    ".github/copilot-instructions.md",
+    ".cursorrules",
+    ".cursor/rules/",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+    "gemini.md",
+    "crush.md",
+    "crush.local.md",
+    "Crush.md",
+    "Crush.local.md",
+    "CRUSH.md",
+    "CRUSH.local.md",
+    "AGENTS.md",
+    "agents.md",
+    "Agents.md",
+];
+
+/// Directory names Go's file lister always ignores
+/// (`fsext.fastIgnoreDirs`), so a repository containing only these is
+/// still "empty" for the initialization probe.
+const IGNORED_ENTRY_NAMES: &[&str] = &[
+    ".git",
+    ".svn",
+    ".hg",
+    ".bzr",
+    ".vscode",
+    ".idea",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".cache",
+    ".tmp",
+    ".Trash",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".crush",
+    "OrbStack",
+    ".local",
+    ".share",
+];
+
+/// Whether `options.disabled_skills` contains `name` in the given config
+/// snapshot (Go `Cfg.SkillConfigDisabled`).
+fn skill_config_disabled(config: &Value, name: &str) -> bool {
+    config
+        .get("options")
+        .and_then(|options| options.get("disabled_skills"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .any(|entry| entry == name)
+        })
+        .unwrap_or(false)
+}
+
+/// `options.initialize_as`, defaulting to [`DEFAULT_INITIALIZE_AS`].
+fn initialize_as(config: &Value) -> String {
+    config
+        .get("options")
+        .and_then(|options| options.get("initialize_as"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_INITIALIZE_AS)
+        .to_string()
+}
+
+/// Renders the built-in initialization prompt. Go renders it as a Go
+/// template whose only data-dependent field is
+/// `{{.Config.Options.InitializeAs}}`; any other template action a
+/// custom override carries is emitted verbatim (documented residual,
+/// consistent with the supervisor's other prompt sequences).
+fn render_initialize_prompt(template: &str, initialize_as: &str) -> String {
+    template.replace("{{.Config.Options.InitializeAs}}", initialize_as)
+}
+
+/// Whether any default context file exists at `dir` (Go
+/// `contextPathsExist`): a case-insensitive comparison of the
+/// directory's regular-file names against the base names of
+/// [`DEFAULT_CONTEXT_PATHS`].
+fn context_file_exists(dir: &Path) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        names.push(entry.file_name().to_string_lossy().to_lowercase());
+    }
+    DEFAULT_CONTEXT_PATHS.iter().any(|path| {
+        let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        names.iter().any(|name| *name == base)
+    })
+}
+
+/// Whether `dir` has any entry that survives Go's default ignore rules
+/// (Go `dirHasNoVisibleFiles`, without gitignore pattern matching — see
+/// the module-level residual note).
+fn dir_has_visible_entries(dir: &Path) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if IGNORED_ENTRY_NAMES.iter().any(|ignored| *ignored == name) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Discovers a workspace's skills from its effective config snapshot
+/// (Go `skills.DiscoverFromConfig` fed by `backend.skillsDiscoveryConfig`):
+/// `options.skills_paths` and `options.disabled_skills`, anchored at the
+/// workspace directory.
+fn discover_workspace_skills(config: &Value, working_dir: &str) -> crate::skills::Discovery {
+    let options = config.get("options");
+    let string_list = |key: &str| -> Vec<String> {
+        options
+            .and_then(|options| options.get(key))
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|entry| !entry.trim().is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let cfg = crate::skills::DiscoveryConfig {
+        skills_paths: string_list("skills_paths"),
+        disabled_skills: string_list("disabled_skills"),
+        working_dir: working_dir.to_string(),
+        home_dir: home_dir(),
+    };
+    crate::skills::discover_from_config(&cfg)
+}
+
+/// `$HOME` for `~` expansion in configured paths (Go `home.Dir`). A
+/// missing or empty variable leaves `~` unexpanded, matching Go's
+/// fallback of using the path verbatim.
+fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+}
+
+/// Lexically absolute path (Go `filepath.Abs` without symlink
+/// resolution) against the process working directory.
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Lexical `filepath.Rel(base, target)`, returning `target` verbatim
+/// when the two do not share a root. Mirrors Go's filetracker
+/// `relpath`, which warns and keeps the path on failure.
+fn relative_to(base: &Path, target: &Path) -> String {
+    let base = absolutize_path(base);
+    let target = absolutize_path(target);
+    match target.strip_prefix(&base) {
+        Ok(rest) => {
+            let text = rest.display().to_string();
+            if text.is_empty() {
+                ".".to_string()
+            } else {
+                text
+            }
+        }
+        Err(_) => target.display().to_string(),
+    }
+}
+
+/// Joins a stored relative read path back onto the session directory
+/// (Go filetracker `ListReadFiles`), leaving absolute paths alone.
+fn join_to_dir(dir: &Path, stored: &str) -> String {
+    let path = Path::new(stored);
+    if path.is_absolute() {
+        return stored.to_string();
+    }
+    dir.join(path).display().to_string()
+}
+
+/// RFC3339 rendering of a unix timestamp in UTC, matching the shape of
+/// Go's `time.Time` JSON (`ReadFileRead` timestamps are unix seconds).
+/// A zero timestamp renders Go's zero time.
+fn rfc3339_utc(secs: i64) -> String {
+    if secs == 0 {
+        return "0001-01-01T00:00:00Z".to_string();
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days: days since 1970-01-01 to a
+    // proleptic Gregorian date.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096).div_euclid(365);
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2).div_euclid(153);
+    let day = doy - (153 * mp + 2).div_euclid(5) + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 fn resolve_data_dir(args: &proto::Workspace, key: &str) -> PathBuf {
     let base = Path::new(key);
     let snapshot_dir = args
@@ -3833,6 +4608,7 @@ mod tests {
                 clients,
                 host_context: proto::HostContext::default(),
                 host_theme: String::new(),
+                skills: crate::skills::Discovery::default(),
                 db_dir: None,
                 db_pool: None,
                 run_cancels: Vec::new(),
@@ -4010,5 +4786,128 @@ mod tests {
         assert_eq!(read_token(&registry), None);
         registry.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Skill discovery, project init, filetracker helpers --------------
+
+    #[test]
+    fn rfc3339_utc_matches_go_time_json_shape() {
+        // Go marshals a zero `time.Time` as its zero instant.
+        assert_eq!(rfc3339_utc(0), "0001-01-01T00:00:00Z");
+        // Epoch and a known instant.
+        assert_eq!(rfc3339_utc(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        // A leap day in a leap year, and the day after.
+        assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_709_251_200), "2024-03-01T00:00:00Z");
+    }
+
+    #[test]
+    fn relative_and_join_round_trip_for_filetracker_paths() {
+        let base = Path::new("/work/project");
+        assert_eq!(
+            relative_to(base, Path::new("/work/project/internal/app.go")),
+            "internal/app.go"
+        );
+        // Outside the base: the absolute path is kept verbatim, as Go's
+        // filetracker does when `filepath.Rel` fails.
+        assert_eq!(relative_to(base, Path::new("/elsewhere/x.go")), "/elsewhere/x.go");
+        assert_eq!(
+            join_to_dir(base, "internal/app.go"),
+            "/work/project/internal/app.go"
+        );
+        assert_eq!(join_to_dir(base, "/abs/x.go"), "/abs/x.go");
+    }
+
+    #[test]
+    fn project_init_probe_matches_go_rules() {
+        let unique = format!("crush-sup-init-{}-{}", std::process::id(), new_uuid());
+        let root = std::env::temp_dir().join(&unique);
+        let workspace = root.join("project");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        // Only ignored entries: still "uninitialized".
+        std::fs::create_dir_all(workspace.join(".git")).expect(".git");
+        assert!(!dir_has_visible_entries(&workspace));
+
+        // A real entry makes the project initializable-looking.
+        std::fs::write(workspace.join("main.go"), "package main").expect("main.go");
+        assert!(dir_has_visible_entries(&workspace));
+
+        // A context file suppresses the probe regardless of entries.
+        assert!(!context_file_exists(&workspace));
+        std::fs::write(workspace.join("CRUSH.md"), "# context").expect("context file");
+        assert!(context_file_exists(&workspace));
+
+        // The init flag lives in the data directory.
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        assert!(!data_dir.join(PROJECT_INIT_FLAG).exists());
+        std::fs::write(data_dir.join(PROJECT_INIT_FLAG), "").expect("init flag");
+        assert!(data_dir.join(PROJECT_INIT_FLAG).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn initialize_prompt_substitutes_initialize_as_only() {
+        let rendered = render_initialize_prompt(INITIALIZE_PROMPT, "AGENTS.md");
+        assert!(
+            !rendered.contains("{{.Config.Options.InitializeAs}}"),
+            "the template variable must be substituted"
+        );
+        assert!(rendered.contains("AGENTS.md"));
+        // The default matches Go's `options.initialize_as` default.
+        assert_eq!(initialize_as(&serde_json::json!({})), "CRUSH.md");
+        assert_eq!(
+            initialize_as(&serde_json::json!({"options": {"initialize_as": "AGENTS.md"}})),
+            "AGENTS.md"
+        );
+    }
+
+    #[test]
+    fn workspace_skill_discovery_honours_paths_and_disabled_list() {
+        let unique = format!("crush-sup-skills-{}-{}", std::process::id(), new_uuid());
+        let root = std::env::temp_dir().join(&unique);
+        let workspace = root.join("project");
+        let skills_dir = root.join("skills");
+        let skill_dir = skills_dir.join("review");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: review\ndescription: Reviews code changes\n---\n\nReview carefully.\n",
+        )
+        .expect("SKILL.md");
+
+        let config = serde_json::json!({
+            "options": {"skills_paths": [skills_dir.display().to_string()]},
+        });
+        let discovery = discover_workspace_skills(&config, &workspace.display().to_string());
+        assert!(
+            discovery.all.iter().any(|skill| skill.name == "review"),
+            "configured skill must be discovered: {:?}",
+            discovery.all.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            discovery
+                .states
+                .iter()
+                .any(|state| state.name == "review" && state.state == crate::skills::STATE_NORMAL),
+            "a valid skill reports the normal state"
+        );
+
+        // `options.disabled_skills` removes it from the active set only.
+        let config = serde_json::json!({
+            "options": {
+                "skills_paths": [skills_dir.display().to_string()],
+                "disabled_skills": ["review"],
+            },
+        });
+        let discovery = discover_workspace_skills(&config, &workspace.display().to_string());
+        assert!(discovery.all.iter().any(|skill| skill.name == "review"));
+        assert!(!discovery.active.iter().any(|skill| skill.name == "review"));
+        assert!(skill_config_disabled(&config, "review"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

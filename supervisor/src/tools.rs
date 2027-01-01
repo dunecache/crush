@@ -112,22 +112,9 @@ pub const QUESTION_TOOL_NAME: &str = "question";
 pub const SKILL_TOOL_NAME: &str = "skill";
 /// Go `skills.BuiltinPrefix`: embedded, never a workspace filesystem path.
 const BUILTIN_SKILL_PREFIX: &str = "crush://skills/";
-/// The Go skill documents are the single source of truth; embedding them
-/// directly keeps the supervisor binary self-contained without a second copy.
-const BUILTIN_SKILLS: &[(&str, &str)] = &[
-    (
-        "crush-config/SKILL.md",
-        include_str!("../../internal/skills/builtin/crush-config/SKILL.md"),
-    ),
-    (
-        "crush-hooks/SKILL.md",
-        include_str!("../../internal/skills/builtin/crush-hooks/SKILL.md"),
-    ),
-    (
-        "jq/SKILL.md",
-        include_str!("../../internal/skills/builtin/jq/SKILL.md"),
-    ),
-];
+// The builtin skill documents (and their `crush://skills/` ids) live in
+// `skills::BUILTIN_SKILLS`, which discovery also consumes; the `skill`
+// and `read` tools look them up through the same table.
 /// Go `ExecuteToolName`.
 pub const EXECUTE_TOOL_NAME: &str = "execute";
 /// First-party DuckDuckGo search tool name (no Go wrapper exists;
@@ -698,11 +685,21 @@ impl ToolRegistry {
         self.search_base_url = base_url.to_string();
     }
 
-    fn record_read(&self, session_id: &str, path: &Path) {
+    /// Records a read in the in-memory freshness map and — Go
+    /// `filetracker` parity — in the workspace DB, keyed relative to the
+    /// session's directory so the `filetracker` endpoints can list it and
+    /// report `lastread` times (including across restarts).
+    fn record_read(&self, session_id: &str, session_dir: &Path, path: &Path) {
         let key = (session_id.to_string(), path.display().to_string());
         if let Ok(mut reads) = self.reads.lock() {
             reads.insert(key, SystemTime::now());
         }
+        let _ = self.registry.file_tracker_record_read_from(
+            &self.workspace_id,
+            session_id,
+            session_dir,
+            &path.display().to_string(),
+        );
     }
 
     fn last_read(&self, session_id: &str, path: &Path) -> Option<SystemTime> {
@@ -1180,7 +1177,7 @@ impl ToolRegistry {
             ));
         }
         output.push_str("\n</file>\n");
-        self.record_read(&ctx.session_id, &file_path);
+        self.record_read(&ctx.session_id, &self.base_dir(ctx), &file_path);
         let mut meta = Map::new();
         meta.insert(
             "path".to_string(),
@@ -1263,7 +1260,7 @@ impl ToolRegistry {
         if let Err(inner) = write_file_with_parents(&file_path, params.content.as_bytes()) {
             return error_result(call, &format!("Failed to write file: {inner}"));
         }
-        self.record_read(&ctx.session_id, &file_path);
+        self.record_read(&ctx.session_id, &self.base_dir(ctx), &file_path);
         let content = format!(
             "<result>\nFile successfully written: {}\n</result>",
             file_path.display()
@@ -1332,7 +1329,7 @@ impl ToolRegistry {
             );
             write_file_with_parents(file_path, params.new_string.as_bytes())
                 .map_err(|inner| err(format!("Failed to write file: {inner}")))?;
-            self.record_read(&ctx.session_id, file_path);
+            self.record_read(&ctx.session_id, &self.base_dir(ctx), file_path);
             let mut meta = Map::new();
             meta.insert("additions".to_string(), Value::from(additions));
             meta.insert("removals".to_string(), Value::from(removals));
@@ -1413,7 +1410,7 @@ impl ToolRegistry {
         };
         std::fs::write(file_path, write_content.as_bytes())
             .map_err(|e| err(format!("Failed to write file: failed to write file: {e}")))?;
-        self.record_read(&ctx.session_id, file_path);
+        self.record_read(&ctx.session_id, &self.base_dir(ctx), file_path);
         let mut message = if params.new_string.is_empty() {
             format!("Content deleted from file: {}", file_path.display())
         } else {
@@ -2323,10 +2320,10 @@ fn internal_answer_value(answer: &proto::QuestionResponse) -> Value {
 /// Only exact embedded paths are exposed (Go `fs.ValidPath` also rejects
 /// traversal); a URI never becomes a relative workspace filesystem path.
 fn builtin_skill(path: &str) -> Option<&'static str> {
-    let relative = path.strip_prefix(BUILTIN_SKILL_PREFIX)?;
-    BUILTIN_SKILLS
-        .iter()
-        .find_map(|(name, content)| (*name == relative).then_some(*content))
+    // One source of truth for the embedded documents: discovery
+    // (`crate::skills`) enumerates the same table, so a skill id the
+    // catalog lists is always readable here too.
+    crate::skills::builtin_skill_content(path)
 }
 
 /// Metadata fields for Go's builtin `ReadResourceSkill` response. Current

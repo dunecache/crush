@@ -881,3 +881,112 @@ policy): cancel storms, concurrent queue/cancel, kill-during-output.
 - (Resolved above: topology, persistence, endpoint/version scope.)
 - Provider order and platform deferrals are recorded as calls, not
   questions — correct them here if any should change before planning.
+
+## Final integration slice (2027-01-01): skills, worktrees, filetracker, project init
+
+This slice closes the last execution-critical endpoint gaps. Every route the
+Go supervisor served for the TUI workflow now answers from Rust; the four
+remaining 501s are host-facing surface unused by the TUI (see the parity
+table below).
+
+### Implemented in this slice
+
+- **`supervisor/src/skills.rs`** — full port of `internal/skills`:
+  discovery from `options.skills_paths` (with `~` expansion) and built-ins,
+  `SKILL.md` frontmatter parsing/validation (name regex, ≤64 chars, must
+  match the directory, description ≤1024, compatibility ≤500), dedup with
+  last-wins, state reporting (`normal`/`error`), catalog labelling
+  (`<source>:<dirname>`), and content reading. Wire types live in
+  `proto.rs` (`SkillInfo`, `SkillState`, `ReadSkillRequest/Response`).
+  Discovery runs *in the supervisor* — the client sends no skill snapshot in
+  file-config mode, so a wire-only implementation was impossible.
+  Frontmatter is parsed with a deliberately small YAML subset (mappings,
+  sequences, quoted/plain scalars); anchors, aliases, flow mappings and
+  multi-line plain scalars are reported as skill errors rather than pulling
+  in a YAML crate.
+- **`supervisor/src/git.rs`** — port of `internal/gitutil`: `current_branch`
+  read from `.git/HEAD` (no process spawn, exactly like Go, empty on
+  detached/non-repo), `repo_root`, `list_worktrees`
+  (`git worktree list --porcelain`), `add_worktree`/`remove_worktree`,
+  `branch_exists` (exit status as data), `valid_branch_name`, and
+  `default_worktree_dir`.
+- **Worktree inventory** — `Registry` + `db.rs` helpers mirror
+  `internal/worktree`: `GET .../worktrees` reconciles the persisted rows
+  with Git and falls back to the stored inventory when Git is unavailable,
+  `POST` creates (rejecting a branch that already has a worktree, checking
+  out an existing branch as-is) and records the row, `DELETE` removes from
+  Git and then from the inventory. Failure status codes match Go's
+  `handleError` (500 for Git/validation errors, 400 for a missing path).
+- **Skills routes** — `GET .../skills`, `POST .../skills/read` (Go's
+  `[]byte` content marshals as base64), `GET|POST .../skills/disabled`,
+  `GET .../skills/enabled`, `POST .../skills/config-disabled`. The
+  repository-scoped overrides are frontend toggle state exactly as in Go;
+  only `options.disabled_skills` filters discovery. Config toggles publish
+  `config_changed` followed by `skills_event`, and every config reload
+  re-discovers and republishes both.
+- **File tracker** — `POST .../filetracker/read`,
+  `GET .../filetracker/lastread`, `GET .../sessions/{sid}/filetracker/files`.
+  Reads are recorded by the tool dispatcher (relative to the session
+  directory, as Go's filetracker does) in addition to the in-memory
+  freshness map, so the endpoints work across restarts. Timestamps are
+  RFC3339 in UTC; Go emits its local zone, so a non-UTC server timezone is
+  the one visible difference (the TUI only compares instants).
+- **Session directory** — `POST .../sessions/{sid}/directory` persists the
+  move (empty directory returns to the workspace base) and appends Go's
+  hidden `<system_reminder>` user message so the model learns about it. A
+  move to the directory the session already runs in is a no-op, and a move
+  requested while the session is busy is queued (newest wins) and applied
+  when the turn's `run_complete` is published — Go's `pendingMoves` /
+  `applyPendingMove` behavior, including leaving the move queued when a
+  follow-up prompt already started another turn.
+- **User messages** — `GET .../messages/user` (top-level sessions only,
+  newest first, 200 cap) and `GET .../sessions/{sid}/messages/user`.
+- **Project lifecycle** — `GET .../project/needs-init` (init flag absent +
+  no context file + visible entries), `POST .../project/init` (writes
+  `<dataDir>/init`, publishes `config_changed`), `GET
+  .../project/init-prompt` (the embedded
+  `internal/agent/templates/initialize.md.tpl`, with `options.initialize_as`
+  substituted — `include_str!` keeps the Go template the single source).
+  Residual: the needs-init probe skips `fsext`'s gitignore matching and
+  therefore only applies the default ignore-dir set, and a custom prompt
+  override that uses Go template actions other than
+  `{{.Config.Options.InitializeAs}}` is emitted verbatim.
+- **Compact mode** — `POST .../config/compact` writes
+  `options.tui.compact_mode` and publishes `config_changed`.
+
+### Route parity after this slice
+
+Mechanical diff of `internal/server/endpoints.go` (`apigen.*` entries, 91)
+against the Rust router (92 route registrations):
+
+- **Go-only (4, all 501 in Rust):** `GET /v1/config`, `GET
+  .../providers`, `GET|POST .../theme`. None has a caller in the Go client
+  or TUI (`GetGlobalConfig`, `GetProviders`, theme helpers are unused by
+  `internal/ui`/`internal/app`); they are host/integration surface. Theme
+  additionally requires the host-theme replay path that only a native host
+  exercises.
+- **Rust-only (5, keep):** the per-provider `login/*` trio (Go exposes a
+  single generic login handler) and `POST .../sessions/{sid}/messages`.
+
+Because those four routes still exist in Go, the Go supervisor stays
+buildable and reachable via `CRUSH_SUPERVISOR=go`; that is the documented
+justification for not deleting `internal/server` yet.
+
+### Verification status
+
+Only syntax validation (tree-sitter) was executable in the authoring
+environment: no `cargo`, no `rustc`, and no network access to crates.io, so
+`cargo test`, `cargo clippy -D warnings` and `cargo build` could not run.
+Unit tests were added for the new pure logic (`skills.rs`: 12, `git.rs`: 6,
+`workspace.rs`: 5 — RFC3339 rendering, filetracker path mapping, project
+init probe, initialize-prompt rendering, skill discovery with
+paths/disabled list). None of them was executed here; CI
+(`.github/workflows/supervisor.yml`) is the first real run. No differential
+Rust-vs-Go run was performed, so no behavioral parity claim rests on
+executed evidence beyond the ported source review.
+
+Known test gap: the new HTTP routes (skills, worktrees, filetracker,
+project, compact, session directory, user messages) have no
+`supervisor/tests/` integration coverage yet — only handler-level source
+parity and the unit tests above. Extending `e2e_wire.rs` over them is the
+next test task and needs a working toolchain to be more than guesswork.
