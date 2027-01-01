@@ -1035,11 +1035,11 @@ go test ./internal/proto/... ./internal/filetracker/... ./internal/gitutil/...
 ```
 
 Results on this branch (workflow run `53157691837`, job `supervisor`, all
-eleven steps green): 965 lib tests and 330 integration tests across ten
+eleven steps green): 965 lib tests and 337 integration tests across eleven
 binaries (`e2e_wire` 123, `provider_http` 106, `mcp_mock` 75,
-`golden_proto` 17, `sse_inprocess` 4, `parity_skills` 1, `parity_git` 1,
-`pinentry_shell` 1, `pinentry_dispatch` 1, `ssh_askpass_dispatch` 1), no
-failures; clippy clean with `-D warnings`; migration drift clean; release
+`golden_proto` 17, `db_lock` 7, `sse_inprocess` 4, `parity_skills` 1,
+`parity_git` 1, `pinentry_shell` 1, `pinentry_dispatch` 1,
+`ssh_askpass_dispatch` 1), no failures; clippy clean with `-D warnings`; migration drift clean; release
 build clean; and in step 10 of the *same job*, `ok
 github.com/charmbracelet/crush/internal/skills` and `ok
 .../internal/gitutil`, which is where the two Go parity tests run. That
@@ -1322,8 +1322,10 @@ and compared), **review** (a human-shaped pass over the code), and
 **acceptance** (a recorded decision to proceed).
 
 1. **Baseline verified.** The merge commit `81a8309` is the baseline. Its
-   supervisor suite was green at merge (965 lib tests, 18 integration
-   tests) and is green again on this branch under a larger suite.
+   supervisor suite was green at merge — 965 lib tests and 323 integration
+   tests across nine binaries — and is green again on this branch under a
+   larger suite: same lib count, 337 integration tests across eleven
+   binaries, with the two new parity binaries included.
    *Test execution.*
 2. **Routes inventoried.** `internal/server/endpoints.go` declares 91
    `apigen` entries against 92 Rust registrations: 4 Go-only routes that
@@ -1331,7 +1333,7 @@ and compared), **review** (a human-shaped pass over the code), and
    (the per-provider login trio and the supervisor-only message create).
    The inventory is the diff, not a transcription. *Implementation.*
 3. **Missing wire coverage implemented.** `supervisor/tests/e2e_wire.rs`
-   grew from 105 to 123 tests covering skills (list, content, disabled and
+   grew from 111 to 123 tests covering skills (list, content, disabled and
    enabled overrides, builtins in a bare workspace, config-disabled
    toggling), worktrees (list, create, main flag, removal), git branch
    resolution, project lifecycle, filetracker records, user-message feeds,
@@ -1341,8 +1343,8 @@ and compared), **review** (a human-shaped pass over the code), and
    `./internal/proto/...`, `./internal/filetracker/...` and
    `./internal/gitutil/...` all pass on this branch (run `53157691837`,
    step 10), in the same job that runs the Rust suite. *Test execution.*
-5. **Rust tests executed.** 965 lib tests and 330 integration tests across
-   ten binaries, zero failures; clippy clean under `-D warnings`; migration
+5. **Rust tests executed.** 965 lib tests and 337 integration tests across
+   eleven binaries, zero failures; clippy clean under `-D warnings`; migration
    drift clean; release build clean; Windows `embedsupervisor` vet clean.
    *Test execution.*
 6. **Differential comparisons where practical.** Two behaviours are now
