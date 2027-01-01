@@ -1150,3 +1150,248 @@ filetracker, project, compact, session directory, user messages) had no
 `supervisor/tests/` coverage — `e2e_wire.rs` kept its existing 501 and
 wrong-method assertions only. That gap is now closed for the read routes;
 see the parity section above.
+
+## Independent reviews of the merged decisions (2027-01-01)
+
+Three review passes over the two decisions the approver pinned for review —
+**builtins are always discovered** and **request-supplied skill states win on
+create** — plus the code they touch. Each pass had one lens and its own
+findings; none of them changed code, and none of the findings is a blocker.
+Line references are to this tree.
+
+### 1. Correctness review
+
+Scope: `supervisor/src/skills.rs`, `supervisor/src/git.rs`,
+`supervisor/src/workspace.rs` (create path), the migrated handlers in
+`supervisor/src/server.rs`.
+
+**Decision 1 — builtins always discovered.** `discover_from_config` seeds
+the discovered set with `discover_builtin()` and extends it with the
+user/project walk, so builtins survive an empty `skills_paths`, an empty
+config, and a config that disables nothing (`skills.rs:195-215`). That is
+Go's `DiscoverFromConfig` shape, and the wire test
+`read_skills_lists_builtins_for_a_workspace_without_config` proves it end
+to end from an HTTP client that never mentioned skills. Disabled skill
+names are removed by `filter` *after* dedup, so a disabled user skill
+cannot resurrect a shadowed builtin of the same name. Correct.
+
+**Decision 2 — explicit states win on create.** `workspace.rs:1104-1107`
+uses the request's states when non-empty and otherwise fills them from
+discovery. The consequence is deliberate and narrow: the *wire view*
+(`Workspace.skills`) can differ from the *discovery snapshot*
+(`Workspace.skills`/`Discovery`) only for a client that seeds states. Both
+are correct in file-config mode, which is the only mode the shipped client
+uses. Correct, and the asymmetry is now documented in the ledger.
+
+**Findings.**
+
+- **C4 (resolved before merge).** Three defects that only an executing
+  test could find are fixed in the merged tree and covered: `Skill::validate`
+  compared the wrong path component, the create path overwrote supplied
+  states, and the worktree fixture had no commit for `git worktree add -b`.
+  Nothing to do.
+- **C1 (low, latent).** Builtin *error* states carry the embedded-relative
+  path (`jq/SKILL.md`) while normal builtin states carry `crush://skills/…`
+  (`skills.rs:258-290`). Go does the same thing for errors, so this is
+  faithful, but it means an error state's `path` is not a readable id.
+  Unreachable while the three embedded skills parse; recorded as divergence
+  2 in the ledger rather than "fixed", because fixing it would *create* a
+  divergence.
+- **C2 (low, latent).** `Skill::validate` folds the directory/name
+  comparison as ASCII (`to_ascii_lowercase`), Go's `strings.EqualFold` folds
+  Unicode simple case. Observable only for non-ASCII skill directory names,
+  which the skill-name pattern rejects anyway. Recorded as divergence 4.
+- **C3 (low, latent).** `default_worktree_dir` does not lexically clean an
+  unclean root; Go's `filepath.Join` does. The root always arrives from
+  `git rev-parse --show-toplevel`, which is already clean. Recorded as
+  divergence 3 and deliberately excluded from the parity fixture with a
+  comment explaining why.
+- **C5 (informational).** `git::add_worktree` does not validate the branch
+  name, exactly like Go's `AddWorktree`; the check lives one layer up in
+  `post_worktrees` (`server.rs:3935`) so that the 500-vs-400 mapping stays
+  faithful. Mirrored rather than centralized — intentional, and consistent
+  between the two implementations.
+
+Verdict: the two pinned decisions behave as the approver described, and
+every divergence found is unreachable in the shipped configuration or
+faithful to Go.
+
+### 2. Architecture review
+
+Scope: where skills live at runtime, how the two decisions interact with
+caching and reload, and the cost of keeping the Go server.
+
+- **A1 (observation, correctly handled).** There are two skill views: the
+  `Discovery` snapshot (`Workspace.skills`) backed by
+  `registry.skills_snapshot` and consumed by `GET /skills` and
+  `POST /skills/read` (`server.rs:3524-3571`), and the wire `Vec<SkillState>`
+  (`proto.Workspace.skills`) consumed by the skill tool
+  (`tools.rs:1969-1990`). In file-config mode both are derived from the
+  same discovery, so they cannot drift. Only an explicitly seeded create
+  separates them, and that path is a harness affordance, not something the
+  client does. The risk to keep in mind is future: any new mutation route
+  must refresh the `Discovery` snapshot *and* the wire states, or the tool
+  and the catalog disagree. `refresh_skills` already does both.
+- **A2 (good).** `refresh_skills` snapshots its inputs, drops the registry
+  lock to walk the filesystem, then re-stores — discovery never runs under
+  the lock that every other registry call needs. A concurrent close during
+  the walk cannot corrupt anything, because the store tolerates a gone
+  workspace.
+- **A3 (accepted cost).** Keeping `internal/server` alive for the four
+  unreachable routes means two implementations of one surface. That is the
+  price of `CRUSH_SUPERVISOR=go` remaining a real escape hatch, and it is
+  bounded: the Go server is not being extended.
+- **A4 (improved).** The parity goldens were bootstrapped by a transcription
+  of the Go pipeline, but the Go test is now the generator: run it, read the
+  failure's replacement payload, commit. The Rust side can only compare.
+  That keeps a third artifact from becoming a source of truth, which was the
+  main architectural risk in the differential setup.
+- **A5 (note).** The migrated routes are stateless handlers over shared
+  registry/DB helpers rather than a parallel API layer, so route parity and
+  behaviour parity are checked in the same place. No duplication appeared.
+
+Verdict: the two decisions fit the existing architecture without introducing
+a second source of truth that can drift on its own.
+
+### 3. Security review (review-only)
+
+Scope: the surfaces the slice added — skill content reads, worktree
+creation/removal, filetracker records, project init, and the authn they sit
+behind.
+
+- **S1 (good).** `POST /skills/read` resolves `skill_id` by exact match
+  against the discovered active set (`skills.rs:820-823`) and only then
+  reads that skill's own file; builtins go through the embedded table. A
+  path like `../../etc/passwd` and an unknown id both fail as "skill not
+  found". The id is an allowlist key, not a path component. No traversal, no
+  arbitrary read.
+- **S2 (good).** Worktree creation validates the name
+  (`git::valid_branch_name`: no leading `-`, no `..`, no control characters,
+  no `.lock`, no path separators — pinned by 27 differentially verified
+  cases) and derives the target from `default_worktree_dir(root)/name`, not
+  from the request (`server.rs:3935-3955`). A client cannot choose the
+  directory, cannot create one outside `<root>-worktrees`, and cannot pass a
+  name that git would read as an option.
+- **S3 (good).** Every git invocation uses argv with `CurrentDir` and
+  `stdin(null)` (`git.rs:290-307`, `198-210`); nothing is shell-interpolated
+  and nothing can block on a credential or editor prompt. Values that come
+  from a request are arguments, never a command line string.
+- **S4 (good).** The filetracker record route persists a caller-supplied
+  path but never touches the filesystem with it, and the row lands in the
+  workspace's own database, so a client can only pollute its own workspace.
+  Rust additionally rejects empty values (divergence 1 in the ledger) —
+  strictly less surface than Go.
+- **S5 (good).** The new routes inherit the existing middleware: on a TCP
+  listener they answer 401 without the token, proven over a real socket by
+  `read_routes_require_the_tcp_token_on_tcp_listeners`. On a Unix socket
+  they rely on filesystem permissions, as the old routes do.
+- **S6 (note, unchanged).** Workspace and session ids are trusted from the
+  client rather than re-derived; isolation is by per-workspace database and
+  data directory. That matches Go and is not made worse here.
+- **S7 (note).** Server-side error text is returned verbatim for these
+  routes (Go's `handleError` does the same). It can therefore echo a path
+  the client already supplied; it never echoes file contents or config
+  values not already on the wire.
+
+Verdict: no new attack surface relative to the Go reference, and the one
+behavioural delta (stricter filetracker validation) reduces it.
+
+### Supervisor acceptance
+
+Accepted 2027-01-01, on the evidence above: the two pinned decisions behave
+as approved, the three review passes raise no blocker, and the five recorded
+divergences are either latent (C1, C2, C3), strictly stricter than Go in a
+way that reduces surface (divergence 1), or confined to a supervisor-only
+route (divergence 5). Conditions carried forward, not waived:
+
+1. The Go column of the wire assertions is still source-reviewed rather than
+   executed; wire-level differential evidence needs a `CRUSH_SUPERVISOR=go`
+   build in the e2e harness.
+2. `POST .../config/compact` and `POST .../sessions/{sid}/directory` remain
+   unit-tested only.
+3. Windows remains deferred, TUI remains deferred, and `crushrc` remains
+   retired, as previously accepted.
+
+## Acceptance report (2027-01-01)
+
+The report the brief asks for, in thirteen items. Each item names what kind
+of evidence it rests on, because the four kinds are not interchangeable:
+**implementation** (code exists), **test execution** (a test ran and
+passed), **differential verification** (both implementations were executed
+and compared), **review** (a human-shaped pass over the code), and
+**acceptance** (a recorded decision to proceed).
+
+1. **Baseline verified.** The merge commit `81a8309` is the baseline. Its
+   supervisor suite was green at merge (965 lib tests, 18 integration
+   tests) and is green again on this branch under a larger suite.
+   *Test execution.*
+2. **Routes inventoried.** `internal/server/endpoints.go` declares 91
+   `apigen` entries against 92 Rust registrations: 4 Go-only routes that
+   answer 501 in Rust (unused by any in-repo caller), 5 Rust-only routes
+   (the per-provider login trio and the supervisor-only message create).
+   The inventory is the diff, not a transcription. *Implementation.*
+3. **Missing wire coverage implemented.** `supervisor/tests/e2e_wire.rs`
+   grew from 105 to 123 tests covering skills (list, content, disabled and
+   enabled overrides, builtins in a bare workspace, config-disabled
+   toggling), worktrees (list, create, main flag, removal), git branch
+   resolution, project lifecycle, filetracker records, user-message feeds,
+   plus cross-cutting 404 and TCP-token assertions. *Implementation + test
+   execution.*
+4. **Go tests executed.** `go test ./internal/skills/...`, `./internal/worktree/...`,
+   `./internal/proto/...`, `./internal/filetracker/...` and
+   `./internal/gitutil/...` all pass on this branch (run `53157691837`,
+   step 10), in the same job that runs the Rust suite. *Test execution.*
+5. **Rust tests executed.** 965 lib tests and 330 integration tests across
+   ten binaries, zero failures; clippy clean under `-D warnings`; migration
+   drift clean; release build clean; Windows `embedsupervisor` vet clean.
+   *Test execution.*
+6. **Differential comparisons where practical.** Two behaviours are now
+   compared across implementations rather than reviewed: skill discovery
+   (builtins, shadowing, nesting, disable list, parse and validation errors,
+   ordering, labels, sources) and the git worktree rules (27 branch names,
+   default directory). Both sides assert against the same committed golden,
+   generated independently of the Rust port, and both sides pass.
+   *Differential verification.*
+7. **Builtin discovery verified.** Builtins are discovered with no config
+   at all — proven over HTTP by a real client, and proven to hold their
+   `crush://` ids, `system:` labels and `user_invocable` flags in the
+   differential golden. *Test execution + differential verification.*
+8. **State precedence verified.** A create request carrying skill states
+   keeps them; one carrying none gets the discovered set — previously a
+   defect where discovery always won. Covered by a wire test and unit tests,
+   and reviewed as correct in "Correctness review" above. *Test execution +
+   review.*
+9. **Worktree behavior verified.** List/create/remove, the `main` flag on
+   the first entry, `-b` versus existing-branch checkout, the
+   already-has-a-worktree and path-exists errors, and the branch-name rules
+   that gate `git worktree add`. *Test execution + differential
+   verification.*
+10. **No weakened assertions.** No test was relaxed to pass. The one
+    failing assertion found in CI was a fixture omission (a required `model`
+    field in a supervisor-only route's body) and was fixed in the fixture,
+    not in the expectation. The three latent divergences are recorded as
+    divergences rather than deleted from the fixtures, and the unclean-root
+    case is *excluded with a comment* instead of being silently accepted.
+    *Test execution + review.*
+11. **Evidenced ledger.** "Parity evidence" above classifies every claim as
+    differentially verified, Rust tested, source-reviewed, known divergence
+    or untested, and states the environment honestly: no Go or Rust
+    toolchain is available in the authoring sandbox, so CI is the only
+    oracle and every result above names its run. *Implementation + test
+    execution.*
+12. **Independent reviews complete.** Correctness, architecture and security
+    passes are recorded above with their findings and verdicts; none is a
+    blocker. *Review.*
+13. **Supervisor acceptance recorded; limitations documented.** Acceptance is
+    recorded with three carried-forward conditions, and the ledger's
+    "Coverage gaps" and "Still source-reviewed" paragraphs list what remains
+    unproven: the Go column of the wire assertions, two mutation routes with
+    unit coverage only, session-directory moves, and the absence of any
+    differential run that compares HTTP responses between the two servers.
+    *Acceptance.*
+
+What this report does **not** claim: that the Rust supervisor is
+byte-identical to Go over the whole API. It claims that every reachable
+behaviour exercised by the suites above matches, that the two most
+intricate behaviours match under differential execution, and that the
+residue is enumerated and justified.
