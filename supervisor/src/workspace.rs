@@ -2548,10 +2548,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Tears down every hosted workspace and latches closing.
-    /// Internal: only process-exit paths (explicit server stop) call
-    /// this; the control endpoint routes both spellings through
-    /// [`Registry::shutdown_if_idle`] as Go does.
     // --- Skills -----------------------------------------------------------
 
     /// The workspace view with its current config snapshot applied
@@ -3365,7 +3361,7 @@ fn context_file_exists(dir: &Path) -> bool {
     }
     DEFAULT_CONTEXT_PATHS.iter().any(|path| {
         let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-        names.iter().any(|name| *name == base)
+        names.contains(&base)
     })
 }
 

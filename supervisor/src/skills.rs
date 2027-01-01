@@ -210,7 +210,7 @@ pub fn discover_from_config(cfg: &DiscoveryConfig) -> Discovery {
     let mut states = builtin_states;
     states.extend(user_states);
     let mut states = deduplicate_states(states);
-    states.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    states.sort_by_key(|a| a.path.to_lowercase());
 
     Discovery {
         all,
@@ -936,9 +936,7 @@ fn relative_from(base: &str, target: &str) -> Option<String> {
         common += 1;
     }
     let mut parts: Vec<&str> = Vec::new();
-    for _ in common..base_parts.len() {
-        parts.push("..");
-    }
+    parts.extend(std::iter::repeat_n("..", base_parts.len() - common));
     parts.extend_from_slice(&target_parts[common..]);
     if parts.is_empty() {
         Some(".".to_string())
