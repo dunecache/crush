@@ -10454,11 +10454,14 @@ mod tests {
             "skill \"nope\" not found. Available skills: alpha, demo"
         );
 
+        // A workspace created without an explicit skill snapshot gets the
+        // supervisor's own discovery, which always includes the embedded
+        // builtins — Go reports `ws.Skills.States()` the same way.
         let empty = harness("skillempty");
         let result = dispatch_skill(&empty, "nope").await;
         assert_eq!(
             result.content,
-            "skill \"nope\" not found. Available skills: none"
+            "skill \"nope\" not found. Available skills: crush-config, crush-hooks, jq"
         );
     }
 

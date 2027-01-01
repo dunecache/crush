@@ -1204,7 +1204,15 @@ mod tests {
     fn user_and_project_labels_differ_for_outside_paths() {
         let home = tempdir("labels-home");
         let project = tempdir("labels-project");
-        write_skill(&project, "projskill", "name: projskill\ndescription: d", "body");
+        // Project skills live under a configured path *inside* the
+        // working directory (discovery only walks configured paths).
+        std::fs::create_dir_all(project.join("skills")).expect("create project skills dir");
+        write_skill(
+            &project.join("skills"),
+            "projskill",
+            "name: projskill\ndescription: d",
+            "body",
+        );
 
         let cfg = DiscoveryConfig {
             skills_paths: vec![
