@@ -1854,3 +1854,146 @@ shipped artifact rather than the gate:
 Consequence worth stating: macOS-specific breakage — syscall and path
 behaviour that only macOS exposes — is no longer caught before merge.
 That is the trade the decision makes, not an oversight.
+
+### The four config differences, resolved (2027-01-01)
+
+The four rows the differential reported in the section above are one
+mechanism, not four bugs. Go's `config.Load` unmarshals the file into
+**typed structs** (`Config`, `Options`, `TUIOptions`, `Completions`,
+`Attribution`, `ExperimentalOptions`), so a key no struct declares is
+discarded before any code can read it, and `encoding/json`'s `omitempty`
+drops a field at its Go zero value. The supervisor keeps a raw JSON
+snapshot and echoed it, so it reported keys Go cannot hold, hid fields Go
+does hold, and reported a cleared value as `null` where Go omits it.
+
+`supervisor/src/config_schema.rs` transcribes those structs as data —
+`CONFIG_FIELDS`, `OPTIONS_FIELDS`, `TUI_FIELDS`, `COMPLETIONS_FIELDS`,
+`ATTRIBUTION_FIELDS`, `EXPERIMENTAL_FIELDS` — with the Go *type* of each
+field, because the type decides when `omitempty` drops it: a `bool`,
+`string`, slice or map drops at its zero value, a pointer (`*bool`,
+`*int`) survives as long as it is non-nil so an explicit `0`/`false`
+written to the file is still reported, and a struct tagged `omitzero`
+(`tools`, `tui.completions`) drops when its projection is empty.
+`wire_config` projects the snapshot through these tables before doing
+anything else, so the response has exactly the key set Go's marshal would
+produce. The snapshot keeps what it held: this is a wire projection, not a
+rewrite of stored config, and `config/set` still writes what it is given
+(Go's `sjson.SetBytes` does the same, and the following reload drops it in
+both implementations).
+
+| Field | Go type / why | Go wire | Supervisor before | Supervisor now | Regression coverage |
+| --- | --- | --- | --- | --- | --- |
+| `options.tui.max_items` | no such field (`max_items` lives one level down, at `tui.completions.max_items`) | absent | echoed the value back | absent | `config_schema::tests::unmodelled_option_keys_are_dropped`, `e2e_wire::config_wire_matches_the_go_typed_projection` |
+| `options.differential_probe` | not a field of `Options` | absent | echoed back | absent | same two tests |
+| `options.disabled_skills` | `[]string` (`Options.DisabledSkills`) | present when non-empty | stored but omitted from the wire | present | `e2e_wire::config_toggles_persist_across_a_reload` |
+| `debug` | `bool` (`Options.Debug`), and `Workspace.Debug` at the top level (`workspaceToProto`) | `options.debug` when true; workspace `debug` when true, omitted when false | `options.debug` omitted; workspace `debug` never set | both reported | `config_wire_matches_the_go_typed_projection` (set, then cleared → absent, not `null`) |
+
+Coverage the task asked to preserve is in the same tests: scope
+(`scope: 1` writes, `scope: 0` reads back through the same snapshot),
+defaults (the fixture's `retry_max_attempts` still reads `1`), empty and
+`null` and absent values (`null` clears to the zero value and the field
+disappears rather than becoming `null`), read-after-write, restart
+persistence (`config_toggles_persist_across_a_reload` reloads from disk via
+an unrelated `config/set`), removal, and invalid input (the schema tests
+project a non-object `options` and a non-object `tui` without inventing a
+shape).
+
+Two write paths were persisting nothing and are fixed with the same
+evidence:
+
+* `POST …/skills/config-disabled` kept the list in memory. Go's
+  `SetSkillDisabledConfig` (`internal/config/skills.go:25`) rebuilds the
+  list, **sorts** it (`slices.Sort`), writes it with `sjson.SetBytes` and
+  reloads. The supervisor now sorts and persists at the global scope, which
+  is also what makes the value survive the next reload — the exact way the
+  differential saw `options.disabled_skills` vanish between two reads.
+* `POST …/config/compact` validated `scope` and then ignored it. Go's
+  `SetCompactMode(workspaceID, scope, enabled)` (`internal/backend/config.go:184`)
+  passes the request's scope to `ConfigStore.SetCompactMode`
+  (`internal/config/store.go:592`), which persists `options.tui.compact_mode`.
+  The supervisor now persists at the requested scope.
+
+Deliberately **not** changed: the projection models `options` and the
+top-level keys Go declares, and passes `providers`/`models`/`mcp`/`hooks`/
+`env`/`permissions`/`tools` through unprojected. Go types those too, but no
+exchange in the differential exercises an unmodelled key inside them, and
+projecting them without an executed case would be a guess dressed as
+parity. They are recorded as unverified below rather than assumed.
+
+### `/providers`: the decision, pinned
+
+`GET …/providers` answers the **vendored Hyper + Catwalk catalog** (Hyper
+first, then the Catwalk v3.4.6 snapshot, from the cache or the embedded
+copies, with no network access). Go instead answers
+`config.Providers(cfg)` (`internal/config/provider.go:137`, reached from
+`handleGetWorkspaceProviders`, `internal/server/proto.go:199`), i.e. the
+providers the config configures, which on a workspace with none is `null`.
+The approver's decision for this task is explicit ("serve the vendored
+catalog, not the configured set"), because a client cannot offer a provider
+it cannot enumerate.
+
+This is pinned two ways rather than exempted:
+
+* `parity_http.rs`'s `DIVERGENCES` carries a `providers` entry whose
+  `presence` rule is `[("/0", false, true)]` — Go must carry no first
+  entry, the supervisor must carry one — plus `statuses: (200, 200)`. If
+  either side moves, the suite fails and the entry must be removed with the
+  ledger.
+* `e2e_wire::providers_route_serves_the_vendored_catalog` asserts the
+  catalog is an array, that `hyper` is first, that every entry has an `id`,
+  and that configuring one provider does not narrow it back to the
+  configured set. Unknown-workspace 404 behaviour was already covered.
+
+Empty config, configured providers and the error case are therefore all
+asserted; the one thing not asserted is Go's `null` shape beyond "no first
+element", which is what the divergence is.
+
+### The event stream, now compared (PR #135)
+
+`supervisor/tests/parity_sse.rs` is a second differential harness: the same
+two real servers, the same fixture, and a script that attaches event-stream
+clients at the same points on both sides, then compares what each wrote to
+the socket. It is wired into `supervisor.yml` as its own step
+(`Go/Rust SSE differential suite`, artifact `parity-sse.log`) with the same
+`CRUSH_DIFF_REQUIRE=1` requirement so a missing reference binary fails
+rather than skips.
+
+Compared, in order and verbatim after id/timestamp normalization:
+
+| Case | What is asserted |
+| --- | --- |
+| connect | status `200`, `content-type: text/event-stream`, `cache-control: no-cache`, and the frames a quiet workspace replays (none) |
+| a client reports its session | the `client_session` `updated` frame on the reporting client's own stream |
+| a second client attaches | connect-time replay: one `client_session` frame for the client already attached |
+| both clients attached | the same `client_session` frame delivered to both, independently |
+| host theme set | the `host_theme` `updated` frame, payload compared, on both clients |
+| a third client attaches late | replay: `host_theme` then the `client_session` frames, in order |
+| host theme cleared | the `host_theme` `deleted` frame |
+| `config/set` | the `config_changed` frame |
+| one client's socket dropped | the workspace still serves another client's `host_theme` frame, and `/v1/health` is `200` |
+| refusals before any stream opens | missing `client_id`, malformed `client_id`, unknown workspace: status and error body |
+| shutdown with a client attached | `POST /v1/control {"command":"shutdown"}` answers `200` and the process exits |
+
+Making that real required two supervisor changes: `POST …/current-session`
+now publishes the `client_session` event Go publishes when the value
+*changes* (`internal/backend/backend.go:1240`), and a connecting stream
+replays one `client_session` frame per client that views a session
+(`replayClientSessions`, `internal/server/proto.go:86`) — the two pieces the
+supervisor had left unimplemented. The replay order is sorted by client id
+in the supervisor; Go iterates a map, so its order is unspecified there and
+the comparison uses a single reported session per step.
+
+Documented divergence: the bearer token. Go has no token concept, so with
+`CRUSH_SUPERVISOR_TOKEN` set it serves the stream unauthenticated while the
+supervisor answers `401`. The
+`go_and_rust_event_streams_diverge_on_the_bearer_token` test asserts exactly
+`(200, 401)` and fails if either side moves.
+
+**Not covered by differential evidence, and stated rather than implied:** a
+*run*'s frames — `message`, `agent_event`, `tool_progress`, `run_complete`.
+Producing them needs a model provider; the fixture's provider points at
+`https://diff.invalid/v1`, and a Go-side stub provider (the supervisor has
+`CRUSH_SUPERVISOR_STUB`) does not exist. Comparing only the frames both
+sides emit before an error would manufacture the appearance of parity. These
+frames remain covered by the Rust-only SSE tests (`sse_inprocess.rs`), by
+`e2e_wire`'s streaming tests, and by Go's own tests — not by a differential.

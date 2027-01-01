@@ -2047,13 +2047,15 @@ impl Registry {
     }
 
     /// Records the session `client_id` is viewing in workspace
-    /// `workspace_id`. The client must hold a live stream claim.
+    /// `workspace_id`. The client must hold a live stream claim. Returns
+    /// whether the value *changed*, which is what decides whether Go
+    /// publishes the `client_session` event.
     pub fn set_current_session(
         &self,
         workspace_id: &str,
         client_id: &str,
         session_id: &str,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<bool, RegistryError> {
         validate_client_id(client_id)?;
         let mut inner = self.lock();
         let ws = inner
