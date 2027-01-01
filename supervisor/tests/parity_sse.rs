@@ -860,8 +860,10 @@ struct Record {
     late: Vec<Frame>,
     theme_delete_status: u16,
     delete_a: Vec<Frame>,
+    delete_b: Vec<Frame>,
     config_set_status: u16,
     config_frames: Vec<Frame>,
+    config_b: Vec<Frame>,
     health_after_disconnect: u16,
     after_disconnect_b: Vec<Frame>,
     missing_client_id: (u16, String),
@@ -907,15 +909,10 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     );
     norm.bind(&workspace, "<ws1>");
 
-    // --- a quiet stream: nothing to replay yet ---------------------------
-    let mut client_a = SseClient::open(server.addr, &events_target(&workspace, CLIENT_A))
-        .unwrap_or_else(|e| panic!("[{}] open client A: {e}\n{}", implementation.label(), server.logs()));
-    record.stream_status = client_a.status;
-    record.stream_content_type = client_a.header("content-type").unwrap_or("").to_string();
-    record.stream_cache_control = client_a.header("cache-control").unwrap_or("").to_string();
-    record.initial = client_a.frames(Duration::from_millis(300));
-
-    // --- a session, reported by A: the frame and the next client's replay
+    // The session is created before a stream is attached, so the
+    // `session` creation event does not sit in the frames compared below:
+    // this script is about the event stream's delivery and replay, and a
+    // frame neither side can replay is noise in a replay comparison.
     let session = server
         .call(
             "POST",
@@ -933,6 +930,15 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     );
     norm.bind(&session_id, "<s1>");
 
+    // --- a quiet stream: nothing to replay yet ---------------------------
+    let mut client_a = SseClient::open(server.addr, &events_target(&workspace, CLIENT_A))
+        .unwrap_or_else(|e| panic!("[{}] open client A: {e}\n{}", implementation.label(), server.logs()));
+    record.stream_status = client_a.status;
+    record.stream_content_type = client_a.header("content-type").unwrap_or("").to_string();
+    record.stream_cache_control = client_a.header("cache-control").unwrap_or("").to_string();
+    record.initial = client_a.frames(Duration::from_millis(300));
+
+    // --- A reports a session: the live frame, then a new client's replay --
     let report = server
         .call(
             "POST",
@@ -948,7 +954,28 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         .unwrap_or_else(|e| panic!("[{}] open client B: {e}\n{}", implementation.label(), server.logs()));
     record.replay = client_b.frames(Duration::from_millis(300));
 
-    // B reports its own session: both attached clients see it.
+    // --- a host theme: live on both streams, then replayed to a late one --
+    let themed = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/theme"),
+            Some(json!({ "theme": { "base": "charmtone-panther" } })),
+        )
+        .expect("set theme");
+    record.theme_status = themed.status;
+    record.theme_a = client_a.frames(Duration::from_millis(500));
+    record.theme_b = client_b.frames(Duration::from_millis(400));
+
+    // Attaching now replays the theme and the one reported session, in
+    // Go's order: theme first (`replayHostTheme`), sessions after
+    // (`replayClientSessions`). One reported session keeps the replay
+    // order defined on both sides — Go iterates a map, so two entries
+    // would have no order to compare.
+    let mut client_c = SseClient::open(server.addr, &events_target(&workspace, CLIENT_C))
+        .unwrap_or_else(|e| panic!("[{}] open client C: {e}\n{}", implementation.label(), server.logs()));
+    record.late = client_c.frames(Duration::from_millis(400));
+
+    // B reports its own session: every attached client sees it.
     let report_b = server
         .call(
             "POST",
@@ -960,22 +987,6 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     record.concurrent_a = client_a.frames(Duration::from_millis(400));
     record.concurrent_b = client_b.frames(Duration::from_millis(400));
 
-    // --- a host theme: live, then replayed to a late client --------------
-    let themed = server
-        .call(
-            "POST",
-            &format!("/v1/workspaces/{workspace}/theme"),
-            Some(json!({ "theme": { "base": "charmtone-panther" } })),
-        )
-        .expect("set theme");
-    record.theme_status = themed.status;
-    record.theme_a = client_a.frames(Duration::from_millis(500));
-    record.theme_b = client_b.frames(Duration::from_millis(300));
-
-    let mut client_c = SseClient::open(server.addr, &events_target(&workspace, CLIENT_C))
-        .unwrap_or_else(|e| panic!("[{}] open client C: {e}\n{}", implementation.label(), server.logs()));
-    record.late = client_c.frames(Duration::from_millis(400));
-
     let cleared = server
         .call(
             "POST",
@@ -985,6 +996,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         .expect("clear theme");
     record.theme_delete_status = cleared.status;
     record.delete_a = client_a.frames(Duration::from_millis(500));
+    record.delete_b = client_b.frames(Duration::from_millis(400));
 
     // --- a config change: the workspace announces it ---------------------
     let config_set = server
@@ -996,6 +1008,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         .expect("config set");
     record.config_set_status = config_set.status;
     record.config_frames = client_a.frames(Duration::from_millis(500));
+    record.config_b = client_b.frames(Duration::from_millis(400));
 
     // --- one client disappears: the workspace keeps serving --------------
     drop(client_a);
@@ -1057,7 +1070,9 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     record.theme_b = record.theme_b.iter().map(|f| norm.json(f)).collect();
     record.late = record.late.iter().map(|f| norm.json(f)).collect();
     record.delete_a = record.delete_a.iter().map(|f| norm.json(f)).collect();
+    record.delete_b = record.delete_b.iter().map(|f| norm.json(f)).collect();
     record.config_frames = record.config_frames.iter().map(|f| norm.json(f)).collect();
+    record.config_b = record.config_b.iter().map(|f| norm.json(f)).collect();
     record.after_disconnect_b = record.after_disconnect_b.iter().map(|f| norm.json(f)).collect();
     record
 }
@@ -1122,8 +1137,10 @@ fn compare(go: &Record, rust: &Record) -> Result<(), String> {
     same!(late);
     same!(theme_delete_status);
     same!(delete_a);
+    same!(delete_b);
     same!(config_set_status);
     same!(config_frames);
+    same!(config_b);
     same!(health_after_disconnect);
     same!(after_disconnect_b);
     same!(missing_client_id);

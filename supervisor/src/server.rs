@@ -4370,18 +4370,51 @@ fn publish_config_changed_broker(broker: &Broker, workspace_id: &str) {
 }
 
 /// Wires the registry's background config reloads to publish
-/// `config_changed` on the server's event broker, followed by a
-/// `skills_event` carrying the states the reload's rediscovery produced
-/// (Go announces config changes and publishes skill discovery results).
+/// `config_changed` on the server's event broker.
+///
+/// A `skills_event` follows **only when the reload actually changed what
+/// skill discovery produced**. Go publishes one from the discovery path
+/// (`internal/skills/manager.go:146`), not from a config change:
+/// `reloadConfig` "does not publish" (`internal/backend/config.go:117`) and
+/// `announceConfigChanged` (`config.go:75`) sends `config_changed` alone.
+/// Publishing on every reload put a frame on the stream that a Go server
+/// writing the same key never sends — the SSE differential compares frames,
+/// so that extra frame is a divergence, not a nicety. The cache is what
+/// keeps the two apart: the first observation is recorded silently (Go had
+/// nothing to announce either), and a reload whose states differ from the
+/// recorded ones announces the rediscovery it caused.
 fn attach_config_changed(registry: &Registry, broker: &Broker) {
     let broker = broker.clone();
     // One clone registers the callback, the other is moved into it: the
     // receiver cannot also be the value the closure captures.
     let callback_registry = registry.clone();
+    let last_states: Arc<Mutex<HashMap<String, Vec<proto::SkillState>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     registry.set_config_changed_callback(move |workspace_id| {
         publish_config_changed_broker(&broker, workspace_id);
-        if let Ok(snapshot) = callback_registry.skills_snapshot(workspace_id) {
-            let states = snapshot.proto_states();
+        let Ok(snapshot) = callback_registry.skills_snapshot(workspace_id) else {
+            return;
+        };
+        let states = snapshot.proto_states();
+        let announce = {
+            let mut cache = match last_states.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match cache.get(workspace_id) {
+                Some(previous) if previous == &states => false,
+                Some(_) => {
+                    cache.insert(workspace_id.to_string(), states.clone());
+                    true
+                }
+                // First observation: recorded, not announced.
+                None => {
+                    cache.insert(workspace_id.to_string(), states.clone());
+                    false
+                }
+            }
+        };
+        if announce {
             broker.publish(
                 workspace_id,
                 events::payload_type::SKILLS_EVENT,
