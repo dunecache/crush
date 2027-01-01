@@ -4029,7 +4029,7 @@ fn sync_worktree_inventory(
             .list_worktrees()
             .map_err(|e| RegistryError::Db(e.to_string()))?
         {
-            if cleaned.iter().any(|live| *live == directory) {
+            if cleaned.contains(&directory) {
                 continue;
             }
             db.delete_worktree(&directory)
