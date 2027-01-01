@@ -3659,8 +3659,8 @@ fn cross_origin_tcp_mismatched_origin_and_404_behind_guard() {
         "404 body must be Go's not-found text: {body:?}"
     );
 
-    // Wrong method to known path also 501 (method_not_allowed fallback),
-    // and guard still runs first on evil host.
+    // Wrong method to a known path answers 405, and the guard still runs
+    // before routing on an evil host.
     let (status, _) = http_tcp_headers(
         server.addr,
         "POST",
@@ -3669,7 +3669,7 @@ fn cross_origin_tcp_mismatched_origin_and_404_behind_guard() {
         "Host: evil.example\r\n",
     )
     .expect("wrong method evil host");
-    assert_eq!(status, 403, "guard must run before 501 fallback");
+    assert_eq!(status, 403, "guard must run before routing");
 
     server.shutdown_and_wait();
 }
@@ -3905,7 +3905,7 @@ fn cross_origin_unix_ignores_host() {
     .expect("unix evil host request");
     assert_eq!(status, 200, "unix listener must ignore Host/fetch headers");
 
-    // Unknown routes over unix still 501.
+    // Unknown routes over unix answer Go's 404 text, like TCP.
     let (status, body) = http_on_headers(
         &server.sock,
         "GET",
@@ -3914,11 +3914,11 @@ fn cross_origin_unix_ignores_host() {
         "Host: evil.example\r\n",
     )
     .expect("unix unknown route");
-    assert_eq!(status, 501, "unix unknown route must answer 501");
+    assert_eq!(status, 404, "unix unknown route must answer 404: {body}");
     assert_eq!(
-        json(&body).get("message").and_then(|m| m.as_str()),
-        Some("not implemented in rust supervisor"),
-        "401 body must carry supervisor message: {body}"
+        body.trim(),
+        "404 page not found",
+        "404 body must be Go's not-found text: {body:?}"
     );
 
     server.shutdown_and_wait();
