@@ -173,7 +173,7 @@ impl std::fmt::Display for RegistryError {
         match self {
             RegistryError::Closing => write!(f, "server is shutting down"),
             RegistryError::PathRequired => write!(f, "path is required"),
-            RegistryError::InvalidClientId => write!(f, "invalid client_id"),
+            RegistryError::InvalidClientId => write!(f, "client_id is not a valid UUID"),
             RegistryError::ClientRetired => write!(f, "client has been retired"),
             RegistryError::ChannelMismatch => write!(
                 f,
@@ -469,6 +469,16 @@ impl Workspace {
     pub fn to_proto(&self) -> proto::Workspace {
         let mut out = self.proto.clone();
         out.env.clear();
+        // Go's `workspaceToProto` reports the mode the permission service
+        // enforces (normal until something sets it), not the create-time
+        // seed, and carries nothing that belongs to the creator: no
+        // `client_id` and no `agents` snapshot. Cloning the create request
+        // instead is what the Go/Rust differential caught.
+        if out.permission_mode.is_empty() {
+            out.permission_mode = crate::gate::PermissionMode::default().as_str().to_string();
+        }
+        out.client_id.clear();
+        out.agents = None;
         let snapshot_nonempty = match self.config.as_value() {
             Value::Object(map) => !map.is_empty(),
             Value::Null => false,

@@ -930,8 +930,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/workspaces/{id}/mcp/start", post(mcp_start_server))
         .route("/v1/clients/{client_id}", delete(delete_client))
-        .method_not_allowed_fallback(not_implemented)
-        .fallback(not_implemented)
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             cross_origin_state,
             cross_origin,
@@ -1521,6 +1521,9 @@ async fn delete_workspace(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ClientIdQuery>,
 ) -> Response {
+    if let Some(rejection) = require_client_id(&q) {
+        return rejection;
+    }
     match state.registry.delete(&id, &q.client_id) {
         Ok(()) => {
             // Once the workspace is actually gone, cancel and
@@ -1542,6 +1545,9 @@ async fn set_current_session_handler(
     Query(q): Query<ClientIdQuery>,
     req: Request,
 ) -> Response {
+    if let Some(rejection) = require_client_id(&q) {
+        return rejection;
+    }
     let body: proto::CurrentSession = match read_json(req).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -4119,6 +4125,56 @@ async fn handle_control(State(state): State<AppState>, req: Request) -> Response
 
 async fn not_implemented(_req: Request) -> Response {
     error_response(StatusCode::NOT_IMPLEMENTED, NOT_IMPLEMENTED)
+}
+
+/// Unrouted path: `404 page not found` in Go's `http.NotFound` shape.
+/// The 501 fallback above belongs to the routes the port has not migrated;
+/// a path that exists on neither side is simply not found, and the
+/// Go/Rust differential compares the two.
+async fn not_found(_req: Request) -> Response {
+    plain_error(StatusCode::NOT_FOUND, "404 page not found")
+}
+
+/// Known path, unsupported method: Go's router answers 405 with the
+/// status text, not a 501.
+async fn method_not_allowed(_req: Request) -> Response {
+    plain_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
+}
+
+/// Mirrors Go's `http.Error`: the message, a newline, `text/plain;
+/// charset=utf-8`, and `nosniff`.
+fn plain_error(status: StatusCode, message: &str) -> Response {
+    let mut res = Response::new(Body::from(format!("{message}\n")));
+    *res.status_mut() = status;
+    let headers = res.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::header::HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
+/// Mirrors Go's `requireClientID`: a missing query parameter has its own
+/// message, distinct from a malformed one, and both are rejected before the
+/// registry is touched.
+fn require_client_id(q: &ClientIdQuery) -> Option<Response> {
+    if q.client_id.is_empty() {
+        return Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "client_id is required",
+        ));
+    }
+    if crush_supervisor::workspace::validate_client_id(&q.client_id).is_err() {
+        return Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "client_id is not a valid UUID",
+        ));
+    }
+    None
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {

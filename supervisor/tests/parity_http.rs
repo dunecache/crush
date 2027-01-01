@@ -1105,7 +1105,15 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
         );
 
         // --- teardown ---
-        runner.delete("workspace_delete", &urls.base());
+        // Deleting requires the client that owns a claim, exactly as
+        // creating does, so the delete is asked twice: once without a
+        // client (rejected) and once with the one the script created the
+        // workspace as.
+        runner.delete("workspace_delete_no_client", &urls.base());
+        runner.delete(
+            "workspace_delete",
+            &format!("{}?client_id={CLIENT_ID}", urls.base()),
+        );
         runner.get("workspace_get_after_delete", &urls.base());
 
         runner.exchanges
@@ -1216,6 +1224,26 @@ const DIVERGENCES: &[Divergence] = &[
                  where the supervisor answers 401",
     },
     Divergence {
+        case: "session_unknown",
+        ignore: &["/"],
+        statuses: Some((500, 404)),
+        presence: &[],
+        ledger: "ledger: Go answers 500 with the raw `sql: no rows in result \
+                 set` for an unknown session where the supervisor answers \
+                 404; the Go behaviour is a defect (leaked internal error, \
+                 wrong status) and is recorded, not reproduced — approval \
+                 for the divergence is requested in the PR",
+    },
+    Divergence {
+        case: "config_set_bad_scope",
+        ignore: &["/"],
+        statuses: Some((200, 400)),
+        presence: &[],
+        ledger: "ledger: Go accepts an out-of-range config scope and answers \
+                 200 where the supervisor rejects it with `invalid scope`; \
+                 the Go behaviour is recorded, not reproduced",
+    },
+    Divergence {
         case: "filetracker_read_empty_path",
         ignore: &["/"],
         statuses: Some((200, 400)),
@@ -1287,6 +1315,20 @@ fn diff_value(pointer: &str, go: &Value, rust: &Value, ignore: &[&str], out: &mu
             for index in 0..go_items.len().min(rust_items.len()) {
                 let child = format!("{pointer}/{index}");
                 diff_value(&child, &go_items[index], &rust_items[index], ignore, out);
+            }
+        }
+        (Value::Number(a), Value::Number(b)) => {
+            // Go's encoder writes float64(0) as `0`, Rust's as `0.0`: the
+            // same number spelled two ways. Requiring textual identity
+            // would demand Rust reproduce Go's float formatting rather
+            // than its numbers, so numbers compare by value; field types
+            // stay pinned by the shared proto tests on both sides.
+            let same = match (a.as_f64(), b.as_f64()) {
+                (Some(x), Some(y)) => x == y,
+                _ => a == b,
+            };
+            if !same {
+                out.push(format!("{pointer}: go = {a} | rust = {b}"));
             }
         }
         (a, b) if a == b => {}
@@ -1362,7 +1404,10 @@ fn compare_exchange(go: &Exchange, rust: &Exchange) -> Option<String> {
     if !ignore.contains(&"/") {
         diff_value("", &go.body, &rust.body, ignore, &mut problems);
     }
-    if go.raw_body != rust.raw_body && go.body == json!("<not-json>") {
+    if !ignore.contains(&"/")
+        && go.raw_body != rust.raw_body
+        && (go.body == json!("<not-json>") || rust.body == json!("<not-json>"))
+    {
         problems.push(format!(
             "text body: go = {:?} | rust = {:?}",
             go.raw_body, rust.raw_body

@@ -434,17 +434,19 @@ fn version_has_go_version_info_keys() {
 }
 
 #[test]
-fn unknown_route_answers_501_json() {
+fn unknown_route_answers_404_text() {
     let mut server = Server::spawn();
 
+    // Go's mux answers `404 page not found` as plain text. The 501 JSON
+    // fallback belongs to routes the port has not migrated, not to paths
+    // that exist on neither side; the Go/Rust differential compares this.
     for path in ["/v1/nope", "/"] {
         let (status, body) = http(&server, "GET", path, None).expect("unknown route");
-        assert_eq!(status, 501, "{path} must answer 501 before implementation");
-        let v = json(&body);
+        assert_eq!(status, 404, "{path} must answer 404: {body}");
         assert_eq!(
-            v.get("message").and_then(|m| m.as_str()),
-            Some("not implemented in rust supervisor"),
-            "{path} 501 body must carry the supervisor message: {body}"
+            body.trim(),
+            "404 page not found",
+            "{path} body must be Go's not-found text: {body:?}"
         );
     }
 
@@ -3114,9 +3116,11 @@ fn unknown_and_malformed_control_commands_are_400() {
 }
 
 #[test]
-fn wrong_method_answers_501_json() {
+fn wrong_method_answers_405_text() {
     let mut server = Server::spawn();
 
+    // A known path with an unsupported method is 405 with Go's status
+    // text, not the 501 the unmigrated-route stubs answer.
     for (method, path) in [
         ("POST", "/v1/health"),
         ("PUT", "/v1/health"),
@@ -3126,11 +3130,11 @@ fn wrong_method_answers_501_json() {
     ] {
         let (status, body) =
             http(&server, method, path, None).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
-        assert_eq!(status, 501, "{method} {path} must answer 501, not 405");
+        assert_eq!(status, 405, "{method} {path} must answer 405: {body}");
         assert_eq!(
-            json(&body).get("message").and_then(|m| m.as_str()),
-            Some("not implemented in rust supervisor"),
-            "{method} {path} 501 body must carry the supervisor message: {body}"
+            body.trim(),
+            "Method Not Allowed",
+            "{method} {path} body must be Go's status text: {body:?}"
         );
     }
 
@@ -3534,8 +3538,8 @@ fn tcp_loopback_without_token_still_open() {
 fn cross_origin_evil_host_is_403() {
     let mut server = TcpServer::spawn();
 
-    // Non-strict path that also exercises 501 fallback behind guard
-    // ordering will be covered elsewhere; use health for guard check.
+    // The 404 fallback behind guard ordering is covered separately; this
+    // test only needs a routed path for the guard check.
     let (status, body) = http_tcp_headers(
         server.addr,
         "GET",
@@ -3619,7 +3623,7 @@ fn cross_origin_no_fetch_headers_passes() {
 }
 
 #[test]
-fn cross_origin_tcp_mismatched_origin_and_501_behind_guard() {
+fn cross_origin_tcp_mismatched_origin_and_404_behind_guard() {
     let mut server = TcpServer::spawn();
 
     let (status, body) = http_tcp_headers(
@@ -3637,15 +3641,15 @@ fn cross_origin_tcp_mismatched_origin_and_501_behind_guard() {
         "403 body must name cross-origin rejection: {body}"
     );
 
-    // Passing the guard, unknown routes still 501 with supervisor JSON.
+    // Passing the guard, unknown routes answer Go's 404 text.
     let (status, body) =
         http_tcp_headers(server.addr, "GET", "/v1/nope", None, "Host: localhost\r\n")
             .expect("unknown route over tcp");
-    assert_eq!(status, 501, "unknown tcp route must answer 501");
+    assert_eq!(status, 404, "unknown tcp route must answer 404: {body}");
     assert_eq!(
-        json(&body).get("message").and_then(|m| m.as_str()),
-        Some("not implemented in rust supervisor"),
-        "501 body must carry supervisor message: {body}"
+        body.trim(),
+        "404 page not found",
+        "404 body must be Go's not-found text: {body:?}"
     );
 
     // Wrong method to known path also 501 (method_not_allowed fallback),
