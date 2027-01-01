@@ -7529,15 +7529,31 @@ fn read_git_branch_reports_repository_subdirs_and_non_repos() {
 #[test]
 fn read_project_lifecycle_needs_init_mark_and_prompt() {
     let mut server = Server::spawn();
-    // An empty directory needs initialization; a context file or the init
-    // flag clears it (Go `config.ProjectNeedsInitialization`).
+    // Go `config.ProjectNeedsInitialization`: an init flag or a context
+    // file clears it, and an empty project has nothing to document, so it
+    // is cleared too. A project with entries and no context file is the
+    // only case that asks for onboarding. (Rust had the emptiness test
+    // inverted — the Go/Rust differential read `true` against `false`.)
     let project = fresh_dir("project-empty");
     let ws_id = create_workspace_ok(&server, &project, None, false);
 
     let needs_path = format!("/v1/workspaces/{ws_id}/project/needs-init");
     let (status, body) = http(&server, "GET", &needs_path, None).expect("needs-init");
     assert_eq!(status, 200, "needs-init: {body}");
-    assert_eq!(json(&body), serde_json::json!({"needs_init": true}));
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": false}),
+        "an empty project has nothing to document: {body}"
+    );
+
+    std::fs::write(project.join("main.go"), "package main").expect("write project file");
+    let (status, body) = http(&server, "GET", &needs_path, None).expect("needs-init non-empty");
+    assert_eq!(status, 200, "needs-init non-empty: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": true}),
+        "a project with entries and no context file needs onboarding: {body}"
+    );
 
     let prompt_path = format!("/v1/workspaces/{ws_id}/project/init-prompt");
     let (status, body) = http(&server, "GET", &prompt_path, None).expect("init-prompt");

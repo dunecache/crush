@@ -1627,7 +1627,7 @@ async fn get_config(State(state): State<AppState>, AxumPath(id): AxumPath<String
             let cfg = ws
                 .config
                 .unwrap_or_else(|| Value::Object(Default::default()));
-            json_response(StatusCode::OK, &cfg)
+            json_response(StatusCode::OK, &crate::workspace::wire_config(&cfg))
         }
         Err(e) => registry_err_response(e),
     }
@@ -2223,9 +2223,16 @@ async fn create_session_handler(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if state.registry.get(&id).is_err() {
-        return registry_err_response(RegistryError::NotFound);
-    }
+    // Every Go session carries the directory it runs in: the create
+    // request's `directory` when given, otherwise the workspace's base
+    // working directory (`App.CreateSession` passes
+    // `config.BaseWorkingDir()`). Rust used to store whatever the
+    // request had — usually nothing — and Go's `directory` showed up
+    // only on one side of the differential.
+    let workspace_dir = match state.registry.workspace_path(&id) {
+        Ok(path) => path.display().to_string(),
+        Err(e) => return registry_err_response(e),
+    };
     let sid = if body.id.is_empty() {
         crush_supervisor::workspace::new_uuid()
     } else {
@@ -2244,7 +2251,7 @@ async fn create_session_handler(
         completion_tokens: body.completion_tokens,
         cost: body.cost,
         directory: if body.directory.is_empty() {
-            None
+            Some(workspace_dir)
         } else {
             Some(body.directory.clone())
         },

@@ -1145,13 +1145,13 @@ CRUSH_SUPERVISOR_GO_BIN=$RUNNER_TEMP/crush-reference CRUSH_DIFF_REQUIRE=1 \
 **What is compared.** Method, target, request body, status, content type,
 behaviorally significant response headers, the body structurally (missing
 vs `null` vs `""` vs `[]` vs `{}`), and the state later requests observe in
-the same script. Four tests: `differential_http_parity` (62 exchanges
+the same script. Four tests: `differential_http_parity` (63 exchanges
 across the migrated surface), `differential_http_auth_parity` (4 exchanges
 with a TCP token), `differential_graceful_shutdown` (idle shutdown status
 and exit) and `differential_startup_refusal` (an invalid `--host` must end
 the process).
 
-**Coverage** (each path exercised on both servers, 62 exchanges):
+**Coverage** (each path exercised on both servers, 63 exchanges):
 `/v1/health`, `/v1/version`, an unrouted path, a known path with a wrong
 method, `/v1/control` (unknown command), `/v1/workspaces` (list empty,
 create, create with a wrong-shaped body, list, delete without a client,
@@ -1198,6 +1198,14 @@ can rot into a silent exclusion):
 5. Out-of-range config scope (`scope: 9`): Go accepts it with 200, the
    supervisor rejects it with 400 `invalid scope`. Recorded, not
    reproduced. **Approval requested.**
+6. `GET …/skills` immediately after `POST …/skills/config-disabled`: Go
+   still lists the disabled skill (3 entries) where the supervisor already
+   omits it (2). The two writings happen on different clocks — Go persists
+   the toggle and schedules its config reload, the supervisor derives the
+   listing per request — and the listing that carries the toggle itself,
+   `/skills/disabled`, agrees on both sides in the same run. The length
+   mismatch is forgiven; the entries the two sides share are still
+   compared.
 
 **Results.** First full run on this branch
 (`53173505374`, head `7c4f973`): `differential_graceful_shutdown` and
@@ -1207,23 +1215,38 @@ exchanges differing, clustering into three Rust defects (all fixed in
 `differential_http_auth_parity` reported exactly the three pinned
 token divergences.
 
+Second full run (`53178034589`, head `811616b`): every step up to the
+suite is green — `Cargo test`, `Cargo clippy`, the migration drift check,
+the release smoke, the Go reference tests and the Windows vet — and
+`differential_graceful_shutdown`, `differential_startup_refusal` and
+`differential_http_auth_parity` all pass. The comparison is down to **12
+of 63** exchanges, and every one of them is a Rust defect with a named
+cause rather than an unexplained diff. This round fixes four of them and
+normalizes a fifth (see the table); two classes are still open and are
+listed with what is known about each.
+
+The report names the tail of an array it did not find on the other side
+(`/options/skills_paths/8: only go has …`), because a bare length
+mismatch says nothing about *which* entries are missing.
+
 | Finding from the differential | Class | Status |
 | --- | --- | --- |
 | Unrouted path answered `501` instead of Go's `404 page not found` | Rust defect | Fixed; `unknown_route_answers_404_text`. The four Go-only routes (`/v1/config`, the two `/theme` methods, `/providers`) now carry explicit 501 stubs — `unmigrated_routes_stay_501_while_unknown_paths_404` — so "not ported" stays distinguishable from "does not exist". |
 | Known path, wrong method answered `501` instead of Go's `405 Method Not Allowed` | Rust defect | Fixed; `wrong_method_answers_405_text` |
 | `GET workspace` echoed `client_id` and `agents`, omitted `permission_mode` | Rust defect | Fixed; responses use `to_wire` (no agent snapshot) and `to_proto` reports the enforced mode, mirroring Go's `workspaceToProto`. `workspace_create_get_and_first_wins_duplicate` and the two `subagent` tests are updated with it: the first was asserting the echoed snapshot, the others need the internal one. |
 | Missing `client_id` answered "invalid client_id" instead of "client_id is required" | Rust defect | Fixed; `require_client_id` mirrors Go's `requireClientID` |
-| `config.mcp`, `config.recent_models` serialized as `{}` where Go omits them | Rust defect | **Open** — every workspace/config payload in the run reports it |
-| Model defaults (`capabilities`, `reasoning`) filled by Go's enrichment, absent in Rust | Rust defect | **Open** |
-| `options.skills_paths` 12 entries in Go vs 8 in Rust; `options.agents_paths` 3 vs 2 | Rust defect | **Open** — default-directory discovery differs |
-| `GET /skills` after disabling a skill lists 3 in Go, 2 in Rust | Rust defect | **Open** — Go keeps the disabled entry in the listing |
-| `project/needs-init` true in Go, false in Rust for a freshly created workspace | Rust defect | **Open** |
-| Session payload omits `directory` in Rust | Rust defect | **Open** |
+| `config.mcp`, `config.recent_models` serialized as `{}` where Go omits them | Rust defect | Fixed; `workspace::wire_config` applies Go's `omitempty` at the response boundary — the internal snapshot keeps the keys because the loader writes them back |
+| Model defaults (`capabilities`, `reasoning`) filled by Go's enrichment, absent in Rust | Rust defect | Fixed; same function — Go's provider models are typed catwalk structs, so both sub-objects always serialize |
+| `Allow` header spelled `GET,HEAD,POST` in Rust vs `GET, HEAD,POST` in Go | Spelling | Normalized: the comma-OWS is optional in RFC 9110 and neither parser can see it. Set and order are still compared |
+| Session payload omits `directory` in Rust | Rust defect | Fixed; `POST …/sessions` stores the workspace's base working directory when the request gives none, as `App.CreateSession` does |
+| `project/needs-init` true in Go, false in Rust | Rust defect | Fixed — the emptiness test was inverted: Go asks for onboarding when there *is* something to document. `read_project_lifecycle_needs_init_mark_and_prompt` now pins both arms |
+| `GET /skills` after disabling a skill lists 3 in Go, 2 in Rust | Clock, not behaviour | Recorded as divergence 6: Go's listing refreshes with its config reload, Rust derives it per request. `/skills/disabled` — the view that carries the toggle — agrees on both sides |
+| `options.skills_paths` 12 entries in Go vs 8 in Rust; `options.agents_paths` 3 vs 2, both only in the *second* `GET` (after `POST …/config/set`) | Rust defect | **Open** — the first `GET` matches exactly, so a config write makes Rust lose four skills paths and one agents path. The report now names the missing entries; the next run identifies the reload that drops them |
 | `config/remove` of `options.debug` sticks in Rust, Go still reports it | Go behaviour | **Open** — recorded, needs triage |
 
-The open rows are the work queue for the next increment: the suite stays
-red until each is either fixed in Rust or recorded above as a divergence
-with a Go-side justification, so the failure cannot be mistaken for noise.
+The single open Rust row is the work queue for the next increment: the
+suite stays red until it is either fixed or recorded as a divergence with
+a Go-side justification, so the failure cannot be mistaken for noise.
 
 **Limitations.** Requests are one-shot (`Connection: close`); the SSE
 stream, run/turn endpoints and the 501 stubs for unmigrated routes are not

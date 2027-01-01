@@ -484,7 +484,7 @@ impl Workspace {
             _ => true,
         };
         if out.config.is_some() || snapshot_nonempty {
-            out.config = Some(self.config.as_value().clone());
+            out.config = Some(wire_config(self.config.as_value()));
         }
         out
     }
@@ -501,6 +501,74 @@ impl Workspace {
         out.agents = None;
         out
     }
+}
+
+/// The workspace config as Go puts it on the wire.
+///
+/// The internal snapshot is the file shape: `models`, `recent_models`,
+/// `providers`, `mcp`, `hooks` and `env` are materialized even when
+/// empty because the loader writes them back. Go's `config.Config`
+/// tags every one of them `omitempty`, so an empty one never reaches a
+/// client, and its provider models are typed catwalk structs whose
+/// `reasoning` (`{thinking}`) and `capabilities` (`{vision, audio}`)
+/// always serialize, zero values included. Applying both rules at the
+/// boundary keeps the file faithful and the response in step — the
+/// Go/Rust differential caught the raw snapshot leaking `{}` where Go
+/// omits the key and omitting the two model sub-objects Go always
+/// sends.
+pub fn wire_config(value: &Value) -> Value {
+    let mut out = value.clone();
+    let Some(root) = out.as_object_mut() else {
+        return out;
+    };
+    for key in ["models", "recent_models", "providers", "mcp", "hooks", "env"] {
+        if matches!(root.get(key), Some(Value::Object(map)) if map.is_empty()) {
+            root.remove(key);
+        }
+    }
+    let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) else {
+        return out;
+    };
+    for provider in providers.values_mut() {
+        let Some(fields) = provider.as_object_mut() else {
+            continue;
+        };
+        for list_key in ["models", "chatgpt_models", "grok_models"] {
+            let Some(models) = fields.get_mut(list_key).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for model in models.iter_mut() {
+                let Some(model) = model.as_object_mut() else {
+                    continue;
+                };
+                let reasoning = model
+                    .entry("reasoning")
+                    .or_insert_with(|| Value::Object(Default::default()));
+                if !reasoning.is_object() {
+                    *reasoning = Value::Object(Default::default());
+                }
+                if let Some(reasoning) = reasoning.as_object_mut() {
+                    reasoning
+                        .entry("thinking")
+                        .or_insert_with(|| Value::String(String::new()));
+                }
+                let capabilities = model
+                    .entry("capabilities")
+                    .or_insert_with(|| Value::Object(Default::default()));
+                if !capabilities.is_object() {
+                    *capabilities = Value::Object(Default::default());
+                }
+                if let Some(capabilities) = capabilities.as_object_mut() {
+                    for flag in ["vision", "audio"] {
+                        capabilities
+                            .entry(flag)
+                            .or_insert(Value::Bool(false));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 struct RegistryInner {
@@ -3015,7 +3083,13 @@ impl Registry {
         if context_file_exists(&workspace_dir) {
             return Ok(false);
         }
-        Ok(!dir_has_visible_entries(&workspace_dir))
+        // Go returns true here: with a flag absent, no context file, and
+        // at least one non-ignored entry there is something to document.
+        // Rust had the emptiness test inverted, so it asked for
+        // onboarding exactly on the empty projects Go skips — the
+        // Go/Rust differential read `true` on one side and `false` on
+        // the other.
+        Ok(dir_has_visible_entries(&workspace_dir))
     }
 
     /// Creates the `init` flag in the workspace's data directory (Go

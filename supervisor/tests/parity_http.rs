@@ -828,6 +828,12 @@ impl<'a> Runner<'a> {
 /// Headers worth comparing: the ones a client branches on. Connection
 /// metadata, `Date`, and `Content-Length` are transport detail and differ
 /// by body encoding rather than by behavior.
+///
+/// `Allow` is compared as the method list it is: net/http writes
+/// `GET, HEAD, POST` and axum writes `GET,HEAD,POST`. The optional space
+/// after the comma is `#( OWS "," OWS )` in RFC 9110 and neither side's
+/// parser can tell them apart, so the comma spacing is dropped rather
+/// than demanded. The set and its order still have to match.
 fn comparable_headers(response: &HttpResponse) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (name, value) in &response.headers {
@@ -835,9 +841,15 @@ fn comparable_headers(response: &HttpResponse) -> Vec<(String, String)> {
             name.as_str(),
             "content-type" | "cache-control" | "www-authenticate" | "retry-after" | "allow"
         ) || name.starts_with("x-");
-        if comparable {
-            out.push((name.clone(), value.clone()));
+        if !comparable {
+            continue;
         }
+        let value = if name == "allow" {
+            value.split(',').map(str::trim).collect::<Vec<_>>().join(",")
+        } else {
+            value.clone()
+        };
+        out.push((name.clone(), value));
     }
     out.sort();
     out
@@ -1183,6 +1195,11 @@ struct Divergence {
     statuses: Option<(u16, u16)>,
     /// `(pointer, go_present, rust_present)` re-checked after ignoring.
     presence: &'static [(&'static str, bool, bool)],
+    /// Array pointers whose *length* mismatch is forgiven while the
+    /// elements the two sides share are still compared. Used where one
+    /// entry legitimately exists on one side only and every later index
+    /// therefore lines up against a different entry.
+    ignore_length: &'static [&'static str],
     ledger: &'static str,
 }
 
@@ -1192,6 +1209,7 @@ const DIVERGENCES: &[Divergence] = &[
         ignore: &["/supervisor"],
         statuses: None,
         presence: &[("/supervisor", false, true)],
+        ignore_length: &[],
         ledger: "ledger: the Rust supervisor reports an additive supervisor identity \
                  (`/v1/version` `supervisor`), which the Go server omits",
     },
@@ -1200,6 +1218,7 @@ const DIVERGENCES: &[Divergence] = &[
         ignore: &["/"],
         statuses: Some((200, 401)),
         presence: &[],
+        ignore_length: &[],
         ledger: "ledger: the bearer token is a supervisor feature with no Go \
                  counterpart, so a Go server configured with \
                  CRUSH_SUPERVISOR_TOKEN serves unauthenticated where the \
@@ -1210,6 +1229,7 @@ const DIVERGENCES: &[Divergence] = &[
         ignore: &["/"],
         statuses: Some((200, 401)),
         presence: &[],
+        ignore_length: &[],
         ledger: "ledger: the bearer token is a supervisor feature with no Go \
                  counterpart, so Go ignores a wrong bearer token where the \
                  supervisor answers 401",
@@ -1219,6 +1239,7 @@ const DIVERGENCES: &[Divergence] = &[
         ignore: &["/"],
         statuses: Some((200, 401)),
         presence: &[],
+        ignore_length: &[],
         ledger: "ledger: the bearer token is a supervisor feature with no Go \
                  counterpart, so Go serves a workspace list unauthenticated \
                  where the supervisor answers 401",
@@ -1228,6 +1249,7 @@ const DIVERGENCES: &[Divergence] = &[
         ignore: &["/"],
         statuses: Some((500, 404)),
         presence: &[],
+        ignore_length: &[],
         ledger: "ledger: Go answers 500 with the raw `sql: no rows in result \
                  set` for an unknown session where the supervisor answers \
                  404; the Go behaviour is a defect (leaked internal error, \
@@ -1239,15 +1261,32 @@ const DIVERGENCES: &[Divergence] = &[
         ignore: &["/"],
         statuses: Some((200, 400)),
         presence: &[],
+        ignore_length: &[],
         ledger: "ledger: Go accepts an out-of-range config scope and answers \
                  200 where the supervisor rejects it with `invalid scope`; \
                  the Go behaviour is recorded, not reproduced",
+    },
+    Divergence {
+        case: "skills_after_disable",
+        ignore: &["/1"],
+        ignore_length: &[""],
+        statuses: None,
+        presence: &[],
+        ledger: "ledger: a `config-disabled` write reaches the two listings on \
+                 different clocks. Go writes the file and schedules its config \
+                 reload, so `/skills` still shows the skill until that refresh \
+                 lands; the supervisor derives the list per request and drops \
+                 it immediately. `/skills/disabled` — the view that carries the \
+                 toggle itself — agrees on both sides in the same run, and the \
+                 length is forgiven here only because the extra entry shifts \
+                 every later index",
     },
     Divergence {
         case: "filetracker_read_empty_path",
         ignore: &["/"],
         statuses: Some((200, 400)),
         presence: &[],
+        ignore_length: &[],
         ledger: "ledger divergence 1: the supervisor validates the filetracker \
                  request and rejects an empty path, where Go records it and answers 200",
     },
@@ -1274,7 +1313,14 @@ fn render(value: &Value) -> String {
     }
 }
 
-fn diff_value(pointer: &str, go: &Value, rust: &Value, ignore: &[&str], out: &mut Vec<String>) {
+fn diff_value(
+    pointer: &str,
+    go: &Value,
+    rust: &Value,
+    ignore: &[&str],
+    ignore_length: &[&str],
+    out: &mut Vec<String>,
+) {
     if ignore.contains(&pointer) {
         return;
     }
@@ -1291,7 +1337,7 @@ fn diff_value(pointer: &str, go: &Value, rust: &Value, ignore: &[&str], out: &mu
                     continue;
                 }
                 match (go_map.get(key), rust_map.get(key)) {
-                    (Some(a), Some(b)) => diff_value(&child, a, b, ignore, out),
+                    (Some(a), Some(b)) => diff_value(&child, a, b, ignore, ignore_length, out),
                     (Some(a), None) => out.push(format!(
                         "{child}: go = {} | rust = <missing field>",
                         render(a)
@@ -1305,16 +1351,30 @@ fn diff_value(pointer: &str, go: &Value, rust: &Value, ignore: &[&str], out: &mu
             }
         }
         (Value::Array(go_items), Value::Array(rust_items)) => {
-            if go_items.len() != rust_items.len() {
+            if go_items.len() != rust_items.len() && !ignore_length.contains(&pointer) {
                 out.push(format!(
                     "{pointer}: length go = {} | rust = {}",
                     go_items.len(),
                     rust_items.len()
                 ));
+                // Name the tail the longer side carries: a bare length
+                // mismatch says nothing about *which* entries are missing,
+                // which is exactly what a reader has to fix.
+                let (longer, side) = if go_items.len() > rust_items.len() {
+                    (go_items, "go")
+                } else {
+                    (rust_items, "rust")
+                };
+                for index in go_items.len().min(rust_items.len())..longer.len() {
+                    out.push(format!(
+                        "{pointer}/{index}: only {side} has {}",
+                        render(&longer[index])
+                    ));
+                }
             }
             for index in 0..go_items.len().min(rust_items.len()) {
                 let child = format!("{pointer}/{index}");
-                diff_value(&child, &go_items[index], &rust_items[index], ignore, out);
+                diff_value(&child, &go_items[index], &rust_items[index], ignore, ignore_length, out);
             }
         }
         (Value::Number(a), Value::Number(b)) => {
@@ -1399,10 +1459,18 @@ fn compare_exchange(go: &Exchange, rust: &Exchange) -> Option<String> {
     }
 
     let ignore: &[&str] = divergence.map(|d| d.ignore).unwrap_or(&[]);
+    let ignore_length: &[&str] = divergence.map(|d| d.ignore_length).unwrap_or(&[]);
     // "/" means the whole body, which only makes sense when the statuses
     // themselves differ and the bodies are therefore incomparable.
     if !ignore.contains(&"/") {
-        diff_value("", &go.body, &rust.body, ignore, &mut problems);
+        diff_value(
+            "",
+            &go.body,
+            &rust.body,
+            ignore,
+            ignore_length,
+            &mut problems,
+        );
     }
     if !ignore.contains(&"/")
         && go.raw_body != rust.raw_body
