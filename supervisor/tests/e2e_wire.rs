@@ -4,8 +4,9 @@
 //! Covers the Task 1 contract: `GET /v1/health` answers 200 while
 //! serving and 503 once shutdown is committed, `GET /v1/version`
 //! carries the Go `VersionInfo` keys, control commands follow the
-//! Go handler's status codes, and every unimplemented route answers
-//! the supervisor 501 JSON.
+//! Go handler's status codes, and every route the port has migrated
+//! answers with the Go handler's shape (the differential suite
+//! compares it field by field).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
@@ -434,27 +435,220 @@ fn version_has_go_version_info_keys() {
 }
 
 #[test]
-fn unmigrated_routes_stay_501_while_unknown_paths_404() {
+fn implemented_routes_answer_while_unknown_paths_stay_404() {
     let mut server = Server::spawn();
 
-    // The four Go routes with no Rust implementation keep an explicit 501
-    // so a client can tell "not ported" from "does not exist"; the
-    // differential suite compares everything else.
+    // `GET /v1/config` is Go's `ConfigStore` marshal: every field of the
+    // store is unexported and it has no `MarshalJSON`, so the body is the
+    // empty object. The differential suite compares this against Go.
+    let (status, body) = http(&server, "GET", "/v1/config", None).expect("global config");
+    assert_eq!(status, 200, "GET /v1/config must answer 200: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({}),
+        "GET /v1/config carries Go's empty object: {body}"
+    );
+
+    // The theme and providers routes exist: an unknown workspace reaches
+    // their handler and answers the workspace 404, which is neither the
+    // plain-text 404 an unknown *path* gets nor the old 501 stub.
     for (method, path) in [
-        ("GET", "/v1/config"),
         ("GET", "/v1/workspaces/nope/theme"),
-        ("POST", "/v1/workspaces/nope/theme"),
         ("GET", "/v1/workspaces/nope/providers"),
     ] {
         let (status, body) =
             http(&server, method, path, None).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
-        assert_eq!(status, 501, "{method} {path} must stay 501: {body}");
+        assert_eq!(status, 404, "{method} {path}: {body}");
         assert_eq!(
             json(&body).get("message").and_then(|m| m.as_str()),
-            Some("not implemented in rust supervisor"),
-            "{method} {path} 501 body must carry the supervisor message: {body}"
+            Some("workspace not found"),
+            "{method} {path} answers the workspace 404: {body}"
         );
     }
+
+    // `POST …/theme` decodes the body before looking the workspace up
+    // (Go's order), so an empty body is the decode 400 rather than a 404.
+    let (status, body) =
+        http(&server, "POST", "/v1/workspaces/nope/theme", None).expect("post theme");
+    assert_eq!(status, 400, "empty theme body: {body}");
+    assert_eq!(
+        json(&body).get("message").and_then(|m| m.as_str()),
+        Some("failed to decode request"),
+        "empty theme body is the decode 400: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    let base = format!("/v1/workspaces/{ws_id}/theme");
+
+    // No theme yet: the state carries an explicit null, as in Go.
+    let (status, body) = http(&server, "GET", &base, None).expect("get theme");
+    assert_eq!(status, 200, "get theme: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"workspace_id": ws_id, "theme": null}),
+        "empty theme state: {body}"
+    );
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    // A theme with an unknown palette key and an unknown syntax key is
+    // accepted (unknown keys are ignored) and comes back without them.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(
+            r##"{"theme":{"name":"t","base":"gruvbox-dark","transparent":true,
+                "palette":{"primary":"#ff8800","bg_base":"pepper","not_a_field":"#000000"},
+                "syntax":{"keyword":"12","not_a_token":"#fff"}}}"##,
+        ),
+    )
+    .expect("set theme");
+    assert_eq!(status, 200, "set theme: {body}");
+    let set = json(&body);
+    assert_eq!(set["theme"]["palette"]["primary"], "#ff8800");
+    assert_eq!(set["theme"]["palette"]["bg_base"], "pepper");
+    assert_eq!(set["theme"]["syntax"]["keyword"], "12");
+    assert_eq!(set["theme"]["transparent"], true);
+    assert!(
+        set["theme"]["palette"].get("not_a_field").is_none()
+            && set["theme"]["syntax"].get("not_a_token").is_none(),
+        "unknown keys are dropped by the decode: {body}"
+    );
+
+    let frame = read_until(&mut sse, "host_theme", Duration::from_secs(5));
+    assert!(
+        frame.contains(r#""payload":{"type":"updated","payload":{"workspace_id":"#),
+        "an updated host_theme event carries the state: {frame:?}"
+    );
+
+    // A second read echoes the stored theme.
+    let (status, body) = http(&server, "GET", &base, None).expect("get theme");
+    assert_eq!(status, 200, "get theme: {body}");
+    assert_eq!(json(&body), set, "read-back equals the set state: {body}");
+
+    // Setting the same theme is a no-op that publishes nothing.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(
+            r##"{"theme":{"name":"t","base":"gruvbox-dark","transparent":true,
+                "palette":{"primary":"#ff8800","bg_base":"pepper"},
+                "syntax":{"keyword":"12"}}}"##,
+        ),
+    )
+    .expect("re-set theme");
+    assert_eq!(status, 200, "re-set theme: {body}");
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("host_theme"),
+        "an equal theme publishes nothing: {drained:?}"
+    );
+
+    // A client attaching now gets the theme replayed before any event.
+    let (mut late, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let replay = read_until(&mut late, "host_theme", Duration::from_secs(5));
+    assert!(
+        replay.contains(r#""type":"host_theme","payload":{"type":"updated""#),
+        "attach replays the current theme: {replay:?}"
+    );
+
+    // Clearing publishes a deleted event and leaves an explicit null.
+    let (status, body) = http(&server, "POST", &base, Some(r#"{"theme":null}"#)).expect("clear");
+    assert_eq!(status, 200, "clear theme: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"workspace_id": ws_id, "theme": null}),
+        "cleared state: {body}"
+    );
+    let frame = read_until(&mut sse, "deleted", Duration::from_secs(5));
+    assert!(
+        frame.contains(r#""type":"host_theme","payload":{"type":"deleted""#),
+        "clearing publishes a deleted host_theme event: {frame:?}"
+    );
+
+    drop(late);
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn theme_rejections_match_go() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    let base = format!("/v1/workspaces/{ws_id}/theme");
+
+    // A body without the wrapper key is refused rather than read as a
+    // clear, so a theme sent without its envelope cannot wipe the current
+    // one.
+    let (status, body) = http(&server, "POST", &base, Some("{}")).expect("missing theme");
+    assert_eq!(status, 400, "missing theme key: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "missing theme; send {\"theme\": null} to clear it",
+        "missing-key text: {body}"
+    );
+
+    // Every offending color is named, in sorted key order.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(r##"{"theme":{"palette":{"primary":"nope","accent":"#ff"}}}"##),
+    )
+    .expect("invalid colors");
+    assert_eq!(status, 400, "invalid colors: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "invalid host theme: invalid theme colors: palette.accent: invalid color \"#ff\"; \
+         palette.primary: invalid color \"nope\"",
+        "invalid-color text: {body}"
+    );
+
+    // An unresolvable base names the available built-in themes.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(r#"{"theme":{"base":"no-such-theme"}}"#),
+    )
+    .expect("unknown base");
+    assert_eq!(status, 400, "unknown base: {body}");
+    let message = json(&body)["message"].as_str().unwrap_or_default().to_string();
+    assert!(
+        message.starts_with("invalid host theme: base theme: unknown theme \"no-such-theme\"; available themes: "),
+        "unknown-base text: {body}"
+    );
+    assert!(message.contains("charmtone-panther"), "names the built-ins: {body}");
+
+    // Malformed and mistyped bodies are the decode 400.
+    for wrong in [r#"{"theme":{"palette":{"primary":5}}}"#, r#"["theme"]"#] {
+        let (status, body) = http(&server, "POST", &base, Some(wrong)).expect("bad theme body");
+        assert_eq!(status, 400, "{wrong}: {body}");
+        assert_eq!(json(&body)["message"], "failed to decode request", "{wrong}: {body}");
+    }
+
+    // An oversized body is refused before parsing.
+    let huge = "x".repeat(70 * 1024);
+    let oversized = format!(r#"{{"theme":{{"name":"{huge}"}}}}"#);
+    let (status, body) = http(&server, "POST", &base, Some(oversized.as_str()))
+        .expect("oversized theme");
+    assert_eq!(status, 413, "oversized theme body: {body}");
+    assert_eq!(json(&body)["message"], "theme request is too large", "{body}");
 
     server.shutdown_and_wait();
 }

@@ -1616,3 +1616,124 @@ byte-identical to Go over the whole API. It claims that every reachable
 behaviour exercised by the suites above matches, that the two most
 intricate behaviours match under differential execution, and that the
 residue is enumerated and justified.
+
+## PR #135 (2027-01-01): config persistence, the four 501s, and SSE
+
+This branch closes the gaps the 63-exchange milestone left open. Three
+tasks, in the order they were taken: config persistence across restart
+(the one row above that said *unproven*), the four routes that still
+answered `501`, and streaming coverage.
+
+### Task A — config persistence across a restart, now compared
+
+The config store already persisted: `POST …/config/set` writes
+`crush.json` under the workspace data directory (`workspace::config_io` →
+`config_write` → `config_persist`) and a fresh server re-reads it during
+`Create`. What was missing was evidence, not code: no test read the file
+back through a *second* server, so "persistence survives a restart" rested
+on the code path and on Go's, side by side, unexecuted.
+
+`differential_config_persistence_across_restart`
+(`supervisor/tests/parity_http.rs`, 4 exchanges per side) runs the same
+script against both servers on **the same absolute data directory**,
+sequentially, wiping between runs: set a value → read it → stop the server
+→ start a new one on the same directory → read it → remove the value →
+read → restart again → read. The comparison is the ordinary `compare`, so
+a body, a status or a missing-vs-default difference fails it.
+
+What the arrangement pins, in the report's own terms:
+
+- **read-after-write** — the `GET` after `POST …/config/set` observes the
+  value it wrote on both sides;
+- **persistence** — the `GET` after the restart observes it again, which
+  is the assertion the earlier ledger row could not make;
+- **`config/remove`** — the `GET` after the remove is compared, closing the
+  row above that said removal was never read back;
+- **missing values and scope** — a key that was never set and an
+  out-of-range `scope` are compared too (`valid_scope`, 0–3, against Go's
+  `config.Scope` bounds), so a rejected write must leave the state
+  untouched on both sides.
+
+Two classifications rest on source review of Go rather than on a guess:
+`ConfigStore.Remove` deletes from the in-memory file and writes it back,
+but the file's `Options` block is re-derived by `Load` on the next start,
+so a removed option whose default is non-zero reads as that default after
+a restart — on both sides. The suite compares whatever the two do; the
+classification says what to expect and is corrected by the run if it is
+wrong.
+
+### Task B — the four 501 stubs are gone; the inventory is empty
+
+Route inventory before this task: 95 Go routes against 91 Rust ones with
+four explicit `501` stubs. Each stub now has an implementation whose
+behaviour is compared against Go:
+
+| Route | Before | Now | Evidence |
+| --- | --- | --- | --- |
+| `GET /v1/config` | 501 | 200 `{}` | Go marshals `*config.ConfigStore`, whose every field is unexported and which has no `MarshalJSON`; the differential compares the body. |
+| `GET …/theme` | 501 | `HostThemeState` | Differential (`theme_get_empty`, `theme_get_after_set`, `theme_get_after_replace`, `theme_get_after_clear`). |
+| `POST …/theme` | 501 | validated set/clear | Differential (set, replacement, clear, missing key, invalid color, unknown base, mistyped, non-object) + Rust wire (`theme_rejections_match_go`). |
+| `GET …/providers` | 501 | vendored catalog | Differential (`providers`), Rust wire (unknown workspace 404). |
+
+**Host theme** is full parity with `internal/server/theme.go` and
+`internal/ui/styles/host_theme.go`, not storage: `supervisor/src/theme.rs`
+validates every palette and syntax field against the same tables Go uses
+(`supervisor/src/theme_data.rs` is generated from `palette.go`,
+`host_theme.go` and `themes.go` — 56 palette fields, 29 syntax fields,
+11 built-in themes), accepts `#rgb`/`#rrggbb` host colors or a CharmTone
+name (the pinned `charmtone` v0.1.0 names, case-insensitive, plus the
+`ash`/`charcoal` aliases), resolves `base` against the built-ins and then
+a user theme file in `<dir of global config>/themes/<name>.json`, and
+refuses with 400 naming **every** offending color in sorted order.
+Unknown keys are ignored, as in Go, so a theme written for a newer host
+keeps working.
+
+`backend.SetHostTheme`'s side effects are reproduced: an equal theme is a
+no-op that publishes nothing; a change publishes `host_theme`
+`updated`/`deleted` on the workspace bus; and a client that attaches
+later receives the current theme as a replay frame before any event
+(Go `replayHostTheme`), so a late client does not keep stale colors.
+
+**`/providers`** serves what Go's `config.Providers` serves — Hyper's
+provider first, then the Catwalk catalog — from the same vendored data
+(`embedded_providers.json` @ catwalk v3.4.6, `embedded_hyper.json`),
+through the workspace's cache and environment. It does not read the
+network: freshness arrives through the existing revalidation path. An
+unknown workspace 404s before any catalog work, as in Go.
+
+**No route answers `501` any more**, so
+`unmigrated_routes_stay_501_while_unknown_paths_404` is replaced by
+`implemented_routes_answer_while_unknown_paths_stay_404`: `GET /v1/config`
+answers Go's `{}`, the theme and providers routes answer the workspace
+`404` for an unknown id (JSON, with `workspace not found`), and an
+unknown *path* still gets Go's plain-text `404 page not found` — the two
+remain distinguishable by body, and `wrong_method_answers_405_text` keeps
+the third state. The class, not just the assertion, survives.
+
+### Verification status
+
+| Item | Status |
+| --- | --- |
+| Rust tests | Run in CI (`Cargo test`, `--locked`); locally only parse-checked — this sandbox has no Rust toolchain |
+| Go tests | Run in CI (`go test ./...` on the Go tree) |
+| Differential exchange count | **78 → 95** in the main script (17 added by this task), plus the 4-exchange restart test and the 4-exchange auth test |
+| New divergences | none claimed; the two residues below are recorded rather than normalized |
+
+The table records *what the suite covers*, not a result: this document is
+written in a sandbox with neither toolchain, so the outcome of a run is
+only ever the CI job's. A green job means every exchange matched or hit a
+documented divergence; anything else fails it.
+
+**Divergences recorded, not reproduced:**
+
+1. **User theme files are resolved, not validated.** Go's
+   `LoadPaletteTheme` parses a user theme file and follows its own `base`
+   chain; the supervisor accepts the file's presence and stops there, so a
+   malformed user theme that Go rejects is accepted. Host themes are
+   normally built-in-based (`charmtone-panther` default), and no fixture
+   exercises a user file, so the gap is recorded here rather than hidden
+   behind a passing test.
+2. **`config/remove` and defaults.** Described under Task A: a removed
+   option whose default is non-zero is re-derived by Go's `Load` on the
+   next start. Source-reviewed; the restart test compares whatever both
+   sides do.

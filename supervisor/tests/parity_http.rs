@@ -1171,6 +1171,74 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
             &[],
         );
 
+        // --- global config, providers, host theme ---
+        // `GET /v1/config` marshals Go's `*config.ConfigStore`, whose fields
+        // are all unexported: the body is an empty object on both sides.
+        runner.get("global_config", "/v1/config");
+        // The provider catalog: Hyper first, then Catwalk, from the embedded
+        // copies because the fixture disables provider auto-update.
+        runner.get("providers", &urls.at("/providers"));
+        // Host theme lifecycle: none set, set, read back, replace, clear.
+        runner.get("theme_get_empty", &urls.at("/theme"));
+        runner.post(
+            "theme_set",
+            &urls.at("/theme"),
+            json!({"theme": {
+                "name": "parity",
+                "source": "differential",
+                "base": "gruvbox-dark",
+                "palette": {"primary": "#ff8800", "bg_base": "pepper", "not_a_field": "#000000"},
+                "syntax": {"keyword": "12", "not_a_token": "#fff"},
+                "transparent": false
+            }}),
+        );
+        runner.get("theme_get_after_set", &urls.at("/theme"));
+        runner.post(
+            "theme_set_replacement",
+            &urls.at("/theme"),
+            json!({"theme": {"base": "charmtone-panther", "palette": {"accent": "#abc"}}}),
+        );
+        runner.get("theme_get_after_replace", &urls.at("/theme"));
+        runner.post("theme_clear", &urls.at("/theme"), json!({"theme": null}));
+        runner.get("theme_get_after_clear", &urls.at("/theme"));
+        // Rejection arms: missing key, invalid color, unknown base, shapes.
+        runner.post("theme_missing_key", &urls.at("/theme"), json!({}));
+        runner.post(
+            "theme_invalid_color",
+            &urls.at("/theme"),
+            json!({"theme": {"palette": {"primary": "nope", "accent": "#ff"}}}),
+        );
+        runner.post(
+            "theme_unknown_base",
+            &urls.at("/theme"),
+            json!({"theme": {"base": "no-such-theme"}}),
+        );
+        runner.call(
+            "theme_mistyped",
+            "POST",
+            &urls.at("/theme"),
+            Some(json!({"theme": {"palette": {"primary": 5}}})),
+            &[],
+        );
+        runner.call(
+            "theme_not_an_object",
+            "POST",
+            &urls.at("/theme"),
+            Some(json!(["theme"])),
+            &[],
+        );
+        runner.get("theme_get_after_rejections", &urls.at("/theme"));
+        // The theme routes 404 for an unknown workspace, like their
+        // siblings; the API surface distinguishes that from an unknown path.
+        runner.get(
+            "theme_unknown_workspace",
+            &format!("/v1/workspaces/{UNKNOWN_ID}/theme"),
+        );
+        runner.get(
+            "providers_unknown_workspace",
+            &format!("/v1/workspaces/{UNKNOWN_ID}/providers"),
+        );
+
         // --- host context, current session, permissions ---
         runner.get("host_context_get", &urls.at("/host-context"));
         runner.post(

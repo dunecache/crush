@@ -934,12 +934,12 @@ pub fn router(state: AppState) -> Router {
         // explicitly 501 rather than falling through to 404: the path is
         // part of the contract, and a client can tell "not ported" from
         // "does not exist". Everything below answers the Go fallback.
-        .route("/v1/config", any(not_implemented))
+        .route("/v1/config", get(get_global_config))
         .route(
             "/v1/workspaces/{id}/theme",
-            get(not_implemented).post(not_implemented),
+            get(get_workspace_theme).post(post_workspace_theme),
         )
-        .route("/v1/workspaces/{id}/providers", get(not_implemented))
+        .route("/v1/workspaces/{id}/providers", get(get_workspace_providers))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
@@ -1218,6 +1218,113 @@ fn valid_scope(scope: i64) -> bool {
     matches!(scope, 0 | 1)
 }
 
+/// Go `maxHostThemeBody` (`internal/server/theme.go:14`): a complete theme
+/// is a few KiB; the cap keeps a hostile body from being buffered.
+const MAX_HOST_THEME_BODY: usize = 64 << 10;
+
+/// `GET /v1/config` — Go `handleGetConfig` (`internal/server/proto.go:66`)
+/// marshals `backend.Config()`, a `*config.ConfigStore`. Every field of that
+/// struct is unexported and it has no `MarshalJSON`, so Go's response body is
+/// the empty object. The differential suite pins that agreement; the
+/// per-workspace `…/config` endpoint is the one that carries configuration.
+async fn get_global_config() -> Response {
+    json_response(StatusCode::OK, &serde_json::json!({}))
+}
+
+/// `GET …/providers` — Go `handleGetWorkspaceProviders`
+/// (`internal/server/proto.go:199`): `config.Providers(ws.Cfg.Config())`,
+/// Hyper's provider first and then the Catwalk catalog, served from the
+/// cache or the embedded copy (`CRUSH_DISABLE_PROVIDER_AUTO_UPDATE`). The
+/// workspace lookup 404s before any catalog work, as in Go.
+async fn get_workspace_providers(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.provider_catalog(&id) {
+        Ok(catalog) => json_response(StatusCode::OK, &Value::Array(catalog)),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET …/theme` — Go `handleGetWorkspaceTheme`
+/// (`internal/server/theme.go:19`). A `null` theme means none is set.
+async fn get_workspace_theme(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.get_host_theme(&id) {
+        Ok(st) => json_response(StatusCode::OK, &st),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST …/theme` — Go `handlePostWorkspaceTheme`
+/// (`internal/server/theme.go:30`). The order of checks is Go's:
+/// body cap (413), JSON decode (400), missing `theme` key (400 with the
+/// explicit-null hint), theme decode (400), then validation in the
+/// registry (400 naming every bad color or the unresolvable base). A `null`
+/// theme clears it. An unknown key is ignored, not an error, so a host
+/// written for a newer Crush keeps working.
+async fn post_workspace_theme(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_HOST_THEME_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "theme request is too large",
+            );
+        }
+    };
+    let raw: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    let Some(object) = raw.as_object() else {
+        // A non-object body fails Go's decode into the request struct.
+        return error_response(StatusCode::BAD_REQUEST, "failed to decode request");
+    };
+    let Some(theme_value) = object.get("theme") else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing theme; send {\"theme\": null} to clear it",
+        );
+    };
+    let theme: Option<proto::HostTheme> = match serde_json::from_value(theme_value.clone()) {
+        Ok(theme) => theme,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    match state.registry.set_host_theme(&id, theme) {
+        Ok((st, changed)) => {
+            if changed {
+                publish_host_theme(&state, &id, &st);
+            }
+            json_response(StatusCode::OK, &st)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// Publishes one `host_theme` event: `updated` when a theme was set,
+/// `deleted` when it was cleared (Go `SetHostTheme`'s `SendEvent`).
+fn publish_host_theme(state: &AppState, workspace_id: &str, st: &proto::HostThemeState) {
+    let event_type = if st.theme.is_none() {
+        events::event_type::DELETED
+    } else {
+        events::event_type::UPDATED
+    };
+    let payload = serde_json::to_value(st).unwrap_or(Value::Null);
+    state.broker.publish(
+        workspace_id,
+        events::payload_type::HOST_THEME,
+        event_type,
+        payload,
+    );
+}
+
 #[derive(Debug, Deserialize)]
 struct ConfigSetRequest {
     #[serde(default)]
@@ -1481,6 +1588,10 @@ fn registry_err_response(err: RegistryError) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, msg.clone())
         }
         RegistryError::InvalidConfig(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+        RegistryError::InvalidTheme(msg) => (
+            StatusCode::BAD_REQUEST,
+            format!("invalid host theme: {msg}"),
+        ),
     };
     error_response(status, &message)
 }
@@ -4157,10 +4268,6 @@ async fn handle_control(State(state): State<AppState>, req: Request) -> Response
     }
 }
 
-async fn not_implemented(_req: Request) -> Response {
-    error_response(StatusCode::NOT_IMPLEMENTED, NOT_IMPLEMENTED)
-}
-
 /// Unrouted path: `404 page not found` in Go's `http.NotFound` shape.
 /// The 501 fallback above belongs to the routes the port has not migrated;
 /// a path that exists on neither side is simply not found, and the
@@ -4373,9 +4480,25 @@ async fn handle_workspace_events(
         return registry_err_response(e);
     }
 
-    // Replay hooks for host-theme / client-sessions are no-ops in
-    // Rust mode: no replay frames are written (the Go replay
-    // endpoints remain 501 here).
+    // Host-theme replay (Go `replayHostTheme`,
+    // `internal/server/theme.go:74`): a client that attaches after the
+    // host set its theme would otherwise keep its own colors until the
+    // next change. It runs after the subscribe/attach above, so a theme
+    // set while attaching is also delivered by the stream (clients drop
+    // the duplicate). The client-session replay stays unimplemented.
+    let theme_replay = state
+        .registry
+        .get_host_theme(&id)
+        .ok()
+        .filter(|st| st.theme.is_some())
+        .map(|st| {
+            let payload = events::wrap(
+                events::payload_type::HOST_THEME,
+                events::event_type::UPDATED,
+                serde_json::to_value(&st).unwrap_or(Value::Null),
+            );
+            sse_frame(&payload)
+        });
 
     let stream = EventStream {
         sub,
@@ -4416,6 +4539,9 @@ async fn handle_workspace_events(
         // headers immediately on connect, before any event. It is
         // empty, so clients see only the 200 + headers flush.
         yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::new());
+        if let Some(frame) = theme_replay {
+            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(frame));
+        }
         let mut stream = stream;
         use futures_util::StreamExt as _;
         while let Some(r) = stream.next().await {

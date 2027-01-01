@@ -30,6 +30,8 @@ pub mod skills;
 pub mod sshaskpass;
 pub mod subagent;
 pub mod supervisor;
+pub mod theme;
+pub mod theme_data;
 pub mod tools;
 pub mod transport;
 pub mod workspace;

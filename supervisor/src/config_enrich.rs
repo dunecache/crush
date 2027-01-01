@@ -1119,6 +1119,15 @@ fn cache_etag(bytes: &[u8]) -> String {
 /// embedded copies. Network freshness arrives through
 /// [`revalidate_refresh_plan`] in the background (Go syncer `Get`
 /// parity), so workspace create never blocks on catalog fetches.
+/// The provider catalog as Go's `config.Providers(cfg)` returns it for the
+/// `/v1/workspaces/{id}/providers` route: Hyper's provider first, then the
+/// Catwalk entries, from the on-disk cache when it is valid and from the
+/// vendored embedded copies otherwise. Reading the cache never touches the
+/// network; freshness arrives through [`revalidate_refresh_plan`].
+pub fn provider_catalog(enrich: &EnrichEnv) -> Vec<Value> {
+    load_catalog(enrich)
+}
+
 fn load_catalog(enrich: &EnrichEnv) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     // Hyper first (Go `provider.go:182`).

@@ -167,6 +167,10 @@ pub enum RegistryError {
     /// The string names the bad pattern; the mutation is not
     /// persisted.
     InvalidConfig(String),
+    /// A host theme failed validation (Go `backend.ErrInvalidTheme`,
+    /// `internal/backend/backend.go:47`): the message names every
+    /// offending color, or the base theme that could not be resolved.
+    InvalidTheme(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -190,6 +194,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::Db(msg) => write!(f, "{msg}"),
             RegistryError::Io(msg) => write!(f, "{msg}"),
             RegistryError::InvalidConfig(msg) => write!(f, "{msg}"),
+            RegistryError::InvalidTheme(msg) => write!(f, "invalid host theme: {msg}"),
         }
     }
 }
@@ -307,9 +312,11 @@ pub struct Workspace {
     clients: HashMap<String, ClientState>,
     /// Host context set by the hosting application.
     host_context: proto::HostContext,
-    /// Host theme name set via the theme endpoints (Task 6 scope; the
-    /// value is stored so later tasks can serve it). Empty when unset.
-    pub host_theme: String,
+    /// Host theme set through the theme endpoints (Go
+    /// `backend.Workspace.hostTheme`): validated on the way in, echoed on
+    /// every read, and never persisted — it lives as long as the
+    /// workspace does, exactly as in Go.
+    host_theme: Option<proto::HostTheme>,
     /// Pool key of this workspace's resolved data directory; the
     /// shared pooled connection is released (last ref closes it
     /// and drops the directory lock) when the workspace shuts down.
@@ -1277,7 +1284,7 @@ impl Registry {
             config,
             clients: HashMap::new(),
             host_context: proto::HostContext::default(),
-            host_theme: String::new(),
+            host_theme: None,
             skills,
             db_dir: Some(db_key),
             db_pool: Some(self.db_pool.clone()),
@@ -1723,6 +1730,116 @@ impl Registry {
             .workspaces
             .get(workspace_id)
             .and_then(|ws| ws.config_watch.as_ref().map(|w| w.finished.clone()))
+    }
+
+    /// The provider catalog the workspace's `/providers` route answers with
+    /// (Go `config.Providers(ws.Cfg.Config())`, `internal/config/provider.go:137`).
+    /// An unknown workspace is a 404, as in Go's backend lookup. The
+    /// catalog itself is process-wide data, so the workspace only decides
+    /// *which* cache directory and env to read it through.
+    pub fn provider_catalog(&self, workspace_id: &str) -> Result<Vec<Value>, RegistryError> {
+        let enrich = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            match &ws.config_io {
+                Some(io) => io.enrich.clone(),
+                None => crate::config_enrich::EnrichEnv::from_process(
+                    &ws.proto.env,
+                    &crate::config_file::DiscoveryEnv::from_process_env(),
+                ),
+            }
+        };
+        Ok(crate::config_enrich::provider_catalog(&enrich))
+    }
+
+    /// The user theme directory a host theme's `base` may resolve against:
+    /// `styles.ThemeDirs()` is `<dir of GlobalConfig()>/themes`
+    /// (`internal/ui/styles/theme_file.go:96`), so the discovery env's
+    /// global config path is the anchor.
+    fn host_theme_dir(inner: &RegistryInner, workspace_id: &str) -> Option<PathBuf> {
+        let global_config = match inner.workspaces.get(workspace_id) {
+            Some(ws) => match &ws.config_io {
+                Some(io) => io.discovery.global_config.clone(),
+                None => crate::config_file::DiscoveryEnv::from_process_env().global_config,
+            },
+            None => return None,
+        };
+        global_config.parent().map(|dir| dir.join("themes"))
+    }
+
+    /// The workspace's host theme (Go `backend.GetHostTheme`,
+    /// `internal/backend/theme.go:22`); an unknown workspace is a 404.
+    pub fn get_host_theme(
+        &self,
+        workspace_id: &str,
+    ) -> Result<proto::HostThemeState, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(proto::HostThemeState {
+            workspace_id: workspace_id.to_string(),
+            theme: ws.host_theme.clone(),
+        })
+    }
+
+    /// Sets (or, with `None`, clears) the workspace's host theme, mirroring
+    /// Go `backend.SetHostTheme` (`internal/backend/theme.go:38`): the theme
+    /// is validated *before* the workspace lock is taken (validation may
+    /// read user theme files), an equal theme is a no-op that reports no
+    /// change, and the returned state is what the caller announces.
+    ///
+    /// Returns `(state, changed)`: `changed` tells the caller whether to
+    /// publish a `host_theme` event (Go publishes updated/deleted only when
+    /// the stored theme actually changed).
+    pub fn set_host_theme(
+        &self,
+        workspace_id: &str,
+        theme: Option<proto::HostTheme>,
+    ) -> Result<(proto::HostThemeState, bool), RegistryError> {
+        let theme_dir = {
+            let inner = self.lock();
+            if !inner.workspaces.contains_key(workspace_id) {
+                return Err(RegistryError::NotFound);
+            }
+            Self::host_theme_dir(&inner, workspace_id)
+        };
+        if let Some(theme) = &theme {
+            crate::theme::validate_host_theme(theme, theme_dir.as_deref())
+                .map_err(RegistryError::InvalidTheme)?;
+        }
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let same = match (&ws.host_theme, &theme) {
+            (None, None) => true,
+            (Some(current), Some(new)) => current.same(new),
+            _ => false,
+        };
+        if same {
+            // Go reports the *stored* theme and publishes nothing.
+            return Ok((
+                proto::HostThemeState {
+                    workspace_id: workspace_id.to_string(),
+                    theme: ws.host_theme.clone(),
+                },
+                false,
+            ));
+        }
+        ws.host_theme = theme.clone();
+        Ok((
+            proto::HostThemeState {
+                workspace_id: workspace_id.to_string(),
+                theme,
+            },
+            true,
+        ))
     }
 
     /// Returns the proto view of workspace `id`.
@@ -4979,7 +5096,7 @@ mod tests {
                 config: ConfigSnapshot::new(None),
                 clients,
                 host_context: proto::HostContext::default(),
-                host_theme: String::new(),
+                host_theme: None,
                 skills: crate::skills::Discovery::default(),
                 db_dir: None,
                 db_pool: None,
