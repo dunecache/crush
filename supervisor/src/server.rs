@@ -1627,7 +1627,7 @@ async fn get_config(State(state): State<AppState>, AxumPath(id): AxumPath<String
             let cfg = ws
                 .config
                 .unwrap_or_else(|| Value::Object(Default::default()));
-            json_response(StatusCode::OK, &crate::workspace::wire_config(&cfg))
+            json_response(StatusCode::OK, &crush_supervisor::workspace::wire_config(&cfg))
         }
         Err(e) => registry_err_response(e),
     }
