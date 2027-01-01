@@ -1200,6 +1200,12 @@ struct Divergence {
     /// entry legitimately exists on one side only and every later index
     /// therefore lines up against a different entry.
     ignore_length: &'static [&'static str],
+    /// Array pointers compared after removing repeated entries, for a
+    /// side that appends the same value twice. The pin also requires the
+    /// repetition to still be there: if the two sides ever carry the
+    /// same entries *and* the same count, the test fails and the entry
+    /// must be removed from the ledger.
+    dedup_arrays: &'static [&'static str],
     ledger: &'static str,
 }
 
@@ -1210,6 +1216,7 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: None,
         presence: &[("/supervisor", false, true)],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger: the Rust supervisor reports an additive supervisor identity \
                  (`/v1/version` `supervisor`), which the Go server omits",
     },
@@ -1219,6 +1226,7 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: Some((200, 401)),
         presence: &[],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger: the bearer token is a supervisor feature with no Go \
                  counterpart, so a Go server configured with \
                  CRUSH_SUPERVISOR_TOKEN serves unauthenticated where the \
@@ -1230,6 +1238,7 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: Some((200, 401)),
         presence: &[],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger: the bearer token is a supervisor feature with no Go \
                  counterpart, so Go ignores a wrong bearer token where the \
                  supervisor answers 401",
@@ -1240,6 +1249,7 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: Some((200, 401)),
         presence: &[],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger: the bearer token is a supervisor feature with no Go \
                  counterpart, so Go serves a workspace list unauthenticated \
                  where the supervisor answers 401",
@@ -1250,6 +1260,7 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: Some((500, 404)),
         presence: &[],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger: Go answers 500 with the raw `sql: no rows in result \
                  set` for an unknown session where the supervisor answers \
                  404; the Go behaviour is a defect (leaked internal error, \
@@ -1262,14 +1273,32 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: Some((200, 400)),
         presence: &[],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger: Go accepts an out-of-range config scope and answers \
                  200 where the supervisor rejects it with `invalid scope`; \
                  the Go behaviour is recorded, not reproduced",
     },
     Divergence {
+        case: "config_get_after_set",
+        ignore: &[],
+        ignore_length: &[],
+        dedup_arrays: &["/options/skills_paths", "/options/agents_paths"],
+        statuses: None,
+        presence: &[],
+        ledger: "ledger: Go's config write re-runs its load, and `Load` appends \
+                 the project skill/agent directories unconditionally, so after \
+                 `POST …/config/set` Go lists the project block twice (12 skills \
+                 paths where 8 are distinct, 3 agent paths where 2 are) and would \
+                 grow by that block on every further write. The supervisor \
+                 mutates its snapshot without re-deriving, so its lists stay at \
+                 the loaded value. The lists are compared after collapsing \
+                 repeats, so a missing, extra, or reordered entry still fails",
+    },
+    Divergence {
         case: "skills_after_disable",
         ignore: &["/1"],
         ignore_length: &[""],
+        dedup_arrays: &[],
         statuses: None,
         presence: &[],
         ledger: "ledger: a `config-disabled` write reaches the two listings on \
@@ -1287,6 +1316,7 @@ const DIVERGENCES: &[Divergence] = &[
         statuses: Some((200, 400)),
         presence: &[],
         ignore_length: &[],
+        dedup_arrays: &[],
         ledger: "ledger divergence 1: the supervisor validates the filetracker \
                  request and rejects an empty path, where Go records it and answers 200",
     },
@@ -1311,6 +1341,32 @@ fn render(value: &Value) -> String {
     } else {
         text
     }
+}
+
+/// Length of the array at `pointer`, or 0 when it is absent or not one.
+fn array_len(body: &Value, pointer: &str) -> usize {
+    body.pointer(pointer)
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+/// Removes repeated entries from the array at `pointer`, keeping the
+/// first occurrence of each and the original order.
+fn collapse_repeats(body: &mut Value, pointer: &str) {
+    let Some(items) = body
+        .pointer_mut(pointer)
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut seen: Vec<Value> = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        if !seen.contains(item) {
+            seen.push(item.clone());
+        }
+    }
+    *items = seen;
 }
 
 /// Renders a whole array on one line, for the length-mismatch report.
@@ -1482,13 +1538,32 @@ fn compare_exchange(go: &Exchange, rust: &Exchange) -> Option<String> {
 
     let ignore: &[&str] = divergence.map(|d| d.ignore).unwrap_or(&[]);
     let ignore_length: &[&str] = divergence.map(|d| d.ignore_length).unwrap_or(&[]);
+    let dedup_arrays: &[&str] = divergence.map(|d| d.dedup_arrays).unwrap_or(&[]);
+    // A side may repeat an entry (see the ledger): compare the entries,
+    // not the repetition, but keep the repetition honest.
+    let mut go_body = go.body.clone();
+    let mut rust_body = rust.body.clone();
+    for pointer in dedup_arrays {
+        let go_raw = array_len(&go_body, pointer);
+        let rust_raw = array_len(&rust_body, pointer);
+        collapse_repeats(&mut go_body, pointer);
+        collapse_repeats(&mut rust_body, pointer);
+        let go_distinct = array_len(&go_body, pointer);
+        if go_raw > 0 && go_distinct == go_raw {
+            problems.push(format!(
+                "documented repetition at {pointer} no longer holds (go = {go_raw} \
+                 entries, none repeated; rust = {rust_raw}). Remove the entry and \
+                 update the ledger."
+            ));
+        }
+    }
     // "/" means the whole body, which only makes sense when the statuses
     // themselves differ and the bodies are therefore incomparable.
     if !ignore.contains(&"/") {
         diff_value(
             "",
-            &go.body,
-            &rust.body,
+            &go_body,
+            &rust_body,
             ignore,
             ignore_length,
             &mut problems,

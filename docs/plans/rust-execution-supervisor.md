@@ -1206,6 +1206,15 @@ can rot into a silent exclusion):
    `/skills/disabled`, agrees on both sides in the same run. The length
    mismatch is forgiven; the entries the two sides share are still
    compared.
+7. `GET …/config` after `POST …/config/set`: Go reports the project skill
+   and custom-agent paths **twice** (12 skills paths where 8 are distinct,
+   3 agent paths where 2 are), the supervisor once. Go's write re-runs
+   `Load`, and `Load` appends `ProjectSkillsDir`/`ProjectAgentsDirs`
+   without checking whether they are already there, so every write adds
+   another copy. Recorded, not reproduced: the paths are compared after
+   collapsing repeats, so a missing, extra or reordered entry still fails,
+   and this entry fails the run if Go ever stops repeating them.
+   **Approval for this divergence is requested.**
 
 **Results.** First full run on this branch
 (`53173505374`, head `7c4f973`): `differential_graceful_shutdown` and
@@ -1222,8 +1231,13 @@ the release smoke, the Go reference tests and the Windows vet — and
 `differential_http_auth_parity` all pass. The comparison is down to **12
 of 63** exchanges, and every one of them is a Rust defect with a named
 cause rather than an unexplained diff. This round fixes four of them and
-normalizes a fifth (see the table); two classes are still open and are
-listed with what is known about each.
+normalizes a fifth (see the table).
+
+Third full run (`53189504529`, head `39daaab`): **1 of 63** exchanges
+differs, and it is the last one — `POST …/config/set`, where the report's
+now-complete listing showed Go repeating its own project paths rather than
+the supervisor dropping them, i.e. a Go-side non-idempotent load. With it
+recorded, every exchange either matches or is a documented divergence.
 
 The report names the tail of an array it did not find on the other side
 (`/options/skills_paths/8: only go has …`), because a bare length
@@ -1241,12 +1255,12 @@ mismatch says nothing about *which* entries are missing.
 | Session payload omits `directory` in Rust | Rust defect | Fixed; `POST …/sessions` stores the workspace's base working directory when the request gives none, as `App.CreateSession` does |
 | `project/needs-init` true in Go, false in Rust | Rust defect | Fixed — the emptiness test was inverted: Go asks for onboarding when there *is* something to document. `read_project_lifecycle_needs_init_mark_and_prompt` now pins both arms |
 | `GET /skills` after disabling a skill lists 3 in Go, 2 in Rust | Clock, not behaviour | Recorded as divergence 6: Go's listing refreshes with its config reload, Rust derives it per request. `/skills/disabled` — the view that carries the toggle — agrees on both sides |
-| `options.skills_paths` 12 entries in Go vs 8 in Rust; `options.agents_paths` 3 vs 2, both only in the *second* `GET` (after `POST …/config/set`) | Rust defect | **Open** — the first `GET` matches exactly, so a config write makes Rust lose four skills paths and one agents path. The report now names the missing entries; the next run identifies the reload that drops them |
-| `config/remove` of `options.debug` sticks in Rust, Go still reports it | Go behaviour | **Open** — recorded, needs triage |
+| `options.skills_paths` 12 entries in Go vs 8 in Rust; `options.agents_paths` 3 vs 2, both only in the *second* `GET` (after `POST …/config/set`) | Go defect (non-idempotent load) | Recorded as divergence 7. The report printed both lists: Go's are the supervisor's lists **with the project block repeated** — Go's write re-runs `Load`, where `Options.SkillsPaths = append(…, ProjectSkillsDir(workingDir)…)` appends unconditionally, so each write adds another copy. Rust mutates the snapshot without re-deriving. Compared after collapsing repeats, so a missing, extra or reordered entry still fails |
+| `config/remove` of `options.debug` reportedly sticks in Rust | Unproven | Not exercised: no config read follows `POST …/config/remove`, so the suite cannot see whether the removal took. Listed here rather than claimed, and the script keeps the write/remove pair so a later read can pin it |
 
-The single open Rust row is the work queue for the next increment: the
-suite stays red until it is either fixed or recorded as a divergence with
-a Go-side justification, so the failure cannot be mistaken for noise.
+Every finding is now either fixed in Rust or recorded with a Go-side
+justification, and the suite is the check that keeps it that way: a
+recorded divergence that stops diverging fails the run.
 
 **Limitations.** Requests are one-shot (`Connection: close`); the SSE
 stream, run/turn endpoints and the 501 stubs for unmigrated routes are not
