@@ -974,19 +974,41 @@ justification for not deleting `internal/server` yet.
 
 ### Verification status
 
-Only syntax validation (tree-sitter) was executable in the authoring
-environment: no `cargo`, no `rustc`, and no network access to crates.io, so
-`cargo test`, `cargo clippy -D warnings` and `cargo build` could not run.
-Unit tests were added for the new pure logic (`skills.rs`: 12, `git.rs`: 6,
-`workspace.rs`: 5 — RFC3339 rendering, filetracker path mapping, project
-init probe, initialize-prompt rendering, skill discovery with
-paths/disabled list). None of them was executed here; CI
-(`.github/workflows/supervisor.yml`) is the first real run. No differential
-Rust-vs-Go run was performed, so no behavioral parity claim rests on
-executed evidence beyond the ported source review.
+The authoring environment had no `cargo`, `rustc` or crates.io access, so
+all compilation and test evidence comes from
+`.github/workflows/supervisor.yml`, which is now green for this branch:
+
+| Step | Result |
+| --- | --- |
+| `cargo test --locked` | 965 lib tests + 16 integration tests (`e2e_wire`, `ssh_askpass_dispatch`) + 1 dispatch test, 0 failures |
+| `cargo clippy --all-targets -- -D warnings` | clean |
+| migration drift check | clean |
+| release build smoke | clean |
+| Go `embedsupervisor` vet (Windows target) | clean |
+
+Unit-test coverage added by this slice: `skills.rs` 12 (frontmatter subset,
+discovery merge/dedup/disable, catalog labels and sources, virtual builtin
+reads, path helpers), `git.rs` 6 (list/add/remove worktrees, branch and name
+validation, skipping when no `git` binary), `workspace.rs` 5 (RFC3339
+rendering, filetracker path mapping, project-init probe, initialize-prompt
+rendering, skill discovery honouring paths and the disabled list), plus the
+pre-existing suite for every other module touched here.
+
+Getting to green required fixing four real defects that only executing the
+tests revealed: `Skill::validate` compared the wrong path component (every
+discovered skill failed validation, so catalogs were empty), the create path
+overwrote request-supplied skill states with discovery, the worktree fixture
+lacked the commit `git worktree add -b` needs, and two unit-test fixtures
+described behaviour the port does not have (a skill written outside its
+configured path; a workspace that is expected to have no builtins). Behavior
+parity is still source-review based for the differential cases: no Go-vs-Rust
+side-by-side run was performed, and the Go test suite was not executed here.
 
 Known test gap: the new HTTP routes (skills, worktrees, filetracker,
-project, compact, session directory, user messages) have no
-`supervisor/tests/` integration coverage yet — only handler-level source
-parity and the unit tests above. Extending `e2e_wire.rs` over them is the
-next test task and needs a working toolchain to be more than guesswork.
+project, compact, session directory, user messages) still have no
+`supervisor/tests/` coverage — `e2e_wire.rs` keeps its existing 501 and
+wrong-method assertions, which are unaffected, but no request/response pair
+for the new handlers is exercised end to end. Only handler-level source
+parity plus the unit tests above stand behind them. Extending `e2e_wire.rs`
+over at least the read paths (`GET /skills`, `GET /skills/content`,
+`GET /worktrees`, `GET /files`) is the next test task.
