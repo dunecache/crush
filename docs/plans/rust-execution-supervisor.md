@@ -1095,6 +1095,14 @@ and one that only proved it on Linux:
   stops ordering by lowercased path — and it is what the array order used
   to check only by accident of host.
 
+Non-Linux CI is **not** a gate for this work: Windows support stays
+deferred by the standing decision, and macOS is not part of the target
+matrix either. The portability fixes above are recorded because a fixture
+that only holds on one platform is a fixture with an unstated assumption,
+not because a Windows result gates the branch. `supervisor.yml` itself
+runs on `ubuntu-latest` only, which is where every Rust result in this
+document comes from.
+
 The `build` job order changed at the same time: `go test -race -failfast
 ./...` moved ahead of the informational build benchmark, because that
 benchmark step (`continue-on-error`, explicitly non-gating) was cancelled
