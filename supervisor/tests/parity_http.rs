@@ -1135,7 +1135,7 @@ fn render(value: &Value) -> String {
 }
 
 fn diff_value(pointer: &str, go: &Value, rust: &Value, ignore: &[&str], out: &mut Vec<String>) {
-    if ignore.iter().any(|ignored| *ignored == pointer) {
+    if ignore.contains(&pointer) {
         return;
     }
     match (go, rust) {
@@ -1147,7 +1147,7 @@ fn diff_value(pointer: &str, go: &Value, rust: &Value, ignore: &[&str], out: &mu
                 let child = format!("{pointer}/{key}");
                 // Ignored before the presence branches below, so a field
                 // that exists on one side only is masked on purpose.
-                if ignore.iter().any(|ignored| *ignored == child) {
+                if ignore.contains(&child.as_str()) {
                     continue;
                 }
                 match (go_map.get(key), rust_map.get(key)) {
@@ -1247,7 +1247,7 @@ fn compare_exchange(go: &Exchange, rust: &Exchange) -> Option<String> {
     let ignore: &[&str] = divergence.map(|d| d.ignore).unwrap_or(&[]);
     // "/" means the whole body, which only makes sense when the statuses
     // themselves differ and the bodies are therefore incomparable.
-    if !ignore.iter().any(|pointer| *pointer == "/") {
+    if !ignore.contains(&"/") {
         diff_value("", &go.body, &rust.body, ignore, &mut problems);
     }
     if go.raw_body != rust.raw_body && go.body == json!("<not-json>") {
@@ -1260,8 +1260,8 @@ fn compare_exchange(go: &Exchange, rust: &Exchange) -> Option<String> {
     // A masked divergence has to still be there.
     if let Some(divergence) = divergence {
         for (pointer, go_present, rust_present) in divergence.presence {
-            let go_has = go.body.pointer(*pointer).is_some();
-            let rust_has = rust.body.pointer(*pointer).is_some();
+            let go_has = go.body.pointer(pointer).is_some();
+            let rust_has = rust.body.pointer(pointer).is_some();
             if go_has != *go_present || rust_has != *rust_present {
                 problems.push(format!(
                     "documented divergence at {pointer} no longer holds \
