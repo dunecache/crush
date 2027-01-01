@@ -1034,9 +1034,9 @@ go test ./internal/skills/... ./internal/worktree/...
 go test ./internal/proto/... ./internal/filetracker/... ./internal/gitutil/...
 ```
 
-Results on this branch (final head `991103a`, runs `53162165650`
-`supervisor` and `53162165667` `build`, every check green on all three
-platforms): 965 lib tests and 337 integration tests across eleven
+Results on this branch (runs `53162165650` `supervisor` and `53162165667`
+`build`, every check green on all three platforms; `991103a` is the last
+commit touching code — the commits after it are documentation only): 965 lib tests and 337 integration tests across eleven
 binaries (`e2e_wire` 123, `provider_http` 106, `mcp_mock` 75,
 `golden_proto` 17, `db_lock` 7, `sse_inprocess` 4, `parity_skills` 1,
 `parity_git` 1, `pinentry_shell` 1, `pinentry_dispatch` 1,
