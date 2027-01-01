@@ -15,7 +15,7 @@ use axum::http::header::{AUTHORIZATION, HOST, HeaderName, ORIGIN};
 use axum::middleware;
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::{any, delete, get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,6 +41,11 @@ use crush_supervisor::workspace::{
 };
 
 /// Message carried by every 501 fallback response.
+/// The body of a `501` for a route the port has not migrated. No route
+/// returns it any more — every Go route is implemented — but a future
+/// migration can use it to keep "not ported" distinguishable from "does not
+/// exist", which is what it existed for.
+#[allow(dead_code)]
 pub const NOT_IMPLEMENTED: &str = "not implemented in rust supervisor";
 
 /// Message carried by a declined idle shutdown. Mirrors the Go
