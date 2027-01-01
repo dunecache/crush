@@ -689,7 +689,11 @@ impl Skill {
                 );
             }
             if !self.path.is_empty() {
-                let dir = parent_dir(&self.path);
+                // Go `strings.EqualFold(filepath.Base(s.Path), s.Name)`:
+                // `path` is the skill *directory*, so the comparison is
+                // against its last component, not against the SKILL.md
+                // file's parent.
+                let dir = base_name(&self.path);
                 if !dir.eq_ignore_ascii_case(&self.name) {
                     errors.push(format!(
                         "name {:?} must match directory {:?}",
@@ -943,7 +947,8 @@ fn relative_from(base: &str, target: &str) -> Option<String> {
     }
 }
 
-/// The final path component of `path` (`filepath.Base`).
+/// The directory name of a `SKILL.md` path (`filepath.Base(filepath.Dir(path))`),
+/// used for catalog labels and the embedded ids.
 fn parent_dir(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
@@ -954,6 +959,19 @@ fn parent_dir(path: &str) -> String {
                 parent.rsplit('/').next().unwrap_or(parent).to_string()
             }
         }
+        None => trimmed.to_string(),
+    }
+}
+
+/// The final path component of `path` (`filepath.Base`), including for
+/// `crush://` ids: `crush://skills/jq` is `jq`.
+fn base_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rsplit_once('/') {
+        Some((_, last)) => last.to_string(),
         None => trimmed.to_string(),
     }
 }
@@ -1236,7 +1254,12 @@ mod tests {
         assert_eq!(relative_from("/a/b", "/a/c").as_deref(), Some("../c"));
         assert_eq!(relative_from("/a", "/a").as_deref(), Some("."));
         assert_eq!(parent_dir("/a/b/SKILL.md"), "b");
-        assert_eq!(parent_dir("crush://skills/jq"), "jq");
+        // `parent_dir` is `Base(Dir(path))`, so a *directory* input names
+        // its parent; `base_name` is the plain `Base` Go validates with.
+        assert_eq!(parent_dir("crush://skills/jq"), "skills");
+        assert_eq!(base_name("crush://skills/jq"), "jq");
+        assert_eq!(base_name("/home/u/.config/crush/skills/review"), "review");
+        assert_eq!(base_name("/home/u/.config/crush/skills/review/"), "review");
         assert!(escapes_parent(".."));
         assert!(escapes_parent("../x"));
         assert!(!escapes_parent("..x"));

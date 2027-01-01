@@ -1097,11 +1097,15 @@ impl Registry {
         // Skill discovery (Go `skills.DiscoverFromConfig` in
         // `backend.CreateWorkspace`): the supervisor owns discovery
         // because the client sends no skill snapshot in the default
-        // file-config mode. The discovered states replace any carried
-        // in the create request, exactly as the Go server ignores the
-        // incoming field and reports its own manager's states.
+        // file-config mode, so the discovered states become the
+        // workspace's states (Go reports `ws.Skills.States()` on the
+        // wire and never reads the request's field). A create request
+        // that *does* carry states wins: that is the explicit seeding
+        // path (harnesses, embedded hosts) and is documented as such.
         let skills = discover_workspace_skills(config.as_value(), key);
-        effective_args.skills = skills.proto_states();
+        if effective_args.skills.is_empty() {
+            effective_args.skills = skills.proto_states();
+        }
         // Per-workspace data directory (Go parity: `config.Init`
         // resolves it from the workspace path, the client's
         // `--data-dir`, and the config snapshot). Opening goes

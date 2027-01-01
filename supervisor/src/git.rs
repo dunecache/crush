@@ -337,9 +337,13 @@ mod tests {
     }
 
     fn init_repo(dir: &Path) -> bool {
+        // `git worktree add -b <branch>` needs a commit to base the new
+        // branch on, so the fixture commits once (an empty tree is
+        // enough: nothing here exercises file content).
         git_fixture(dir, &["init", "-q", "-b", "main"])
             && git_fixture(dir, &["config", "user.email", "t@example.com"])
             && git_fixture(dir, &["config", "user.name", "Test"])
+            && git_fixture(dir, &["commit", "-q", "--allow-empty", "-m", "init"])
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
