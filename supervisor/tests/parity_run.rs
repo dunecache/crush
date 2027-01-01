@@ -12,10 +12,17 @@
 //! OpenAI-compatible endpoint with canned streams, that both servers reach
 //! through the same fixture config (`base_url = http://127.0.0.1:<port>/v1`).
 //!
-//! The mock has three behaviours, selected by the prompt the agent sends it:
+//! The mock picks its behaviour from the **last user turn** of the request it
+//! receives (session history is resent every turn, so matching on the whole
+//! body would pick a mode from an earlier prompt):
 //!
-//! * `hello` — three content deltas, then `stop`;
-//! * `boom` — HTTP 500 with an OpenAI-shaped error body;
+//! * `hello` — content deltas, then `stop`;
+//! * `boom` — HTTP 400 with an OpenAI-shaped error body: the run ends on
+//!   the first attempt, no backoff clock involved;
+//! * `retry` — a rate-limited first attempt (`429`, `Retry-After: 1`), then
+//!   a normal stream: the retry path, both sides' attempt bookkeeping;
+//! * `tool` — a `read` tool call, then a final answer once the tool result
+//!   is in the conversation;
 //! * `slow` — deltas spread out, so a cancel can land mid-run.
 //!
 //! Nothing outside the sandbox is contacted. Production behaviour is
@@ -27,7 +34,8 @@
 //!
 //! * the frames of a successful run on the observing client, in order;
 //! * the same run's frames on a second client attached to the same workspace;
-//! * a run whose provider answers 500;
+//! * a run whose provider refuses the request outright;
+//! * a run whose first attempt is rate limited and whose retry succeeds;
 //! * a cancelled run (`POST …/agent/sessions/{sid}/cancel`);
 //! * what both servers persist afterwards: the session's message list
 //!   (roles, finish reasons, text), which is the run's durable record;
@@ -137,7 +145,10 @@ enum MockMode {
     /// Three content deltas, then a normal stop.
     Hello,
     /// HTTP 500 with an OpenAI-shaped error body.
+    /// A 4xx the provider refuses outright: no retry, the run ends at once.
     Boom,
+    /// A rate-limited first attempt, then a normal stream on the retry.
+    Retry,
     /// Deltas spread out, so a cancel can land mid-run.
     Slow,
     /// A tool call, then a final answer once the tool result comes back.
@@ -149,6 +160,7 @@ impl MockMode {
         match self {
             MockMode::Hello => "hello",
             MockMode::Boom => "boom",
+            MockMode::Retry => "retry",
             MockMode::Slow => "slow",
             MockMode::Tool => "tool",
         }
@@ -169,6 +181,9 @@ struct MockCall {
 struct MockModel {
     addr: SocketAddr,
     calls: Arc<Mutex<Vec<MockCall>>>,
+    /// Per-mode request count, so a retry scenario can answer differently
+    /// the first time and the second time without any clock involved.
+    attempts: Arc<Mutex<HashMap<String, u32>>>,
     stop: Arc<Mutex<bool>>,
 }
 
@@ -177,8 +192,10 @@ impl MockModel {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock provider");
         let addr = listener.local_addr().expect("mock addr");
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(HashMap::new()));
         let stop = Arc::new(Mutex::new(false));
         let thread_calls = Arc::clone(&calls);
+        let thread_attempts = Arc::clone(&attempts);
         let thread_stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -187,12 +204,18 @@ impl MockModel {
                 }
                 let Ok(mut stream) = stream else { continue };
                 let calls = Arc::clone(&thread_calls);
+                let attempts = Arc::clone(&thread_attempts);
                 std::thread::spawn(move || {
-                    let _ = serve_mock(&mut stream, &calls);
+                    let _ = serve_mock(&mut stream, &calls, &attempts);
                 });
             }
         });
-        MockModel { addr, calls, stop }
+        MockModel {
+            addr,
+            calls,
+            attempts,
+            stop,
+        }
     }
 
     fn base_url(&self) -> String {
@@ -212,7 +235,35 @@ impl Drop for MockModel {
     }
 }
 
-fn serve_mock(stream: &mut TcpStream, calls: &Arc<Mutex<Vec<MockCall>>>) -> std::io::Result<()> {
+/// The last user turn's text. Session history is sent with every request, so
+/// matching on the whole body would select a mode from an earlier prompt; the
+/// run under test is always the last user message.
+fn last_user_text(body: &Value) -> String {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return String::new();
+    };
+    for message in messages.iter().rev() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        return match message.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        };
+    }
+    String::new()
+}
+
+fn serve_mock(
+    stream: &mut TcpStream,
+    calls: &Arc<Mutex<Vec<MockCall>>>,
+    attempts: &Arc<Mutex<HashMap<String, u32>>>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -268,11 +319,15 @@ fn serve_mock(stream: &mut TcpStream, calls: &Arc<Mutex<Vec<MockCall>>>) -> std:
         return Ok(());
     }
 
-    let mode = if body_text.contains("boom") {
+    let body_json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
+    let prompt = last_user_text(&body_json);
+    let mode = if prompt.contains("boom") {
         MockMode::Boom
-    } else if body_text.contains("slow") {
+    } else if prompt.contains("retry") {
+        MockMode::Retry
+    } else if prompt.contains("slow") {
         MockMode::Slow
-    } else if body_text.contains("tool") {
+    } else if prompt.contains("tool") {
         MockMode::Tool
     } else {
         MockMode::Hello
@@ -281,8 +336,16 @@ fn serve_mock(stream: &mut TcpStream, calls: &Arc<Mutex<Vec<MockCall>>>) -> std:
     // tool's result is in the conversation. The fixture README's only line is
     // the marker, so the second request is recognisable on both sides.
     let tool_turn_complete = body_text.contains("run diff fixture");
+    let attempt = {
+        let mut attempts = attempts.lock().expect("mock attempts");
+        let counter = attempts.entry(mode.label().to_string()).or_insert(0);
+        *counter += 1;
+        *counter
+    };
     let mode_label = match mode {
         MockMode::Tool if tool_turn_complete => "tool-final".to_string(),
+        MockMode::Retry if attempt == 1 => "retry-limited".to_string(),
+        MockMode::Retry => "retry-answer".to_string(),
         MockMode::Tool => "tool-call".to_string(),
         other => other.label().to_string(),
     };
@@ -293,10 +356,27 @@ fn serve_mock(stream: &mut TcpStream, calls: &Arc<Mutex<Vec<MockCall>>>) -> std:
     });
 
     if mode == MockMode::Boom {
-        let body = r#"{"error":{"message":"mock provider failure","type":"mock_error","code":"mock_500"}}"#;
+        // A 4xx the provider refuses outright. Retry classification is
+        // message-based on both sides (`internal/agent/retry.go`), and
+        // nothing here says "rate limit", so the run ends on the first
+        // attempt without any backoff clock in the comparison.
+        let body = r#"{"error":{"message":"mock provider failure","type":"invalid_request_error","code":"mock_bad_request"}}"#;
         write!(
             stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+        return Ok(());
+    }
+    if mode == MockMode::Retry && attempt == 1 {
+        // One rate-limited attempt: retryable on both sides, with a
+        // one-second `Retry-After` so the check does not need the default
+        // backoff. The second attempt answers normally.
+        let body = r#"{"error":{"message":"mock provider: rate limit exceeded","type":"rate_limit_error","code":"mock_rate_limit"}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         )?;
@@ -369,6 +449,8 @@ fn serve_mock(stream: &mut TcpStream, calls: &Arc<Mutex<Vec<MockCall>>>) -> std:
         ]
     } else if mode == MockMode::Tool {
         text_chunks("Tool done")
+    } else if mode == MockMode::Retry {
+        text_chunks("Retried fine")
     } else {
         text_chunks("Hello, world")
     };
@@ -807,6 +889,8 @@ type Frame = Value;
 struct SseClient {
     stream: TcpStream,
     chunked: bool,
+    /// Undecoded chunked-transfer bytes.
+    raw: Vec<u8>,
     remaining: usize,
     pending: String,
     status: u16,
@@ -872,6 +956,7 @@ impl SseClient {
         let mut client = SseClient {
             stream,
             chunked,
+            raw: Vec::new(),
             remaining: 0,
             pending: String::new(),
             status,
@@ -888,38 +973,39 @@ impl SseClient {
             .map(|(_, v)| v.as_str())
     }
 
-    fn feed(&mut self, mut bytes: &[u8]) {
+    /// Appends wire bytes and decodes as much chunked framing as is complete.
+    ///
+    /// Chunk headers and chunk bodies can be split across reads, so the
+    /// undecoded tail is kept in `raw` rather than dropped: an earlier
+    /// version discarded a partial piece here, which corrupted frames whose
+    /// boundaries fell on a read boundary.
+    fn feed(&mut self, bytes: &[u8]) {
         if !self.chunked {
             self.pending.push_str(&String::from_utf8_lossy(bytes));
             return;
         }
-        while !bytes.is_empty() {
+        self.raw.extend_from_slice(bytes);
+        loop {
             if self.remaining == 0 {
-                let Some(end) = bytes.windows(2).position(|w| w == b"\r\n") else {
+                let Some(end) = self.raw.windows(2).position(|w| w == b"\r\n") else {
                     return;
                 };
-                let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+                let header = String::from_utf8_lossy(&self.raw[..end]).to_string();
                 let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
                     .unwrap_or(0);
-                bytes = &bytes[end + 2..];
-                self.remaining = size;
+                self.raw.drain(..end + 2);
                 if size == 0 {
                     return;
                 }
-                continue;
+                self.remaining = size;
             }
-            let take = bytes.len().min(self.remaining);
-            self.pending
-                .push_str(&String::from_utf8_lossy(&bytes[..take]));
-            self.remaining -= take;
-            bytes = &bytes[take..];
-            if self.remaining == 0 {
-                if bytes.len() >= 2 {
-                    bytes = &bytes[2..];
-                } else {
-                    bytes = &[];
-                }
+            if self.raw.len() < self.remaining + 2 {
+                return;
             }
+            let body: Vec<u8> = self.raw[..self.remaining].to_vec();
+            self.pending.push_str(&String::from_utf8_lossy(&body));
+            self.raw.drain(..self.remaining + 2);
+            self.remaining = 0;
         }
     }
 
@@ -1054,7 +1140,8 @@ impl Normalizer {
     }
 
     fn field(&mut self, key: &str, value: &Value) -> Value {
-        let is_time = key.ends_with("_at") || matches!(key, "time" | "timestamp" | "created");
+        let is_time = key.ends_with("_at")
+            || matches!(key, "time" | "timestamp" | "created" | "retry_next");
         if is_time && matches!(value, Value::Number(_) | Value::String(_)) {
             return json!("<time>");
         }
@@ -1078,6 +1165,9 @@ struct Record {
     hello_b: Vec<Frame>,
     /// The frames after a provider that answers 500.
     boom_a: Vec<Frame>,
+    /// The frames of a run whose first attempt is rate limited and whose
+    /// retry succeeds.
+    retry_a: Vec<Frame>,
     /// The frames of a run that calls a tool and then answers.
     tool_a: Vec<Frame>,
     /// The frames after a cancel mid-run.
@@ -1256,6 +1346,30 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     });
     let _ = client_b.frames(Duration::from_millis(250));
 
+    // --- a run whose first attempt is rate limited ------------------------
+    let retry = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-retry",
+                "prompt": "retry",
+            })),
+        )
+        .expect("dispatch retry run");
+    assert_eq!(
+        retry.status,
+        202,
+        "[{}] retry accepted: {}",
+        implementation.label(),
+        retry.text()
+    );
+    record.retry_a = client_a.frames_until(Duration::from_secs(60), |frames| {
+        run_complete_for(frames, "run-retry")
+    });
+    let _ = client_b.frames(Duration::from_millis(250));
+
     // --- a run that calls a tool ------------------------------------------
     let tool = server
         .call(
@@ -1344,6 +1458,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     record.hello_b = bind(&mut norm, record.hello_b);
     record.boom_a = bind(&mut norm, record.boom_a);
     record.tool_a = bind(&mut norm, record.tool_a);
+    record.retry_a = bind(&mut norm, record.retry_a);
     record.cancel_a = bind(&mut norm, record.cancel_a);
     record.messages = norm.json(&record.messages);
     record
@@ -1404,6 +1519,7 @@ fn compare(go: &Record, rust: &Record) -> Result<(), String> {
     compare_frames(&go.hello_b, &rust.hello_b, "hello_b", &mut problems);
     compare_frames(&go.boom_a, &rust.boom_a, "boom_a", &mut problems);
     compare_frames(&go.tool_a, &rust.tool_a, "tool_a", &mut problems);
+    compare_frames(&go.retry_a, &rust.retry_a, "retry_a", &mut problems);
     compare_frames(&go.cancel_a, &rust.cancel_a, "cancel_a", &mut problems);
     if go.messages != rust.messages {
         problems.push(format!(
