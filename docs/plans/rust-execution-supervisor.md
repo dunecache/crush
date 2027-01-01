@@ -1004,11 +1004,139 @@ configured path; a workspace that is expected to have no builtins). Behavior
 parity is still source-review based for the differential cases: no Go-vs-Rust
 side-by-side run was performed, and the Go test suite was not executed here.
 
-Known test gap: the new HTTP routes (skills, worktrees, filetracker,
-project, compact, session directory, user messages) still have no
-`supervisor/tests/` coverage — `e2e_wire.rs` keeps its existing 501 and
-wrong-method assertions, which are unaffected, but no request/response pair
-for the new handlers is exercised end to end. Only handler-level source
-parity plus the unit tests above stand behind them. Extending `e2e_wire.rs`
-over at least the read paths (`GET /skills`, `GET /skills/content`,
-`GET /worktrees`, `GET /files`) is the next test task.
+### Parity evidence (post-merge verification)
+
+The section above records the state at merge. This one records what has
+since been *executed*, following #133. Every claim below is classified:
+
+| Status | Meaning |
+| --- | --- |
+| Differentially verified | Both implementations executed over the same fixture and their output compared |
+| Rust tested | Rust tests pass; no equivalent Go execution |
+| Source-reviewed | Equivalence inferred by reading both implementations |
+| Known divergence | A documented difference, intentional or unresolved |
+| Untested | No sufficient evidence |
+
+**Environment.** The authoring sandbox has no `go`, `cargo` or `rustc`, and
+only `github.com` / npm / PyPI are reachable, so `proxy.golang.org`,
+`static.rust-lang.org` and `crates.io` are not: no toolchain can be
+installed there. All execution evidence below comes from GitHub Actions on
+this branch, which is the only compile/test oracle available. Nothing in
+this section was inferred from a passing local run, because none happened.
+
+Commands (workflow `.github/workflows/supervisor.yml`, job `supervisor`,
+plus `build.yml`'s `go test -race -failfast ./...`):
+
+```
+cargo test --locked --manifest-path supervisor/Cargo.toml
+cargo clippy --locked --manifest-path supervisor/Cargo.toml --all-targets -- -D warnings
+go test ./internal/skills/... ./internal/worktree/...
+go test ./internal/proto/... ./internal/filetracker/... ./internal/gitutil/...
+```
+
+Results on this branch: 965 lib tests, 330 integration tests across ten
+binaries (`e2e_wire` 123, `provider_http` 106, `mcp_mock` 75,
+`golden_proto` 17, `sse_inprocess` 4, `parity_skills` 1, `parity_git` 1,
+`pinentry_shell` 1, `pinentry_dispatch` 1, `ssh_askpass_dispatch` 1), all
+passing; clippy clean; the Go suites for the migrated packages passing on
+the same tree.
+
+**Differential fixtures.** Two behaviors are now *executed on both sides*
+rather than reviewed:
+
+- `internal/skills/parity_golden_test.go` computes a canonical description
+  of discovery (`DiscoverFromConfig` + `Catalog`) over
+  `supervisor/tests/fixtures/parity/skills` — builtin skills, a project
+  skill colliding with a builtin name, a nested skill, a
+  frontmatter/directory mismatch, a file with no frontmatter, a disabled
+  entry — and asserts it equals
+  `supervisor/tests/fixtures/parity/skills_catalog.golden.json`.
+  `supervisor/tests/parity_skills.rs` asserts the Rust port produces the
+  same value from the same tree. Both tests always run (no `-update` gate,
+  no skip), so the golden cannot drift from Go without failing Go, and Rust
+  cannot drift from it without failing Rust.
+- `internal/gitutil/parity_golden_test.go` +
+  `supervisor/tests/parity_git.rs` do the same for `ValidBranchName`
+  (the gate in front of `git worktree add -b`) over a 27-name table
+  covering every rejection rule, and for `DefaultWorktreeDir`.
+
+Only the checkout path is normalized (to `<root>`). Ordering, dedup,
+labels, sources, state codes and error text compare verbatim.
+
+**Behavior ledger.**
+
+| Behavior | Evidence | Where |
+| --- | --- | --- |
+| Skill directory-name validation (`Base(Path)` vs name, case-insensitive) | Differentially verified | parity fixtures (`user/mismatch`, `Mixed` case via `project/skills/jq`) |
+| Builtin discovery, ids, labels, descriptions | Differentially verified | `skills_catalog.golden.json` `all`/`catalog` |
+| Project vs user labels and sources | Differentially verified | same golden, `label`/`source` columns |
+| Nested/recursive discovery | Differentially verified | `project/skills/deep/delta` |
+| Dedup last-wins, user skill shadowing a builtin | Differentially verified | `jq` collision in the golden |
+| `options.disabled_skills` filtering (active only) | Differentially verified | `beta` in the golden (`all` has it, `active` does not) |
+| Parse/validation error text and state codes | Differentially verified | `broken`, `mismatch` states in the golden |
+| Deterministic catalog/state ordering | Differentially verified | both sides sort; golden pins the result |
+| Branch-name validation rules | Differentially verified | `gitutil_rules.golden.json` (27 names) |
+| Default worktree directory for clean roots | Differentially verified | same golden (3 roots) |
+| `GET /skills` wire shape (ids, labels, sources, `user_invocable`) | Rust tested + source-reviewed | `read_skills_*` wire tests; Go handler read |
+| `POST /skills/read` base64 content, metadata, 400/404/500 arms | Rust tested + source-reviewed | `read_skill_content_returns_base64_and_go_metadata` |
+| `skills/disabled`+`enabled` listings and toggling | Rust tested + source-reviewed | `read_skills_lists_disabled_and_enabled_overrides` |
+| Builtins present in a skill-less workspace | Rust tested (wire) | `read_skills_lists_builtins_for_a_workspace_without_config` |
+| Request-supplied skill states vs discovery precedence | Rust tested (wire + unit) | snapshot-mode create in the discovery test; `tools::tests` |
+| `GET /git/branch` (repo, `?dir=`, non-repo) | Rust tested + source-reviewed | `read_git_branch_reports_repository_subdirs_and_non_repos` |
+| Project lifecycle (needs-init, init, init-prompt) | Rust tested + source-reviewed | `read_project_lifecycle_needs_init_mark_and_prompt` |
+| Worktree list/create/remove, `main` flag, error texts | Rust tested + source-reviewed | `read_worktrees_lists_creates_and_removes`; Go `gitutil.ListWorktrees` sets `result[0].Main` |
+| Filetracker list/record/last-read, zero-time sentinel | Rust tested + source-reviewed | `read_filetracker_records_lists_and_reports_last_read` |
+| User-message feeds (filter, order, empty, unknown session) | Rust tested + source-reviewed | `read_user_messages_by_session_and_workspace` |
+| Authn on the migrated routes (TCP token) | Rust tested | `read_routes_require_the_tcp_token_on_tcp_listeners` |
+| 404 for unknown workspace across the new reads | Rust tested | `read_routes_answer_404_for_unknown_workspace` |
+| Agent run/compact/MCP/etc. (unchanged by this slice) | Rust tested (pre-existing) | earlier suites in `supervisor/tests/`, `src/*.rs` |
+
+**Known divergences found while writing the evidence.**
+
+1. `POST .../filetracker/read` validates empty `session_id`/`path` and
+   answers 400. Go performs no validation: `filetracker.RecordRead` logs
+   and swallows its error, so Go answers 200 and stores a junk row. The
+   supervisor is stricter; pinned in
+   `read_filetracker_records_lists_and_reports_last_read` so it stays
+   visible.
+2. Builtin *error* states (a `SKILL.md` that fails to parse or validate)
+   name the embedded path (`builtin/<dir>/SKILL.md`) in Go and the
+   relative path (`<dir>/SKILL.md`) in `skills::discover_builtin`.
+   Unreachable while the three embedded skills parse; not pinned by the
+   golden.
+3. `git::default_worktree_dir` does not lexically clean an unclean root
+   (`//repo//x`), where Go's `filepath.Join` does. Unreachable in practice
+   — the root always comes from `git rev-parse --show-toplevel` — and
+   excluded from the parity fixture, which documents the exclusion.
+4. `Skill::validate` uses ASCII case folding for the directory match where
+   Go uses `strings.EqualFold` (Unicode simple folding). Observable only
+   for non-ASCII skill directory names, which the name pattern rejects
+   anyway.
+5. `POST .../sessions/{sid}/messages` (supervisor-only route) requires
+   `model` in the body, where Go's decoder would accept its absence. No Go
+   equivalent exists for this route.
+
+**Still source-reviewed (no execution on the Go side).** The wire tests
+prove the supervisor's status codes and JSON; the Go column of each
+assertion comes from reading `internal/server/endpoints.go` and the
+handlers, not from driving the Go server over HTTP. Standing up the Go
+supervisor inside the e2e harness (one binary, two servers, one client) is
+the next step if wire-level differential evidence is required; it needs a
+`CRUSH_SUPERVISOR=go` build step the workflow does not have.
+
+**Coverage gaps.** `e2e_wire.rs` now covers the migrated read routes but
+not `POST .../config/compact` or `POST .../sessions/{sid}/directory` end to
+end (both mutation routes; unit-tested only). No differential run compares
+HTTP responses between the Go and Rust servers. Session-directory moves and
+pending-move ordering have unit coverage but no wire coverage.
+
+### Verification status (at merge)
+
+The remaining text in this section is the merge-time record; see "Parity
+evidence" above for what has since been executed.
+
+Known test gap at merge: the new HTTP routes (skills, worktrees,
+filetracker, project, compact, session directory, user messages) had no
+`supervisor/tests/` coverage — `e2e_wire.rs` kept its existing 501 and
+wrong-method assertions only. That gap is now closed for the read routes;
+see the parity section above.
