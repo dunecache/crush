@@ -62,6 +62,14 @@
 //! Nothing else is normalized: counts, ordering, empty vs missing, error
 //! text, nulls, booleans and configuration values are compared verbatim.
 //!
+//! # Lifecycle
+//!
+//! Four things are checked around the comparison: the server becomes ready
+//! within a deadline (polled, never slept for), an invalid `--host` ends
+//! the process instead of leaving half a server, an idle server honours
+//! `POST /v1/control shutdown` and exits, and every run leaves no process
+//! behind — including the runs that fail.
+//!
 //! # Documented divergences
 //!
 //! A divergence is a `Mask`: a JSON pointer that is excluded from the
@@ -395,32 +403,57 @@ impl Server {
         format!("{stdout}\n{stderr}")
     }
 
-    /// Asks the server to shut down and waits for the process to vanish,
-    /// so a run cannot leave an orphan behind for the next one.
-    fn shutdown(mut self) {
-        let _ = request(
-            self.addr,
-            "POST",
-            "/v1/control",
-            Some(r#"{"command":"shutdown"}"#),
-            &[],
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
+    /// Sends a control command, presenting the bearer token when the
+    /// server was started with one.
+    fn control(&self, command: &str) -> Result<HttpResponse, String> {
+        let body = format!("{{\"command\":\"{command}\"}}");
+        let auth;
+        let headers: &[(&str, &str)] = match self.token.as_deref() {
+            Some(token) => {
+                auth = format!("Bearer {token}");
+                &[("Authorization", auth.as_str())]
+            }
+            None => &[],
+        };
+        request(self.addr, "POST", "/v1/control", Some(&body), headers)
+    }
+
+    /// Waits for the process to exit on its own. Returns whether it did.
+    fn wait_exit(&mut self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => return true,
                 Ok(None) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "{} server did not exit after shutdown\n--- stderr ---\n{}",
-                        self.implementation.label(),
-                        self.logs()
-                    );
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => panic!("waiting for {} server: {e}", self.implementation.label()),
+                Err(_) => return false,
             }
         }
+    }
+
+    /// Tears a script run down without requiring any particular exit path.
+    ///
+    /// Both implementations treat `shutdown` as conditional — the script
+    /// registers a client when it creates a workspace, so the server is
+    /// entitled to answer 409 and keep running — which means the harness
+    /// asks, then escalates, and only insists on the property that
+    /// actually matters: the process is gone, so no run leaves an orphan
+    /// behind for the next one.
+    fn stop(mut self) {
+        let _ = self.control("shutdown");
+        if !self.wait_exit(Duration::from_secs(10)) {
+            let _ = self.child.kill();
+        }
+        assert!(
+            self.wait_exit(Duration::from_secs(10)),
+            "{} server survived being killed\n--- stderr ---\n{}",
+            self.implementation.label(),
+            self.logs()
+        );
     }
 }
 
@@ -1078,7 +1111,7 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
         runner.exchanges
     };
 
-    server.shutdown();
+    server.stop();
     exchanges
 }
 
@@ -1119,7 +1152,7 @@ fn run_auth_script(implementation: Implementation, root: &Path) -> Vec<Exchange>
         runner.exchanges
     };
 
-    server.shutdown();
+    server.stop();
     exchanges
 }
 
@@ -1405,6 +1438,30 @@ fn compare(go: &[Exchange], rust: &[Exchange]) -> Result<(), String> {
 
 // --- lifecycle -----------------------------------------------------------
 
+/// Asks an *idle* server to shut down through the control route and
+/// reports what it answered and whether it then exited on its own. This is
+/// the only place a clean shutdown is required: the scripts leave a client
+/// registered, where a refusal is legitimate.
+fn graceful_shutdown(implementation: Implementation, root: &Path) -> (u16, bool) {
+    let fixture = Fixture::build(root);
+    let mut server = Server::start(implementation, &fixture, &[]);
+    let response = server
+        .control("shutdown")
+        .unwrap_or_else(|e| panic!("control shutdown on {}: {e}", implementation.label()));
+    let status = response.status;
+    let body = response.text();
+    let exited = server.wait_exit(Duration::from_secs(20));
+    let logs = server.logs();
+    // Drop reaps the process whether or not it honoured the request.
+    drop(server);
+    assert!(
+        exited,
+        "{} answered {status} ({body:?}) but kept running\n--- stderr ---\n{logs}",
+        implementation.label()
+    );
+    (status, exited)
+}
+
 /// Both implementations must refuse an unusable `--host` instead of
 /// hanging or leaving a half-started server behind.
 fn startup_failure(implementation: Implementation, root: &Path) -> (bool, String) {
@@ -1483,6 +1540,22 @@ fn differential_http_auth_parity() {
     if let Err(report) = compare(&go, &rust) {
         panic!("{report}");
     }
+}
+
+/// An idle server must honour a shutdown request and exit.
+#[test]
+fn differential_graceful_shutdown() {
+    if !differential_enabled() {
+        return;
+    }
+    let root = scratch_root("shutdown");
+    let go = graceful_shutdown(Implementation::Go, &root);
+    let rust = graceful_shutdown(Implementation::Rust, &root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        go, rust,
+        "graceful shutdown differs: go = {go:?} | rust = {rust:?} (status, exited)"
+    );
 }
 
 /// Startup refusal is part of the observable contract: an invalid host
