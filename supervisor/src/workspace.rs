@@ -541,7 +541,14 @@ impl Workspace {
             _ => true,
         };
         if out.config.is_some() || snapshot_nonempty {
-            out.config = Some(wire_config(self.config.as_value()));
+            // The *internal* view keeps the snapshot verbatim. Go's typed
+            // marshal is a wire concern, and several internal consumers
+            // resolve against this value (`Supervisor::config_snapshot_value`
+            // reads `agents` out of it for custom-agent discovery, and the
+            // config watcher compares unmodelled keys). Projecting here
+            // stripped `agents` from a value nothing had put on the wire.
+            // [`Workspace::to_wire`] is what projects.
+            out.config = Some(self.config.as_value().clone());
         }
         out
     }
@@ -556,6 +563,10 @@ impl Workspace {
     pub fn to_wire(&self) -> proto::Workspace {
         let mut out = self.to_proto();
         out.agents = None;
+        // The projection through Go's typed structs happens here, on the
+        // way out: unmodelled keys and `omitempty` zeros never reach a
+        // client, while the internal snapshot keeps them.
+        out.config = out.config.as_ref().map(wire_config);
         out
     }
 }

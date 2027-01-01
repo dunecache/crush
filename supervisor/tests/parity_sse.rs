@@ -287,7 +287,6 @@ fn free_addr() -> SocketAddr {
 #[derive(Debug, Clone)]
 struct HttpResponse {
     status: u16,
-    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -419,11 +418,7 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         body = dechunk(&body)?;
     }
 
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
+    Ok(HttpResponse { status, body })
 }
 
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
