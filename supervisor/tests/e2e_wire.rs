@@ -7713,16 +7713,27 @@ fn read_user_messages_by_session_and_workspace() {
     let other_sid = create_session(&server, &ws_id);
     let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
 
+    // `model` has no serde default in `proto.CreateMessageParams`, so the
+    // body must carry it (the route is supervisor-only; Go has no POST
+    // messages handler for this shape).
     let mut user_ids: Vec<String> = Vec::new();
     for text in ["first prompt", "second prompt"] {
-        let body = serde_json::json!({"role": "user", "parts": [{"text": text}]});
+        let body = serde_json::json!({
+            "role": "user",
+            "parts": [{"text": text}],
+            "model": "large",
+        });
         let (status, resp) = http(&server, "POST", &msgs_path, Some(&body.to_string()))
             .expect("create user message");
         assert_eq!(status, 200, "create user message: {resp}");
         user_ids.push(json(&resp)["id"].as_str().expect("message id").to_string());
     }
     // A non-user row in the same session must not reach the user feed.
-    let body = serde_json::json!({"role": "assistant", "parts": [{"text": "reply"}]});
+    let body = serde_json::json!({
+        "role": "assistant",
+        "parts": [{"text": "reply"}],
+        "model": "large",
+    });
     let (status, resp) = http(&server, "POST", &msgs_path, Some(&body.to_string()))
         .expect("create assistant message");
     assert_eq!(status, 200, "create assistant message: {resp}");
