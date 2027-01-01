@@ -1239,9 +1239,20 @@ now-complete listing showed Go repeating its own project paths rather than
 the supervisor dropping them, i.e. a Go-side non-idempotent load. With it
 recorded, every exchange either matches or is a documented divergence.
 
+Fourth full run (`53191305062`, head `29cf6eb`): **green**. Every step of
+the job passes — `Cargo test`, `Cargo clippy`, the migration drift check,
+the release smoke, the Go reference tests, the Windows vet — and
+`differential_http_parity` compares all 63 exchanges with no unexplained
+difference, beside `differential_http_auth_parity`,
+`differential_graceful_shutdown` and `differential_startup_refusal`. That
+is the state this branch hands off: the Go column of the migration is
+executed, not reviewed, on every run.
+
 The report names the tail of an array it did not find on the other side
-(`/options/skills_paths/8: only go has …`), because a bare length
-mismatch says nothing about *which* entries are missing.
+(`/options/skills_paths/8: only go has …`) and prints both lists in full
+on a length mismatch, because a bare length says nothing about *which*
+entries differ — that is what turned the last remaining diff from an
+unexplained one into divergence 7.
 
 | Finding from the differential | Class | Status |
 | --- | --- | --- |
