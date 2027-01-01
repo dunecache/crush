@@ -3529,7 +3529,7 @@ async fn get_workspace_skills(
         Ok(snapshot) => snapshot,
         Err(e) => return registry_err_response(e),
     };
-    let entries = crate::skills::catalog(
+    let entries = crush_supervisor::skills::catalog(
         &snapshot.active,
         &snapshot.resolved_paths,
         &snapshot.working_dir,
@@ -3554,7 +3554,7 @@ async fn post_workspace_skill_read(
         Ok(snapshot) => snapshot,
         Err(e) => return registry_err_response(e),
     };
-    let outcome = crate::skills::read_content(
+    let outcome = crush_supervisor::skills::read_content(
         &snapshot.active,
         &snapshot.resolved_paths,
         &snapshot.working_dir,
@@ -3894,8 +3894,8 @@ async fn get_worktrees(State(state): State<AppState>, AxumPath(id): AxumPath<Str
         Err(e) => return registry_err_response(e),
     };
     let live = async {
-        let root = crate::git::repo_root(&base).await?;
-        crate::git::list_worktrees(&root).await
+        let root = crush_supervisor::git::repo_root(&base).await?;
+        crush_supervisor::git::list_worktrees(&root).await
     }
     .await;
     let entries = match live {
@@ -3932,14 +3932,14 @@ async fn post_worktrees(
         Ok(path) => path.display().to_string(),
         Err(e) => return registry_err_response(e),
     };
-    if !crate::git::valid_branch_name(&body.name) {
+    if !crush_supervisor::git::valid_branch_name(&body.name) {
         // Go's gitutil.ValidBranchName failure is an untyped error, so
         // `handleError` maps it to 500 rather than 400.
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid branch name");
     }
     let outcome = async {
-        let root = crate::git::repo_root(&base).await?;
-        for entry in crate::git::list_worktrees(&root).await? {
+        let root = crush_supervisor::git::repo_root(&base).await?;
+        for entry in crush_supervisor::git::list_worktrees(&root).await? {
             if entry.branch == body.name {
                 return Err(format!(
                     "branch {:?} already has a worktree at {}",
@@ -3947,19 +3947,19 @@ async fn post_worktrees(
                 ));
             }
         }
-        let exists = crate::git::branch_exists(&root, &body.name).await?;
-        let path = format!("{}/{}", crate::git::default_worktree_dir(&root), body.name);
+        let exists = crush_supervisor::git::branch_exists(&root, &body.name).await?;
+        let path = format!("{}/{}", crush_supervisor::git::default_worktree_dir(&root), body.name);
         if std::path::Path::new(&path).exists() {
             return Err(format!("worktree path {path:?} already exists"));
         }
-        crate::git::add_worktree(&root, &path, &body.name, !exists).await?;
+        crush_supervisor::git::add_worktree(&root, &path, &body.name, !exists).await?;
         Ok::<String, String>(path)
     }
     .await;
     match outcome {
         Ok(path) => {
             let inventory = state.registry.with_db(&id, |db| {
-                db.insert_worktree(&crate::git::clean_dir(&path), WORKTREE_STRATEGY)
+                db.insert_worktree(&crush_supervisor::git::clean_dir(&path), WORKTREE_STRATEGY)
                     .map_err(|e| RegistryError::Db(e.to_string()))
             });
             if let Err(e) = inventory {
@@ -3990,15 +3990,15 @@ async fn delete_worktrees(
     };
     let force = q.force == "true";
     let outcome = async {
-        let root = crate::git::repo_root(&base).await?;
-        crate::git::remove_worktree(&root, &q.path, force).await
+        let root = crush_supervisor::git::repo_root(&base).await?;
+        crush_supervisor::git::remove_worktree(&root, &q.path, force).await
     }
     .await;
     if let Err(message) = outcome {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &message);
     }
     match state.registry.with_db(&id, |db| {
-        db.delete_worktree(&crate::git::clean_dir(&q.path))
+        db.delete_worktree(&crush_supervisor::git::clean_dir(&q.path))
             .map_err(|e| RegistryError::Db(e.to_string()))
     }) {
         Ok(()) => Response::new(Body::empty()),
@@ -4018,7 +4018,7 @@ fn sync_worktree_inventory(
 ) -> Result<(), RegistryError> {
     let cleaned: Vec<String> = entries
         .iter()
-        .map(|entry| crate::git::clean_dir(&entry.path))
+        .map(|entry| crush_supervisor::git::clean_dir(&entry.path))
         .collect();
     state.registry.with_db(workspace_id, |db| {
         for directory in &cleaned {
@@ -4057,7 +4057,7 @@ fn stored_worktrees(
     if rows.is_empty() {
         return None;
     }
-    let base = crate::git::clean_dir(workspace_dir);
+    let base = crush_supervisor::git::clean_dir(workspace_dir);
     Some(
         rows.into_iter()
             .map(|(directory, _)| proto::Worktree {
