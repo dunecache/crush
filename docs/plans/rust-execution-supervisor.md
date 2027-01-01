@@ -1798,3 +1798,34 @@ Because the differential job fails on these, this branch does **not**
 claim a green Linux CI gate or full HTTP parity. What it does claim is
 that everything the task added is compared against Go on both sides of the
 same script and that the remaining differences are enumerated above.
+
+**The full picture from run `53202445147` (head `53057fc`).** The failing
+exchanges group into three causes, all now named:
+
+1. **`GET …/providers` — `go = null`, supervisor = the vendored catalog.**
+   Go's `config.Providers` answers the *configured* provider set, and in
+   the parity fixture none is configured, so Go sends `null`. The
+   supervisor serves the vendored Hyper+Catwalk catalog, which is the
+   explicit approver decision for this task ("serve the catalog, not the
+   configured set"). This is therefore a **chosen divergence**, not a
+   defect — and it is the reason the exchange cannot be compared verbatim.
+   It needs a `DIVERGENCES` rule in `parity_http.rs` that asserts exactly
+   this shape (Go `null`/configured set vs supervisor catalog) so it is
+   pinned rather than excluded. **Not yet written.**
+2. **Config keys Go's typed `Options` drops and the supervisor keeps**:
+   `options.tui.max_items`, `options.differential_probe` — Go's `Load`
+   models `Options` as a struct, so unknown keys vanish; the supervisor
+   keeps them in its snapshot. Same family as the `debug`/`disabled_skills`
+   rows below.
+3. **Fields the supervisor omits from the workspace config wire**:
+   `options.disabled_skills` (Go `["crush-hooks"]`, supervisor missing) and
+   `debug` (Go `true`, supervisor missing in `persist_workspace_recreate`;
+   `null` where Go omits it after `config/set` of a null value). These are
+   supervisor bugs of the same kind as the `mcp`/`recent_models` omissions
+   fixed in #134, in `workspace::wire_config` and the create response.
+
+Consequently the Linux gate is **not** green on this branch and this
+branch does not claim HTTP parity: everything it added is compared, and
+the residue above is enumerated with the exact exchange names, sides and
+values. Items 2 and 3 and the divergence rule for item 1 are the
+carry-forward work.
