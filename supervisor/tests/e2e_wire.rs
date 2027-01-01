@@ -1603,13 +1603,26 @@ fn refresh_oauth_body(scope: i64, provider_id: &str) -> String {
     format!(r#"{{"scope":{scope},"provider_id":{provider_id:?}}}"#)
 }
 
+/// Stores an OAuth credential through the credential route
+/// (`config/provider-key` with `kind: "oauth"`, Go
+/// `SetProviderAPIKey`), which writes the token without reloading the
+/// config.
+///
+/// This used to seed `providers.<id>.oauth` through `config/set`. That
+/// endpoint now persists the write and reloads the chain the way Go's
+/// `ConfigStore.SetConfigFields` → `autoReload` does, and Go's `Load`
+/// drops a known provider whose arm cannot use its credential for
+/// anthropic with OAuth (`internal/config/load.go:520`) or for hyper
+/// without a resolvable API key (`:577-592`). Seeding through
+/// `config/set` therefore deletes the entry before the refresh runs —
+/// on both implementations. The credential route is what a real client
+/// uses to store a login, and it leaves the entry in place.
 fn seed_oauth_token(server: &Server, ws_id: &str, provider_id: &str, token_json: &str) {
-    seed_config_set(
-        server,
-        ws_id,
-        &format!("providers.{provider_id}.oauth"),
-        token_json,
+    let body = format!(
+        r#"{{"scope":0,"provider_id":{provider_id:?},"kind":"oauth","api_key":{token_json}}}"#
     );
+    let (status, resp) = post_provider_key(server, ws_id, &body);
+    assert_eq!(status, 200, "seed oauth {provider_id}: {status} {resp}");
 }
 
 fn create_ws(server: &Server) -> String {
