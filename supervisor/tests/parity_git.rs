@@ -84,7 +84,9 @@ fn rust_gitutil_rules_match_the_go_parity_golden() {
         default_worktree_dir: roots()
             .into_iter()
             .map(|root| ParityDir {
-                dir: crush_supervisor::git::default_worktree_dir(&root),
+                // Rendered POSIX-style exactly like the Go test, so the
+                // golden pins the rule rather than the host separator.
+                dir: crush_supervisor::git::default_worktree_dir(&root).replace(std::path::MAIN_SEPARATOR, "/"),
                 root,
             })
             .collect(),

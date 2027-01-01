@@ -84,6 +84,11 @@ func TestParityGitutilCanonical(t *testing.T) {
 	// while the Rust port's `Path::join` does not — a difference that
 	// cannot be observed through the API (recorded in the migration
 	// ledger rather than pinned here, so this fixture stays meaningful).
+	// The derived directory is rendered POSIX-style on every platform
+	// (`filepath.ToSlash`): the fixture pins the *rule* — the root's
+	// parent plus a `-worktrees` sibling — not the separator the host
+	// happens to use, so one golden serves all three CI platforms. The
+	// Rust test applies the identical rendering.
 	for _, root := range []string{
 		"/repo/project",
 		"/project",
@@ -91,7 +96,7 @@ func TestParityGitutilCanonical(t *testing.T) {
 	} {
 		canon.DefaultWorktreeDir = append(canon.DefaultWorktreeDir, parityDir{
 			Root: root,
-			Dir:  DefaultWorktreeDir(root),
+			Dir:  filepath.ToSlash(DefaultWorktreeDir(root)),
 		})
 	}
 

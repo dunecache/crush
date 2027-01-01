@@ -60,7 +60,13 @@ fn normalize(root: &Path, path: &str) -> String {
     if path.starts_with(crush_supervisor::skills::BUILTIN_PREFIX) {
         return path.to_string();
     }
-    let root = root.to_string_lossy();
+    // Both sides of the comparison are rendered with POSIX separators so
+    // the golden pins the shape, not the host separator (the Go test does
+    // the same with `filepath.ToSlash`). No-op on Unix.
+    let path_slashed = path.replace(std::path::MAIN_SEPARATOR, "/");
+    let path = path_slashed.as_str();
+    let root_slashed = root.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let root = root_slashed.as_str();
     if path == root {
         return "<root>".to_string();
     }
