@@ -44,6 +44,16 @@
 //! * Timestamps become `<time>`: they are wall-clock values that cannot
 //!   agree between two runs minutes apart. Only the values of timestamp
 //!   keys are substituted; their presence and type are still compared.
+//! # The provider fixture
+//!
+//! Both servers start with default providers disabled, because the harness
+//! compares configuration through the API and a 42-provider catalog would
+//! dwarf everything else — but a server with defaults disabled and none
+//! configured refuses to start. The fixture therefore writes one custom
+//! provider and the model selection that points at it into
+//! `CRUSH_GLOBAL_CONFIG`, the same file for both runs, so what the servers
+//! load is identical input rather than two snapshots being compared.
+//!
 //! * Build identity (`version`, `commit`, `build_id`, `go_version`) becomes
 //!   `<identity>`: these name the binary, and a Go build and a Rust build
 //!   are supposed to differ there. `/v1/version` is still compared for its
@@ -158,6 +168,39 @@ fn scratch_root(label: &str) -> PathBuf {
 
 // --- fixture -------------------------------------------------------------
 
+/// The shared provider fixture both servers load. One custom provider and
+/// the selection that points at it: with default providers disabled, this
+/// is what lets either server start, and both parse the same bytes.
+const PROVIDER_FIXTURE: &str = r#"{
+  "providers": {
+    "diff": {
+      "name": "Diff Provider",
+      "id": "diff",
+      "type": "completions",
+      "base_url": "https://diff.invalid/v1",
+      "api_key": "diff-key",
+      "models": [
+        {
+          "id": "diff-model",
+          "name": "Diff Model",
+          "context_window": 8000,
+          "default_max_tokens": 1024,
+          "pricing": { "input": 0, "output": 0 }
+        }
+      ]
+    }
+  },
+  "models": {
+    "large": { "provider": "diff", "model": "diff-model" },
+    "small": { "provider": "diff", "model": "diff-model" }
+  },
+  "options": {
+    "disable_default_providers": true,
+    "disable_provider_auto_update": true,
+    "disable_metrics": true
+  }
+}"#;
+
 /// The fixture tree both implementations see at the same absolute path.
 struct Fixture {
     root: PathBuf,
@@ -174,6 +217,12 @@ impl Fixture {
         for sub in ["home", "xdg-config", "xdg-data", "global-cfg", "global-data", "data"] {
             std::fs::create_dir_all(fixture.root.join(sub)).expect("create isolation dir");
         }
+        // `CRUSH_GLOBAL_CONFIG` names a directory holding `crush.json`.
+        std::fs::write(
+            fixture.root.join("global-cfg").join("crush.json"),
+            PROVIDER_FIXTURE,
+        )
+        .expect("write the shared provider fixture");
         let project = fixture.project();
         std::fs::create_dir_all(&project).expect("create project dir");
         std::fs::write(project.join("README.md"), "# diff fixture\n").expect("write README");
@@ -376,7 +425,6 @@ fn isolate(cmd: &mut Command, fixture: &Fixture) {
         .env("CRUSH_GLOBAL_DATA", root.join("global-data"))
         .env("CRUSH_SPAWNED_SERVER", "1")
         .env("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
-        .env("CRUSH_DISABLE_DEFAULT_PROVIDERS", "1")
         .env_remove("CRUSH_DATA_DIR")
         .env_remove("CRUSH_SUPERVISOR")
         .env_remove("CRUSH_SUPERVISOR_BIN")
