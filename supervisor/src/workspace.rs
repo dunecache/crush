@@ -1643,9 +1643,9 @@ impl Registry {
         };
         let path = Self::config_file_path(&io, scope);
         let written = match ops {
-            [ConfigOp::Remove(key)] => crate::config_file::remove_config_field(&path, *key),
+            [ConfigOp::Remove(key)] => crate::config_file::remove_config_field(&path, key),
             [ConfigOp::Set(key, value)] => {
-                crate::config_file::write_config_field(&path, *key, value)
+                crate::config_file::write_config_field(&path, key, value)
             }
             _ => {
                 let fields: Vec<(&str, &Value)> = ops
@@ -1760,12 +1760,10 @@ impl Registry {
     /// (`internal/ui/styles/theme_file.go:96`), so the discovery env's
     /// global config path is the anchor.
     fn host_theme_dir(inner: &RegistryInner, workspace_id: &str) -> Option<PathBuf> {
-        let global_config = match inner.workspaces.get(workspace_id) {
-            Some(ws) => match &ws.config_io {
-                Some(io) => io.discovery.global_config.clone(),
-                None => crate::config_file::DiscoveryEnv::from_process_env().global_config,
-            },
-            None => return None,
+        let ws = inner.workspaces.get(workspace_id)?;
+        let global_config = match &ws.config_io {
+            Some(io) => io.discovery.global_config.clone(),
+            None => crate::config_file::DiscoveryEnv::from_process_env().global_config,
         };
         global_config.parent().map(|dir| dir.join("themes"))
     }
