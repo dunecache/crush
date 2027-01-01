@@ -1829,3 +1829,28 @@ branch does not claim HTTP parity: everything it added is compared, and
 the residue above is enumerated with the exact exchange names, sides and
 values. Items 2 and 3 and the divergence rule for item 1 are the
 carry-forward work.
+
+### CI scope: Linux only, on purpose
+
+The approved decision for this migration is a **Linux** gate ("CI gate
+Linux only; Windows migration deferred"), and the pull-request workflows
+were still paying for it: `build.yml` and `lint.yml` each fanned out to
+`ubuntu-latest`, `macos-latest` and `windows-latest`, so every push ran
+the same Go suite and the same linter on three runners while only the
+Linux result was read. Both matrices are now `[ubuntu-latest]`, with the
+matrix kept in place so re-enabling an OS is a one-line change, and the
+Windows-only `core.autocrlf` step in `lint.yml` went with its leg.
+
+Kept deliberately, because neither is a per-OS runner and both guard a
+shipped artifact rather than the gate:
+
+- `supervisor.yml`'s **Windows embedsupervisor vet** — `GOOS=windows go
+  vet` on the Linux runner, seconds, and the only remaining signal that
+  the Windows supervisor stub still compiles.
+- `tiny.yml` (manual dispatch only, produces opt-in distribution
+  artifacts) and `release.yml` (tag-triggered goreleaser, which
+  cross-compiles every platform on one Linux runner).
+
+Consequence worth stating: macOS-specific breakage — syscall and path
+behaviour that only macOS exposes — is no longer caught before merge.
+That is the trade the decision makes, not an oversight.
