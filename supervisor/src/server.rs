@@ -748,6 +748,67 @@ pub fn router(state: AppState) -> Router {
             post(post_session_auto_approve),
         )
         .route(
+            "/v1/workspaces/{id}/sessions/{session_id}/directory",
+            post(post_session_directory),
+        )
+        .route(
+            "/v1/workspaces/{id}/sessions/{session_id}/messages/user",
+            get(list_session_user_messages),
+        )
+        .route(
+            "/v1/workspaces/{id}/messages/user",
+            get(list_all_user_messages),
+        )
+        .route(
+            "/v1/workspaces/{id}/sessions/{session_id}/filetracker/files",
+            get(list_session_file_tracker_files),
+        )
+        .route(
+            "/v1/workspaces/{id}/filetracker/read",
+            post(post_file_tracker_read),
+        )
+        .route(
+            "/v1/workspaces/{id}/filetracker/lastread",
+            get(get_file_tracker_last_read),
+        )
+        .route("/v1/workspaces/{id}/skills", get(get_workspace_skills))
+        .route(
+            "/v1/workspaces/{id}/skills/read",
+            post(post_workspace_skill_read),
+        )
+        .route(
+            "/v1/workspaces/{id}/skills/disabled",
+            get(get_skills_disabled).post(post_skill_disabled),
+        )
+        .route(
+            "/v1/workspaces/{id}/skills/enabled",
+            get(get_skills_enabled),
+        )
+        .route(
+            "/v1/workspaces/{id}/skills/config-disabled",
+            post(post_skill_config_disabled),
+        )
+        .route("/v1/workspaces/{id}/git/branch", get(get_git_branch))
+        .route(
+            "/v1/workspaces/{id}/project/needs-init",
+            get(get_project_needs_init),
+        )
+        .route("/v1/workspaces/{id}/project/init", post(post_project_init))
+        .route(
+            "/v1/workspaces/{id}/project/init-prompt",
+            get(get_project_init_prompt),
+        )
+        .route(
+            "/v1/workspaces/{id}/config/compact",
+            post(post_config_compact),
+        )
+        .route(
+            "/v1/workspaces/{id}/worktrees",
+            get(get_worktrees)
+                .post(post_worktrees)
+                .delete(delete_worktrees),
+        )
+        .route(
             "/v1/workspaces/{id}/permissions/mode",
             post(post_permissions_mode),
         )
@@ -1406,7 +1467,9 @@ fn registry_err_response(err: RegistryError) -> Response {
             (StatusCode::NOT_FOUND, err.to_string())
         }
         RegistryError::ClientNotAttached => (StatusCode::CONFLICT, err.to_string()),
-        RegistryError::Db(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
+        RegistryError::Db(msg) | RegistryError::Io(msg) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, msg.clone())
+        }
         RegistryError::InvalidConfig(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
     };
     error_response(status, &message)
@@ -3452,6 +3515,570 @@ async fn mcp_start_server(
     }
 }
 
+// --- Skills -------------------------------------------------------------
+
+/// `GET .../skills`: the workspace's effective visible skills (Go
+/// `handleGetWorkspaceSkills` over `skills.Catalog`). Served from the
+/// supervisor's own discovery snapshot, which it refreshes on config
+/// reloads.
+async fn get_workspace_skills(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let snapshot = match state.registry.skills_snapshot(&id) {
+        Ok(snapshot) => snapshot,
+        Err(e) => return registry_err_response(e),
+    };
+    let entries = crush_supervisor::skills::catalog(
+        &snapshot.active,
+        &snapshot.resolved_paths,
+        &snapshot.working_dir,
+    );
+    let out: Vec<proto::SkillInfo> = entries.into_iter().map(proto::SkillInfo::from).collect();
+    json_response(StatusCode::OK, &out)
+}
+
+/// `POST .../skills/read`: a skill's raw content plus metadata (Go
+/// `handlePostWorkspaceSkillRead` over `skills.ReadContent`). Go's
+/// `Content []byte` marshals as a base64 string.
+async fn post_workspace_skill_read(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::ReadSkillRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let snapshot = match state.registry.skills_snapshot(&id) {
+        Ok(snapshot) => snapshot,
+        Err(e) => return registry_err_response(e),
+    };
+    let outcome = crush_supervisor::skills::read_content(
+        &snapshot.active,
+        &snapshot.resolved_paths,
+        &snapshot.working_dir,
+        &body.skill_id,
+    );
+    match outcome {
+        Ok((content, result)) => {
+            use base64::Engine as _;
+            let response = proto::ReadSkillResponse {
+                content: base64::engine::general_purpose::STANDARD.encode(content),
+                result: proto::SkillReadResult {
+                    name: result.name,
+                    description: result.description,
+                    source: result.source.as_str().to_string(),
+                    builtin: result.builtin,
+                },
+            };
+            json_response(StatusCode::OK, &response)
+        }
+        // Go returns the `skills.ReadContent` error text with a 500
+        // (`handleError` has no not-found arm for skills).
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+async fn get_skills_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.skills_disabled(&id) {
+        Ok(names) => json_response(StatusCode::OK, &names),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn get_skills_enabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.skills_enabled(&id) {
+        Ok(names) => json_response(StatusCode::OK, &names),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+async fn post_skill_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::SkillSetDisabledRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    match state
+        .registry
+        .set_skill_disabled(&id, &body.name, body.disabled)
+    {
+        Ok(()) => Response::new(Body::empty()),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST .../skills/config-disabled`: toggles a skill in
+/// `options.disabled_skills`, re-discovers, and announces both the
+/// config change (Go `announceConfigChanged`) and the new states.
+async fn post_skill_config_disabled(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::SkillSetDisabledRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.name.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "name is required");
+    }
+    match state
+        .registry
+        .set_skill_config_disabled(&id, &body.name, body.disabled)
+    {
+        Ok(states) => {
+            publish_config_changed(&state, &id);
+            publish_skills_event(&state, &id, &states);
+            Response::new(Body::empty())
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+// --- Git ----------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct GitBranchQuery {
+    #[serde(default)]
+    dir: String,
+}
+
+/// `GET .../git/branch`: the workspace's (or `dir`'s) current branch
+/// (Go `handleGetWorkspaceGitBranch`).
+async fn get_git_branch(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<GitBranchQuery>,
+) -> Response {
+    match state.registry.git_branch(&id, &q.dir) {
+        Ok(branch) => json_response(StatusCode::OK, &proto::GitBranchResponse { branch }),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+// --- Sessions, directories, file tracking -------------------------------
+
+/// `POST .../sessions/{sid}/directory`: moves one session to another
+/// directory (Go `handlePostWorkspaceSessionDirectory`), returning the
+/// updated session.
+async fn post_session_directory(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let body: proto::SessionDirectoryRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state
+        .registry
+        .set_session_directory(&id, &session_id, &body.directory)
+    {
+        Ok(session) => {
+            let (busy, attached) = state.registry.session_flags(&id, &session.id);
+            json_response(StatusCode::OK, &db_session_to_proto(&session, busy, attached))
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET .../sessions/{sid}/messages/user`: the session's prompt history,
+/// newest first (Go `ListUserMessages`).
+async fn list_session_user_messages(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state.registry.list_user_messages(&id, &session_id) {
+        Ok(rows) => {
+            let out: Vec<proto::Message> = rows.into_iter().map(db_message_to_proto).collect();
+            json_response(StatusCode::OK, &out)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET .../messages/user`: prompt history across the workspace's
+/// top-level sessions, newest first (Go `ListAllUserMessages`).
+async fn list_all_user_messages(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state.registry.list_all_user_messages(&id) {
+        Ok(rows) => {
+            let out: Vec<proto::Message> = rows.into_iter().map(db_message_to_proto).collect();
+            json_response(StatusCode::OK, &out)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET .../sessions/{sid}/filetracker/files`: files read in the session,
+/// absolute and newest first (Go `FileTrackerListReadFiles`).
+async fn list_session_file_tracker_files(
+    State(state): State<AppState>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state.registry.file_tracker_read_files(&id, &session_id) {
+        Ok(files) => json_response(StatusCode::OK, &files),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST .../filetracker/read`: records a file read for a session (Go
+/// `FileTrackerRecordRead`).
+async fn post_file_tracker_read(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::FileTrackerReadRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.session_id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "session_id is required");
+    }
+    if body.path.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "path is required");
+    }
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state
+        .registry
+        .file_tracker_record_read(&id, &body.session_id, &body.path)
+    {
+        Ok(()) => Response::new(Body::empty()),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FileTrackerLastReadQuery {
+    #[serde(default, rename = "session_id")]
+    session_id: String,
+    #[serde(default)]
+    path: String,
+}
+
+/// `GET .../filetracker/lastread`: when a file was last read in a session
+/// (Go `FileTrackerLastReadTime`; a zero `time.Time` when never read).
+async fn get_file_tracker_last_read(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<FileTrackerLastReadQuery>,
+) -> Response {
+    if state.registry.get(&id).is_err() {
+        return registry_err_response(RegistryError::NotFound);
+    }
+    match state
+        .registry
+        .file_tracker_last_read(&id, &q.session_id, &q.path)
+    {
+        Ok(timestamp) => json_response(StatusCode::OK, &timestamp),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+// --- Project lifecycle --------------------------------------------------
+
+/// `GET .../project/needs-init`: whether onboarding should offer to
+/// document the project (Go `handleGetWorkspaceProjectNeedsInit`).
+async fn get_project_needs_init(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.project_needs_initialization(&id) {
+        Ok(needs_init) => {
+            json_response(StatusCode::OK, &proto::ProjectNeedsInitResponse { needs_init })
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST .../project/init`: records that the project was initialized and
+/// announces the config change, as Go does.
+async fn post_project_init(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.mark_project_initialized(&id) {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET .../project/init-prompt`: the rendered initialization prompt (Go
+/// `handleGetWorkspaceProjectInitPrompt`).
+async fn get_project_init_prompt(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.initialize_prompt(&id) {
+        Ok(prompt) => json_response(StatusCode::OK, &proto::ProjectInitPromptResponse { prompt }),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+// --- Compact mode -------------------------------------------------------
+
+/// `POST .../config/compact`: applies `options.tui.compact_mode` (Go
+/// `handlePostWorkspaceConfigCompact`).
+async fn post_config_compact(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::ConfigCompactRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !valid_scope(body.scope) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid scope");
+    }
+    match state.registry.set_compact_mode(&id, body.enabled) {
+        Ok(()) => {
+            publish_config_changed(&state, &id);
+            Response::new(Body::empty())
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+// --- Worktrees ----------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct WorktreeQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    force: String,
+}
+
+/// `GET .../worktrees`: the repository's worktrees, reconciled with the
+/// persisted inventory (Go `handleGetWorkspaceWorktrees` over
+/// `worktree.Service.List`). When Git cannot be reached the stored
+/// inventory is returned instead, as in Go.
+async fn get_worktrees(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path.display().to_string(),
+        Err(e) => return registry_err_response(e),
+    };
+    let live = async {
+        let root = crush_supervisor::git::repo_root(&base).await?;
+        crush_supervisor::git::list_worktrees(&root).await
+    }
+    .await;
+    let entries = match live {
+        Ok(entries) => match sync_worktree_inventory(&state, &id, &entries) {
+            Ok(()) => entries,
+            // Go's `discover` fails the whole listing when the inventory
+            // sync fails, and `List` then answers from the stored rows.
+            Err(err) => match stored_worktrees(&state, &id, &base) {
+                Some(stored) => stored,
+                None => return registry_err_response(err),
+            },
+        },
+        Err(err) => match stored_worktrees(&state, &id, &base) {
+            Some(stored) => stored,
+            None => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err),
+        },
+    };
+    json_response(StatusCode::OK, &entries)
+}
+
+/// `POST .../worktrees`: creates a worktree for a branch name, recording
+/// it in the inventory (Go `handlePostWorkspaceWorktrees` over
+/// `worktree.Service.Create`).
+async fn post_worktrees(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let body: proto::WorktreeCreateRequest = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path.display().to_string(),
+        Err(e) => return registry_err_response(e),
+    };
+    if !crush_supervisor::git::valid_branch_name(&body.name) {
+        // Go's gitutil.ValidBranchName failure is an untyped error, so
+        // `handleError` maps it to 500 rather than 400.
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid branch name");
+    }
+    let outcome = async {
+        let root = crush_supervisor::git::repo_root(&base).await?;
+        for entry in crush_supervisor::git::list_worktrees(&root).await? {
+            if entry.branch == body.name {
+                return Err(format!(
+                    "branch {:?} already has a worktree at {}",
+                    body.name, entry.path
+                ));
+            }
+        }
+        let exists = crush_supervisor::git::branch_exists(&root, &body.name).await?;
+        let path = format!("{}/{}", crush_supervisor::git::default_worktree_dir(&root), body.name);
+        if std::path::Path::new(&path).exists() {
+            return Err(format!("worktree path {path:?} already exists"));
+        }
+        crush_supervisor::git::add_worktree(&root, &path, &body.name, !exists).await?;
+        Ok::<String, String>(path)
+    }
+    .await;
+    match outcome {
+        Ok(path) => {
+            let inventory = state.registry.with_db(&id, |db| {
+                db.insert_worktree(&crush_supervisor::git::clean_dir(&path), WORKTREE_STRATEGY)
+                    .map_err(|e| RegistryError::Db(e.to_string()))
+            });
+            if let Err(e) = inventory {
+                return registry_err_response(e);
+            }
+            json_response(
+                StatusCode::OK,
+                &proto::WorktreeCreateResponse { directory: path },
+            )
+        }
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+/// `DELETE .../worktrees?path=...&force=...`: removes a worktree and its
+/// inventory row (Go `handleDeleteWorkspaceWorktrees`).
+async fn delete_worktrees(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorktreeQuery>,
+) -> Response {
+    if q.path.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing worktree path");
+    }
+    let base = match state.registry.workspace_path(&id) {
+        Ok(path) => path.display().to_string(),
+        Err(e) => return registry_err_response(e),
+    };
+    let force = q.force == "true";
+    let outcome = async {
+        let root = crush_supervisor::git::repo_root(&base).await?;
+        crush_supervisor::git::remove_worktree(&root, &q.path, force).await
+    }
+    .await;
+    if let Err(message) = outcome {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &message);
+    }
+    match state.registry.with_db(&id, |db| {
+        db.delete_worktree(&crush_supervisor::git::clean_dir(&q.path))
+            .map_err(|e| RegistryError::Db(e.to_string()))
+    }) {
+        Ok(()) => Response::new(Body::empty()),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// Go `worktree.StrategyGit`.
+const WORKTREE_STRATEGY: &str = "git";
+
+/// Records every live worktree in the inventory and drops rows Git no
+/// longer reports (Go `worktree.service.sync`).
+fn sync_worktree_inventory(
+    state: &AppState,
+    workspace_id: &str,
+    entries: &[proto::Worktree],
+) -> Result<(), RegistryError> {
+    let cleaned: Vec<String> = entries
+        .iter()
+        .map(|entry| crush_supervisor::git::clean_dir(&entry.path))
+        .collect();
+    state.registry.with_db(workspace_id, |db| {
+        for directory in &cleaned {
+            db.insert_worktree(directory, WORKTREE_STRATEGY)
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+        }
+        for (directory, _) in db
+            .list_worktrees()
+            .map_err(|e| RegistryError::Db(e.to_string()))?
+        {
+            if cleaned.contains(&directory) {
+                continue;
+            }
+            db.delete_worktree(&directory)
+                .map_err(|e| RegistryError::Db(e.to_string()))?;
+        }
+        Ok(())
+    })
+}
+
+/// The stored worktree inventory as wire entries, or `None` when the
+/// workspace has no inventory rows (Go `worktree.Service.List`'s Git
+/// fallback arm).
+fn stored_worktrees(
+    state: &AppState,
+    workspace_id: &str,
+    workspace_dir: &str,
+) -> Option<Vec<proto::Worktree>> {
+    let rows = state
+        .registry
+        .with_db(workspace_id, |db| {
+            db.list_worktrees()
+                .map_err(|e| RegistryError::Db(e.to_string()))
+        })
+        .ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let base = crush_supervisor::git::clean_dir(workspace_dir);
+    Some(
+        rows.into_iter()
+            .map(|(directory, _)| proto::Worktree {
+                main: directory == base,
+                path: directory,
+                ..proto::Worktree::default()
+            })
+            .collect(),
+    )
+}
+
+/// Publishes the workspace's skill states after a rediscovery.
+fn publish_skills_event(state: &AppState, workspace_id: &str, states: &[proto::SkillState]) {
+    state.broker.publish(
+        workspace_id,
+        events::payload_type::SKILLS_EVENT,
+        events::event_type::UPDATED,
+        events::skills_event_payload(states),
+    );
+}
+
 async fn handle_health(State(state): State<AppState>) -> Response {
     if state.closing() {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, ERR_SHUTTING_DOWN);
@@ -3522,11 +4149,25 @@ fn publish_config_changed_broker(broker: &Broker, workspace_id: &str) {
 }
 
 /// Wires the registry's background config reloads to publish
-/// `config_changed` on the server's event broker.
+/// `config_changed` on the server's event broker, followed by a
+/// `skills_event` carrying the states the reload's rediscovery produced
+/// (Go announces config changes and publishes skill discovery results).
 fn attach_config_changed(registry: &Registry, broker: &Broker) {
     let broker = broker.clone();
+    // One clone registers the callback, the other is moved into it: the
+    // receiver cannot also be the value the closure captures.
+    let callback_registry = registry.clone();
     registry.set_config_changed_callback(move |workspace_id| {
         publish_config_changed_broker(&broker, workspace_id);
+        if let Ok(snapshot) = callback_registry.skills_snapshot(workspace_id) {
+            let states = snapshot.proto_states();
+            broker.publish(
+                workspace_id,
+                events::payload_type::SKILLS_EVENT,
+                events::event_type::UPDATED,
+                events::skills_event_payload(&states),
+            );
+        }
     });
 }
 

@@ -59,6 +59,9 @@ tasks:
       - supervisor/Cargo.toml
       - Cargo.toml
       - Cargo.lock
+      # Embedded into the Rust binary via include_str! (the
+      # initialize-prompt port keeps Go's template authoritative).
+      - internal/agent/templates/*.tpl
     generates:
       - dist/crush-supervisor
 

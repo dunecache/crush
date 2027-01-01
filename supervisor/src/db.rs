@@ -1049,6 +1049,187 @@ impl Db {
         Ok(out)
     }
 
+    /// A session's user-role messages, newest first, capped at 200 —
+    /// Go `ListUserMessagesBySession`, which backs prompt history.
+    pub fn list_user_messages(&self, session_id: &str) -> Result<Vec<Message>, DbError> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 200"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Message::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// User-role messages across the workspace's top-level sessions,
+    /// newest first, capped at 200 — Go `ListAllUserMessages`. Child
+    /// sessions are excluded: a subagent's task prompt is a user
+    /// message too, but the user never typed it.
+    pub fn list_all_user_messages(&self) -> Result<Vec<Message>, DbError> {
+        let columns = MESSAGE_COLUMNS
+            .split(", ")
+            .map(|column| format!("m.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {columns} FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.role = 'user' AND s.parent_session_id IS NULL ORDER BY m.created_at DESC LIMIT 200"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Message::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Records (or refreshes) a file read for a session, matching Go
+    /// `RecordFileRead`'s upsert on `(path, session_id)`.
+    pub fn record_file_read(&self, session_id: &str, path: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO read_files (session_id, path, read_at) VALUES (?, ?, strftime('%s', 'now')) ON CONFLICT(path, session_id) DO UPDATE SET read_at = excluded.read_at",
+            params![session_id, path],
+        )?;
+        Ok(())
+    }
+
+    /// The read timestamp (unix seconds) of `path` in `session_id`, or
+    /// `None` when it was never read — Go `GetFileRead`.
+    pub fn file_read_at(&self, session_id: &str, path: &str) -> Result<Option<i64>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT read_at FROM read_files WHERE session_id = ? AND path = ? LIMIT 1")?;
+        let mut rows = stmt.query(params![session_id, path])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every file read in a session, newest first — Go
+    /// `ListSessionReadFiles` (`(path, read_at)` pairs).
+    pub fn list_session_read_files(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, i64)>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, read_at FROM read_files WHERE session_id = ? ORDER BY read_at DESC",
+        )?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    /// Moves one session to another directory — Go
+    /// `Sessions.SetDirectory`. Returns the updated row.
+    pub fn set_session_directory(
+        &self,
+        session_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Session, DbError> {
+        let sql = format!(
+            "UPDATE sessions SET directory = ?, updated_at = strftime('%s', 'now') WHERE id = ? RETURNING {SESSION_COLUMNS}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let result = stmt.query_row(params![directory, session_id], Session::from_row);
+        match result {
+            Ok(s) => Ok(s),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(DbError::Message(format!("session not found: {session_id}")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Repository-scoped skill names the user disabled — Go
+    /// `ListSkillsDisabled`.
+    pub fn list_skills_disabled(&self) -> Result<Vec<String>, DbError> {
+        self.list_names("disabled_skills")
+    }
+
+    /// Repository-scoped skills the user enabled over a config disable —
+    /// Go `ListSkillsEnabled`.
+    pub fn list_skills_enabled(&self) -> Result<Vec<String>, DbError> {
+        self.list_names("enabled_skills")
+    }
+
+    /// Adds (`disabled = true`) or removes a repository-scoped skill
+    /// override — Go `InsertSkillsDisabled`/`DeleteSkillsDisabled`.
+    pub fn set_skill_disabled_row(&self, name: &str, disabled: bool) -> Result<(), DbError> {
+        self.set_name_row("disabled_skills", name, disabled)
+    }
+
+    /// Adds or removes a repository-scoped enabled override — Go
+    /// `InsertSkillsEnabled`/`DeleteSkillsEnabled`.
+    pub fn set_skill_enabled_row(&self, name: &str, enabled: bool) -> Result<(), DbError> {
+        self.set_name_row("enabled_skills", name, enabled)
+    }
+
+    fn list_names(&self, table: &str) -> Result<Vec<String>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT name FROM {table} ORDER BY name"))?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get(0)?);
+        }
+        Ok(out)
+    }
+
+    fn set_name_row(&self, table: &str, name: &str, insert: bool) -> Result<(), DbError> {
+        if insert {
+            self.conn.execute(
+                &format!("INSERT OR IGNORE INTO {table} (name) VALUES (?)"),
+                params![name],
+            )?;
+        } else {
+            self.conn.execute(
+                &format!("DELETE FROM {table} WHERE name = ?"),
+                params![name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The worktree inventory rows (`directory`, `strategy`), oldest
+    /// first — Go `ListWorktrees`/`ListWorktreeDirs`.
+    pub fn list_worktrees(&self) -> Result<Vec<(String, String)>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT directory, strategy FROM worktrees ORDER BY created_at ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    /// Records a worktree in the inventory — Go `InsertWorktree`.
+    pub fn insert_worktree(&self, directory: &str, strategy: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO worktrees (directory, strategy, created_at, updated_at) VALUES (?, ?, strftime('%s', 'now'), strftime('%s', 'now')) ON CONFLICT(directory) DO UPDATE SET strategy = excluded.strategy, updated_at = excluded.updated_at",
+            params![directory, strategy],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a worktree inventory row — Go `DeleteWorktree`.
+    pub fn delete_worktree(&self, directory: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM worktrees WHERE directory = ?",
+            params![directory],
+        )?;
+        Ok(())
+    }
+
     pub fn pragma(&self, name: &str) -> Result<Value, DbError> {
         let mut stmt = self.conn.prepare(&format!("PRAGMA {name}"))?;
         let v = stmt.query_row([], |r| r.get::<_, Value>(0))?;

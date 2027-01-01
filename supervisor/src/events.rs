@@ -30,6 +30,9 @@ pub mod payload_type {
     pub const AGENT_EVENT: &str = "agent_event";
     pub const RUN_COMPLETE: &str = "run_complete";
     pub const HOST_THEME: &str = "host_theme";
+    /// Skill discovery results (Go `pubsub.PayloadTypeSkillsEvent`):
+    /// inner payload is `proto.SkillsEvent` (`{"states": [...]}`).
+    pub const SKILLS_EVENT: &str = "skills_event";
     pub const CLIENT_SESSION: &str = "client_session";
 }
 
@@ -159,6 +162,14 @@ impl ConfigChanged {
     pub fn as_value(&self) -> Value {
         serde_json::json!({ "workspace_id": self.workspace_id })
     }
+}
+
+/// The published skill discovery states, mirroring Go
+/// `proto.SkillsEvent` (`{"states": [{"name","path","state","error"}]}`).
+/// Sent after a rediscovery so clients refresh their skills menu without
+/// re-reading the workspace snapshot.
+pub fn skills_event_payload(states: &[crate::proto::SkillState]) -> Value {
+    serde_json::json!({ "states": states })
 }
 
 #[cfg(test)]

@@ -738,6 +738,156 @@ pub struct SkillState {
     pub error: String,
 }
 
+/// A visible skill for frontend display. Mirrors Go `proto.SkillInfo`
+/// (itself `skills.CatalogEntry`): `id` is the `SKILL.md` path (a
+/// `crush://skills/...` URI for builtins), `label` is Go's
+/// `<source>:<dirname>` display string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub label: String,
+    pub source: String,
+    pub user_invocable: bool,
+}
+
+impl From<crate::skills::CatalogEntry> for SkillInfo {
+    fn from(entry: crate::skills::CatalogEntry) -> Self {
+        SkillInfo {
+            id: entry.id,
+            name: entry.name,
+            description: entry.description,
+            label: entry.label,
+            source: entry.source.as_str().to_string(),
+            user_invocable: entry.user_invocable,
+        }
+    }
+}
+
+/// Body of `POST .../skills/read`. Mirrors Go `proto.ReadSkillRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSkillRequest {
+    #[serde(default)]
+    pub skill_id: String,
+}
+
+/// Metadata returned with a skill's content. Mirrors Go
+/// `proto.SkillReadResult`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadResult {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub builtin: bool,
+}
+
+/// Response of `POST .../skills/read`. Go's `Content []byte` marshals
+/// as a base64 string, so the wire field is a string here too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSkillResponse {
+    pub content: String,
+    pub result: SkillReadResult,
+}
+
+/// Body of the repository-scoped and config-scoped skill toggles.
+/// Mirrors Go `proto.SkillSetDisabledRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetDisabledRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// Response of `GET .../git/branch`. Mirrors Go
+/// `proto.GitBranchResponse`; `branch` is empty outside a repository or
+/// on a detached HEAD.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchResponse {
+    #[serde(default)]
+    pub branch: String,
+}
+
+/// Response of `GET .../project/needs-init`. Mirrors Go
+/// `proto.ProjectNeedsInitResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectNeedsInitResponse {
+    pub needs_init: bool,
+}
+
+/// Response of `GET .../project/init-prompt`. Mirrors Go
+/// `proto.ProjectInitPromptResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInitPromptResponse {
+    pub prompt: String,
+}
+
+/// Body of `POST .../sessions/{sid}/directory`. Mirrors Go
+/// `proto.SessionDirectoryRequest`; an empty `directory` moves the
+/// session back to the workspace base directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDirectoryRequest {
+    #[serde(default)]
+    pub directory: String,
+}
+
+/// Body of `POST .../config/compact`. Mirrors Go
+/// `proto.ConfigCompactRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigCompactRequest {
+    #[serde(default)]
+    pub scope: i64,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Body of `POST .../filetracker/read`. Mirrors Go
+/// `proto.FileTrackerReadRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrackerReadRequest {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+/// One entry of a repository's worktree list. Mirrors Go
+/// `proto.Worktree`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub head: String,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub bare: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub prunable: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub main: bool,
+}
+
+/// Body of `POST .../worktrees`. Mirrors Go
+/// `proto.WorktreeCreateRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreateRequest {
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Response of `POST .../worktrees`. Mirrors Go
+/// `proto.WorktreeCreateResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreateResponse {
+    pub directory: String,
+}
+
 // --- AgentDef (config.Agent public JSON fields) ------------------------------
 
 /// One agent definition, mirroring the public JSON fields of Go
