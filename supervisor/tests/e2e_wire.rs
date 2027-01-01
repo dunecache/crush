@@ -543,19 +543,29 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
     assert_eq!(status, 200, "get theme: {body}");
     assert_eq!(json(&body), set, "read-back equals the set state: {body}");
 
-    // Setting the same theme is a no-op that publishes nothing.
+    // The event stream carried exactly one frame.
+    let pending = drain_for(&mut sse, Duration::from_millis(200));
+    assert!(
+        !pending.contains("host_theme"),
+        "one frame, not several: {pending:?}"
+    );
+
+    // Setting the *same* theme is a no-op: `Equal` compares the stored maps
+    // including the keys this build does not know, so the repeat has to
+    // carry them too.
     let (status, body) = http(
         &server,
         "POST",
         &base,
         Some(
             r##"{"theme":{"name":"t","base":"gruvbox-dark","transparent":true,
-                "palette":{"primary":"#ff8800","bg_base":"pepper"},
-                "syntax":{"keyword":"12"}}}"##,
+                "palette":{"primary":"#ff8800","bg_base":"pepper","not_a_field":"#000000"},
+                "syntax":{"keyword":"12","not_a_token":"#fff"}}}"##,
         ),
     )
     .expect("re-set theme");
     assert_eq!(status, 200, "re-set theme: {body}");
+    assert_eq!(json(&body), set, "the no-op echoes the stored state: {body}");
     let drained = drain_for(&mut sse, Duration::from_millis(300));
     assert!(
         !drained.contains("host_theme"),
