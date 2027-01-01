@@ -42,6 +42,11 @@ struct ParityEntry {
 struct ParityCanon {
     resolved_paths: Vec<String>,
     states: Vec<ParityState>,
+    /// Pins the *rule* (states ascend by lowercased raw path) rather than
+    /// the permutation it produces, which depends on whether the fixture
+    /// root starts with `/` or a drive letter. See the Go test's doc
+    /// comment; the arrays are emitted sorted by normalized path.
+    states_sorted_ascending: bool,
     all: Vec<ParitySkill>,
     active: Vec<String>,
     catalog: Vec<ParityEntry>,
@@ -95,22 +100,31 @@ fn rust_skills_discovery_matches_the_go_parity_golden() {
         &discovery.working_dir,
     );
 
+    let states_ascending = discovery
+        .states
+        .windows(2)
+        .all(|pair| pair[0].path.to_lowercase() <= pair[1].path.to_lowercase());
+    let mut states: Vec<ParityState> = discovery
+        .states
+        .iter()
+        .map(|state| ParityState {
+            name: state.name.clone(),
+            path: normalize(&root, &state.path),
+            state: state.state,
+            error: state.error.clone(),
+        })
+        .collect();
+    // Emitted in normalized-path order so one golden serves every host.
+    states.sort_by(|a, b| a.path.cmp(&b.path));
+
     let canon = ParityCanon {
+        states_sorted_ascending: states_ascending,
         resolved_paths: discovery
             .resolved_paths
             .iter()
             .map(|p| normalize(&root, p))
             .collect(),
-        states: discovery
-            .states
-            .iter()
-            .map(|state| ParityState {
-                name: state.name.clone(),
-                path: normalize(&root, &state.path),
-                state: state.state,
-                error: state.error.clone(),
-            })
-            .collect(),
+        states,
         all: discovery
             .all
             .iter()

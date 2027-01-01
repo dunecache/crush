@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -48,12 +49,23 @@ type parityEntry struct {
 	UserInvocable bool   `json:"user_invocable"`
 }
 
+// parityCanon is the comparable projection of one discovery run.
+//
+// States are emitted sorted by their normalized path and accompanied by
+// `states_sorted_ascending`, rather than compared in their native order:
+// the implementation orders states by the lowercased *raw* path, and
+// builtins (`crush://...`) sort against discovered skills (`<absolute
+// path>`) by that prefix. A POSIX root begins with `/`, which sorts
+// before `c`; a Windows drive letter begins with a letter, which sorts
+// after it. The permutation is therefore host-dependent while the rule
+// is not, so the fixture pins the rule.
 type parityCanon struct {
-	ResolvedPaths []string      `json:"resolved_paths"`
-	States        []parityState `json:"states"`
-	All           []paritySkill `json:"all"`
-	Active        []string      `json:"active"`
-	Catalog       []parityEntry `json:"catalog"`
+	ResolvedPaths         []string      `json:"resolved_paths"`
+	States                []parityState `json:"states"`
+	StatesSortedAscending bool          `json:"states_sorted_ascending"`
+	All                   []paritySkill `json:"all"`
+	Active                []string      `json:"active"`
+	Catalog               []parityEntry `json:"catalog"`
 }
 
 // normalize replaces the absolute fixture root with `<root>` so the
@@ -94,15 +106,19 @@ func TestParitySkillsCanonical(t *testing.T) {
 		WorkingDir:     filepath.Join(root, "project"),
 	}
 	allSkills, activeSkills, states := DiscoverFromConfig(cfg)
+	statesAscending := sort.SliceIsSorted(states, func(i, j int) bool {
+		return strings.ToLower(states[i].Path) < strings.ToLower(states[j].Path)
+	})
 	paths := cfg.ResolvePaths()
 	entries := Catalog(activeSkills, paths, cfg.WorkingDir)
 
 	canon := parityCanon{
-		ResolvedPaths: make([]string, 0, len(paths)),
-		States:        make([]parityState, 0, len(states)),
-		All:           make([]paritySkill, 0, len(allSkills)),
-		Active:        make([]string, 0, len(activeSkills)),
-		Catalog:       make([]parityEntry, 0, len(entries)),
+		StatesSortedAscending: statesAscending,
+		ResolvedPaths:         make([]string, 0, len(paths)),
+		States:                make([]parityState, 0, len(states)),
+		All:                   make([]paritySkill, 0, len(allSkills)),
+		Active:                make([]string, 0, len(activeSkills)),
+		Catalog:               make([]parityEntry, 0, len(entries)),
 	}
 	for _, p := range paths {
 		canon.ResolvedPaths = append(canon.ResolvedPaths, parityNormalize(root, p))
@@ -141,6 +157,9 @@ func TestParitySkillsCanonical(t *testing.T) {
 			UserInvocable: entry.UserInvocable,
 		})
 	}
+
+	// Emitted in normalized-path order so one golden serves every host.
+	sort.Slice(canon.States, func(i, j int) bool { return canon.States[i].Path < canon.States[j].Path })
 
 	got, err := json.MarshalIndent(canon, "", "  ")
 	if err != nil {

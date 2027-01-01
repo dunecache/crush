@@ -59,6 +59,7 @@
       "error": ""
     }
   ],
+  "states_sorted_ascending": true,
   "all": [
     {
       "name": "crush-config",
