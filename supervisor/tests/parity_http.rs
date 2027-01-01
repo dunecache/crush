@@ -1313,6 +1313,17 @@ fn render(value: &Value) -> String {
     }
 }
 
+/// Renders a whole array on one line, for the length-mismatch report.
+fn render_list(items: &[Value]) -> String {
+    let parts: Vec<String> = items.iter().map(render).collect();
+    let text = format!("[{}]", parts.join(", "));
+    if text.chars().count() > 1200 {
+        let head: String = text.chars().take(1200).collect();
+        return format!("{head}… ({} chars)", text.chars().count());
+    }
+    text
+}
+
 fn diff_value(
     pointer: &str,
     go: &Value,
@@ -1372,6 +1383,16 @@ fn diff_value(
                         render(item)
                     ));
                 }
+                // Both lists in full: a shorter list says what is missing,
+                // not whether the other side grew, shrank, or reordered.
+                out.push(format!(
+                    "{pointer}: go = {}",
+                    render_list(go_items)
+                ));
+                out.push(format!(
+                    "{pointer}: rust = {}",
+                    render_list(rust_items)
+                ));
             }
             for index in 0..go_items.len().min(rust_items.len()) {
                 let child = format!("{pointer}/{index}");
