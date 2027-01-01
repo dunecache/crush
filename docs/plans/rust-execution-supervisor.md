@@ -1163,6 +1163,19 @@ supervisor inside the e2e harness (one binary, two servers, one client) is
 the next step if wire-level differential evidence is required; it needs a
 `CRUSH_SUPERVISOR=go` build step the workflow does not have.
 
+**Known flakes.** One pre-existing lib test is timing-sensitive:
+`workspace::tests::config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops`
+failed once on a tree that was later green twice, with `left: None,
+right: Some("v2")` — the config watcher had not observed the last-good
+snapshot yet when the assertion ran. It exercises the watch path this
+slice did not touch, it is unrelated to the migrated routes, and a re-run
+was green; it is recorded here rather than fixed, because changing a
+watcher's timing to satisfy a test is exactly the kind of "fix" that
+hides a real race. The `build` workflow separately had three consecutive
+runs where the informational benchmark step was cancelled by the runner
+and took the downstream `go test` step with it; the suite now runs before
+that step, so the gating evidence no longer depends on it.
+
 **Coverage gaps.** `e2e_wire.rs` now covers the migrated read routes but
 not `POST .../config/compact` or `POST .../sessions/{sid}/directory` end to
 end (both mutation routes; unit-tested only). No differential run compares
