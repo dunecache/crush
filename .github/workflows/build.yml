@@ -33,6 +33,14 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: ./scripts/check-build-tags.sh
         shell: bash
+      # `go test` compiles every package, so a separate `go build ./...`
+      # would only repeat the same work. It runs before the benchmark on
+      # purpose: the benchmark is informational (continue-on-error), but a
+      # step that the runner cancels -- a reclaimed runner, a step killed
+      # from outside -- ends the job and skips whatever follows it, so the
+      # gating test step must not sit downstream of a step we do not gate
+      # on.
+      - run: go test -race -failfast ./...
       # Build benchmark: package counts, cold build time, and binary
       # sizes for this PR against its base. Informational only — runner
       # timings vary, so the step is continue-on-error and never gates
@@ -60,6 +68,3 @@ jobs:
           path: benchmark-results.md
           if-no-files-found: ignore
           retention-days: 7
-      # `go test` compiles every package, so a separate `go build ./...`
-      # would only repeat the same work.
-      - run: go test -race -failfast ./...
