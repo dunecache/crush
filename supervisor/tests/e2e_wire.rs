@@ -1209,9 +1209,16 @@ fn workspace_config_provider_key_openai_oauth_removes_api_key_keeps_chatgpt_mode
         entry.get("api_key").is_none(),
         "openai oauth removes prior api_key: {cfg}"
     );
+    // The wire carries Go's catwalk model structs, whose `reasoning` and
+    // `capabilities` always serialize (see `workspace::wire_config`), so
+    // the seeded id comes back inside a full model object.
     assert_eq!(
         entry["chatgpt_models"],
-        serde_json::json!([{"id": "gpt-cx"}]),
+        serde_json::json!([{
+            "id": "gpt-cx",
+            "reasoning": {"thinking": ""},
+            "capabilities": {"vision": false, "audio": false},
+        }]),
         "Go token branch does not remove chatgpt_models (store.go:675-681): {cfg}"
     );
 
