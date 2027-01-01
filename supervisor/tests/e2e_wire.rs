@@ -7394,7 +7394,7 @@ fn read_routes_require_the_tcp_token_on_tcp_listeners() {
     // (`AppState::with_tcp_token`). The new read routes sit behind the
     // same middleware as the original ones, so an unauthenticated
     // request must be refused before any handler runs.
-    let mut server = TcpServer::spawn_with_token("read-route-token");
+    let server = TcpServer::spawn_with_token("read-route-token");
     let (status, body) = http_tcp_headers(
         server.addr,
         "GET",
