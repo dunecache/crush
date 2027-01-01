@@ -478,7 +478,6 @@ impl Workspace {
             out.permission_mode = crate::gate::PermissionMode::default().as_str().to_string();
         }
         out.client_id.clear();
-        out.agents = None;
         let snapshot_nonempty = match self.config.as_value() {
             Value::Object(map) => !map.is_empty(),
             Value::Null => false,
@@ -487,6 +486,19 @@ impl Workspace {
         if out.config.is_some() || snapshot_nonempty {
             out.config = Some(self.config.as_value().clone());
         }
+        out
+    }
+
+    /// The wire view: [`Workspace::to_proto`] without the agent snapshot.
+    ///
+    /// Go never puts agents on the wire — its config carries them
+    /// internally and the client's `agents` field is ignored — while Rust
+    /// keeps them in the create proto because `Config.Agents` is
+    /// `json:"-"`. Responses therefore use this view; the internal one
+    /// stays intact for discovery.
+    pub fn to_wire(&self) -> proto::Workspace {
+        let mut out = self.to_proto();
+        out.agents = None;
         out
     }
 }
@@ -1471,10 +1483,19 @@ impl Registry {
         }
     }
 
+    /// Returns one workspace's wire view (no agent snapshot).
+    pub fn get_wire(&self, id: &str) -> Result<proto::Workspace, RegistryError> {
+        let inner = self.lock();
+        match inner.workspaces.get(id) {
+            Some(ws) => Ok(ws.to_wire()),
+            None => Err(RegistryError::NotFound),
+        }
+    }
+
     /// Returns every live workspace's proto view.
     pub fn list(&self) -> Vec<proto::Workspace> {
         let inner = self.lock();
-        inner.workspaces.values().map(Workspace::to_proto).collect()
+        inner.workspaces.values().map(Workspace::to_wire).collect()
     }
 
     /// Deletes workspace `id` on behalf of `client_id`, mirroring

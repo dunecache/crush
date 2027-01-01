@@ -540,7 +540,14 @@ fn workspace_create_get_and_first_wins_duplicate() {
     assert_eq!(status, 200, "create workspace: {ws}");
     let ws_id = ws["id"].as_str().expect("ws id").to_string();
     assert!(!ws_id.is_empty());
-    assert_eq!(ws["agents"]["coder"]["id"], "coder", "agents echoed: {ws}");
+    // Go's `workspaceToProto` never puts the agent snapshot on the wire
+    // (the client's `agents` field is ignored there); the create response
+    // matching it is what the Go/Rust differential compares. Rust keeps
+    // the snapshot internally for discovery.
+    assert!(
+        ws.get("agents").is_none(),
+        "create response must not echo the agent snapshot: {ws}"
+    );
 
     let get_path = format!("/v1/workspaces/{ws_id}");
     let (status, body) = http(&server, "GET", &get_path, None).expect("get ws");

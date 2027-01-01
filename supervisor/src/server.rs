@@ -1504,16 +1504,27 @@ async fn create_workspace(State(state): State<AppState>, req: Request) -> Respon
         Err(r) => return r,
     };
     match state.registry.create(args) {
-        Ok(ws) => json_response(StatusCode::OK, &ws),
+        // The response is the wire view: no agent snapshot, matching Go.
+        Ok(ws) => json_response(StatusCode::OK, &wire_workspace(&state, &ws)),
         Err(e) => registry_err_response(e),
     }
 }
 
 async fn get_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.registry.get(&id) {
-        Ok(ws) => json_response(StatusCode::OK, &ws),
+        Ok(ws) => json_response(StatusCode::OK, &wire_workspace(&state, &ws)),
         Err(e) => registry_err_response(e),
     }
+}
+
+/// Re-reads a workspace through the registry to get its wire view, so a
+/// response never carries the create request's agent snapshot.
+fn wire_workspace(state: &AppState, ws: &proto::Workspace) -> proto::Workspace {
+    state.registry.get_wire(&ws.id).unwrap_or_else(|_| {
+        let mut fallback = ws.clone();
+        fallback.agents = None;
+        fallback
+    })
 }
 
 async fn delete_workspace(

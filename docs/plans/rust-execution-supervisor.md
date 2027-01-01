@@ -1110,6 +1110,126 @@ by the runner on three consecutive runs and, being upstream, took the test
 step with it. A step nobody gates on must not decide whether the suite
 runs.
 
+### Differential execution over HTTP (PR #134)
+
+The standing caveat in this document — *the Go column of every wire
+assertion is source-reviewed, not executed* — is closed. Both servers are
+now started by the same harness and sent the same requests, and what comes
+back is compared.
+
+`supervisor/tests/parity_http.rs` (test targets `parity_http`) launches
+`crush server --host tcp://… --data-dir …` twice from **one command line**,
+varying only the production switch `CRUSH_SUPERVISOR=go|rust`; in `rust`
+mode the launcher execs `CARGO_BIN_EXE_crush-supervisor`, so the process
+under test is the one a user runs, reached the way a user reaches it. The
+Go executable comes from `CRUSH_SUPERVISOR_GO_BIN`; `CRUSH_DIFF_REQUIRE=1`
+makes a missing binary a failure instead of a skip.
+
+Both runs use the **same absolute fixture path**, sequentially, wiping the
+tree in between — workspace data directories, session directories and
+worktree paths are derived from that path, so they are compared rather
+than masked. Both load the same provider fixture from `CRUSH_GLOBAL_CONFIG`
+(one custom provider plus the model selection pointing at it), so the
+config payloads are identical input rather than two catalogs.
+
+Commands (workflow `.github/workflows/supervisor.yml`, job `supervisor`,
+steps 12 and 13):
+
+```
+go build -trimpath -o "$RUNNER_TEMP/crush-reference" .
+CRUSH_SUPERVISOR_GO_BIN=$RUNNER_TEMP/crush-reference CRUSH_DIFF_REQUIRE=1 \
+  cargo test --locked --manifest-path supervisor/Cargo.toml \
+    --test parity_http -- --nocapture --test-threads=1
+```
+
+**What is compared.** Method, target, request body, status, content type,
+behaviorally significant response headers, the body structurally (missing
+vs `null` vs `""` vs `[]` vs `{}`), and the state later requests observe in
+the same script. Four tests: `differential_http_parity` (62 exchanges
+across the migrated surface), `differential_http_auth_parity` (4 exchanges
+with a TCP token), `differential_graceful_shutdown` (idle shutdown status
+and exit) and `differential_startup_refusal` (an invalid `--host` must end
+the process).
+
+**Coverage** (each path exercised on both servers, 62 exchanges):
+`/v1/health`, `/v1/version`, an unrouted path, a known path with a wrong
+method, `/v1/control` (unknown command), `/v1/workspaces` (list empty,
+create, create with a wrong-shaped body, list, delete without a client,
+delete, get after delete), `GET`/unknown/bad-UUID workspace, sessions
+(create, list, get, update, unknown, history, messages, user messages),
+skills (`/skills`, `read` builtin/unknown/traversal, `disabled`, `enabled`,
+`config-disabled` and the listing after disabling), git (`/git/branch` for
+the repo, a `?dir=` subdirectory and a non-repo), worktrees (list, create,
+duplicate create, invalid name, delete with `force`), project
+(`needs-init`, `init-prompt`, `init`, `needs-init` again), filetracker
+(`read`, `read` with an empty path, `lastread`, `sessions/{sid}/filetracker/files`),
+config (`get`, `set`, `get`, `remove`, `compact`, `set` with an out-of-range
+scope), host context (get, set, get), current session (with and without
+`client_id`), permissions mode, and the `client_id` rejection paths.
+
+**Normalization rules** — each one names what it rewrites and why it
+cannot hide a defect:
+
+| Rule | Rewrites | Why it is safe |
+| --- | --- | --- |
+| Resource ids | generated UUIDs → `<ws1>`, `<session1>`, … | Bound by *correspondence*: the token is attached when the script reads the id out of the create response, so the same resource is the same token on both sides. A wrong id still fails the comparison; ids are never removed. |
+| Timestamps | values of `created_at`, `updated_at`, `expires_at`, `accessed_at`, `time`, `timestamp` | Wall-clock values from two runs minutes apart cannot agree. Presence and type are still compared; nothing else about the field is masked. |
+| Build identity | values of `version`, `commit`, `build_id`, `go_version` | These name the binary, and the two binaries are supposed to differ. `/v1/version` is still compared for its key set, `platform`, and its documented divergence. |
+| Numbers | compared by numeric value, not by spelling | Go's encoder writes `float64(0)` as `0` and Rust's as `0.0`. Requiring textual identity would demand Rust reproduce Go's float formatting rather than its numbers; field types stay pinned by the shared proto tests. |
+
+Nothing else is normalized: counts, ordering, empty vs absent, error text,
+nulls, booleans and configuration values are compared verbatim, and a mask
+whose divergence stops diverging fails the suite.
+
+**Documented divergences pinned by the suite** (each re-asserted, so none
+can rot into a silent exclusion):
+
+1. `/v1/version` carries an additive `supervisor` object in Rust that Go
+   omits (recorded since #132).
+2. The bearer token is a supervisor feature with no Go counterpart: with
+   `CRUSH_SUPERVISOR_TOKEN` set, Go serves unauthenticated where the
+   supervisor answers 401 (three cases).
+3. Empty filetracker path: Go records it and answers 200, the supervisor
+   rejects it with 400 (divergence 1 below).
+4. Unknown session: Go answers **500** with the raw `sql: no rows in
+   result set`; the supervisor answers 404. The Go behaviour is a defect —
+   a leaked internal error and the wrong status — and is recorded, not
+   reproduced. **Approval for this divergence is requested.**
+5. Out-of-range config scope (`scope: 9`): Go accepts it with 200, the
+   supervisor rejects it with 400 `invalid scope`. Recorded, not
+   reproduced. **Approval requested.**
+
+**Results.** First full run on this branch
+(`53173505374`, head `7c4f973`): `differential_graceful_shutdown` and
+`differential_startup_refusal` passed; the comparison reported 19 of 62
+exchanges differing, clustering into three Rust defects (all fixed in
+`49a0529`, the run after) and the two Go-side divergences above.
+`differential_http_auth_parity` reported exactly the three pinned
+token divergences.
+
+| Finding from the differential | Class | Status |
+| --- | --- | --- |
+| Unrouted path answered `501` instead of Go's `404 page not found` | Rust defect | Fixed; `unknown_route_answers_404_text` |
+| Known path, wrong method answered `501` instead of Go's `405 Method Not Allowed` | Rust defect | Fixed; `wrong_method_answers_405_text` |
+| `GET workspace` echoed `client_id` and `agents`, omitted `permission_mode` | Rust defect | Fixed; responses use `to_wire` (no agent snapshot) and `to_proto` reports the enforced mode, mirroring Go's `workspaceToProto`. `workspace_create_get_and_first_wins_duplicate` and the two `subagent` tests are updated with it: the first was asserting the echoed snapshot, the others need the internal one. |
+| Missing `client_id` answered "invalid client_id" instead of "client_id is required" | Rust defect | Fixed; `require_client_id` mirrors Go's `requireClientID` |
+| `config.mcp`, `config.recent_models` serialized as `{}` where Go omits them | Rust defect | **Open** — every workspace/config payload in the run reports it |
+| Model defaults (`capabilities`, `reasoning`) filled by Go's enrichment, absent in Rust | Rust defect | **Open** |
+| `options.skills_paths` 12 entries in Go vs 8 in Rust; `options.agents_paths` 3 vs 2 | Rust defect | **Open** — default-directory discovery differs |
+| `GET /skills` after disabling a skill lists 3 in Go, 2 in Rust | Rust defect | **Open** — Go keeps the disabled entry in the listing |
+| `project/needs-init` true in Go, false in Rust for a freshly created workspace | Rust defect | **Open** |
+| Session payload omits `directory` in Rust | Rust defect | **Open** |
+| `config/remove` of `options.debug` sticks in Rust, Go still reports it | Go behaviour | **Open** — recorded, needs triage |
+
+The open rows are the work queue for the next increment: the suite stays
+red until each is either fixed in Rust or recorded above as a divergence
+with a Go-side justification, so the failure cannot be mistaken for noise.
+
+**Limitations.** Requests are one-shot (`Connection: close`); the SSE
+stream, run/turn endpoints and the 501 stubs for unmigrated routes are not
+compared. Only Linux runs the suite. Goldens remain an extra baseline and
+are not regenerated by this test.
+
 **Behavior ledger.**
 
 | Behavior | Evidence | Where |
@@ -1124,16 +1244,16 @@ runs.
 | Deterministic catalog/state ordering | Differentially verified | both sides sort; golden pins the result |
 | Branch-name validation rules | Differentially verified | `gitutil_rules.golden.json` (27 names) |
 | Default worktree directory for clean roots | Differentially verified | same golden (3 roots) |
-| `GET /skills` wire shape (ids, labels, sources, `user_invocable`) | Rust tested + source-reviewed | `read_skills_*` wire tests; Go handler read |
-| `POST /skills/read` base64 content, metadata, 400/404/500 arms | Rust tested + source-reviewed | `read_skill_content_returns_base64_and_go_metadata` |
-| `skills/disabled`+`enabled` listings and toggling | Rust tested + source-reviewed | `read_skills_lists_disabled_and_enabled_overrides` |
+| `GET /skills` wire shape (ids, labels, sources, `user_invocable`) | Differentially verified (HTTP, #134) | `read_skills_*` wire tests; Go handler read |
+| `POST /skills/read` base64 content, metadata, 400/404/500 arms | Differentially verified (HTTP, #134) | `read_skill_content_returns_base64_and_go_metadata` |
+| `skills/disabled`+`enabled` listings and toggling | Differentially verified (HTTP, #134) | `read_skills_lists_disabled_and_enabled_overrides` |
 | Builtins present in a skill-less workspace | Rust tested (wire) | `read_skills_lists_builtins_for_a_workspace_without_config` |
 | Request-supplied skill states vs discovery precedence | Rust tested (wire + unit) | snapshot-mode create in the discovery test; `tools::tests` |
-| `GET /git/branch` (repo, `?dir=`, non-repo) | Rust tested + source-reviewed | `read_git_branch_reports_repository_subdirs_and_non_repos` |
-| Project lifecycle (needs-init, init, init-prompt) | Rust tested + source-reviewed | `read_project_lifecycle_needs_init_mark_and_prompt` |
-| Worktree list/create/remove, `main` flag, error texts | Rust tested + source-reviewed | `read_worktrees_lists_creates_and_removes`; Go `gitutil.ListWorktrees` sets `result[0].Main` |
-| Filetracker list/record/last-read, zero-time sentinel | Rust tested + source-reviewed | `read_filetracker_records_lists_and_reports_last_read` |
-| User-message feeds (filter, order, empty, unknown session) | Rust tested + source-reviewed | `read_user_messages_by_session_and_workspace` |
+| `GET /git/branch` (repo, `?dir=`, non-repo) | Differentially verified (HTTP, #134) | `read_git_branch_reports_repository_subdirs_and_non_repos` |
+| Project lifecycle (needs-init, init, init-prompt) | Differentially verified (HTTP, #134) | `read_project_lifecycle_needs_init_mark_and_prompt` |
+| Worktree list/create/remove, `main` flag, error texts | Differentially verified (HTTP, #134) | `read_worktrees_lists_creates_and_removes`; Go `gitutil.ListWorktrees` sets `result[0].Main` |
+| Filetracker list/record/last-read, zero-time sentinel | Differentially verified (HTTP, #134) | `read_filetracker_records_lists_and_reports_last_read` |
+| User-message feeds (filter, order, empty, unknown session) | Differentially verified (HTTP, #134) | `read_user_messages_by_session_and_workspace` |
 | Authn on the migrated routes (TCP token) | Rust tested | `read_routes_require_the_tcp_token_on_tcp_listeners` |
 | 404 for unknown workspace across the new reads | Rust tested | `read_routes_answer_404_for_unknown_workspace` |
 | Agent run/compact/MCP/etc. (unchanged by this slice) | Rust tested (pre-existing) | earlier suites in `supervisor/tests/`, `src/*.rs` |
@@ -1163,13 +1283,13 @@ runs.
    `model` in the body, where Go's decoder would accept its absence. No Go
    equivalent exists for this route.
 
-**Still source-reviewed (no execution on the Go side over HTTP).** The wire tests
-prove the supervisor's status codes and JSON; the Go column of each
-assertion comes from reading `internal/server/endpoints.go` and the
-handlers, not from driving the Go server over HTTP. Standing up the Go
-supervisor inside the e2e harness (one binary, two servers, one client) is
-the next step if wire-level differential evidence is required; it needs a
-`CRUSH_SUPERVISOR=go` build step the workflow does not have.
+**No longer source-reviewed.** The rows above that used to read "Rust
+tested + source-reviewed" are now executed on both sides: the Go server is
+built in the workflow and driven over HTTP by the same script as the
+supervisor (see "Differential execution over HTTP" above). Source review
+remains the method only for the endpoints the script does not reach — the
+SSE stream, run/turn endpoints, and the 501 stubs for the four routes with
+no Rust implementation — which are listed under limitations.
 
 **Known flakes.** One pre-existing lib test is timing-sensitive:
 `workspace::tests::config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops`
@@ -1184,11 +1304,11 @@ runs where the informational benchmark step was cancelled by the runner
 and took the downstream `go test` step with it; the suite now runs before
 that step, so the gating evidence no longer depends on it.
 
-**Coverage gaps.** `e2e_wire.rs` now covers the migrated read routes but
-not `POST .../config/compact` or `POST .../sessions/{sid}/directory` end to
-end (both mutation routes; unit-tested only). No differential run compares
-HTTP responses between the Go and Rust servers. Session-directory moves and
-pending-move ordering have unit coverage but no wire coverage.
+**Coverage gaps.** The differential script now covers
+`POST .../config/compact` and `POST .../sessions/{sid}/directory` is still
+unit-tested only (session-directory moves and pending-move ordering have no
+wire coverage). Requests are one-shot, so SSE, run/turn endpoints and the
+501 stubs are not compared.
 
 ### Verification status (at merge)
 
