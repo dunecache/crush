@@ -501,7 +501,9 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
     );
 
     // A theme with an unknown palette key and an unknown syntax key is
-    // accepted (unknown keys are ignored) and comes back without them.
+    // accepted: Go validates the *known* fields only, and its
+    // `map[string]string` keeps the unknown entries, so they come back in
+    // the echo. The supervisor matches that rather than pruning them.
     let (status, body) = http(
         &server,
         "POST",
@@ -519,10 +521,13 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
     assert_eq!(set["theme"]["palette"]["bg_base"], "pepper");
     assert_eq!(set["theme"]["syntax"]["keyword"], "12");
     assert_eq!(set["theme"]["transparent"], true);
-    assert!(
-        set["theme"]["palette"].get("not_a_field").is_none()
-            && set["theme"]["syntax"].get("not_a_token").is_none(),
-        "unknown keys are dropped by the decode: {body}"
+    assert_eq!(
+        set["theme"]["palette"]["not_a_field"], "#000000",
+        "unknown palette keys survive, as Go's map does: {body}"
+    );
+    assert_eq!(
+        set["theme"]["syntax"]["not_a_token"], "#fff",
+        "unknown syntax keys survive, as Go's map does: {body}"
     );
 
     let frame = read_until(&mut sse, "host_theme", Duration::from_secs(5));
@@ -1163,7 +1168,15 @@ fn get_workspace_config(server: &Server, ws_id: &str) -> serde_json::Value {
 }
 
 fn seed_config_set(server: &Server, ws_id: &str, key: &str, value: &str) {
-    let body = format!(r#"{{"scope":0,"key":{key:?},"value":{value}}}"#);
+    seed_config_set_at(server, ws_id, 0, key, value);
+}
+
+/// `SCOPE_WORKSPACE` (`internal/config/store.go:250`): the scope whose
+/// writes land in the workspace's own `.crush/crush.json`.
+const SCOPE_WORKSPACE: i64 = 1;
+
+fn seed_config_set_at(server: &Server, ws_id: &str, scope: i64, key: &str, value: &str) {
+    let body = format!(r#"{{"scope":{scope},"key":{key:?},"value":{value}}}"#);
     let (status, resp) = http(
         server,
         "POST",
@@ -1812,8 +1825,18 @@ fn refresh_oauth_body(scope: i64, provider_id: &str) -> String {
 /// on both implementations. The credential route is what a real client
 /// uses to store a login, and it leaves the entry in place.
 fn seed_oauth_token(server: &Server, ws_id: &str, provider_id: &str, token_json: &str) {
+    seed_oauth_token_at(server, ws_id, 0, provider_id, token_json);
+}
+
+fn seed_oauth_token_at(
+    server: &Server,
+    ws_id: &str,
+    scope: i64,
+    provider_id: &str,
+    token_json: &str,
+) {
     let body = format!(
-        r#"{{"scope":0,"provider_id":{provider_id:?},"kind":"oauth","api_key":{token_json}}}"#
+        r#"{{"scope":{scope},"provider_id":{provider_id:?},"kind":"oauth","api_key":{token_json}}}"#
     );
     let (status, resp) = post_provider_key(server, ws_id, &body);
     assert_eq!(status, 200, "seed oauth {provider_id}: {status} {resp}");
@@ -2031,13 +2054,30 @@ fn workspace_config_refresh_oauth_hyper_success_writes_back_and_mirrors() {
     );
     let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
     let ws_id = create_ws(&server);
-    seed_oauth_token(
+    // Workspace scope: this arm is about the exchange and the mirroring
+    // write, and the workspace scope is the one both implementations
+    // persist to the workspace's own `crush.json` — a global-scope write is
+    // snapshot-only in the supervisor (the documented SCOPE_GLOBAL
+    // divergence), and the `config/set` below reloads the snapshot from
+    // disk, which would drop a token that only ever lived in memory.
+    //
+    // Order: the key goes in first. Seeding the token retires a manual key
+    // only for openai, and the mirroring write sets `api_key` to the
+    // access token, so the refresh below proves the mirror moves.
+    seed_config_set_at(
         &server,
         &ws_id,
+        SCOPE_WORKSPACE,
+        "providers.hyper.api_key",
+        r#""at-old""#,
+    );
+    seed_oauth_token_at(
+        &server,
+        &ws_id,
+        SCOPE_WORKSPACE,
         "hyper",
         r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
     );
-    seed_config_set(&server, &ws_id, "providers.hyper.api_key", r#""at-old""#);
 
     let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
     assert_eq!(status, 200, "hyper refresh: {status} {body}");
@@ -2102,17 +2142,24 @@ fn workspace_config_refresh_oauth_openai_success_no_api_key_mirror() {
         &format!("{}/oauth/token", mock.base_url),
     );
     let ws_id = create_ws(&server);
-    seed_oauth_token(
+    // Workspace scope for the same reason as the hyper arm. A manual key is
+    // planted first, and the OAuth write retires it — Go's rule for openai
+    // is "either token or key, never both" (`store.go` token branch removes
+    // `providers.openai.api_key`), which is what makes the
+    // no-mirroring assertion below meaningful: nothing puts a key back.
+    seed_config_set_at(
         &server,
         &ws_id,
-        "openai",
-        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
-    );
-    seed_config_set(
-        &server,
-        &ws_id,
+        SCOPE_WORKSPACE,
         "providers.openai.api_key",
         r#""sk-manual""#,
+    );
+    seed_oauth_token_at(
+        &server,
+        &ws_id,
+        SCOPE_WORKSPACE,
+        "openai",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
     );
 
     let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "openai"));
@@ -2137,9 +2184,9 @@ fn workspace_config_refresh_oauth_openai_success_no_api_key_mirror() {
         entry["oauth"]["expires_at"].as_i64().is_some_and(|v| v > 1),
         "expires_at derived: {cfg}"
     );
-    assert_eq!(
-        entry["api_key"], "sk-manual",
-        "openai is never mirrored (a manual key coexists): {cfg}"
+    assert!(
+        entry.get("api_key").is_none_or(serde_json::Value::is_null) || entry["api_key"] == "",
+        "openai is never mirrored, and the login retired the manual key: {cfg}"
     );
 
     let hits = mock.hits();

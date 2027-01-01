@@ -1685,8 +1685,10 @@ name (the pinned `charmtone` v0.1.0 names, case-insensitive, plus the
 `ash`/`charcoal` aliases), resolves `base` against the built-ins and then
 a user theme file in `<dir of global config>/themes/<name>.json`, and
 refuses with 400 naming **every** offending color in sorted order.
-Unknown keys are ignored, as in Go, so a theme written for a newer host
-keeps working.
+Unknown keys are ignored *by validation*, exactly as in Go — Go's
+`HostTheme` is `map[string]string` at the wire boundary, so an unknown
+palette entry is not an error and is echoed back in the stored state; the
+supervisor matches that rather than pruning it.
 
 `backend.SetHostTheme`'s side effects are reproduced: an equal theme is a
 no-op that publishes nothing; a change publishes `host_theme`
@@ -1724,6 +1726,22 @@ written in a sandbox with neither toolchain, so the outcome of a run is
 only ever the CI job's. A green job means every exchange matched or hit a
 documented divergence; anything else fails it.
 
+**What the first runs taught (and what changed here).** Run
+`53199305555` (head `b115b86`) compiled and ran the whole suite: 123 of
+126 `e2e_wire` tests passed. The three failures were all the supervisor's
+own, and two of them were the tests, not the code:
+
+- *Unknown theme keys.* The wire test asserted that unknown palette keys
+  are **dropped**. They are not, here or in Go: `HostTheme.palette` is
+  `map[string]string`, and Go's validator only looks up the fields it
+  knows. The test now pins the echo instead — a case where the expectation
+  was wrong and the implementation already matched the reference.
+- *Two OAuth refresh arms.* They seeded a token at global scope and then
+  wrote an `api_key`, which reloads the snapshot from disk; with no global
+  store, the token was never on disk. Divergence 3 above records it, and
+  the arms now seed at workspace scope and assert the mirroring rule
+  itself (openai retires a manual key and never mirrors; hyper mirrors).
+
 **Divergences recorded, not reproduced:**
 
 1. **User theme files are resolved, not validated.** Go's
@@ -1737,3 +1755,15 @@ documented divergence; anything else fails it.
    option whose default is non-zero is re-derived by Go's `Load` on the
    next start. Source-reviewed; the restart test compares whatever both
    sides do.
+3. **A global-scope `provider_key` write does not survive a reload.** The
+   supervisor has no persisted global config store (the `SCOPE_GLOBAL`
+   ruling recorded above), so `POST …/config/provider-key` with `scope: 0`
+   changes the in-memory snapshot only; the next `POST …/config/set`
+   reloads from the workspace file and the credential is gone. Go persists
+   the field to its global file and keeps it. This was found by the two
+   `workspace_config_refresh_oauth_*` arms below: seeding the token at
+   global scope, then writing `providers.<id>.api_key`, left nothing to
+   refresh (`500 provider <id> does not have an OAuth token`). The arms now
+   seed at **workspace** scope, the scope both implementations persist, so
+   they test the exchange and the mirroring rule rather than the
+   global-store gap; the gap itself is recorded here, not papered over.
