@@ -118,6 +118,22 @@ jobs:
           cargo test --locked --manifest-path supervisor/Cargo.toml \
             --test parity_sse -- --nocapture --test-threads=1 \
             2>&1 | tee "$RUNNER_TEMP/parity-sse.log"
+      # A run is neither a request/response pair nor a delivery concern:
+      # it is the sequence of `message`, `tool_progress`, `agent_event`
+      # and `run_complete` frames a prompt produces. Both servers are
+      # pointed at the same deterministic loopback model provider
+      # (`supervisor/tests/parity_run.rs`), so the comparison is of real
+      # runs, not of a recorded transcript.
+      - name: Go/Rust run-stream differential suite
+        shell: bash
+        env:
+          CRUSH_SUPERVISOR_GO_BIN: ${{ runner.temp }}/crush-reference
+          CRUSH_DIFF_REQUIRE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path supervisor/Cargo.toml \
+            --test parity_run -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/parity-run.log"
       # The report names the endpoint, the method, both statuses and
       # bodies, and the normalizations that applied, so a mismatch can be
       # triaged from the artifact alone without re-running the job.
@@ -129,4 +145,5 @@ jobs:
           path: |
             ${{ runner.temp }}/parity-http.log
             ${{ runner.temp }}/parity-sse.log
+            ${{ runner.temp }}/parity-run.log
           if-no-files-found: warn

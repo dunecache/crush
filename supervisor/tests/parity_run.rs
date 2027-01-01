@@ -1,0 +1,1441 @@
+//! Differential **run-stream** harness: one deterministic model provider, two
+//! real servers, the same prompts, and the frames each writes to its event
+//! stream compared.
+//!
+//! # Why a mock provider
+//!
+//! `parity_sse.rs` compares the event stream's own delivery contract — replay,
+//! theme and config events, disconnects. It cannot compare a *run*
+//! (`message`, `agent_event`, `tool_progress`, `run_complete`) because that
+//! needs a model provider, and neither a real API nor an unreachable host is
+//! deterministic. This file adds one: [`MockModel`], a loopback
+//! OpenAI-compatible endpoint with canned streams, that both servers reach
+//! through the same fixture config (`base_url = http://127.0.0.1:<port>/v1`).
+//!
+//! The mock has three behaviours, selected by the prompt the agent sends it:
+//!
+//! * `hello` — three content deltas, then `stop`;
+//! * `boom` — HTTP 500 with an OpenAI-shaped error body;
+//! * `slow` — deltas spread out, so a cancel can land mid-run.
+//!
+//! Nothing outside the sandbox is contacted. Production behaviour is
+//! unchanged: the mock is only reachable through a config the production
+//! provider code already supports (`type: "completions"`, custom `base_url`),
+//! and it is started by the test, not by the server.
+//!
+//! # What is compared
+//!
+//! * the frames of a successful run on the observing client, in order;
+//! * the same run's frames on a second client attached to the same workspace;
+//! * a run whose provider answers 500;
+//! * a cancelled run (`POST …/agent/sessions/{sid}/cancel`);
+//! * what both servers persist afterwards: the session's message list
+//!   (roles, finish reasons, text), which is the run's durable record;
+//! * that the mock saw the requests both servers are supposed to make.
+//!
+//! # Normalization, and why it cannot hide a defect
+//!
+//! Two things cannot agree between two runs: wall-clock timestamps and
+//! generated identifiers. Timestamps become `<time>`. Every generated UUID or
+//! opaque id becomes `<id:N>` by **first appearance in the compared script** —
+//! the same token for the same position, so a missing or extra id still
+//! changes the comparison. Frame types, payload types, payload keys, payload
+//! values, ordering and frame counts are compared verbatim. Prompt text, model
+//! text, error strings, finish reasons and cancellations are all compared.
+//!
+//! The run id is *supplied* by the script rather than generated, so
+//! `run_complete` frames can be selected by it on both sides.
+
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// --- implementation selection -------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Implementation {
+    Go,
+    Rust,
+}
+
+impl Implementation {
+    fn label(self) -> &'static str {
+        match self {
+            Implementation::Go => "go",
+            Implementation::Rust => "rust",
+        }
+    }
+}
+
+const GO_BIN_ENV: &str = "CRUSH_SUPERVISOR_GO_BIN";
+const REQUIRE_ENV: &str = "CRUSH_DIFF_REQUIRE";
+
+const CLIENT_A: &str = "11111111-1111-4111-8111-111111111111";
+const CLIENT_B: &str = "22222222-2222-4222-8222-222222222222";
+
+static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn go_binary() -> PathBuf {
+    match std::env::var(GO_BIN_ENV) {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => panic!(
+            "{GO_BIN_ENV} is unset: build it with `go build -o /tmp/crush-go .` and point \
+             {GO_BIN_ENV} at the result"
+        ),
+    }
+}
+
+fn differential_enabled() -> bool {
+    if std::env::var_os(GO_BIN_ENV).is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    assert!(
+        std::env::var(REQUIRE_ENV).is_err(),
+        "{REQUIRE_ENV} is set but {GO_BIN_ENV} is not: the differential suite \
+         would silently skip, which is the failure mode this variable exists to prevent"
+    );
+    eprintln!(
+        "skipping the Go/Rust run-stream differential suite: {GO_BIN_ENV} is unset \
+         (CI sets it; see the `supervisor` workflow)"
+    );
+    false
+}
+
+fn supervisor_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_crush-supervisor"))
+}
+
+fn select(cmd: &mut Command, implementation: Implementation) {
+    cmd.env("CRUSH_SUPERVISOR", implementation.label());
+    if implementation == Implementation::Rust {
+        cmd.env("CRUSH_SUPERVISOR_BIN", supervisor_binary());
+    }
+}
+
+fn scratch_root(label: &str) -> PathBuf {
+    let n = RUN_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "crush-run-diff-{label}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create scratch root");
+    root
+}
+
+// --- the deterministic model provider ------------------------------------
+
+/// What the mock answers, chosen by the prompt the agent sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockMode {
+    /// Three content deltas, then a normal stop.
+    Hello,
+    /// HTTP 500 with an OpenAI-shaped error body.
+    Boom,
+    /// Deltas spread out, so a cancel can land mid-run.
+    Slow,
+    /// A tool call, then a final answer once the tool result comes back.
+    Tool,
+}
+
+impl MockMode {
+    fn label(self) -> &'static str {
+        match self {
+            MockMode::Hello => "hello",
+            MockMode::Boom => "boom",
+            MockMode::Slow => "slow",
+            MockMode::Tool => "tool",
+        }
+    }
+}
+
+/// One request the mock answered, for the "both sides asked for the same
+/// thing" assertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MockCall {
+    method: String,
+    path: String,
+    mode: String,
+}
+
+/// A loopback OpenAI-compatible endpoint serving canned, deterministic
+/// streams. Dropped (and its listener woken) when the test ends.
+struct MockModel {
+    addr: SocketAddr,
+    calls: Arc<Mutex<Vec<MockCall>>>,
+    stop: Arc<Mutex<bool>>,
+}
+
+impl MockModel {
+    fn start() -> MockModel {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock provider");
+        let addr = listener.local_addr().expect("mock addr");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(Mutex::new(false));
+        let thread_calls = Arc::clone(&calls);
+        let thread_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if *thread_stop.lock().expect("mock stop flag") {
+                    return;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let calls = Arc::clone(&thread_calls);
+                std::thread::spawn(move || {
+                    let _ = serve_mock(&mut stream, &calls);
+                });
+            }
+        });
+        MockModel { addr, calls, stop }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    fn calls(&self) -> Vec<MockCall> {
+        self.calls.lock().expect("mock calls").clone()
+    }
+}
+
+impl Drop for MockModel {
+    fn drop(&mut self) {
+        *self.stop.lock().expect("mock stop flag") = true;
+        // Wake the accept loop so its thread can observe the flag.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+    }
+}
+
+fn serve_mock(stream: &mut TcpStream, calls: &Arc<Mutex<Vec<MockCall>>>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // Head first.
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => return Ok(()),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = raw[head_end + 4..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let body_text = String::from_utf8_lossy(&body).to_string();
+
+    if !path.ends_with("/chat/completions") {
+        // Anything else is a mismatch worth surfacing rather than serving.
+        calls.lock().expect("mock calls").push(MockCall {
+            method,
+            path,
+            mode: "unexpected".to_string(),
+        });
+        let body = r#"{"error":{"message":"mock: unexpected path","type":"mock_error"}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+        return Ok(());
+    }
+
+    let mode = if body_text.contains("boom") {
+        MockMode::Boom
+    } else if body_text.contains("slow") {
+        MockMode::Slow
+    } else if body_text.contains("tool") {
+        MockMode::Tool
+    } else {
+        MockMode::Hello
+    };
+    // A tool turn needs two answers: the tool call, then the text once the
+    // tool's result is in the conversation. The fixture README's only line is
+    // the marker, so the second request is recognisable on both sides.
+    let tool_turn_complete = body_text.contains("run diff fixture");
+    let mode_label = match mode {
+        MockMode::Tool if tool_turn_complete => "tool-final".to_string(),
+        MockMode::Tool => "tool-call".to_string(),
+        other => other.label().to_string(),
+    };
+    calls.lock().expect("mock calls").push(MockCall {
+        method,
+        path,
+        mode: mode_label,
+    });
+
+    if mode == MockMode::Boom {
+        let body = r#"{"error":{"message":"mock provider failure","type":"mock_error","code":"mock_500"}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+        return Ok(());
+    }
+
+    // A deterministic OpenAI-style stream.
+    let delay = if mode == MockMode::Slow {
+        Duration::from_millis(400)
+    } else {
+        Duration::from_millis(0)
+    };
+    let text_chunks = |text: &str| -> Vec<Value> {
+        let mut chunks = vec![json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "diff-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+        })];
+        for delta in text.split_inclusive(' ') {
+            chunks.push(json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": "diff-model",
+                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
+            }));
+        }
+        chunks.push(json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "diff-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        }));
+        chunks
+    };
+    let chunks: Vec<Value> = if mode == MockMode::Tool && !tool_turn_complete {
+        vec![
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": "diff-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_mock_1",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": "{\"path\":\"README.md\"}"}
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": "diff-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+            }),
+        ]
+    } else if mode == MockMode::Tool {
+        text_chunks("Tool done")
+    } else {
+        text_chunks("Hello, world")
+    };
+
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    )?;
+    for chunk in chunks {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        write!(
+            stream,
+            "data: {}\n\n",
+            serde_json::to_string(&chunk).expect("encode mock chunk")
+        )?;
+        stream.flush()?;
+    }
+    write!(stream, "data: [DONE]\n\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+// --- fixture -------------------------------------------------------------
+
+/// The fixture both implementations load: one custom OpenAI-compatible
+/// provider pointing at the mock, and the model selection that uses it.
+fn provider_fixture(base_url: &str) -> String {
+    format!(
+        r#"{{
+  "providers": {{
+    "diff": {{
+      "name": "Diff Provider",
+      "id": "diff",
+      "type": "completions",
+      "base_url": "{base_url}",
+      "api_key": "diff-key",
+      "models": [
+        {{
+          "id": "diff-model",
+          "name": "Diff Model",
+          "context_window": 8000,
+          "default_max_tokens": 1024,
+          "pricing": {{ "input": 0, "output": 0 }}
+        }}
+      ]
+    }}
+  }},
+  "models": {{
+    "large": {{ "provider": "diff", "model": "diff-model" }},
+    "small": {{ "provider": "diff", "model": "diff-model" }}
+  }},
+  "permissions": {{
+    "allowed_tools": ["read"]
+  }},
+  "options": {{
+    "disable_default_providers": true,
+    "disable_provider_auto_update": true,
+    "disable_metrics": true
+  }}
+}}"#
+    )
+}
+
+struct Fixture {
+    root: PathBuf,
+    /// Consumers of the fixture URL: the mock's port has to reach the config
+    /// file both servers read.
+    base_url: String,
+}
+
+impl Fixture {
+    fn build(root: &Path, base_url: &str) -> Fixture {
+        let _ = std::fs::remove_dir_all(root);
+        let fixture = Fixture {
+            root: root.to_path_buf(),
+            base_url: base_url.to_string(),
+        };
+        for sub in [
+            "home",
+            "xdg-config",
+            "xdg-data",
+            "global-cfg",
+            "global-data",
+            "data",
+        ] {
+            std::fs::create_dir_all(fixture.root.join(sub)).expect("create isolation dir");
+        }
+        std::fs::write(
+            fixture.root.join("global-cfg").join("crush.json"),
+            provider_fixture(&fixture.base_url),
+        )
+        .expect("write the shared provider fixture");
+        let project = fixture.project();
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(project.join("README.md"), "# run diff fixture\n").expect("write README");
+        fixture.git(&["init", "-q", "-b", "main"]);
+        fixture.git(&["add", "."]);
+        fixture.git(&[
+            "-c",
+            "user.name=Diff Fixture",
+            "-c",
+            "user.email=diff@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "fixture",
+        ]);
+        fixture
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root.join("project")
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(self.project())
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00 +0000")
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00 +0000")
+            .env("GIT_AUTHOR_NAME", "Diff Fixture")
+            .env("GIT_AUTHOR_EMAIL", "diff@example.com")
+            .env("GIT_COMMITTER_NAME", "Diff Fixture")
+            .env("GIT_COMMITTER_EMAIL", "diff@example.com")
+            .env("HOME", self.root.join("home"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run git for the fixture");
+        assert!(
+            status.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}
+
+/// Points the process at the fixture and away from the machine's own config,
+/// providers and data.
+fn isolate(cmd: &mut Command, fixture: &Fixture) {
+    let root = &fixture.root;
+    cmd.env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+        .env("XDG_DATA_HOME", root.join("xdg-data"))
+        .env("CRUSH_GLOBAL_CONFIG", root.join("global-cfg"))
+        .env("CRUSH_GLOBAL_DATA", root.join("global-data"))
+        .env("CRUSH_SPAWNED_SERVER", "1")
+        .env("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+        .env_remove("CRUSH_DATA_DIR")
+        .env_remove("CRUSH_SUPERVISOR")
+        .env_remove("CRUSH_SUPERVISOR_BIN")
+        .env_remove("CRUSH_SUPERVISOR_CONFIG_FILE")
+        .env_remove("CRUSH_SUPERVISOR_TOKEN")
+        .env_remove("CRUSH_SUPERVISOR_TOKEN_FILE")
+        .env_remove("CRUSH_SUPERVISOR_STUB")
+        .env_remove("CRUSH_SUPERVISOR_STUB_SCRIPT")
+        .env_remove("CRUSH_SUPERVISOR_STUB_DELAY_MS")
+        .env_remove("CRUSH_ALLOW_UNAUTHENTICATED_TCP")
+        .env_remove("CRUSH_SKILLS_DIR")
+        .env_remove("CRUSH_AGENTS_DIR")
+        .env_remove("CATWALK_URL")
+        .env_remove("HYPER_URL")
+        .env_remove("TERM_PROGRAM");
+}
+
+fn free_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+}
+
+// --- http ----------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).trim().to_string()
+    }
+}
+
+fn request(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Result<HttpResponse, String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|e| format!("read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("write timeout: {e}"))?;
+
+    let bytes = body.unwrap_or("").as_bytes().to_vec();
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", bytes.len()));
+
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("write head: {e}"))?;
+    if body.is_some() {
+        stream
+            .write_all(&bytes)
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    parse_response(&raw)
+}
+
+fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("malformed response: {:?}", String::from_utf8_lossy(raw)))?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut body = raw[split + 4..].to_vec();
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or("empty response")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed status line {status_line:?}"))?
+        .parse()
+        .map_err(|_| format!("malformed status line {status_line:?}"))?;
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    if chunked && !body.is_empty() {
+        body = dechunk(&body)?;
+    }
+
+    Ok(HttpResponse { status, body })
+}
+
+fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(end) = body.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunk header".to_string());
+        };
+        let header = String::from_utf8_lossy(&body[..end]).to_string();
+        let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| format!("malformed chunk size {header:?}"))?;
+        body = &body[end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if body.len() < size + 2 {
+            return Err("truncated chunk body".to_string());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+// --- server --------------------------------------------------------------
+
+struct Server {
+    child: Child,
+    addr: SocketAddr,
+    log_dir: PathBuf,
+    implementation: Implementation,
+    token: Option<String>,
+}
+
+impl Server {
+    fn start(
+        implementation: Implementation,
+        fixture: &Fixture,
+        extra_env: &[(&str, &str)],
+    ) -> Server {
+        let addr = free_addr();
+        let log_dir = fixture
+            .root
+            .join(format!("logs-{}", implementation.label()));
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let stdout = std::fs::File::create(log_dir.join("stdout.log")).expect("create stdout log");
+        let stderr = std::fs::File::create(log_dir.join("stderr.log")).expect("create stderr log");
+
+        let mut cmd = Command::new(go_binary());
+        cmd.arg("server")
+            .arg("--host")
+            .arg(format!("tcp://{addr}"))
+            .arg("--data-dir")
+            .arg(fixture.data_dir());
+        isolate(&mut cmd, fixture);
+        select(&mut cmd, implementation);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        cmd.arg("--debug")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+
+        let token = extra_env
+            .iter()
+            .find(|(key, _)| *key == "CRUSH_SUPERVISOR_TOKEN")
+            .map(|(_, value)| (*value).to_string());
+        let child = cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {} server: {e}", implementation.label()));
+        let mut server = Server {
+            child,
+            addr,
+            log_dir,
+            implementation,
+            token,
+        };
+        server.wait_ready();
+        server
+    }
+
+    fn wait_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(status) = self
+                .child
+                .try_wait()
+                .unwrap_or(None)
+                .map(|status| status.to_string())
+            {
+                panic!(
+                    "{} server exited before becoming ready ({status})\n--- logs ---\n{}",
+                    self.implementation.label(),
+                    self.logs()
+                );
+            }
+            let auth;
+            let headers: &[(&str, &str)] = match self.token.as_deref() {
+                Some(token) => {
+                    auth = format!("Bearer {token}");
+                    &[("Authorization", auth.as_str())]
+                }
+                None => &[],
+            };
+            match request(self.addr, "GET", "/v1/health", None, headers) {
+                Ok(response) if response.status == 200 => return,
+                Ok(response) => panic!(
+                    "{} health answered {} before ready\n{}",
+                    self.implementation.label(),
+                    response.status,
+                    self.logs()
+                ),
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{} server never became ready on {}\n--- logs ---\n{}",
+                        self.implementation.label(),
+                        self.addr,
+                        self.logs()
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    fn logs(&self) -> String {
+        let stderr = std::fs::read_to_string(self.log_dir.join("stderr.log")).unwrap_or_default();
+        let stdout = std::fs::read_to_string(self.log_dir.join("stdout.log")).unwrap_or_default();
+        format!("{stdout}\n{stderr}")
+    }
+
+    fn call(&self, method: &str, target: &str, body: Option<Value>) -> Result<HttpResponse, String> {
+        let encoded = body
+            .as_ref()
+            .map(|b| serde_json::to_string(b).expect("encode body"));
+        let auth;
+        let headers: &[(&str, &str)] = match self.token.as_deref() {
+            Some(token) => {
+                auth = format!("Bearer {token}");
+                &[("Authorization", auth.as_str())]
+            }
+            None => &[],
+        };
+        request(self.addr, method, target, encoded.as_deref(), headers)
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// --- event stream --------------------------------------------------------
+
+type Frame = Value;
+
+/// An attached event-stream client: incremental reads, chunked-transfer
+/// decoding, whole frames only.
+struct SseClient {
+    stream: TcpStream,
+    chunked: bool,
+    remaining: usize,
+    pending: String,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl SseClient {
+    fn open(addr: SocketAddr, target: &str) -> Result<SseClient, String> {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|e| format!("read timeout: {e}"))?;
+        let head =
+            format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|e| format!("write head: {e}"))?;
+
+        let mut raw = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no SSE response head within the deadline: {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            let mut chunk = [0u8; 1024];
+            match stream.read(&mut chunk) {
+                Ok(0) => return Err("connection closed before the SSE head".to_string()),
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(format!("read SSE head: {e}")),
+            }
+        }
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("no SSE head")?;
+        let head_text = String::from_utf8_lossy(&raw[..split]).to_string();
+        let mut lines = head_text.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| format!("malformed status line {status_line:?}"))?
+            .parse()
+            .map_err(|_| format!("malformed status line {status_line:?}"))?;
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        let chunked = headers
+            .iter()
+            .any(|(k, v)| k == "transfer-encoding" && v.contains("chunked"));
+        let mut client = SseClient {
+            stream,
+            chunked,
+            remaining: 0,
+            pending: String::new(),
+            status,
+            headers,
+        };
+        client.feed(&raw[split + 4..]);
+        Ok(client)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        if !self.chunked {
+            self.pending.push_str(&String::from_utf8_lossy(bytes));
+            return;
+        }
+        while !bytes.is_empty() {
+            if self.remaining == 0 {
+                let Some(end) = bytes.windows(2).position(|w| w == b"\r\n") else {
+                    return;
+                };
+                let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+                let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
+                    .unwrap_or(0);
+                bytes = &bytes[end + 2..];
+                self.remaining = size;
+                if size == 0 {
+                    return;
+                }
+                continue;
+            }
+            let take = bytes.len().min(self.remaining);
+            self.pending
+                .push_str(&String::from_utf8_lossy(&bytes[..take]));
+            self.remaining -= take;
+            bytes = &bytes[take..];
+            if self.remaining == 0 {
+                if bytes.len() >= 2 {
+                    bytes = &bytes[2..];
+                } else {
+                    bytes = &[];
+                }
+            }
+        }
+    }
+
+    /// Collects whole frames until `window` elapses with nothing new.
+    fn frames(&mut self, window: Duration) -> Vec<Frame> {
+        let deadline = Instant::now() + window;
+        let mut out = Vec::new();
+        loop {
+            self.drain_frames(&mut out);
+            if Instant::now() >= deadline {
+                return out;
+            }
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return out,
+                Ok(n) => self.feed(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => return out,
+            }
+        }
+    }
+
+    /// Collects frames until `done` matches the accumulated list, or the
+    /// deadline passes. Returns everything read, so a timeout shows what
+    /// arrived instead of nothing.
+    fn frames_until(
+        &mut self,
+        within: Duration,
+        done: impl Fn(&[Frame]) -> bool,
+    ) -> Vec<Frame> {
+        let deadline = Instant::now() + within;
+        let mut out = Vec::new();
+        loop {
+            self.drain_frames(&mut out);
+            if done(&out) || Instant::now() >= deadline {
+                return out;
+            }
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return out,
+                Ok(n) => self.feed(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => return out,
+            }
+        }
+    }
+
+    fn drain_frames(&mut self, out: &mut Vec<Frame>) {
+        while let Some(end) = self.pending.find("\n\n") {
+            let block: String = self.pending[..end].to_string();
+            self.pending = self.pending[end + 2..].to_string();
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+                }
+            }
+            if data.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&data) {
+                Ok(value) => out.push(value),
+                Err(e) => panic!("SSE frame is not JSON ({e}): {data:?}"),
+            }
+        }
+    }
+}
+
+// --- normalization -------------------------------------------------------
+
+/// Rewrites the only values that cannot agree between two runs: timestamps,
+/// and generated identifiers by first appearance.
+struct Normalizer {
+    ids: HashMap<String, String>,
+    next: usize,
+}
+
+impl Normalizer {
+    fn new() -> Normalizer {
+        Normalizer {
+            ids: HashMap::new(),
+            next: 0,
+        }
+    }
+
+    /// A UUID-shaped or `chatcmpl`-ish value is a generated id.
+    fn is_generated_id(value: &str) -> bool {
+        if value.len() == 36 {
+            let bytes = value.as_bytes();
+            let shaped = bytes.iter().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => *b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            });
+            if shaped {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn json(&mut self, value: &Value) -> Value {
+        match value {
+            Value::String(s) => {
+                if !Self::is_generated_id(s) {
+                    return Value::String(s.clone());
+                }
+                if let Some(existing) = self.ids.get(s) {
+                    return Value::String(existing.clone());
+                }
+                let token = format!("<id:{}>", self.next);
+                self.next += 1;
+                self.ids.insert(s.clone(), token.clone());
+                Value::String(token)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.json(v)).collect()),
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (key, item) in map {
+                    out.insert(key.clone(), self.field(key, item));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn field(&mut self, key: &str, value: &Value) -> Value {
+        let is_time = key.ends_with("_at") || matches!(key, "time" | "timestamp" | "created");
+        if is_time && matches!(value, Value::Number(_) | Value::String(_)) {
+            return json!("<time>");
+        }
+        self.json(value)
+    }
+}
+
+// --- the script ----------------------------------------------------------
+
+/// Everything one run of the script observed.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Record {
+    create_status: u16,
+    init_status: u16,
+    stream_status: u16,
+    stream_content_type: String,
+    session_status: u16,
+    /// The successful run's frames on client A.
+    hello_a: Vec<Frame>,
+    /// The same run's frames on client B, attached to the same workspace.
+    hello_b: Vec<Frame>,
+    /// The frames after a provider that answers 500.
+    boom_a: Vec<Frame>,
+    /// The frames of a run that calls a tool and then answers.
+    tool_a: Vec<Frame>,
+    /// The frames after a cancel mid-run.
+    cancel_a: Vec<Frame>,
+    /// The session's persisted messages after the runs.
+    messages: Value,
+    /// What the mock was asked for: method, path and the mode it served.
+    mock_calls: Vec<MockCall>,
+}
+
+fn id_of(value: &HttpResponse) -> String {
+    value
+        .json()
+        .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// A `run_complete` for `run_id`: Go wraps it as
+/// `{"type":"run_complete","payload":{"type":<event>,"payload":{...}}}`
+/// (`internal/server/events.go`), and the Rust supervisor mirrors that
+/// envelope, so both levels are checked.
+fn run_complete_for(frames: &[Frame], run_id: &str) -> bool {
+    frames.iter().any(|frame| {
+        let outer = frame.get("type").and_then(Value::as_str);
+        let inner = frame
+            .get("payload")
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str);
+        let matches_type = outer == Some("run_complete")
+            || inner == Some("run_complete")
+            || outer == Some("message") && inner == Some("run_complete");
+        let matches_run = frame
+            .pointer("/payload/payload/run_id")
+            .and_then(Value::as_str)
+            == Some(run_id)
+            || frame.pointer("/payload/run_id").and_then(Value::as_str) == Some(run_id);
+        matches_type && matches_run
+    })
+}
+
+fn run_script(implementation: Implementation, root: &Path) -> Record {
+    let mock = MockModel::start();
+    let fixture = Fixture::build(root, &mock.base_url());
+    let project = fixture.project().display().to_string();
+    let mut server = Server::start(implementation, &fixture, &[]);
+    let mut norm = Normalizer::new();
+    let mut record = Record::default();
+
+    let created = server
+        .call(
+            "POST",
+            "/v1/workspaces",
+            Some(json!({ "path": project, "client_id": CLIENT_A })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] create workspace: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    record.create_status = created.status;
+    let workspace = id_of(&created);
+    assert!(
+        !workspace.is_empty(),
+        "[{}] workspace create returned no id: {}",
+        implementation.label(),
+        created.text()
+    );
+
+    let session = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/sessions"),
+            Some(json!({ "title": "run diff session" })),
+        )
+        .expect("create session");
+    record.session_status = session.status;
+    let session_id = id_of(&session);
+    assert!(
+        !session_id.is_empty(),
+        "[{}] session create returned no id: {}",
+        implementation.label(),
+        session.text()
+    );
+
+    // The run lifecycle starts with `agent/init`, as a client does.
+    let init = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent/init"),
+            Some(json!({ "interactive": false })),
+        )
+        .expect("init agent");
+    record.init_status = init.status;
+
+    let mut client_a = SseClient::open(
+        server.addr,
+        &format!("/v1/workspaces/{workspace}/events?client_id={CLIENT_A}"),
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "[{}] open client A: {e}\n{}",
+            implementation.label(),
+            server.logs()
+        )
+    });
+    record.stream_status = client_a.status;
+    record.stream_content_type = client_a.header("content-type").unwrap_or("").to_string();
+
+    // A second client on the same workspace, so a run's frames are compared
+    // on two observers and not just the one that prompted it.
+    let mut client_b = SseClient::open(
+        server.addr,
+        &format!("/v1/workspaces/{workspace}/events?client_id={CLIENT_B}"),
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "[{}] open client B: {e}\n{}",
+            implementation.label(),
+            server.logs()
+        )
+    });
+    // Drain the connect-time replay so it does not land in a run's window.
+    let _ = client_a.frames(Duration::from_millis(250));
+    let _ = client_b.frames(Duration::from_millis(250));
+
+    // --- a successful run ------------------------------------------------
+    let dispatch = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-hello",
+                "prompt": "hello",
+            })),
+        )
+        .expect("dispatch hello run");
+    assert_eq!(
+        dispatch.status,
+        202,
+        "[{}] dispatch accepted: {} {}",
+        implementation.label(),
+        dispatch.status,
+        dispatch.text()
+    );
+    record.hello_a = client_a.frames_until(Duration::from_secs(60), |frames| {
+        run_complete_for(frames, "run-hello")
+    });
+    record.hello_b = client_b.frames_until(Duration::from_secs(30), |frames| {
+        run_complete_for(frames, "run-hello")
+    });
+
+    // --- a provider that fails -------------------------------------------
+    let boom = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-boom",
+                "prompt": "boom",
+            })),
+        )
+        .expect("dispatch boom run");
+    assert_eq!(
+        boom.status,
+        202,
+        "[{}] boom accepted: {}",
+        implementation.label(),
+        boom.text()
+    );
+    record.boom_a = client_a.frames_until(Duration::from_secs(60), |frames| {
+        run_complete_for(frames, "run-boom")
+    });
+    let _ = client_b.frames(Duration::from_millis(250));
+
+    // --- a run that calls a tool ------------------------------------------
+    let tool = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-tool",
+                "prompt": "tool",
+            })),
+        )
+        .expect("dispatch tool run");
+    assert_eq!(
+        tool.status,
+        202,
+        "[{}] tool accepted: {}",
+        implementation.label(),
+        tool.text()
+    );
+    record.tool_a = client_a.frames_until(Duration::from_secs(60), |frames| {
+        run_complete_for(frames, "run-tool")
+    });
+    let _ = client_b.frames(Duration::from_millis(250));
+
+    // --- a cancelled run --------------------------------------------------
+    let slow = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-cancel",
+                "prompt": "slow",
+            })),
+        )
+        .expect("dispatch slow run");
+    assert_eq!(
+        slow.status,
+        202,
+        "[{}] slow accepted: {}",
+        implementation.label(),
+        slow.text()
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    let cancel = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent/sessions/{session_id}/cancel"),
+            None,
+        )
+        .expect("cancel run");
+    assert_eq!(
+        cancel.status,
+        200,
+        "[{}] cancel accepted: {} {}",
+        implementation.label(),
+        cancel.status,
+        cancel.text()
+    );
+    record.cancel_a = client_a.frames_until(Duration::from_secs(60), |frames| {
+        run_complete_for(frames, "run-cancel")
+    });
+    let _ = client_b.frames(Duration::from_millis(250));
+
+    // --- the durable record ----------------------------------------------
+    let messages = server
+        .call(
+            "GET",
+            &format!("/v1/workspaces/{workspace}/sessions/{session_id}/messages"),
+            None,
+        )
+        .expect("list messages");
+    record.messages = messages.json().unwrap_or(Value::Null);
+
+    record.mock_calls = mock.calls();
+
+    drop(client_a);
+    drop(client_b);
+    server.stop();
+
+    // Normalize last: ids are only known here.
+    let bind = |norm: &mut Normalizer, frames: Vec<Frame>| -> Vec<Frame> {
+        frames.iter().map(|f| norm.json(f)).collect()
+    };
+    record.hello_a = bind(&mut norm, record.hello_a);
+    record.hello_b = bind(&mut norm, record.hello_b);
+    record.boom_a = bind(&mut norm, record.boom_a);
+    record.tool_a = bind(&mut norm, record.tool_a);
+    record.cancel_a = bind(&mut norm, record.cancel_a);
+    record.messages = norm.json(&record.messages);
+    record
+}
+
+// --- comparison ----------------------------------------------------------
+
+/// Frames whose payload carries a generated `message_id` cannot be compared
+/// verbatim: both sides mint their own. Everything else in them is.
+fn compare_frames(go: &[Frame], rust: &[Frame], label: &str, problems: &mut Vec<String>) {
+    if go.len() != rust.len() {
+        problems.push(format!(
+            "{label}: frame count go = {} | rust = {}",
+            go.len(),
+            rust.len()
+        ));
+    }
+    for (index, (a, b)) in go.iter().zip(rust.iter()).enumerate() {
+        if a != b {
+            problems.push(format!("{label}/{index}: go = {a} | rust = {b}"));
+        }
+    }
+}
+
+fn compare(go: &Record, rust: &Record) -> Result<(), String> {
+    let mut problems: Vec<String> = Vec::new();
+    if go.create_status != rust.create_status {
+        problems.push(format!(
+            "create_status: go = {} | rust = {}",
+            go.create_status, rust.create_status
+        ));
+    }
+    if go.init_status != rust.init_status {
+        problems.push(format!(
+            "init_status: go = {} | rust = {}",
+            go.init_status, rust.init_status
+        ));
+    }
+    if go.stream_status != rust.stream_status {
+        problems.push(format!(
+            "stream_status: go = {} | rust = {}",
+            go.stream_status, rust.stream_status
+        ));
+    }
+    if go.stream_content_type != rust.stream_content_type {
+        problems.push(format!(
+            "stream_content_type: go = {:?} | rust = {:?}",
+            go.stream_content_type, rust.stream_content_type
+        ));
+    }
+    if go.session_status != rust.session_status {
+        problems.push(format!(
+            "session_status: go = {} | rust = {}",
+            go.session_status, rust.session_status
+        ));
+    }
+    compare_frames(&go.hello_a, &rust.hello_a, "hello_a", &mut problems);
+    compare_frames(&go.hello_b, &rust.hello_b, "hello_b", &mut problems);
+    compare_frames(&go.boom_a, &rust.boom_a, "boom_a", &mut problems);
+    compare_frames(&go.tool_a, &rust.tool_a, "tool_a", &mut problems);
+    compare_frames(&go.cancel_a, &rust.cancel_a, "cancel_a", &mut problems);
+    if go.messages != rust.messages {
+        problems.push(format!(
+            "messages: go = {} | rust = {}",
+            go.messages, rust.messages
+        ));
+    }
+    if go.mock_calls != rust.mock_calls {
+        problems.push(format!(
+            "mock_calls: go = {:?} | rust = {:?}",
+            go.mock_calls, rust.mock_calls
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        let mut block = String::from("Go/Rust run-stream differential found divergences:\n");
+        for problem in problems {
+            block.push_str(&format!("  {problem}\n"));
+        }
+        Err(block)
+    }
+}
+
+#[test]
+fn go_and_rust_run_streams_match_against_a_deterministic_provider() {
+    if !differential_enabled() {
+        return;
+    }
+    let go = run_script(Implementation::Go, &scratch_root("go"));
+    let rust = run_script(Implementation::Rust, &scratch_root("rust"));
+    if let Err(problems) = compare(&go, &rust) {
+        panic!("{problems}\n--- go record ---\n{go:#?}\n--- rust record ---\n{rust:#?}");
+    }
+}
