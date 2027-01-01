@@ -290,6 +290,10 @@ struct Server {
     addr: SocketAddr,
     log_dir: PathBuf,
     implementation: Implementation,
+    /// The token the server was started with, if any. Readiness has to
+    /// present it: a supervisor with a token answers 401 to an
+    /// unauthenticated probe, which is readiness, not failure.
+    token: Option<String>,
 }
 
 impl Server {
@@ -320,6 +324,10 @@ impl Server {
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
 
+        let token = extra_env
+            .iter()
+            .find(|(key, _)| *key == "CRUSH_SUPERVISOR_TOKEN")
+            .map(|(_, value)| (*value).to_string());
         let child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("spawn {} server: {e}", implementation.label()));
@@ -328,6 +336,7 @@ impl Server {
             addr,
             log_dir,
             implementation,
+            token,
         };
         server.wait_ready();
         server
@@ -350,7 +359,15 @@ impl Server {
                     self.logs()
                 );
             }
-            match request(self.addr, "GET", "/v1/health", None, &[]) {
+            let auth;
+            let headers: &[(&str, &str)] = match self.token.as_deref() {
+                Some(token) => {
+                    auth = format!("Bearer {token}");
+                    &[("Authorization", auth.as_str())]
+                }
+                None => &[],
+            };
+            match request(self.addr, "GET", "/v1/health", None, headers) {
                 Ok(response) if response.status == 200 => return,
                 Ok(response) => panic!(
                     "{} health answered {} before ready\n{}",
@@ -717,6 +734,17 @@ impl<'a> Runner<'a> {
             self.normalizer.bind(id, token);
         }
         let raw_body = response.text();
+        if bind.is_some() && parsed.as_ref().and_then(|v| v.get("id")).is_none() {
+            panic!(
+                "[{case}] {} {} did not return an id\\n  status {}\\n  content-type {:?}\\n  body {}\\n--- server stderr ---\\n{}",
+                method,
+                target,
+                response.status,
+                response.header("content-type").unwrap_or(""),
+                raw_body,
+                self.server.logs()
+            );
+        }
         self.exchanges.push(Exchange {
             case: case.to_string(),
             method: method.to_string(),
@@ -856,10 +884,13 @@ fn run_script(implementation: Implementation, root: &Path, env: &[(&str, &str)])
 
         // --- workspaces ---
         runner.get("workspaces_empty", "/v1/workspaces");
+        // `client_id` is not optional: the Go backend validates it as a
+        // UUID before it admits a workspace, and the supervisor must do
+        // the same, so both are given the same client.
         let created = runner.post_binding(
             "workspace_create",
             "/v1/workspaces",
-            json!({"path": project}),
+            json!({"path": project, "client_id": CLIENT_ID}),
             "<ws1>",
         );
         let workspace = id_of(&created);
