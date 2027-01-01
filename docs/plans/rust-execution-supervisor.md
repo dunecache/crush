@@ -1767,3 +1767,34 @@ own, and two of them were the tests, not the code:
    seed at **workspace** scope, the scope both implementations persist, so
    they test the exchange and the mirroring rule rather than the
    global-store gap; the gap itself is recorded here, not papered over.
+
+### Open findings from the differential run on this branch
+
+Run `53201552442` (head `d504381`) is the first run where every earlier
+step is green — `Cargo test` (all 126 wire tests and 971 unit tests),
+`Cargo clippy -D warnings`, the migration drift check, the release smoke,
+the Go reference tests and the Windows vet — and the differential suite is
+the only failure. It reports two failing tests, and every differing
+exchange is a **config wire-shape** defect on one side or the other, not a
+regression in the routes this task added:
+
+| Exchange | Go | Supervisor | Reading |
+| --- | --- | --- | --- |
+| `config_get_after_persist_write`, `persist_config_after_restart`, `persist_config_after_removal_restart`, `persist_workspace_recreate`, `persist_workspace_recreate_after_remove` | `options.tui.max_items` **absent** | `42`, the value the script wrote | Go's `Options.TUI` struct has no such field, so `Load` drops the key it never models. The supervisor keeps whatever the workspace snapshot holds. Then `persist_workspace_recreate` also reports `debug: go = true \| rust = <missing>`, i.e. the supervisor omits a `debug` it does hold. |
+
+Both are recorded, not papered over, and neither is fixed here:
+
+1. **`options.tui.max_items` is written by the test but modelled by neither
+   loader.** Go drops it on reload, the supervisor echoes it back. The
+   persistence test should therefore assert persistence through a key both
+   sides model, or the supervisor should prune fields outside its config
+   schema the way Go's typed `Options` does.
+2. **`debug` is missing from the supervisor's workspace-config wire.** Go
+   reports `debug: true` after `options.debug` is set; the supervisor's
+   `wire_config` omits it. That is a supervisor bug in the same family as
+   the `mcp`/`recent_models` omissions fixed in #134.
+
+Because the differential job fails on these, this branch does **not**
+claim a green Linux CI gate or full HTTP parity. What it does claim is
+that everything the task added is compared against Go on both sides of the
+same script and that the remaining differences are enumerated above.
