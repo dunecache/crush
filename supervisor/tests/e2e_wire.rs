@@ -572,12 +572,19 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
         "an equal theme publishes nothing: {drained:?}"
     );
 
-    // A client attaching now gets the theme replayed before any event.
-    let (mut late, _headers) = sse_connect(
+    // A client attaching now gets the theme replayed before any event. The
+    // replay can arrive in the same read as the response headers — the
+    // server writes them together for a client that attaches after the
+    // theme was set — so the header read is part of the search.
+    let (mut late, late_headers) = sse_connect(
         &server,
         &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
     );
-    let replay = read_until(&mut late, "host_theme", Duration::from_secs(5));
+    let replay = if late_headers.contains("host_theme") {
+        late_headers
+    } else {
+        read_until(&mut late, "host_theme", Duration::from_secs(5))
+    };
     assert!(
         replay.contains(r#""type":"host_theme""#)
             && replay.contains(r#""type":"updated""#)
