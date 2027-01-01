@@ -1034,8 +1034,9 @@ go test ./internal/skills/... ./internal/worktree/...
 go test ./internal/proto/... ./internal/filetracker/... ./internal/gitutil/...
 ```
 
-Results on this branch (workflow run `53157691837`, job `supervisor`, all
-eleven steps green): 965 lib tests and 337 integration tests across eleven
+Results on this branch (final head `991103a`, runs `53162165650`
+`supervisor` and `53162165667` `build`, every check green on all three
+platforms): 965 lib tests and 337 integration tests across eleven
 binaries (`e2e_wire` 123, `provider_http` 106, `mcp_mock` 75,
 `golden_proto` 17, `db_lock` 7, `sse_inprocess` 4, `parity_skills` 1,
 `parity_git` 1, `pinentry_shell` 1, `pinentry_dispatch` 1,
@@ -1072,6 +1073,34 @@ rather than reviewed:
 
 Only the checkout path is normalized (to `<root>`). Ordering, dedup,
 labels, sources, state codes and error text compare verbatim.
+
+Both fixtures are also host-portable, which took two fixes worth recording
+because they were the difference between a fixture that proves something
+and one that only proved it on Linux:
+
+- **Separators.** `DefaultWorktreeDir` renders with the host separator, so
+  the golden — generated on Linux, and compared against by a Rust test that
+  also runs on Linux — was pinning `filepath.Join`'s separator rather than
+  the rule. Both sides now render with `filepath.ToSlash` /
+  `MAIN_SEPARATOR` before comparing. On Unix this is a no-op and every byte
+  is still compared.
+- **State ordering.** Discovery orders states by the lowercased *raw*
+  path, and builtins (`crush://…`) interleave with discovered skills
+  (`<absolute path>`) according to the first character of the root: `/`
+  sorts before `c`, a drive letter sorts after. The golden had therefore
+  encoded a POSIX-specific permutation of a platform-independent rule.
+  The arrays are now emitted sorted by normalized path, and the rule is
+  asserted directly by a `states_sorted_ascending` flag computed from the
+  raw paths. The flag is the real assertion — it fails if either side
+  stops ordering by lowercased path — and it is what the array order used
+  to check only by accident of host.
+
+The `build` job order changed at the same time: `go test -race -failfast
+./...` moved ahead of the informational build benchmark, because that
+benchmark step (`continue-on-error`, explicitly non-gating) was cancelled
+by the runner on three consecutive runs and, being upstream, took the test
+step with it. A step nobody gates on must not decide whether the suite
+runs.
 
 **Behavior ledger.**
 
@@ -1345,7 +1374,8 @@ and compared), **review** (a human-shaped pass over the code), and
    step 10), in the same job that runs the Rust suite. *Test execution.*
 5. **Rust tests executed.** 965 lib tests and 337 integration tests across
    eleven binaries, zero failures; clippy clean under `-D warnings`; migration
-   drift clean; release build clean; Windows `embedsupervisor` vet clean.
+   drift clean; release build clean; Windows `embedsupervisor` vet clean. The
+   whole Go suite also runs green on ubuntu, macos and windows hosts.
    *Test execution.*
 6. **Differential comparisons where practical.** Two behaviours are now
    compared across implementations rather than reviewed: skill discovery
