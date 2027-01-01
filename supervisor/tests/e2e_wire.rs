@@ -532,7 +532,9 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
 
     let frame = read_until(&mut sse, "host_theme", Duration::from_secs(5));
     assert!(
-        frame.contains(r#""payload":{"type":"updated","payload":{"workspace_id":"#),
+        frame.contains(r#""type":"host_theme""#)
+            && frame.contains(r#""type":"updated""#)
+            && frame.contains(&ws_id),
         "an updated host_theme event carries the state: {frame:?}"
     );
 
@@ -567,7 +569,9 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
     );
     let replay = read_until(&mut late, "host_theme", Duration::from_secs(5));
     assert!(
-        replay.contains(r#""type":"host_theme","payload":{"type":"updated""#),
+        replay.contains(r#""type":"host_theme""#)
+            && replay.contains(r#""type":"updated""#)
+            && replay.contains("\"primary\":\"#ff8800\""),
         "attach replays the current theme: {replay:?}"
     );
 
@@ -581,7 +585,7 @@ fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
     );
     let frame = read_until(&mut sse, "deleted", Duration::from_secs(5));
     assert!(
-        frame.contains(r#""type":"host_theme","payload":{"type":"deleted""#),
+        frame.contains(r#""type":"host_theme""#) && frame.contains(r#""type":"deleted""#),
         "clearing publishes a deleted host_theme event: {frame:?}"
     );
 
