@@ -1365,10 +1365,11 @@ fn diff_value(
                 } else {
                     (rust_items, "rust")
                 };
-                for index in go_items.len().min(rust_items.len())..longer.len() {
+                let shared = go_items.len().min(rust_items.len());
+                for (index, item) in longer.iter().enumerate().skip(shared) {
                     out.push(format!(
                         "{pointer}/{index}: only {side} has {}",
-                        render(&longer[index])
+                        render(item)
                     ));
                 }
             }
