@@ -182,6 +182,23 @@ pub fn compose(input: ComposeInput<'_>) -> SystemPrompt {
     SystemPrompt::new(sections)
 }
 
+/// The one template action Go's built-in initialize prompt carries
+/// (`internal/agent/templates/initialize.md.tpl`): the configured context file
+/// name. Go renders it through `prompt.Build`; the supervisor substitutes it
+/// directly, and any other template action a custom override contains is emitted
+/// verbatim (documented residual, consistent with the other prompt sequences).
+pub const INITIALIZE_AS_PLACEHOLDER: &str = "{{.Config.Options.InitializeAs}}";
+
+/// Renders the initialize prompt: `template` with every
+/// [`INITIALIZE_AS_PLACEHOLDER`] replaced by `initialize_as`.
+///
+/// Pure — the caller supplies both the template text (built-in or a configured
+/// override file) and the resolved name, so composition stays independent of the
+/// registry, the filesystem and the provider layer.
+pub fn render_initialize_prompt(template: &str, initialize_as: &str) -> String {
+    template.replace(INITIALIZE_AS_PLACEHOLDER, initialize_as)
+}
+
 /// Anthropic/Bedrock shape: the top-level `system` field as text blocks, in
 /// order, with `cache_control` on the sections Go would mark
 /// (`liteprovider/anthropic/request.go:235-290`).
@@ -397,6 +414,26 @@ mod tests {
         assert_eq!(prompt.sections[0].text, prefix);
         assert_eq!(prompt.sections[1].text, scaffold);
         assert_eq!(prompt.render(), format!("{prefix}\n\n{scaffold}"));
+    }
+
+    #[test]
+    fn initialize_rendering_substitutes_every_placeholder_and_nothing_else() {
+        let template = "write {{.Config.Options.InitializeAs}} and read \
+                        {{.Config.Options.InitializeAs}}; keep {{.Other}} verbatim";
+        let rendered = render_initialize_prompt(template, "AGENTS.md");
+        assert_eq!(
+            rendered,
+            "write AGENTS.md and read AGENTS.md; keep {{.Other}} verbatim"
+        );
+        assert!(!rendered.contains(INITIALIZE_AS_PLACEHOLDER));
+        // A template without the action is unchanged, byte for byte.
+        let plain = "no actions here\nsecond line 🚀\n";
+        assert_eq!(render_initialize_prompt(plain, "AGENTS.md"), plain);
+        // An empty name substitutes to nothing rather than leaving the action.
+        assert_eq!(
+            render_initialize_prompt(INITIALIZE_AS_PLACEHOLDER, ""),
+            String::new()
+        );
     }
 
     #[test]

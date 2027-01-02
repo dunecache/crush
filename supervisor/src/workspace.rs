@@ -3649,7 +3649,7 @@ impl Registry {
             })?,
             None => INITIALIZE_PROMPT.to_string(),
         };
-        Ok(render_initialize_prompt(&template, &initialize_as))
+        Ok(crate::prompt::render_initialize_prompt(&template, &initialize_as))
     }
 
     /// The workspace's data and working directories.
@@ -3864,9 +3864,12 @@ const PROJECT_INIT_FLAG: &str = "init";
 const INITIALIZE_PROMPT: &str =
     include_str!("../../internal/agent/templates/initialize.md.tpl");
 
-/// Default value of `options.initialize_as` (Go `config` default): the
-/// context file the initialization prompt asks the model to write.
-const DEFAULT_INITIALIZE_AS: &str = "CRUSH.md";
+/// Default value of `options.initialize_as`, matching Go exactly
+/// (`internal/config/config.go:30` `defaultInitializeAs`, applied by
+/// `load.go:819`): the context file the initialization prompt asks the model to
+/// write. This is the fallback for a snapshot that carries no defaulted value;
+/// the loader normalizes the field itself.
+const DEFAULT_INITIALIZE_AS: &str = "AGENTS.md";
 
 /// Go `config.defaultContextPaths`: the context files whose presence at
 /// a workspace root means the project already documents itself. Only
@@ -3946,10 +3949,6 @@ fn initialize_as(config: &Value) -> String {
 /// `{{.Config.Options.InitializeAs}}`; any other template action a
 /// custom override carries is emitted verbatim (documented residual,
 /// consistent with the supervisor's other prompt sequences).
-fn render_initialize_prompt(template: &str, initialize_as: &str) -> String {
-    template.replace("{{.Config.Options.InitializeAs}}", initialize_as)
-}
-
 /// Whether any default context file exists at `dir` (Go
 /// `contextPathsExist`): a case-insensitive comparison of the
 /// directory's regular-file names against the base names of
@@ -5502,14 +5501,17 @@ mod tests {
 
     #[test]
     fn initialize_prompt_substitutes_initialize_as_only() {
-        let rendered = render_initialize_prompt(INITIALIZE_PROMPT, "AGENTS.md");
+        let rendered = crate::prompt::render_initialize_prompt(INITIALIZE_PROMPT, "AGENTS.md");
         assert!(
             !rendered.contains("{{.Config.Options.InitializeAs}}"),
             "the template variable must be substituted"
         );
         assert!(rendered.contains("AGENTS.md"));
-        // The default matches Go's `options.initialize_as` default.
-        assert_eq!(initialize_as(&serde_json::json!({})), "CRUSH.md");
+        // The default is Go's `options.initialize_as` default (AGENTS.md,
+        // `internal/config/config.go:30`). The earlier CRUSH.md here was a
+        // divergence: a snapshot without the defaulted field rendered the wrong
+        // context file name into the prompt.
+        assert_eq!(initialize_as(&serde_json::json!({})), "AGENTS.md");
         assert_eq!(
             initialize_as(&serde_json::json!({"options": {"initialize_as": "AGENTS.md"}})),
             "AGENTS.md"
