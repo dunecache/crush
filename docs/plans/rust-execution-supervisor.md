@@ -2256,10 +2256,28 @@ environment.
   -- -D warnings`, on a collapsible `if` in the new normalizer — a style
   failure, not a comparison failure — so the dedicated run-stream step never
   ran on that commit.
-* The commit that follows fixes that lint only. Its run is the candidate for
-  the table below; nothing in it changes what is compared.
+* `9f4b35e` — run `53277987754`: **every step green**, including step 15,
+  `Go/Rust run-stream differential suite` (14.08 s). The register it printed,
+  verbatim:
 
-The `lint`, `security` and `build` workflows are green on `13048c1`.
+  ```
+  registered divergences exercised:
+    RUN-1: go 2 frame(s), rust 0
+    RUN-2: go 1 frame(s), rust 0
+    RUN-7: go 0 frame(s), rust 2     <- hello_a
+    RUN-1: go 2 | RUN-2: go 1 | RUN-7: go 0, rust 2        <- hello_b
+    RUN-3: go 1 frame(s), rust 0                            <- boom_a
+    RUN-1: go 2 | RUN-2: go 1 | RUN-5: go 1 | RUN-7: go 1, rust 3   <- tool_a
+    RUN-1: go 1 | RUN-2: go 1 | RUN-4: go 2, rust 2 | RUN-7: go 1, rust 2  <- retry_a
+  test result: ok. 1 passed; 0 failed
+  ```
+
+  `cancel_a` appears in no group: nothing was registered away and nothing
+  diverged. The `lint`, `security` and `build` workflows are green on the same
+  commit, and `Cargo test` (978 lib + every integration binary), clippy
+  `-D warnings`, the migration drift check, the release smoke build, the Go
+  reference tests, the Windows vet, the HTTP differential (5/5) and the SSE
+  differential (2/2) all passed in the same job.
 
 ### Unverified by differential evidence, after this PR
 
