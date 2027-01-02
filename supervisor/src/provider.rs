@@ -176,6 +176,19 @@ impl ProviderError {
         }
     }
 
+    /// The text Go's `error` interface renders for this failure (fantasy's
+    /// `ProviderError.Error()`): `<lowercased title>: <message>` when the
+    /// error carries a banner title, else the message alone. The run's
+    /// terminal `run_complete.error` publishes this string, so a client sees
+    /// the same failure text whichever server ran the turn.
+    pub fn go_error_string(&self) -> String {
+        if self.title.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}: {}", self.title.to_lowercase(), self.message)
+        }
+    }
+
     /// Builds an HTTP failure from its status, title, message, and
     /// response headers. Header names are stored lowercased.
     pub fn http(
@@ -280,6 +293,11 @@ pub struct ProviderRequest {
     /// production today: Go registers none; see
     /// [`ProviderDefinedToolDef`]).
     pub provider_defined_tools: Vec<ProviderDefinedToolDef>,
+    /// Ordered instruction sections for this step, emitted by the
+    /// adapters in their native system field (see [`crate::prompt`]).
+    /// Empty until a composer populates it; adapters emit no system
+    /// field for an empty or all-blank prompt.
+    pub system: crate::prompt::SystemPrompt,
 }
 
 /// A provider step's part stream.
@@ -4234,21 +4252,18 @@ mod tests {
 
     /// Serializes the tests that read/mutate the
     /// `AZURE_OPENAI_API_VERSION` process environment so their
-    /// env windows cannot interleave.
-    static AZURE_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_azure_env() -> std::sync::MutexGuard<'static, ()> {
-        AZURE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// env windows cannot interleave. Process-wide, not module-wide:
+    /// see `crate::test_env`.
+    fn lock_azure_env() -> crate::test_env::PathEnvGuard {
+        crate::test_env::blocking_lock_path_env()
     }
 
     /// Serializes the tests that mutate the shared AWS_* process
     /// environment (the kind-matrix bedrock row, the region
     /// precedence test, and the credential-chain tests) so
-    /// their env windows cannot interleave. The lock itself
-    /// lives in `bedrock_provider` so that module's chain
-    /// tests serialize on the same mutex.
+    /// their env windows cannot interleave. The lock itself is
+    /// the crate-wide environment lock (`crate::test_env`), so
+    /// `bedrock_provider`'s chain tests serialize on it too.
     ///
     /// Also points the shared-file env vars at nonexistent
     /// temp paths and clears the profile-selection envs:
@@ -4257,7 +4272,7 @@ mod tests {
     /// these tests (HOME itself is left alone here; the
     /// chain tests additionally point it at a temp dir via
     /// `aws_isolated_home`).
-    fn lock_bedrock_env() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_bedrock_env() -> crate::test_env::PathEnvGuard {
         let guard = crate::bedrock_provider::lock_aws_env_for_tests();
         let dir =
             std::env::temp_dir().join(format!("crush-sup-bedrock-none-{}", std::process::id()));
@@ -4290,12 +4305,8 @@ mod tests {
     /// developer ADC file can leak into these tests (and `HOME` is
     /// never mutated). Tests needing credentials overwrite the var
     /// with a fixture path while holding the guard.
-    static VERTEX_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_vertex_env() -> std::sync::MutexGuard<'static, ()> {
-        let guard = VERTEX_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn lock_vertex_env() -> crate::test_env::PathEnvGuard {
+        let guard = crate::test_env::blocking_lock_path_env();
         let missing = std::env::temp_dir().join(format!(
             "crush-sup-vertex-missing-sa-{}",
             std::process::id()

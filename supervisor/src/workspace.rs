@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -166,6 +167,10 @@ pub enum RegistryError {
     /// The string names the bad pattern; the mutation is not
     /// persisted.
     InvalidConfig(String),
+    /// A host theme failed validation (Go `backend.ErrInvalidTheme`,
+    /// `internal/backend/backend.go:47`): the message names every
+    /// offending color, or the base theme that could not be resolved.
+    InvalidTheme(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -173,7 +178,7 @@ impl std::fmt::Display for RegistryError {
         match self {
             RegistryError::Closing => write!(f, "server is shutting down"),
             RegistryError::PathRequired => write!(f, "path is required"),
-            RegistryError::InvalidClientId => write!(f, "invalid client_id"),
+            RegistryError::InvalidClientId => write!(f, "client_id is not a valid UUID"),
             RegistryError::ClientRetired => write!(f, "client has been retired"),
             RegistryError::ChannelMismatch => write!(
                 f,
@@ -189,6 +194,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::Db(msg) => write!(f, "{msg}"),
             RegistryError::Io(msg) => write!(f, "{msg}"),
             RegistryError::InvalidConfig(msg) => write!(f, "{msg}"),
+            RegistryError::InvalidTheme(msg) => write!(f, "invalid host theme: {msg}"),
         }
     }
 }
@@ -306,9 +312,11 @@ pub struct Workspace {
     clients: HashMap<String, ClientState>,
     /// Host context set by the hosting application.
     host_context: proto::HostContext,
-    /// Host theme name set via the theme endpoints (Task 6 scope; the
-    /// value is stored so later tasks can serve it). Empty when unset.
-    pub host_theme: String,
+    /// Host theme set through the theme endpoints (Go
+    /// `backend.Workspace.hostTheme`): validated on the way in, echoed on
+    /// every read, and never persisted — it lives as long as the
+    /// workspace does, exactly as in Go.
+    host_theme: Option<proto::HostTheme>,
     /// Pool key of this workspace's resolved data directory; the
     /// shared pooled connection is released (last ref closes it
     /// and drops the directory lock) when the workspace shuts down.
@@ -338,6 +346,17 @@ pub struct Workspace {
     /// workspaces only): cancelled in `shutdown` so a refresh that
     /// completes late never reloads a torn-down workspace.
     config_refresh: Option<ConfigRefreshHandle>,
+    /// File-side context for config mutations (file-mode workspaces
+    /// only): the paths Go's store writes and the environments its
+    /// follow-up reload re-derives from. `None` in snapshot mode,
+    /// where there is no config file to write.
+    config_io: Option<ConfigIo>,
+    /// Counts config writes this process made, shared with the file
+    /// watcher: a tick that observes one of our own writes adopts the
+    /// new fingerprint instead of reloading and announcing a second
+    /// time (Go `updateLocked` → `captureStalenessSnapshot`,
+    /// `internal/config/store.go:492`).
+    config_self_writes: Arc<AtomicU64>,
     /// Model choices made in this instance via `config_apply_model`,
     /// re-applied over reloaded snapshots (Go `pinPreferredModelLocked`
     /// parity in `ReloadFromDisk`).
@@ -356,6 +375,11 @@ struct ConfigWatchHandle {
     /// Set when the task exits (test observability for leak checks).
     #[cfg_attr(not(test), allow(dead_code))]
     finished: Arc<std::sync::atomic::AtomicBool>,
+    /// Ticks that observed a changed config file (a reload or a
+    /// kept-last-good), so a test can wait for the attempt instead of
+    /// sleeping and hoping (test observability).
+    #[cfg_attr(not(test), allow(dead_code))]
+    attempts: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Handle to one workspace's background catalog refresh task.
@@ -371,6 +395,8 @@ struct ConfigWatchCtx {
     data_dir: PathBuf,
     discovery: crate::config_file::DiscoveryEnv,
     enrich: crate::config_enrich::EnrichEnv,
+    /// Shared with the workspace's `config_self_writes`; see there.
+    self_writes: Arc<AtomicU64>,
     discovered_paths: Vec<PathBuf>,
     /// Shared pinned-model map (same Arc as the Workspace's); each
     /// tick snapshots it so resolution validates current pins.
@@ -388,6 +414,33 @@ struct ConfigRefreshCtx {
     enrich: crate::config_enrich::EnrichEnv,
     pinned_models: Arc<Mutex<HashMap<String, Value>>>,
 }
+
+/// What a persisted config mutation needs (file-mode workspaces): the
+/// workspace root and request data directory the reload re-loads from,
+/// the resolved `options.data_directory` whose `crush.json` is the
+/// workspace-scope file (Go `ConfigStore.workspacePath`,
+/// `internal/config/store.go:259`), and the discovery/enrichment
+/// environments the reload derives paths and providers from.
+#[derive(Clone)]
+struct ConfigIo {
+    working: PathBuf,
+    data_dir: PathBuf,
+    data_directory: PathBuf,
+    discovery: crate::config_file::DiscoveryEnv,
+    enrich: crate::config_enrich::EnrichEnv,
+}
+
+/// One config-file mutation, mirroring the Go store primitives: a
+/// `sjson.Set` per key (`SetConfigFields`) or a `sjson.Delete`
+/// (`RemoveConfigField`).
+enum ConfigOp<'a> {
+    Set(&'a str, Value),
+    Remove(&'a str),
+}
+
+/// `proto.ConfigScope` workspace value (`internal/config/store.go:250`).
+/// `0` is the global data config (`GlobalConfigData()`).
+const SCOPE_WORKSPACE: i64 = 1;
 
 impl std::fmt::Debug for Workspace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -469,16 +522,132 @@ impl Workspace {
     pub fn to_proto(&self) -> proto::Workspace {
         let mut out = self.proto.clone();
         out.env.clear();
+        // Go's `workspaceToProto` reports the mode the permission service
+        // enforces (normal until something sets it), not the create-time
+        // seed, and carries nothing that belongs to the creator: no
+        // `client_id` and no `agents` snapshot. Cloning the create request
+        // instead is what the Go/Rust differential caught.
+        if out.permission_mode.is_empty() {
+            out.permission_mode = crate::gate::PermissionMode::default().as_str().to_string();
+        }
+        out.client_id.clear();
+        // Go `workspaceToProto`: `Debug: cfg.Options.Debug`, a top-level
+        // field of the workspace response (not a config field).
+        out.debug = self
+            .config
+            .as_value()
+            .get("options")
+            .and_then(|options| options.get("debug"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let snapshot_nonempty = match self.config.as_value() {
             Value::Object(map) => !map.is_empty(),
             Value::Null => false,
             _ => true,
         };
         if out.config.is_some() || snapshot_nonempty {
+            // The *internal* view keeps the snapshot verbatim. Go's typed
+            // marshal is a wire concern, and several internal consumers
+            // resolve against this value (`Supervisor::config_snapshot_value`
+            // reads `agents` out of it for custom-agent discovery, and the
+            // config watcher compares unmodelled keys). Projecting here
+            // stripped `agents` from a value nothing had put on the wire.
+            // [`Workspace::to_wire`] is what projects.
             out.config = Some(self.config.as_value().clone());
         }
         out
     }
+
+    /// The wire view: [`Workspace::to_proto`] without the agent snapshot.
+    ///
+    /// Go never puts agents on the wire — its config carries them
+    /// internally and the client's `agents` field is ignored — while Rust
+    /// keeps them in the create proto because `Config.Agents` is
+    /// `json:"-"`. Responses therefore use this view; the internal one
+    /// stays intact for discovery.
+    pub fn to_wire(&self) -> proto::Workspace {
+        let mut out = self.to_proto();
+        out.agents = None;
+        // The projection through Go's typed structs happens here, on the
+        // way out: unmodelled keys and `omitempty` zeros never reach a
+        // client, while the internal snapshot keeps them.
+        out.config = out.config.as_ref().map(wire_config);
+        out
+    }
+}
+
+/// The workspace config as Go puts it on the wire.
+///
+/// The internal snapshot is the file shape: `models`, `recent_models`,
+/// `providers`, `mcp`, `hooks` and `env` are materialized even when
+/// empty because the loader writes them back. Go's `config.Config`
+/// tags every one of them `omitempty`, so an empty one never reaches a
+/// client, and its provider models are typed catwalk structs whose
+/// `reasoning` (`{thinking}`) and `capabilities` (`{vision, audio}`)
+/// always serialize, zero values included. Applying both rules at the
+/// boundary keeps the file faithful and the response in step — the
+/// Go/Rust differential caught the raw snapshot leaking `{}` where Go
+/// omits the key and omitting the two model sub-objects Go always
+/// sends.
+pub fn wire_config(value: &Value) -> Value {
+    // Go's response is the marshal of typed structs, so anything those
+    // structs do not declare — and every field sitting at its `omitempty`
+    // zero — is absent from it. `config_schema` carries those structs as
+    // data; the differential suite is what proved the raw snapshot was
+    // answering with keys (`options.tui.max_items`) and `null`s Go never
+    // produces.
+    let mut out = crate::config_schema::project_config(value);
+    let Some(root) = out.as_object_mut() else {
+        return out;
+    };
+    for key in ["models", "recent_models", "providers", "mcp", "hooks", "env"] {
+        if matches!(root.get(key), Some(Value::Object(map)) if map.is_empty()) {
+            root.remove(key);
+        }
+    }
+    let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) else {
+        return out;
+    };
+    for provider in providers.values_mut() {
+        let Some(fields) = provider.as_object_mut() else {
+            continue;
+        };
+        for list_key in ["models", "chatgpt_models", "grok_models"] {
+            let Some(models) = fields.get_mut(list_key).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for model in models.iter_mut() {
+                let Some(model) = model.as_object_mut() else {
+                    continue;
+                };
+                let reasoning = model
+                    .entry("reasoning")
+                    .or_insert_with(|| Value::Object(Default::default()));
+                if !reasoning.is_object() {
+                    *reasoning = Value::Object(Default::default());
+                }
+                if let Some(reasoning) = reasoning.as_object_mut() {
+                    reasoning
+                        .entry("thinking")
+                        .or_insert_with(|| Value::String(String::new()));
+                }
+                let capabilities = model
+                    .entry("capabilities")
+                    .or_insert_with(|| Value::Object(Default::default()));
+                if !capabilities.is_object() {
+                    *capabilities = Value::Object(Default::default());
+                }
+                if let Some(capabilities) = capabilities.as_object_mut() {
+                    for flag in ["vision", "audio"] {
+                        capabilities
+                            .entry(flag)
+                            .or_insert(Value::Bool(false));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 struct RegistryInner {
@@ -1047,6 +1216,8 @@ impl Registry {
         let mut watch_ctx: Option<ConfigWatchCtx> = None;
         let mut refresh_ctx: Option<ConfigRefreshCtx> = None;
         let mut refresh_plan: Option<crate::config_enrich::RefreshPlan> = None;
+        let mut config_io: Option<ConfigIo> = None;
+        let config_self_writes: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let pinned_models: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let config = if file_mode {
@@ -1074,9 +1245,20 @@ impl Registry {
                 pinned_models: pinned_models.clone(),
             });
             refresh_plan = Some(plan);
+            // Retained for config mutations: Go's store writes
+            // `GlobalConfigData()` or `<data_directory>/crush.json`
+            // and then reloads this same chain.
+            config_io = Some(ConfigIo {
+                working: PathBuf::from(key),
+                data_dir: PathBuf::from(&args.data_dir),
+                data_directory: loaded.data_directory.clone(),
+                discovery: discovery.clone(),
+                enrich: enrich.clone(),
+            });
             watch_ctx = Some(ConfigWatchCtx {
                 working: PathBuf::from(key),
                 data_dir: PathBuf::from(&args.data_dir),
+                self_writes: config_self_writes.clone(),
                 discovery,
                 enrich,
                 discovered_paths: loaded.discovered_paths.clone(),
@@ -1094,6 +1276,17 @@ impl Registry {
             }
             config
         };
+        // An unreadable configured prompt file fails the create, exactly as
+        // Go's eager coordinator build inside `CreateWorkspace` does; nothing
+        // is registered, so a corrected config can create the workspace.
+        if let Err(e) = validate_prompt_files(
+            &effective_args,
+            config.as_value(),
+            Path::new(key),
+            process_home().as_deref(),
+        ) {
+            return (Err(e), Vec::new());
+        }
         // Skill discovery (Go `skills.DiscoverFromConfig` in
         // `backend.CreateWorkspace`): the supervisor owns discovery
         // because the client sends no skill snapshot in the default
@@ -1133,7 +1326,7 @@ impl Registry {
             config,
             clients: HashMap::new(),
             host_context: proto::HostContext::default(),
-            host_theme: String::new(),
+            host_theme: None,
             skills,
             db_dir: Some(db_key),
             db_pool: Some(self.db_pool.clone()),
@@ -1142,6 +1335,8 @@ impl Registry {
             auto_approved_sessions: HashSet::new(),
             config_watch: None,
             config_refresh: None,
+            config_io,
+            config_self_writes,
             pinned_models: pinned_models.clone(),
         };
 
@@ -1287,6 +1482,7 @@ impl Registry {
         };
         let token = crate::supervisor::CancellationToken::new();
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         struct FinishGuard(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for FinishGuard {
             fn drop(&mut self) {
@@ -1297,10 +1493,12 @@ impl Registry {
         let ws_id = workspace_id.to_string();
         let token2 = token.clone();
         let finished2 = finished.clone();
+        let attempts2 = attempts.clone();
         let join = handle.spawn(async move {
             let _guard = FinishGuard(finished2);
             let mut paths = ctx.discovered_paths.clone();
             let mut fingerprint = ctx.fingerprint.clone();
+            let self_writes = ctx.self_writes.clone();
             loop {
                 tokio::select! {
                     biased;
@@ -1344,6 +1542,14 @@ impl Registry {
                     Err(_) => break,
                 };
                 fingerprint = next;
+                // Our own config write (config_persist) already reloaded
+                // the snapshot and announced the change; adopting the new
+                // fingerprint without a second reload is Go's
+                // `captureStalenessSnapshot` at write time. A write that
+                // raced this tick is swallowed exactly as Go swallows it.
+                if self_writes.swap(0, Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 // Pin drift during the load (a model choice landed
                 // after our snapshot): discard a reload resolved
                 // against the stale pins instead of applying it, and
@@ -1358,6 +1564,9 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                if !matches!(tick, crate::config_file::ConfigWatchTick::Unchanged) {
+                    attempts2.fetch_add(1, Ordering::SeqCst);
+                }
                 match tick {
                     crate::config_file::ConfigWatchTick::Reloaded(loaded) => {
                         if current_pins == pins_used {
@@ -1381,6 +1590,7 @@ impl Registry {
                 cancel: token,
                 handle: join,
                 finished,
+                attempts,
             });
         }
     }
@@ -1439,6 +1649,124 @@ impl Registry {
         }
     }
 
+    /// The retained file-side context of a file-mode workspace
+    /// (`None` in snapshot mode, where there is no config file).
+    fn config_io_for(&self, workspace_id: &str) -> Result<Option<ConfigIo>, RegistryError> {
+        let inner = self.lock();
+        Ok(inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?
+            .config_io
+            .clone())
+    }
+
+    /// The file Go's store writes for `scope`: `GlobalConfigData()`
+    /// (`$CRUSH_GLOBAL_DATA/crush.json`, `internal/config/load.go:1338`)
+    /// for the global scope, the resolved `options.data_directory`'s
+    /// `crush.json` for the workspace scope (`store.go:259`). The
+    /// handler rejects an out-of-range scope before this is reached;
+    /// the global file is the fallback Go's own `configPath` uses.
+    fn config_file_path(io: &ConfigIo, scope: i64) -> PathBuf {
+        if scope == SCOPE_WORKSPACE {
+            io.data_directory.join("crush.json")
+        } else {
+            io.discovery.global_data.clone()
+        }
+    }
+
+    /// Writes one config mutation to disk in a single atomic write,
+    /// without touching the snapshot. Atomicity, `0o600` mode and the
+    /// read-modify-write come from [`crate::config_file`]'s writer
+    /// (Go `ConfigStore.atomicWrite`, `store.go:1576`'s counterpart).
+    /// Snapshot-mode workspaces have no file and report success.
+    fn config_write(
+        &self,
+        workspace_id: &str,
+        scope: i64,
+        ops: &[ConfigOp<'_>],
+    ) -> Result<(), RegistryError> {
+        let Some(io) = self.config_io_for(workspace_id)? else {
+            return Ok(());
+        };
+        let path = Self::config_file_path(&io, scope);
+        let written = match ops {
+            [ConfigOp::Remove(key)] => crate::config_file::remove_config_field(&path, key),
+            [ConfigOp::Set(key, value)] => {
+                crate::config_file::write_config_field(&path, key, value)
+            }
+            _ => {
+                let fields: Vec<(&str, &Value)> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        ConfigOp::Set(key, value) => Some((*key, value)),
+                        ConfigOp::Remove(_) => None,
+                    })
+                    .collect();
+                crate::config_file::write_config_fields(&path, &fields)
+            }
+        };
+        written.map_err(|e| {
+            RegistryError::Io(format!(
+                "failed to write config file {}: {e}",
+                path.display()
+            ))
+        })?;
+        let inner = self.lock();
+        if let Some(ws) = inner.workspaces.get(workspace_id) {
+            ws.config_self_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// Persists `ops` at `scope` and then refreshes the snapshot from
+    /// the config chain, mirroring Go's `autoReload` after a successful
+    /// write (`store.go:1576`): the reload replaces the in-memory
+    /// config, re-applying this instance's pinned model choices, and
+    /// announces `config_changed`. A failed reload is a warning, never
+    /// an error — the write already landed, exactly as Go logs and
+    /// returns success there.
+    fn config_persist(
+        &self,
+        workspace_id: &str,
+        scope: i64,
+        ops: &[ConfigOp<'_>],
+    ) -> Result<(), RegistryError> {
+        self.config_write(workspace_id, scope, ops)?;
+        let Some(io) = self.config_io_for(workspace_id)? else {
+            return Ok(());
+        };
+        let pins = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            ws.pinned_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        match crate::config_enrich::load_workspace_config_enriched(
+            &io.working,
+            &io.data_dir,
+            &io.discovery,
+            &io.enrich,
+            &pins,
+            false,
+        ) {
+            // The route handler publishes `config_changed` after this
+            // returns (one event, as in Go's backend), so the reload
+            // only swaps the snapshot and refreshes skills.
+            Ok(loaded) => self.apply_config_reload(workspace_id, loaded),
+            Err(e) => {
+                eprintln!("Config warning: config file updated but failed to reload: {e}");
+            }
+        }
+        Ok(())
+    }
+
     /// Test observability: the watch task's finished flag, when a
     /// watcher is running for `workspace_id`.
     #[cfg(test)]
@@ -1452,6 +1780,127 @@ impl Registry {
             .and_then(|ws| ws.config_watch.as_ref().map(|w| w.finished.clone()))
     }
 
+    /// Test observability: how many watcher ticks observed a changed
+    /// config file, when a watcher is running for `workspace_id`.
+    #[cfg(test)]
+    fn config_watch_attempts(
+        &self,
+        workspace_id: &str,
+    ) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.lock()
+            .workspaces
+            .get(workspace_id)
+            .and_then(|ws| ws.config_watch.as_ref().map(|w| w.attempts.clone()))
+    }
+
+    /// The provider catalog the workspace's `/providers` route answers with
+    /// (Go `config.Providers(ws.Cfg.Config())`, `internal/config/provider.go:137`).
+    /// An unknown workspace is a 404, as in Go's backend lookup. The
+    /// catalog itself is process-wide data, so the workspace only decides
+    /// *which* cache directory and env to read it through.
+    pub fn provider_catalog(&self, workspace_id: &str) -> Result<Vec<Value>, RegistryError> {
+        let enrich = {
+            let inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            match &ws.config_io {
+                Some(io) => io.enrich.clone(),
+                None => crate::config_enrich::EnrichEnv::from_process(
+                    &ws.proto.env,
+                    &crate::config_file::DiscoveryEnv::from_process_env(),
+                ),
+            }
+        };
+        Ok(crate::config_enrich::provider_catalog(&enrich))
+    }
+
+    /// The user theme directory a host theme's `base` may resolve against:
+    /// `styles.ThemeDirs()` is `<dir of GlobalConfig()>/themes`
+    /// (`internal/ui/styles/theme_file.go:96`), so the discovery env's
+    /// global config path is the anchor.
+    fn host_theme_dir(inner: &RegistryInner, workspace_id: &str) -> Option<PathBuf> {
+        let ws = inner.workspaces.get(workspace_id)?;
+        let global_config = match &ws.config_io {
+            Some(io) => io.discovery.global_config.clone(),
+            None => crate::config_file::DiscoveryEnv::from_process_env().global_config,
+        };
+        global_config.parent().map(|dir| dir.join("themes"))
+    }
+
+    /// The workspace's host theme (Go `backend.GetHostTheme`,
+    /// `internal/backend/theme.go:22`); an unknown workspace is a 404.
+    pub fn get_host_theme(
+        &self,
+        workspace_id: &str,
+    ) -> Result<proto::HostThemeState, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        Ok(proto::HostThemeState {
+            workspace_id: workspace_id.to_string(),
+            theme: ws.host_theme.clone(),
+        })
+    }
+
+    /// Sets (or, with `None`, clears) the workspace's host theme, mirroring
+    /// Go `backend.SetHostTheme` (`internal/backend/theme.go:38`): the theme
+    /// is validated *before* the workspace lock is taken (validation may
+    /// read user theme files), an equal theme is a no-op that reports no
+    /// change, and the returned state is what the caller announces.
+    ///
+    /// Returns `(state, changed)`: `changed` tells the caller whether to
+    /// publish a `host_theme` event (Go publishes updated/deleted only when
+    /// the stored theme actually changed).
+    pub fn set_host_theme(
+        &self,
+        workspace_id: &str,
+        theme: Option<proto::HostTheme>,
+    ) -> Result<(proto::HostThemeState, bool), RegistryError> {
+        let theme_dir = {
+            let inner = self.lock();
+            if !inner.workspaces.contains_key(workspace_id) {
+                return Err(RegistryError::NotFound);
+            }
+            Self::host_theme_dir(&inner, workspace_id)
+        };
+        if let Some(theme) = &theme {
+            crate::theme::validate_host_theme(theme, theme_dir.as_deref())
+                .map_err(RegistryError::InvalidTheme)?;
+        }
+        let mut inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let same = match (&ws.host_theme, &theme) {
+            (None, None) => true,
+            (Some(current), Some(new)) => current.same(new),
+            _ => false,
+        };
+        if same {
+            // Go reports the *stored* theme and publishes nothing.
+            return Ok((
+                proto::HostThemeState {
+                    workspace_id: workspace_id.to_string(),
+                    theme: ws.host_theme.clone(),
+                },
+                false,
+            ));
+        }
+        ws.host_theme = theme.clone();
+        Ok((
+            proto::HostThemeState {
+                workspace_id: workspace_id.to_string(),
+                theme,
+            },
+            true,
+        ))
+    }
+
     /// Returns the proto view of workspace `id`.
     pub fn get(&self, id: &str) -> Result<proto::Workspace, RegistryError> {
         let inner = self.lock();
@@ -1461,10 +1910,19 @@ impl Registry {
         }
     }
 
+    /// Returns one workspace's wire view (no agent snapshot).
+    pub fn get_wire(&self, id: &str) -> Result<proto::Workspace, RegistryError> {
+        let inner = self.lock();
+        match inner.workspaces.get(id) {
+            Some(ws) => Ok(ws.to_wire()),
+            None => Err(RegistryError::NotFound),
+        }
+    }
+
     /// Returns every live workspace's proto view.
     pub fn list(&self) -> Vec<proto::Workspace> {
         let inner = self.lock();
-        inner.workspaces.values().map(Workspace::to_proto).collect()
+        inner.workspaces.values().map(Workspace::to_wire).collect()
     }
 
     /// Deletes workspace `id` on behalf of `client_id`, mirroring
@@ -1635,13 +2093,15 @@ impl Registry {
     }
 
     /// Records the session `client_id` is viewing in workspace
-    /// `workspace_id`. The client must hold a live stream claim.
+    /// `workspace_id`. The client must hold a live stream claim. Returns
+    /// whether the value *changed*, which is what decides whether Go
+    /// publishes the `client_session` event.
     pub fn set_current_session(
         &self,
         workspace_id: &str,
         client_id: &str,
         session_id: &str,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<bool, RegistryError> {
         validate_client_id(client_id)?;
         let mut inner = self.lock();
         let ws = inner
@@ -1653,9 +2113,40 @@ impl Registry {
             .get_mut(client_id)
             .filter(|c| c.streams > 0)
             .ok_or(RegistryError::ClientNotAttached)?;
+        // Go publishes a `client_session` event only when the value
+        // actually changes (`internal/backend/backend.go:1240`), so a
+        // repeated report is silent; the flag is how the caller knows.
+        let changed = entry.current_session_id != session_id;
         entry.current_session_id = session_id.to_string();
         entry.session_reported = true;
-        Ok(())
+        Ok(changed)
+    }
+
+    /// The session each attached client of the workspace views: Go
+    /// `ClientSessions` (`internal/backend/backend.go:1010`), which the
+    /// event stream replays to a client that just connected
+    /// (`replayClientSessions`, `internal/server/proto.go:86`). Only clients
+    /// with a session are listed. Sorted by client id, so the replay order
+    /// does not depend on a map's iteration order (Go iterates
+    /// `ws.clients`, a map) — the wire order is unspecified there, the
+    /// supervisor's is stable.
+    pub fn client_sessions(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(String, String)>, RegistryError> {
+        let inner = self.lock();
+        let ws = inner
+            .workspaces
+            .get(workspace_id)
+            .ok_or(RegistryError::NotFound)?;
+        let mut out: Vec<(String, String)> = ws
+            .clients
+            .iter()
+            .filter(|(_, client)| !client.current_session_id.is_empty())
+            .map(|(id, client)| (id.clone(), client.current_session_id.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     /// Returns the session `client_id` is viewing, plus whether it
@@ -1805,6 +2296,27 @@ impl Registry {
         key: &str,
         value: Value,
     ) -> Result<(), RegistryError> {
+        self.config_apply_set_at(workspace_id, None, key, value)
+    }
+
+    /// [`Registry::config_apply_set`] for the `config/set` route: with
+    /// `scope` set the mutation is persisted to that scope's config
+    /// file and the snapshot is reloaded from it (Go
+    /// `ConfigStore.SetConfigFields` → `autoReload`,
+    /// `internal/config/store.go:402`, `:1576`). Internal callers pass
+    /// `None` and keep the snapshot-only behaviour.
+    pub fn config_apply_set_at(
+        &self,
+        workspace_id: &str,
+        scope: Option<i64>,
+        key: &str,
+        value: Value,
+    ) -> Result<(), RegistryError> {
+        let write_value = if scope.is_some() {
+            Some(value.clone())
+        } else {
+            None
+        };
         let mut inner = self.lock();
         let ws = inner
             .workspaces
@@ -1837,6 +2349,10 @@ impl Registry {
             for (kind, model) in pin {
                 pins.insert(kind, model);
             }
+        }
+        drop(inner);
+        if let (Some(scope), Some(write_value)) = (scope, write_value) {
+            self.config_persist(workspace_id, scope, &[ConfigOp::Set(key, write_value)])?;
         }
         Ok(())
     }
@@ -1883,12 +2399,31 @@ impl Registry {
 
     /// Applies a `config/remove` mutation to the workspace snapshot.
     pub fn config_apply_remove(&self, workspace_id: &str, key: &str) -> Result<(), RegistryError> {
+        self.config_apply_remove_at(workspace_id, None, key)
+    }
+
+    /// [`Registry::config_apply_remove`] for the `config/remove` route:
+    /// with `scope` set the key is deleted from that scope's config file
+    /// (Go `ConfigStore.RemoveConfigField`, `store.go:534`) and the
+    /// snapshot is reloaded from it. Removing a key the file does not
+    /// carry is not an error in Go (`sjson.Delete` is a no-op) and is
+    /// not one here.
+    pub fn config_apply_remove_at(
+        &self,
+        workspace_id: &str,
+        scope: Option<i64>,
+        key: &str,
+    ) -> Result<(), RegistryError> {
         let mut inner = self.lock();
         let ws = inner
             .workspaces
             .get_mut(workspace_id)
             .ok_or(RegistryError::NotFound)?;
         ws.config.apply_remove(key);
+        drop(inner);
+        if let Some(scope) = scope {
+            self.config_persist(workspace_id, scope, &[ConfigOp::Remove(key)])?;
+        }
         Ok(())
     }
 
@@ -2304,16 +2839,56 @@ impl Registry {
         model_type: &str,
         model: &Value,
     ) -> Result<(), RegistryError> {
-        let mut inner = self.lock();
-        let ws = inner
-            .workspaces
-            .get_mut(workspace_id)
-            .ok_or(RegistryError::NotFound)?;
-        ws.pinned_models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(model_type.to_string(), model.clone());
-        ws.config.apply_model(model_type, model);
+        self.config_apply_model_at(workspace_id, None, model_type, model)
+    }
+
+    /// [`Registry::config_apply_model`] for the `config/model` route:
+    /// with `scope` set, `models.<type>` and the `recent_models.<type>`
+    /// list are written together in one config write (Go
+    /// `UpdatePreferredModel` → `updatePreferredModelFields`,
+    /// `store.go:568`, which deliberately skips the reload). No reload
+    /// here either: the snapshot already carries the chosen model.
+    pub fn config_apply_model_at(
+        &self,
+        workspace_id: &str,
+        scope: Option<i64>,
+        model_type: &str,
+        model: &Value,
+    ) -> Result<(), RegistryError> {
+        let (chosen, recent) = {
+            let mut inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            ws.pinned_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model_type.to_string(), model.clone());
+            ws.config.apply_model(model_type, model);
+            (
+                ws.config
+                    .get_path(&format!("models.{model_type}"))
+                    .cloned(),
+                ws.config
+                    .get_path(&format!("recent_models.{model_type}"))
+                    .cloned(),
+            )
+        };
+        if let Some(scope) = scope {
+            let model_key = format!("models.{model_type}");
+            let recent_key = format!("recent_models.{model_type}");
+            let mut ops: Vec<ConfigOp<'_>> = Vec::new();
+            if let Some(value) = chosen {
+                ops.push(ConfigOp::Set(&model_key, value));
+            }
+            if let Some(value) = recent {
+                ops.push(ConfigOp::Set(&recent_key, value));
+            }
+            if !ops.is_empty() {
+                self.config_write(workspace_id, scope, &ops)?;
+            }
+        }
         Ok(())
     }
 
@@ -2664,6 +3239,30 @@ impl Registry {
         disabled: bool,
     ) -> Result<Vec<proto::SkillState>, RegistryError> {
         self.update_config_list(workspace_id, "options.disabled_skills", name, disabled)?;
+        // Go `SetSkillDisabledConfig(ScopeGlobal, …)` persists the list to the
+        // global config file and reloads (`internal/config/skills.go:25`), so
+        // a later reload of the workspace snapshot keeps it. Without this the
+        // toggle lived only in memory and the next `config/set` — which
+        // reloads from disk — silently dropped it; the differential caught
+        // that as `options.disabled_skills` going missing.
+        let list = self
+            .lock()
+            .workspaces
+            .get(workspace_id)
+            .map(|ws| {
+                ws.config
+                    .as_value()
+                    .get("options")
+                    .and_then(|options| options.get("disabled_skills"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()))
+            })
+            .ok_or(RegistryError::NotFound)?;
+        self.config_persist(
+            workspace_id,
+            crate::config_sync::SCOPE_GLOBAL,
+            &[ConfigOp::Set("options.disabled_skills", list)],
+        )?;
         self.refresh_skills(workspace_id)
     }
 
@@ -2672,16 +3271,26 @@ impl Registry {
     pub fn set_compact_mode(
         &self,
         workspace_id: &str,
+        scope: i64,
         enabled: bool,
     ) -> Result<(), RegistryError> {
-        let mut inner = self.lock();
-        let ws = inner
-            .workspaces
-            .get_mut(workspace_id)
-            .ok_or(RegistryError::NotFound)?;
-        ws.config
-            .apply_set("options.tui.compact_mode", Value::Bool(enabled));
-        Ok(())
+        {
+            let mut inner = self.lock();
+            let ws = inner
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or(RegistryError::NotFound)?;
+            ws.config
+                .apply_set("options.tui.compact_mode", Value::Bool(enabled));
+        }
+        // Go `SetCompactMode` persists the value at the request's scope
+        // (`internal/config/store.go:592`) and reloads; the supervisor had
+        // been keeping it in memory only, which the next reload discarded.
+        self.config_persist(
+            workspace_id,
+            scope,
+            &[ConfigOp::Set("options.tui.compact_mode", Value::Bool(enabled))],
+        )
     }
 
     /// Adds `name` to or removes it from the string list at `key` in
@@ -2718,6 +3327,9 @@ impl Registry {
         if present {
             list.push(name.to_string());
         }
+        // Go sorts the list before writing it (`slices.Sort`), so the wire
+        // order does not depend on the order the toggles happened.
+        list.sort();
         let value = Value::Array(list.into_iter().map(Value::String).collect());
         ws.config.apply_set(key, value);
         Ok(())
@@ -2984,7 +3596,13 @@ impl Registry {
         if context_file_exists(&workspace_dir) {
             return Ok(false);
         }
-        Ok(!dir_has_visible_entries(&workspace_dir))
+        // Go returns true here: with a flag absent, no context file, and
+        // at least one non-ignored entry there is something to document.
+        // Rust had the emptiness test inverted, so it asked for
+        // onboarding exactly on the empty projects Go skips — the
+        // Go/Rust differential read `true` on one side and `false` on
+        // the other.
+        Ok(dir_has_visible_entries(&workspace_dir))
     }
 
     /// Creates the `init` flag in the workspace's data directory (Go
@@ -3012,7 +3630,7 @@ impl Registry {
     /// set, else the built-in `initialize` prompt with `initialize_as`
     /// substituted.
     pub fn initialize_prompt(&self, workspace_id: &str) -> Result<String, RegistryError> {
-        let (override_path, initialize_as) = {
+        let (override_path, prompts, initialize_as) = {
             let inner = self.lock();
             let ws = inner
                 .workspaces
@@ -3023,26 +3641,33 @@ impl Registry {
                 .prompts
                 .get("initialize")
                 .filter(|path| !path.trim().is_empty())
-                .cloned()
-                .or_else(|| {
-                    ws.config
-                        .as_value()
-                        .get("options")
-                        .and_then(|options| options.get("prompts"))
-                        .and_then(|prompts| prompts.get("initialize"))
-                        .and_then(Value::as_str)
-                        .filter(|path| !path.trim().is_empty())
-                        .map(str::to_string)
-                });
-            (override_path, initialize_as(ws.config.as_value()))
+                .cloned();
+            let prompts = ws
+                .config
+                .as_value()
+                .get("options")
+                .and_then(|options| options.get("prompts"))
+                .cloned();
+            (override_path, prompts, initialize_as(ws.config.as_value()))
         };
-        let template = match override_path {
+        let working_dir = self.workspace_path(workspace_id)?;
+        let path = prompt_file_path(
+            override_path.as_deref(),
+            prompts.as_ref(),
+            "initialize",
+            &working_dir,
+            process_home().as_deref(),
+        );
+        let template = match path {
             Some(path) => std::fs::read_to_string(&path).map_err(|e| {
-                RegistryError::Io(format!("reading initialize prompt: {path} ({e})"))
+                RegistryError::Io(format!(
+                    "reading initialize prompt: {} ({e})",
+                    path.display()
+                ))
             })?,
             None => INITIALIZE_PROMPT.to_string(),
         };
-        Ok(render_initialize_prompt(&template, &initialize_as))
+        Ok(crate::prompt::render_initialize_prompt(&template, &initialize_as))
     }
 
     /// The workspace's data and working directories.
@@ -3254,12 +3879,137 @@ const PROJECT_INIT_FLAG: &str = "init";
 /// The built-in `initialize` prompt (Go
 /// `internal/agent/templates/initialize.md.tpl`, embedded in the Go
 /// binary the same way).
+/// Go `filepathext.SmartJoin(working_dir, prompt.ExpandPath(configured))`,
+/// the pair every prompt file is opened through. Pure but for the environment
+/// lookup the caller resolves: `home` and the expansion of a leading `$` are
+/// injected, so the function itself reads no process state.
+fn resolve_prompt_file(configured: &str, working_dir: &Path, home: Option<&Path>) -> PathBuf {
+    let expanded = match home {
+        Some(home) => expand_home(configured, home),
+        None => configured.to_string(),
+    };
+    // Go only resolves a leading `$` (`prompt.ExpandPath`); anything else is
+    // left alone, so a `$` later in the path stays literal on both sides.
+    let expanded = if expanded.starts_with('$') {
+        crate::provider::expand_env(&expanded)
+    } else {
+        expanded
+    };
+    // Go's `SmartJoin` returns an absolute path untouched and cleans a joined
+    // one (`filepath.Join` collapses `.`/`..`), which also decides the path an
+    // error message names.
+    let path = Path::new(&expanded);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        clean_lexically(&working_dir.join(path))
+    }
+}
+
+/// The file a configured prompt is read from, or `None` for the built-in.
+///
+/// Go's `promptPath` (`internal/agent/prompts.go:65-74`) treats the two sources
+/// differently, and the difference is observable: a `--prompt`/workspace
+/// override is returned **verbatim** (the flag is documented to carry absolute
+/// paths, so nothing is expanded or joined), while a config `options.prompts`
+/// entry goes through `SmartJoin(store.WorkingDir(), ExpandPath(path))`.
+fn prompt_file_path(
+    override_path: Option<&str>,
+    // The config's `options.prompts` object.
+    prompts: Option<&Value>,
+    name: &str,
+    working_dir: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|path| !path.trim().is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let configured = prompts
+        .and_then(|prompts| prompts.get(name))
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())?;
+    Some(resolve_prompt_file(configured, working_dir, home))
+}
+
+/// The process home directory Go's `home.Long` expands `~` with, when set.
+fn process_home() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Go reads every configured prompt file while it builds the coordinator
+/// *inside the workspace create* (`internal/backend/backend.go:560` →
+/// `internal/app/app.go:297` `InitCoderAgent` → `internal/agent/coordinator.go:265`
+/// `loadPromptTexts` → `internal/agent/prompts.go:79-94`), so an unreadable
+/// prompt file fails the create rather than the request that later needs it.
+/// `InitCoderAgent` only runs for a configured config (`app.go:292`), so an
+/// unconfigured snapshot reads nothing.
+///
+/// Reads only: Go also constructs each templated prompt here, whose parse
+/// failures are not reproduced (registered in the ledger).
+fn validate_prompt_files(
+    args: &proto::Workspace,
+    config: &Value,
+    working_dir: &Path,
+    home: Option<&Path>,
+) -> Result<(), RegistryError> {
+    if !crate::config_enrich::is_configured(config) {
+        return Ok(());
+    }
+    let prompts = config
+        .get("options")
+        .and_then(|options| options.get("prompts"));
+    for &name in crate::config_file::PROMPT_NAMES {
+        let Some(path) = prompt_file_path(
+            args.prompts.get(name).map(String::as_str),
+            prompts,
+            name,
+            working_dir,
+            home,
+        ) else {
+            continue;
+        };
+        if let Err(e) = std::fs::read(&path) {
+            return Err(RegistryError::Io(format!(
+                "failed to create app workspace: failed to initialize coder agent: \
+                 reading {name} prompt: {} ({e})",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Go `home.Long` (`internal/home/home.go:71`): `~` alone is the home
+/// directory, `~/…` is rewritten to it, and `~user/…` is left untouched.
+fn expand_home(path: &str, home: &Path) -> String {
+    if home.as_os_str().is_empty() || !path.starts_with('~') {
+        return path.to_string();
+    }
+    let Some(rest) = path.strip_prefix('~') else {
+        return path.to_string();
+    };
+    if rest.is_empty() {
+        return home.display().to_string();
+    }
+    let separator = rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
+    if !separator {
+        return path.to_string();
+    }
+    format!("{}{}", home.display(), rest)
+}
+
 const INITIALIZE_PROMPT: &str =
     include_str!("../../internal/agent/templates/initialize.md.tpl");
 
-/// Default value of `options.initialize_as` (Go `config` default): the
-/// context file the initialization prompt asks the model to write.
-const DEFAULT_INITIALIZE_AS: &str = "CRUSH.md";
+/// Default value of `options.initialize_as`, matching Go exactly
+/// (`internal/config/config.go:30` `defaultInitializeAs`, applied by
+/// `load.go:819`): the context file the initialization prompt asks the model to
+/// write. This is the fallback for a snapshot that carries no defaulted value;
+/// the loader normalizes the field itself.
+const DEFAULT_INITIALIZE_AS: &str = "AGENTS.md";
 
 /// Go `config.defaultContextPaths`: the context files whose presence at
 /// a workspace root means the project already documents itself. Only
@@ -3339,10 +4089,6 @@ fn initialize_as(config: &Value) -> String {
 /// `{{.Config.Options.InitializeAs}}`; any other template action a
 /// custom override carries is emitted verbatim (documented residual,
 /// consistent with the supervisor's other prompt sequences).
-fn render_initialize_prompt(template: &str, initialize_as: &str) -> String {
-    template.replace("{{.Config.Options.InitializeAs}}", initialize_as)
-}
-
 /// Whether any default context file exists at `dir` (Go
 /// `contextPathsExist`): a case-insensitive comparison of the
 /// directory's regular-file names against the base names of
@@ -3608,9 +4354,7 @@ mod tests {
         // crush.json from disk and ignores any carried snapshot;
         // with the switch off (the default), the carried snapshot
         // stays the source of truth, unchanged.
-        use std::sync::Mutex;
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::blocking_lock_path_env();
         let unique = format!(
             "crush-sup-cfgfile-decision-{}-{}",
             std::process::id(),
@@ -3724,14 +4468,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The ENV_LOCK guard spans the whole test (including every
-    // await) so the env mutations below stay in effect for the
-    // test's full duration; the async-aware tokio mutex keeps
-    // holding it across await points legal (no blocked worker).
+    // The shared path-environment guard spans the whole test
+    // (including every await) so the env mutations below stay in
+    // effect for the test's full duration; the async-aware tokio
+    // mutex keeps holding it across await points legal (no blocked
+    // worker). It is crate-wide (`crate::test_env`) because `HOME`
+    // and the `CRUSH_*` path keys are process state: a module-local
+    // mutex let other modules' tests move them mid-run, which is how
+    // this test failed intermittently in CI.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops() {
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _guard = ENV_LOCK.lock().await;
+    // The environment is process state: every module's env-mutating
+    // tests share one lock (see `crate::test_env`). A module-local mutex
+    // only excluded the tests printed next to it.
+
+        let _guard = crate::test_env::lock_path_env().await;
         let unique = format!("crush-sup-cfgwatch-{}-{}", std::process::id(), new_uuid());
         let root = std::env::temp_dir().join(&unique);
         let project = root.join("project");
@@ -3811,7 +4562,18 @@ mod tests {
                 &serde_json::json!({"provider": "pinned", "model": "choice"}),
             )
             .expect("pin model");
-        std::fs::write(&cfg, r#"{"marker":"v2"}"#).expect("edit v2");
+        // Write atomically (stage + rename). `fs::write` truncates first, and a
+        // watcher tick that samples the resulting 0-byte window legitimately
+        // reloads an *empty* config: the loader skips empty files
+        // (`config_file.rs`, matching Go `config/load.go`), so the reload
+        // succeeds and installs `{}`. That is a real transient state, not a
+        // last-good violation, and only an atomic write keeps it unobservable.
+        fn write_atomic(path: &std::path::Path, body: &str) {
+            let staged = path.with_extension("json.staged");
+            std::fs::write(&staged, body).expect("stage config");
+            std::fs::rename(&staged, path).expect("commit config");
+        }
+        write_atomic(&cfg, r#"{"marker":"v2"}"#);
         assert_eq!(
             wait_marker(&registry, &ws_id, "v2").await.as_deref(),
             Some("v2"),
@@ -3828,9 +4590,28 @@ mod tests {
             after.config
         );
 
-        // Invalid edit keeps the last-good config.
-        std::fs::write(&cfg, "{broken").expect("break config");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Invalid edit keeps the last-good config. The assertion is about
+        // what a *failed* reload attempt does, so wait for the watcher to
+        // observe the edit rather than sleeping and hoping it did: the
+        // registry counts the ticks that saw a change.
+        let attempts = registry
+            .config_watch_attempts(&ws_id)
+            .expect("watch attempts");
+        let before = attempts.load(std::sync::atomic::Ordering::SeqCst);
+        write_atomic(&cfg, "{broken");
+        let mut observed = before;
+        for _ in 0..2000 {
+            observed = attempts.load(std::sync::atomic::Ordering::SeqCst);
+            if observed > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            observed > before,
+            "the watcher never observed the broken edit ({} ticks)",
+            observed
+        );
         assert_eq!(
             marker_of(&ws_id).as_deref(),
             Some("v2"),
@@ -3863,14 +4644,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The ENV_LOCK guard spans the whole test (including every
-    // await) so the env mutations below stay in effect for the
-    // test's full duration; the async-aware tokio mutex keeps
-    // holding it across await points legal (no blocked worker).
+    // The shared path-environment guard spans the whole test
+    // (including every await) so the env mutations below stay in
+    // effect for the test's full duration; the async-aware tokio
+    // mutex keeps holding it across await points legal (no blocked
+    // worker). It is crate-wide (`crate::test_env`) because `HOME`
+    // and the `CRUSH_*` path keys are process state: a module-local
+    // mutex let other modules' tests move them mid-run, which is how
+    // this test failed intermittently in CI.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn config_enrich_config_set_pin_survives_reload_ghost_falls_back() {
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _guard = ENV_LOCK.lock().await;
+    // The environment is process state: every module's env-mutating
+    // tests share one lock (see `crate::test_env`). A module-local mutex
+    // only excluded the tests printed next to it.
+
+        let _guard = crate::test_env::lock_path_env().await;
         let unique = format!("crush-sup-cfgpin-{}-{}", std::process::id(), new_uuid());
         let root = std::env::temp_dir().join(&unique);
         let project = root.join("project");
@@ -4607,7 +5395,7 @@ mod tests {
                 config: ConfigSnapshot::new(None),
                 clients,
                 host_context: proto::HostContext::default(),
-                host_theme: String::new(),
+                host_theme: None,
                 skills: crate::skills::Discovery::default(),
                 db_dir: None,
                 db_pool: None,
@@ -4616,6 +5404,8 @@ mod tests {
                 auto_approved_sessions: HashSet::new(),
                 config_watch: None,
                 config_refresh: None,
+                config_io: None,
+                config_self_writes: Arc::new(AtomicU64::new(0)),
                 pinned_models: Arc::new(Mutex::new(HashMap::new())),
             };
             inner.path_index.insert(key.clone(), x_id.clone());
@@ -4851,18 +5641,181 @@ mod tests {
 
     #[test]
     fn initialize_prompt_substitutes_initialize_as_only() {
-        let rendered = render_initialize_prompt(INITIALIZE_PROMPT, "AGENTS.md");
+        let rendered = crate::prompt::render_initialize_prompt(INITIALIZE_PROMPT, "AGENTS.md");
         assert!(
             !rendered.contains("{{.Config.Options.InitializeAs}}"),
             "the template variable must be substituted"
         );
         assert!(rendered.contains("AGENTS.md"));
-        // The default matches Go's `options.initialize_as` default.
-        assert_eq!(initialize_as(&serde_json::json!({})), "CRUSH.md");
+        // The default is Go's `options.initialize_as` default (AGENTS.md,
+        // `internal/config/config.go:30`). The earlier CRUSH.md here was a
+        // divergence: a snapshot without the defaulted field rendered the wrong
+        // context file name into the prompt.
+        assert_eq!(initialize_as(&serde_json::json!({})), "AGENTS.md");
         assert_eq!(
             initialize_as(&serde_json::json!({"options": {"initialize_as": "AGENTS.md"}})),
             "AGENTS.md"
         );
+    }
+
+    /// Go `promptPath` for a prompt file, transcribed case by case from
+    /// `internal/agent/prompts.go:65-74`, `internal/agent/prompt/prompt.go:235`
+    /// and `internal/home/home.go:71`. The two sources differ on purpose: an
+    /// override verbatim, a config entry expanded and joined.
+    #[test]
+    fn prompt_file_paths_mirror_go_expand_and_smart_join() {
+        let working = Path::new("/workspace/project");
+        let home = Path::new("/home/tester");
+
+        // An override is used verbatim: Go returns it untouched, so a relative
+        // one stays relative (the client is documented to send absolute paths).
+        assert_eq!(
+            prompt_file_path(Some("relative-init.md"), None, "initialize", working, Some(home)),
+            Some(PathBuf::from("relative-init.md"))
+        );
+        assert_eq!(
+            prompt_file_path(Some("~/o.md"), None, "initialize", working, Some(home)),
+            Some(PathBuf::from("~/o.md")),
+            "an override is never expanded"
+        );
+        // An override wins over the config entry.
+        let from_config = json!({ "initialize": "/abs/config.md" });
+        assert_eq!(
+            prompt_file_path(
+                Some("/abs/override.md"),
+                Some(&from_config),
+                "initialize",
+                working,
+                Some(home)
+            ),
+            Some(PathBuf::from("/abs/override.md"))
+        );
+
+        // A config entry is `SmartJoin(WorkingDir, ExpandPath(path))`.
+        let prompts = json!({
+            "initialize": "/abs/init.md",
+            "coder": "data/coder.md",
+            "title": "~/title.md",
+            "plan": "~",
+            "task": "~tester/task.md",
+            "summary": "data/$HOME/summary.md",
+        });
+        let config_path = |name: &str, home: Option<&Path>| {
+            prompt_file_path(None, Some(&prompts), name, working, home)
+        };
+        assert_eq!(
+            config_path("initialize", Some(home)),
+            Some(PathBuf::from("/abs/init.md")),
+            "an anchored absolute config path is used as given"
+        );
+        assert_eq!(
+            config_path("coder", Some(home)),
+            Some(PathBuf::from("/workspace/project/data/coder.md")),
+            "a relative config path joins onto the workspace"
+        );
+        assert_eq!(
+            config_path("title", Some(home)),
+            Some(PathBuf::from("/home/tester/title.md")),
+            "`~/…` expands to the home directory"
+        );
+        assert_eq!(
+            config_path("plan", Some(home)),
+            Some(PathBuf::from("/home/tester")),
+            "`~` alone is the home directory"
+        );
+        assert_eq!(
+            config_path("task", Some(home)),
+            Some(PathBuf::from("/workspace/project/~tester/task.md")),
+            "`~user/…` is not expanded, so it stays relative and joins"
+        );
+        assert_eq!(
+            config_path("title", None),
+            Some(PathBuf::from("/workspace/project/~/title.md")),
+            "without a home directory `~` stays literal, as Go's `homedir == \"\"` does"
+        );
+        assert_eq!(
+            config_path("summary", Some(home)),
+            Some(PathBuf::from("/workspace/project/data/$HOME/summary.md")),
+            "a `$` that is not leading is literal: Go only resolves a leading one"
+        );
+        // Nothing configured: the built-in prompt.
+        assert_eq!(
+            prompt_file_path(None, None, "initialize", working, Some(home)),
+            None
+        );
+        assert_eq!(
+            prompt_file_path(None, Some(&json!({})), "initialize", working, Some(home)),
+            None
+        );
+    }
+
+    /// The create-time read: an unreadable configured prompt fails the create
+    /// with Go's wrapper chain, and an unconfigured snapshot reads nothing
+    /// (Go `app.InitCoderAgent` only runs for a configured config).
+    #[test]
+    fn create_validation_reads_every_configured_prompt_file() {
+        let root = std::env::temp_dir().join(format!(
+            "crush-sup-prompt-validate-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        let working = root.join("project");
+        std::fs::create_dir_all(&working).expect("project dir");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+
+        let configured = json!({
+            "providers": { "diff": { "name": "Diff", "type": "completions" } },
+            "options": { "prompts": { "initialize": "missing-init.md" } }
+        });
+        let args = proto::Workspace::default();
+        let err = validate_prompt_files(&args, &configured, &working, Some(&home))
+            .expect_err("the configured prompt file does not exist");
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "failed to create app workspace: failed to initialize coder agent: \
+                 reading initialize prompt: "
+            ),
+            "go's wrapper chain: {message}"
+        );
+        assert!(
+            message.contains(&working.join("missing-init.md").display().to_string()),
+            "the message names the resolved path: {message}"
+        );
+
+        // The same config with the file in place validates.
+        std::fs::write(
+            working.join("missing-init.md"),
+            "custom {{.Config.Options.InitializeAs}}\n",
+        )
+        .expect("write the prompt");
+        validate_prompt_files(&args, &configured, &working, Some(&home))
+            .expect("a readable prompt validates");
+
+        // An override is validated too, verbatim.
+        let mut with_override = proto::Workspace::default();
+        with_override
+            .prompts
+            .insert("title".to_string(), "relative-title.md".to_string());
+        let err = validate_prompt_files(&with_override, &configured, &working, Some(&home))
+            .expect_err("the override does not exist");
+        assert!(
+            err.to_string()
+                .contains("reading title prompt: relative-title.md"),
+            "an override is read verbatim: {err}"
+        );
+
+        // An unconfigured snapshot reads nothing at all (Go skips the agent).
+        let unconfigured = json!({ "options": { "prompts": { "initialize": "missing-init.md" } } });
+        validate_prompt_files(
+            &proto::Workspace::default(),
+            &unconfigured,
+            &working,
+            Some(&home),
+        )
+        .expect("an unconfigured config initializes no agent");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

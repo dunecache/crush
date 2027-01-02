@@ -2478,6 +2478,9 @@ fn read_text_lines(
     let mut lines: Vec<String> = Vec::new();
     let mut invalid_utf8 = false;
     let mut content_size: usize = 0;
+    // Whether the last line consumed was newline-terminated, which decides
+    // whether end of file contributes one more (empty) line below.
+    let mut last_terminated = false;
     loop {
         if lines.len() >= limit_usize {
             break;
@@ -2487,6 +2490,14 @@ fn read_text_lines(
             .read_until(b'\n', &mut buf)
             .map_err(ReadTextError::Io)?;
         if n == 0 {
+            // Go `readTextFile`: it appends whatever `ReadString` returned,
+            // including the empty string it gets after a final newline. A
+            // file ending in `\n` therefore ends with one empty line, which
+            // is why the rendered output carries a numbered trailing blank
+            // line and the metadata content keeps its trailing newline.
+            if last_terminated {
+                lines.push(String::new());
+            }
             break;
         }
         let at_eof = !buf.ends_with(b"\n");
@@ -2528,6 +2539,7 @@ fn read_text_lines(
         }
         content_size = projected;
         lines.push(line_text);
+        last_terminated = !at_eof;
         if at_eof {
             break;
         }

@@ -41,6 +41,11 @@ use crush_supervisor::workspace::{
 };
 
 /// Message carried by every 501 fallback response.
+/// The body of a `501` for a route the port has not migrated. No route
+/// returns it any more — every Go route is implemented — but a future
+/// migration can use it to keep "not ported" distinguishable from "does not
+/// exist", which is what it existed for.
+#[allow(dead_code)]
 pub const NOT_IMPLEMENTED: &str = "not implemented in rust supervisor";
 
 /// Message carried by a declined idle shutdown. Mirrors the Go
@@ -930,8 +935,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/workspaces/{id}/mcp/start", post(mcp_start_server))
         .route("/v1/clients/{client_id}", delete(delete_client))
-        .method_not_allowed_fallback(not_implemented)
-        .fallback(not_implemented)
+        // Routes that exist in Go and have no Rust implementation yet stay
+        // explicitly 501 rather than falling through to 404: the path is
+        // part of the contract, and a client can tell "not ported" from
+        // "does not exist". Everything below answers the Go fallback.
+        .route("/v1/config", get(get_global_config))
+        .route(
+            "/v1/workspaces/{id}/theme",
+            get(get_workspace_theme).post(post_workspace_theme),
+        )
+        .route("/v1/workspaces/{id}/providers", get(get_workspace_providers))
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             cross_origin_state,
             cross_origin,
@@ -1208,6 +1223,113 @@ fn valid_scope(scope: i64) -> bool {
     matches!(scope, 0 | 1)
 }
 
+/// Go `maxHostThemeBody` (`internal/server/theme.go:14`): a complete theme
+/// is a few KiB; the cap keeps a hostile body from being buffered.
+const MAX_HOST_THEME_BODY: usize = 64 << 10;
+
+/// `GET /v1/config` — Go `handleGetConfig` (`internal/server/proto.go:66`)
+/// marshals `backend.Config()`, a `*config.ConfigStore`. Every field of that
+/// struct is unexported and it has no `MarshalJSON`, so Go's response body is
+/// the empty object. The differential suite pins that agreement; the
+/// per-workspace `…/config` endpoint is the one that carries configuration.
+async fn get_global_config() -> Response {
+    json_response(StatusCode::OK, &serde_json::json!({}))
+}
+
+/// `GET …/providers` — Go `handleGetWorkspaceProviders`
+/// (`internal/server/proto.go:199`): `config.Providers(ws.Cfg.Config())`,
+/// Hyper's provider first and then the Catwalk catalog, served from the
+/// cache or the embedded copy (`CRUSH_DISABLE_PROVIDER_AUTO_UPDATE`). The
+/// workspace lookup 404s before any catalog work, as in Go.
+async fn get_workspace_providers(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.provider_catalog(&id) {
+        Ok(catalog) => json_response(StatusCode::OK, &Value::Array(catalog)),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `GET …/theme` — Go `handleGetWorkspaceTheme`
+/// (`internal/server/theme.go:19`). A `null` theme means none is set.
+async fn get_workspace_theme(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.registry.get_host_theme(&id) {
+        Ok(st) => json_response(StatusCode::OK, &st),
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// `POST …/theme` — Go `handlePostWorkspaceTheme`
+/// (`internal/server/theme.go:30`). The order of checks is Go's:
+/// body cap (413), JSON decode (400), missing `theme` key (400 with the
+/// explicit-null hint), theme decode (400), then validation in the
+/// registry (400 naming every bad color or the unresolvable base). A `null`
+/// theme clears it. An unknown key is ignored, not an error, so a host
+/// written for a newer Crush keeps working.
+async fn post_workspace_theme(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_HOST_THEME_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "theme request is too large",
+            );
+        }
+    };
+    let raw: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    let Some(object) = raw.as_object() else {
+        // A non-object body fails Go's decode into the request struct.
+        return error_response(StatusCode::BAD_REQUEST, "failed to decode request");
+    };
+    let Some(theme_value) = object.get("theme") else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing theme; send {\"theme\": null} to clear it",
+        );
+    };
+    let theme: Option<proto::HostTheme> = match serde_json::from_value(theme_value.clone()) {
+        Ok(theme) => theme,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "failed to decode request"),
+    };
+    match state.registry.set_host_theme(&id, theme) {
+        Ok((st, changed)) => {
+            if changed {
+                publish_host_theme(&state, &id, &st);
+            }
+            json_response(StatusCode::OK, &st)
+        }
+        Err(e) => registry_err_response(e),
+    }
+}
+
+/// Publishes one `host_theme` event: `updated` when a theme was set,
+/// `deleted` when it was cleared (Go `SetHostTheme`'s `SendEvent`).
+fn publish_host_theme(state: &AppState, workspace_id: &str, st: &proto::HostThemeState) {
+    let event_type = if st.theme.is_none() {
+        events::event_type::DELETED
+    } else {
+        events::event_type::UPDATED
+    };
+    let payload = serde_json::to_value(st).unwrap_or(Value::Null);
+    state.broker.publish(
+        workspace_id,
+        events::payload_type::HOST_THEME,
+        event_type,
+        payload,
+    );
+}
+
 #[derive(Debug, Deserialize)]
 struct ConfigSetRequest {
     #[serde(default)]
@@ -1471,6 +1593,10 @@ fn registry_err_response(err: RegistryError) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, msg.clone())
         }
         RegistryError::InvalidConfig(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+        RegistryError::InvalidTheme(msg) => (
+            StatusCode::BAD_REQUEST,
+            format!("invalid host theme: {msg}"),
+        ),
     };
     error_response(status, &message)
 }
@@ -1504,16 +1630,27 @@ async fn create_workspace(State(state): State<AppState>, req: Request) -> Respon
         Err(r) => return r,
     };
     match state.registry.create(args) {
-        Ok(ws) => json_response(StatusCode::OK, &ws),
+        // The response is the wire view: no agent snapshot, matching Go.
+        Ok(ws) => json_response(StatusCode::OK, &wire_workspace(&state, &ws)),
         Err(e) => registry_err_response(e),
     }
 }
 
 async fn get_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.registry.get(&id) {
-        Ok(ws) => json_response(StatusCode::OK, &ws),
+        Ok(ws) => json_response(StatusCode::OK, &wire_workspace(&state, &ws)),
         Err(e) => registry_err_response(e),
     }
+}
+
+/// Re-reads a workspace through the registry to get its wire view, so a
+/// response never carries the create request's agent snapshot.
+fn wire_workspace(state: &AppState, ws: &proto::Workspace) -> proto::Workspace {
+    state.registry.get_wire(&ws.id).unwrap_or_else(|_| {
+        let mut fallback = ws.clone();
+        fallback.agents = None;
+        fallback
+    })
 }
 
 async fn delete_workspace(
@@ -1521,6 +1658,9 @@ async fn delete_workspace(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ClientIdQuery>,
 ) -> Response {
+    if let Some(rejection) = require_client_id(&q) {
+        return rejection;
+    }
     match state.registry.delete(&id, &q.client_id) {
         Ok(()) => {
             // Once the workspace is actually gone, cancel and
@@ -1542,6 +1682,9 @@ async fn set_current_session_handler(
     Query(q): Query<ClientIdQuery>,
     req: Request,
 ) -> Response {
+    if let Some(rejection) = require_client_id(&q) {
+        return rejection;
+    }
     let body: proto::CurrentSession = match read_json(req).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -1552,7 +1695,23 @@ async fn set_current_session_handler(
         .registry
         .set_current_session(&id, &q.client_id, &body.session_id)
     {
-        Ok(()) => {
+        Ok(changed) => {
+            // Go `SetCurrentSession` publishes the changed session to the
+            // workspace's client-session broker (`backend.go:1240`), which
+            // is what the event stream's connect-time replay and the live
+            // stream both carry; a client that re-reports the same session
+            // publishes nothing.
+            if changed {
+                state.broker.publish(
+                    &id,
+                    events::payload_type::CLIENT_SESSION,
+                    events::event_type::UPDATED,
+                    serde_json::json!({
+                        "client_id": q.client_id,
+                        "session_id": body.session_id,
+                    }),
+                );
+            }
             // Republishing matches Go's switch handling: a prompt
             // raised while this client viewed another session is
             // republished now that it views the owning (or root)
@@ -1600,7 +1759,7 @@ async fn get_config(State(state): State<AppState>, AxumPath(id): AxumPath<String
             let cfg = ws
                 .config
                 .unwrap_or_else(|| Value::Object(Default::default()));
-            json_response(StatusCode::OK, &cfg)
+            json_response(StatusCode::OK, &crush_supervisor::workspace::wire_config(&cfg))
         }
         Err(e) => registry_err_response(e),
     }
@@ -1618,7 +1777,10 @@ async fn post_config_set(
     if !valid_scope(body.scope) {
         return error_response(StatusCode::BAD_REQUEST, "invalid scope");
     }
-    match state.registry.config_apply_set(&id, &body.key, body.value) {
+    match state
+        .registry
+        .config_apply_set_at(&id, Some(body.scope), &body.key, body.value)
+    {
         Ok(()) => {
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
@@ -1639,7 +1801,10 @@ async fn post_config_remove(
     if !valid_scope(body.scope) {
         return error_response(StatusCode::BAD_REQUEST, "invalid scope");
     }
-    match state.registry.config_apply_remove(&id, &body.key) {
+    match state
+        .registry
+        .config_apply_remove_at(&id, Some(body.scope), &body.key)
+    {
         Ok(()) => {
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
@@ -1669,7 +1834,7 @@ async fn post_config_model(
     };
     match state
         .registry
-        .config_apply_model(&id, &body.model_type, &value)
+        .config_apply_model_at(&id, Some(body.scope), &body.model_type, &value)
     {
         Ok(()) => {
             publish_config_changed(&state, &id);
@@ -2196,9 +2361,16 @@ async fn create_session_handler(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if state.registry.get(&id).is_err() {
-        return registry_err_response(RegistryError::NotFound);
-    }
+    // Every Go session carries the directory it runs in: the create
+    // request's `directory` when given, otherwise the workspace's base
+    // working directory (`App.CreateSession` passes
+    // `config.BaseWorkingDir()`). Rust used to store whatever the
+    // request had — usually nothing — and Go's `directory` showed up
+    // only on one side of the differential.
+    let workspace_dir = match state.registry.workspace_path(&id) {
+        Ok(path) => path.display().to_string(),
+        Err(e) => return registry_err_response(e),
+    };
     let sid = if body.id.is_empty() {
         crush_supervisor::workspace::new_uuid()
     } else {
@@ -2217,7 +2389,7 @@ async fn create_session_handler(
         completion_tokens: body.completion_tokens,
         cost: body.cost,
         directory: if body.directory.is_empty() {
-            None
+            Some(workspace_dir)
         } else {
             Some(body.directory.clone())
         },
@@ -3865,7 +4037,10 @@ async fn post_config_compact(
     if !valid_scope(body.scope) {
         return error_response(StatusCode::BAD_REQUEST, "invalid scope");
     }
-    match state.registry.set_compact_mode(&id, body.enabled) {
+    match state
+        .registry
+        .set_compact_mode(&id, body.scope, body.enabled)
+    {
         Ok(()) => {
             publish_config_changed(&state, &id);
             Response::new(Body::empty())
@@ -4117,8 +4292,54 @@ async fn handle_control(State(state): State<AppState>, req: Request) -> Response
     }
 }
 
-async fn not_implemented(_req: Request) -> Response {
-    error_response(StatusCode::NOT_IMPLEMENTED, NOT_IMPLEMENTED)
+/// Unrouted path: `404 page not found` in Go's `http.NotFound` shape.
+/// The 501 fallback above belongs to the routes the port has not migrated;
+/// a path that exists on neither side is simply not found, and the
+/// Go/Rust differential compares the two.
+async fn not_found(_req: Request) -> Response {
+    plain_error(StatusCode::NOT_FOUND, "404 page not found")
+}
+
+/// Known path, unsupported method: Go's router answers 405 with the
+/// status text, not a 501.
+async fn method_not_allowed(_req: Request) -> Response {
+    plain_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
+}
+
+/// Mirrors Go's `http.Error`: the message, a newline, `text/plain;
+/// charset=utf-8`, and `nosniff`.
+fn plain_error(status: StatusCode, message: &str) -> Response {
+    let mut res = Response::new(Body::from(format!("{message}\n")));
+    *res.status_mut() = status;
+    let headers = res.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::header::HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
+/// Mirrors Go's `requireClientID`: a missing query parameter has its own
+/// message, distinct from a malformed one, and both are rejected before the
+/// registry is touched.
+fn require_client_id(q: &ClientIdQuery) -> Option<Response> {
+    if q.client_id.is_empty() {
+        return Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "client_id is required",
+        ));
+    }
+    if crush_supervisor::workspace::validate_client_id(&q.client_id).is_err() {
+        return Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "client_id is not a valid UUID",
+        ));
+    }
+    None
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
@@ -4149,18 +4370,51 @@ fn publish_config_changed_broker(broker: &Broker, workspace_id: &str) {
 }
 
 /// Wires the registry's background config reloads to publish
-/// `config_changed` on the server's event broker, followed by a
-/// `skills_event` carrying the states the reload's rediscovery produced
-/// (Go announces config changes and publishes skill discovery results).
+/// `config_changed` on the server's event broker.
+///
+/// A `skills_event` follows **only when the reload actually changed what
+/// skill discovery produced**. Go publishes one from the discovery path
+/// (`internal/skills/manager.go:146`), not from a config change:
+/// `reloadConfig` "does not publish" (`internal/backend/config.go:117`) and
+/// `announceConfigChanged` (`config.go:75`) sends `config_changed` alone.
+/// Publishing on every reload put a frame on the stream that a Go server
+/// writing the same key never sends — the SSE differential compares frames,
+/// so that extra frame is a divergence, not a nicety. The cache is what
+/// keeps the two apart: the first observation is recorded silently (Go had
+/// nothing to announce either), and a reload whose states differ from the
+/// recorded ones announces the rediscovery it caused.
 fn attach_config_changed(registry: &Registry, broker: &Broker) {
     let broker = broker.clone();
     // One clone registers the callback, the other is moved into it: the
     // receiver cannot also be the value the closure captures.
     let callback_registry = registry.clone();
+    let last_states: Arc<Mutex<HashMap<String, Vec<proto::SkillState>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     registry.set_config_changed_callback(move |workspace_id| {
         publish_config_changed_broker(&broker, workspace_id);
-        if let Ok(snapshot) = callback_registry.skills_snapshot(workspace_id) {
-            let states = snapshot.proto_states();
+        let Ok(snapshot) = callback_registry.skills_snapshot(workspace_id) else {
+            return;
+        };
+        let states = snapshot.proto_states();
+        let announce = {
+            let mut cache = match last_states.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match cache.get(workspace_id) {
+                Some(previous) if previous == &states => false,
+                Some(_) => {
+                    cache.insert(workspace_id.to_string(), states.clone());
+                    true
+                }
+                // First observation: recorded, not announced.
+                None => {
+                    cache.insert(workspace_id.to_string(), states.clone());
+                    false
+                }
+            }
+        };
+        if announce {
             broker.publish(
                 workspace_id,
                 events::payload_type::SKILLS_EVENT,
@@ -4283,9 +4537,49 @@ async fn handle_workspace_events(
         return registry_err_response(e);
     }
 
-    // Replay hooks for host-theme / client-sessions are no-ops in
-    // Rust mode: no replay frames are written (the Go replay
-    // endpoints remain 501 here).
+    // Host-theme replay (Go `replayHostTheme`,
+    // `internal/server/theme.go:74`): a client that attaches after the
+    // host set its theme would otherwise keep its own colors until the
+    // next change. It runs after the subscribe/attach above, so a theme
+    // set while attaching is also delivered by the stream (clients drop
+    // the duplicate).
+    let theme_replay = state
+        .registry
+        .get_host_theme(&id)
+        .ok()
+        .filter(|st| st.theme.is_some())
+        .map(|st| {
+            let payload = events::wrap(
+                events::payload_type::HOST_THEME,
+                events::event_type::UPDATED,
+                serde_json::to_value(&st).unwrap_or(Value::Null),
+            );
+            sse_frame(&payload)
+        });
+
+    // Client-session replay (Go `replayClientSessions`,
+    // `internal/server/proto.go:86`): one `client_session` frame per client
+    // of the workspace that is viewing a session, so a client attaching
+    // late learns what the others are looking at. Go replays it after the
+    // theme and iterates a map; the supervisor sorts, so its order is
+    // stable (the wire contract leaves the order open).
+    let session_replay: Vec<bytes::Bytes> = state
+        .registry
+        .client_sessions(&id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(session_client, session_id)| {
+            let payload = events::wrap(
+                events::payload_type::CLIENT_SESSION,
+                events::event_type::UPDATED,
+                serde_json::json!({
+                    "client_id": session_client,
+                    "session_id": session_id,
+                }),
+            );
+            bytes::Bytes::from(sse_frame(&payload))
+        })
+        .collect();
 
     let stream = EventStream {
         sub,
@@ -4326,6 +4620,12 @@ async fn handle_workspace_events(
         // headers immediately on connect, before any event. It is
         // empty, so clients see only the 200 + headers flush.
         yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::new());
+        if let Some(frame) = theme_replay {
+            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(frame));
+        }
+        for frame in session_replay {
+            yield Ok::<bytes::Bytes, std::io::Error>(frame);
+        }
         let mut stream = stream;
         use futures_util::StreamExt as _;
         while let Some(r) = stream.next().await {
@@ -5119,7 +5419,6 @@ mod tests {
 
     // --- Task 4 login initiation endpoints (red first) ---------------------
 
-    static LOGIN_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static LOGIN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     const LOGIN_ENV_VARS: &[&str] = &[
@@ -5269,7 +5568,7 @@ mod tests {
         workspace_id: String,
         root: PathBuf,
         saved_env: Vec<(String, Option<String>)>,
-        _env_guard: tokio::sync::MutexGuard<'static, ()>,
+        _env_guard: crate::test_env::PathEnvGuard,
     }
 
     impl LoginHarness {
@@ -5329,7 +5628,7 @@ mod tests {
         pre_seed_global: Option<&str>,
         explicit: bool,
     ) -> (LoginHarness, LoginMock) {
-        let guard = LOGIN_ENV_LOCK.lock().await;
+        let guard = crate::test_env::lock_path_env().await;
         let saved_env: Vec<(String, Option<String>)> = LOGIN_ENV_VARS
             .iter()
             .map(|k| (k.to_string(), std::env::var(k).ok()))

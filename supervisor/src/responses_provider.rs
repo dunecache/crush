@@ -180,6 +180,13 @@ impl Provider for ResponsesProvider {
             "input": wire_input,
             "stream": true,
         });
+        // Structured instruction sections ride `instructions`. The exact
+        // Responses target field is open (Stage O O-6) and this placement
+        // stays inert until the S20e differential pins it; Go collects the
+        // system text separately (`responses_prompt.go:37-45`).
+        if let Some(instructions) = crate::prompt::responses_instructions(&req.system) {
+            body["instructions"] = json!(instructions);
+        }
         if !req.tools.is_empty() || !req.provider_defined_tools.is_empty() {
             let mut tools: Vec<Value> = req
                 .tools

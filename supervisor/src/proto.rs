@@ -1478,6 +1478,56 @@ pub struct AgentEvent {
     pub aws_sso_url: String,
 }
 
+/// A theme supplied by a host application that runs Crush in one of its
+/// panes (`GET|POST /v1/workspaces/{id}/theme`), mirroring Go
+/// `proto.HostTheme` (`internal/proto/theme.go:19`).
+///
+/// Every field is `omitempty` in Go and omitted here on the same
+/// conditions, so the state a client reads back is byte-comparable. Unknown
+/// keys are dropped by the decode (Go decodes into this struct too), which
+/// is what makes an ignored key harmless rather than stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTheme {
+    /// The host's name for the theme; informational.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The host application's name; informational.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// The Crush theme supplying every color the host leaves out. Empty
+    /// means the built-in `charmtone-panther`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    /// Theme-file keys (`styles.PaletteFields`) to colors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub palette: BTreeMap<String, String>,
+    /// Code-highlighting tokens (`styles.SyntaxFields`) to colors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub syntax: BTreeMap<String, String>,
+    /// Overrides `options.tui.transparent` while applied; `nil` keeps
+    /// Crush's setting (`*bool` in Go, so absent and `null` are the same).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
+}
+
+impl HostTheme {
+    /// Go `HostTheme.Equal`: two nil themes are equal, and a nil map equals
+    /// an empty one (`BTreeMap` gives us the second half for free).
+    pub fn same(&self, other: &HostTheme) -> bool {
+        self == other
+    }
+}
+
+/// A workspace's host theme: the response of both theme endpoints and the
+/// payload of `host_theme` events (updated when set, deleted when cleared).
+/// `theme` is `null` when no host theme is set — Go's field has no
+/// `omitempty`, so it is always present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostThemeState {
+    pub workspace_id: String,
+    pub theme: Option<HostTheme>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

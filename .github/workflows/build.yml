@@ -14,8 +14,13 @@ concurrency:
 jobs:
   build:
     strategy:
+      # Linux only: the supervisor migration's gate is Linux (see
+      # docs/plans/rust-execution-supervisor.md, "Decisions"), and the
+      # macOS/Windows legs were spending two runners per push to re-run a
+      # suite that has never failed on them. The matrix is kept with one
+      # entry so re-enabling an OS is a one-line change.
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,6 +38,14 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: ./scripts/check-build-tags.sh
         shell: bash
+      # `go test` compiles every package, so a separate `go build ./...`
+      # would only repeat the same work. It runs before the benchmark on
+      # purpose: the benchmark is informational (continue-on-error), but a
+      # step that the runner cancels -- a reclaimed runner, a step killed
+      # from outside -- ends the job and skips whatever follows it, so the
+      # gating test step must not sit downstream of a step we do not gate
+      # on.
+      - run: go test -race -failfast ./...
       # Build benchmark: package counts, cold build time, and binary
       # sizes for this PR against its base. Informational only — runner
       # timings vary, so the step is continue-on-error and never gates
@@ -60,6 +73,3 @@ jobs:
           path: benchmark-results.md
           if-no-files-found: ignore
           retention-days: 7
-      # `go test` compiles every package, so a separate `go build ./...`
-      # would only repeat the same work.
-      - run: go test -race -failfast ./...

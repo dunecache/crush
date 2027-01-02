@@ -64,6 +64,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      # The Go implementation is the behavioral reference for the port.
+      # Run its suites for the migrated packages in the same job as
+      # `cargo test`, so both implementations are executed side by side
+      # and a Rust-vs-Go claim never rests on source review alone.
+      - name: Go reference tests (skills, worktree, proto, filetracker)
+        shell: bash
+        run: |
+          go test ./internal/skills/... ./internal/worktree/...
+          go test ./internal/proto/... ./internal/filetracker/... ./internal/gitutil/...
       # Cross-vet the embed stub for Windows: the release job's
       # goreleaser builds compile with -tags=embedsupervisor on every
       # platform, and the stub (Available()=false; Windows uses the
@@ -74,3 +83,67 @@ jobs:
       - name: Windows embedsupervisor vet
         shell: bash
         run: GOOS=windows go vet -tags embedsupervisor ./internal/supervisorbin/
+      # The differential suite is the only step that runs *both*
+      # implementations and compares them: one request script, two real
+      # servers, field-by-field comparison of what comes back. Building the
+      # Go reference here is what keeps the Go column of that comparison
+      # executed rather than source-reviewed, and it runs after the Go
+      # reference tests so a broken reference fails before the longer
+      # comparison does.
+      - name: Build the Go reference server
+        shell: bash
+        run: go build -trimpath -o "$RUNNER_TEMP/crush-reference" .
+      - name: Go/Rust HTTP differential suite
+        shell: bash
+        env:
+          CRUSH_SUPERVISOR_GO_BIN: ${{ runner.temp }}/crush-reference
+          # A missing reference binary must fail the job, not skip the suite.
+          CRUSH_DIFF_REQUIRE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path supervisor/Cargo.toml \
+            --test parity_http -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/parity-http.log"
+      # The event stream is not a request/response pair, so it has its own
+      # suite: two real servers, both streams attached at the same points in
+      # the same script, frames compared in order. Same reference binary,
+      # same requirement switch.
+      - name: Go/Rust SSE differential suite
+        shell: bash
+        env:
+          CRUSH_SUPERVISOR_GO_BIN: ${{ runner.temp }}/crush-reference
+          CRUSH_DIFF_REQUIRE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path supervisor/Cargo.toml \
+            --test parity_sse -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/parity-sse.log"
+      # A run is neither a request/response pair nor a delivery concern:
+      # it is the sequence of `message`, `tool_progress`, `agent_event`
+      # and `run_complete` frames a prompt produces. Both servers are
+      # pointed at the same deterministic loopback model provider
+      # (`supervisor/tests/parity_run.rs`), so the comparison is of real
+      # runs, not of a recorded transcript.
+      - name: Go/Rust run-stream differential suite
+        shell: bash
+        env:
+          CRUSH_SUPERVISOR_GO_BIN: ${{ runner.temp }}/crush-reference
+          CRUSH_DIFF_REQUIRE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path supervisor/Cargo.toml \
+            --test parity_run -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/parity-run.log"
+      # The report names the endpoint, the method, both statuses and
+      # bodies, and the normalizations that applied, so a mismatch can be
+      # triaged from the artifact alone without re-running the job.
+      - name: Upload the differential report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: parity-http-log
+          path: |
+            ${{ runner.temp }}/parity-http.log
+            ${{ runner.temp }}/parity-sse.log
+            ${{ runner.temp }}/parity-run.log
+          if-no-files-found: warn

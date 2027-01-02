@@ -4,8 +4,9 @@
 //! Covers the Task 1 contract: `GET /v1/health` answers 200 while
 //! serving and 503 once shutdown is committed, `GET /v1/version`
 //! carries the Go `VersionInfo` keys, control commands follow the
-//! Go handler's status codes, and every unimplemented route answers
-//! the supervisor 501 JSON.
+//! Go handler's status codes, and every route the port has migrated
+//! answers with the Go handler's shape (the differential suite
+//! compares it field by field).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
@@ -434,17 +435,264 @@ fn version_has_go_version_info_keys() {
 }
 
 #[test]
-fn unknown_route_answers_501_json() {
+fn implemented_routes_answer_while_unknown_paths_stay_404() {
     let mut server = Server::spawn();
 
+    // `GET /v1/config` is Go's `ConfigStore` marshal: every field of the
+    // store is unexported and it has no `MarshalJSON`, so the body is the
+    // empty object. The differential suite compares this against Go.
+    let (status, body) = http(&server, "GET", "/v1/config", None).expect("global config");
+    assert_eq!(status, 200, "GET /v1/config must answer 200: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({}),
+        "GET /v1/config carries Go's empty object: {body}"
+    );
+
+    // The theme and providers routes exist: an unknown workspace reaches
+    // their handler and answers the workspace 404, which is neither the
+    // plain-text 404 an unknown *path* gets nor the old 501 stub.
+    for (method, path) in [
+        ("GET", "/v1/workspaces/nope/theme"),
+        ("GET", "/v1/workspaces/nope/providers"),
+    ] {
+        let (status, body) =
+            http(&server, method, path, None).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert_eq!(
+            json(&body).get("message").and_then(|m| m.as_str()),
+            Some("workspace not found"),
+            "{method} {path} answers the workspace 404: {body}"
+        );
+    }
+
+    // `POST …/theme` decodes the body before looking the workspace up
+    // (Go's order), so an empty body is the decode 400 rather than a 404.
+    let (status, body) =
+        http(&server, "POST", "/v1/workspaces/nope/theme", None).expect("post theme");
+    assert_eq!(status, 400, "empty theme body: {body}");
+    assert_eq!(
+        json(&body).get("message").and_then(|m| m.as_str()),
+        Some("failed to decode request"),
+        "empty theme body is the decode 400: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn theme_round_trip_publishes_replays_and_ignores_unknown_keys() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    let base = format!("/v1/workspaces/{ws_id}/theme");
+
+    // No theme yet: the state carries an explicit null, as in Go.
+    let (status, body) = http(&server, "GET", &base, None).expect("get theme");
+    assert_eq!(status, 200, "get theme: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"workspace_id": ws_id, "theme": null}),
+        "empty theme state: {body}"
+    );
+
+    let (mut sse, _headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+
+    // A theme with an unknown palette key and an unknown syntax key is
+    // accepted: Go validates the *known* fields only, and its
+    // `map[string]string` keeps the unknown entries, so they come back in
+    // the echo. The supervisor matches that rather than pruning them.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(
+            r##"{"theme":{"name":"t","base":"gruvbox-dark","transparent":true,
+                "palette":{"primary":"#ff8800","bg_base":"pepper","not_a_field":"#000000"},
+                "syntax":{"keyword":"12","not_a_token":"#fff"}}}"##,
+        ),
+    )
+    .expect("set theme");
+    assert_eq!(status, 200, "set theme: {body}");
+    let set = json(&body);
+    assert_eq!(set["theme"]["palette"]["primary"], "#ff8800");
+    assert_eq!(set["theme"]["palette"]["bg_base"], "pepper");
+    assert_eq!(set["theme"]["syntax"]["keyword"], "12");
+    assert_eq!(set["theme"]["transparent"], true);
+    assert_eq!(
+        set["theme"]["palette"]["not_a_field"], "#000000",
+        "unknown palette keys survive, as Go's map does: {body}"
+    );
+    assert_eq!(
+        set["theme"]["syntax"]["not_a_token"], "#fff",
+        "unknown syntax keys survive, as Go's map does: {body}"
+    );
+
+    let frame = read_until(&mut sse, "host_theme", Duration::from_secs(5));
+    assert!(
+        frame.contains(r#""type":"host_theme""#)
+            && frame.contains(r#""type":"updated""#)
+            && frame.contains(&ws_id),
+        "an updated host_theme event carries the state: {frame:?}"
+    );
+
+    // A second read echoes the stored theme.
+    let (status, body) = http(&server, "GET", &base, None).expect("get theme");
+    assert_eq!(status, 200, "get theme: {body}");
+    assert_eq!(json(&body), set, "read-back equals the set state: {body}");
+
+    // The event stream carried exactly one frame.
+    let pending = drain_for(&mut sse, Duration::from_millis(200));
+    assert!(
+        !pending.contains("host_theme"),
+        "one frame, not several: {pending:?}"
+    );
+
+    // Setting the *same* theme is a no-op: `Equal` compares the stored maps
+    // including the keys this build does not know, so the repeat has to
+    // carry them too.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(
+            r##"{"theme":{"name":"t","base":"gruvbox-dark","transparent":true,
+                "palette":{"primary":"#ff8800","bg_base":"pepper","not_a_field":"#000000"},
+                "syntax":{"keyword":"12","not_a_token":"#fff"}}}"##,
+        ),
+    )
+    .expect("re-set theme");
+    assert_eq!(status, 200, "re-set theme: {body}");
+    assert_eq!(json(&body), set, "the no-op echoes the stored state: {body}");
+    let drained = drain_for(&mut sse, Duration::from_millis(300));
+    assert!(
+        !drained.contains("host_theme"),
+        "an equal theme publishes nothing: {drained:?}"
+    );
+
+    // A client attaching now gets the theme replayed before any event. The
+    // replay can arrive in the same read as the response headers — the
+    // server writes them together for a client that attaches after the
+    // theme was set — so the header read is part of the search.
+    let (mut late, late_headers) = sse_connect(
+        &server,
+        &format!("/v1/workspaces/{ws_id}/events?client_id={CLIENT_ID}"),
+    );
+    let replay = if late_headers.contains("host_theme") {
+        late_headers
+    } else {
+        read_until(&mut late, "host_theme", Duration::from_secs(5))
+    };
+    assert!(
+        replay.contains(r#""type":"host_theme""#)
+            && replay.contains(r#""type":"updated""#)
+            && replay.contains("\"primary\":\"#ff8800\""),
+        "attach replays the current theme: {replay:?}"
+    );
+
+    // Clearing publishes a deleted event and leaves an explicit null.
+    let (status, body) = http(&server, "POST", &base, Some(r#"{"theme":null}"#)).expect("clear");
+    assert_eq!(status, 200, "clear theme: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"workspace_id": ws_id, "theme": null}),
+        "cleared state: {body}"
+    );
+    let frame = read_until(&mut sse, "deleted", Duration::from_secs(5));
+    assert!(
+        frame.contains(r#""type":"host_theme""#) && frame.contains(r#""type":"deleted""#),
+        "clearing publishes a deleted host_theme event: {frame:?}"
+    );
+
+    drop(late);
+    drop(sse);
+    std::thread::sleep(Duration::from_millis(50));
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn theme_rejections_match_go() {
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    let base = format!("/v1/workspaces/{ws_id}/theme");
+
+    // A body without the wrapper key is refused rather than read as a
+    // clear, so a theme sent without its envelope cannot wipe the current
+    // one.
+    let (status, body) = http(&server, "POST", &base, Some("{}")).expect("missing theme");
+    assert_eq!(status, 400, "missing theme key: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "missing theme; send {\"theme\": null} to clear it",
+        "missing-key text: {body}"
+    );
+
+    // Every offending color is named, in sorted key order.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(r##"{"theme":{"palette":{"primary":"nope","accent":"#ff"}}}"##),
+    )
+    .expect("invalid colors");
+    assert_eq!(status, 400, "invalid colors: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "invalid host theme: invalid theme colors: palette.accent: invalid color \"#ff\"; \
+         palette.primary: invalid color \"nope\"",
+        "invalid-color text: {body}"
+    );
+
+    // An unresolvable base names the available built-in themes.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &base,
+        Some(r#"{"theme":{"base":"no-such-theme"}}"#),
+    )
+    .expect("unknown base");
+    assert_eq!(status, 400, "unknown base: {body}");
+    let message = json(&body)["message"].as_str().unwrap_or_default().to_string();
+    assert!(
+        message.starts_with("invalid host theme: base theme: unknown theme \"no-such-theme\"; available themes: "),
+        "unknown-base text: {body}"
+    );
+    assert!(message.contains("charmtone-panther"), "names the built-ins: {body}");
+
+    // Malformed and mistyped bodies are the decode 400.
+    for wrong in [r#"{"theme":{"palette":{"primary":5}}}"#, r#"["theme"]"#] {
+        let (status, body) = http(&server, "POST", &base, Some(wrong)).expect("bad theme body");
+        assert_eq!(status, 400, "{wrong}: {body}");
+        assert_eq!(json(&body)["message"], "failed to decode request", "{wrong}: {body}");
+    }
+
+    // An oversized body is refused before parsing.
+    let huge = "x".repeat(70 * 1024);
+    let oversized = format!(r#"{{"theme":{{"name":"{huge}"}}}}"#);
+    let (status, body) = http(&server, "POST", &base, Some(oversized.as_str()))
+        .expect("oversized theme");
+    assert_eq!(status, 413, "oversized theme body: {body}");
+    assert_eq!(json(&body)["message"], "theme request is too large", "{body}");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn unknown_route_answers_404_text() {
+    let mut server = Server::spawn();
+
+    // Go's mux answers `404 page not found` as plain text. The 501 JSON
+    // fallback belongs to routes the port has not migrated, not to paths
+    // that exist on neither side; the Go/Rust differential compares this.
     for path in ["/v1/nope", "/"] {
         let (status, body) = http(&server, "GET", path, None).expect("unknown route");
-        assert_eq!(status, 501, "{path} must answer 501 before implementation");
-        let v = json(&body);
+        assert_eq!(status, 404, "{path} must answer 404: {body}");
         assert_eq!(
-            v.get("message").and_then(|m| m.as_str()),
-            Some("not implemented in rust supervisor"),
-            "{path} 501 body must carry the supervisor message: {body}"
+            body.trim(),
+            "404 page not found",
+            "{path} body must be Go's not-found text: {body:?}"
         );
     }
 
@@ -538,7 +786,14 @@ fn workspace_create_get_and_first_wins_duplicate() {
     assert_eq!(status, 200, "create workspace: {ws}");
     let ws_id = ws["id"].as_str().expect("ws id").to_string();
     assert!(!ws_id.is_empty());
-    assert_eq!(ws["agents"]["coder"]["id"], "coder", "agents echoed: {ws}");
+    // Go's `workspaceToProto` never puts the agent snapshot on the wire
+    // (the client's `agents` field is ignored there); the create response
+    // matching it is what the Go/Rust differential compares. Rust keeps
+    // the snapshot internally for discovery.
+    assert!(
+        ws.get("agents").is_none(),
+        "create response must not echo the agent snapshot: {ws}"
+    );
 
     let get_path = format!("/v1/workspaces/{ws_id}");
     let (status, body) = http(&server, "GET", &get_path, None).expect("get ws");
@@ -797,6 +1052,218 @@ fn workspace_session_and_messages_round_trip() {
     server.shutdown_and_wait();
 }
 
+/// Go's config response is a marshal of **typed structs**, so a key its
+/// structs do not declare never reaches a client, and `omitempty` hides
+/// every field at its zero value. The supervisor keeps a JSON snapshot and
+/// used to answer with whatever it held, which the differential caught:
+/// `options.tui.max_items` (no such field — `max_items` lives under
+/// `tui.completions`) and `options.differential_probe` came back from the
+/// supervisor and never from Go, and a cleared `options.debug` came back as
+/// `null` where Go omits it.
+/// `GET …/providers` serves the vendored Hyper + Catwalk catalog, from
+/// embedded copies, with no network access — the product decision recorded
+/// in the ledger. Go answers `config.Providers(cfg)`, i.e. only what the
+/// config configures, which is `null` on a workspace with none; Go's own UI
+/// needs the catalog before anything is configured, so the supervisor serves
+/// it unconditionally. The differential pins the divergence; this test pins
+/// the shape it is diverging to.
+#[test]
+fn providers_route_serves_the_vendored_catalog() {
+    let mut server = Server::spawn_snapshot();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let catalog_path = format!("/v1/workspaces/{ws_id}/providers");
+
+    let (status, body) = http(&server, "GET", &catalog_path, None).expect("providers");
+    assert_eq!(status, 200, "providers: {body}");
+    let catalog = json(&body);
+    let entries = catalog.as_array().expect("providers is an array");
+    assert!(
+        entries.len() > 1,
+        "the catalog carries Hyper and Catwalk, not just a configured set: {body}"
+    );
+    assert_eq!(
+        entries[0]["id"], "hyper",
+        "Hyper's provider comes first, as Go orders it: {body}"
+    );
+    for entry in entries {
+        assert!(
+            entry["id"].as_str().is_some_and(|id| !id.is_empty()),
+            "every catalog entry has an id: {entry}"
+        );
+    }
+
+    // Configuring one provider does not narrow the catalog back to the
+    // configured set.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("/v1/workspaces/{ws_id}/config/set"),
+        Some(r#"{"scope":1,"key":"providers.anthropic.api_key","value":"sk-ant"}"#),
+    )
+    .expect("config set");
+    assert_eq!(status, 200, "config set: {status} {resp}");
+    let (status, body) = http(&server, "GET", &catalog_path, None).expect("providers again");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body).as_array().map(Vec::len),
+        Some(entries.len()),
+        "the catalog is independent of what is configured: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn config_wire_matches_the_go_typed_projection() {
+    let mut server = Server::spawn_snapshot();
+    let path = server.data_dir.display().to_string();
+    let (status, ws) = create_workspace(&server, &path, CLIENT_ID);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let cfg_path = format!("/v1/workspaces/{ws_id}/config");
+    let set_path = format!("/v1/workspaces/{ws_id}/config/set");
+
+    // Two keys Go has no field for, one it does.
+    for (key, value) in [
+        ("options.tui.max_items", "42"),
+        ("options.differential_probe", r#""probe""#),
+        ("options.debug", "true"),
+        ("options.tui.compact_mode", "true"),
+    ] {
+        let body = format!(r#"{{"scope":1,"key":"{key}","value":{value}}}"#);
+        let (status, resp) = http(&server, "POST", &set_path, Some(&body)).expect("config set");
+        assert_eq!(status, 200, "set {key}: {status} {resp}");
+    }
+
+    let (status, body) = http(&server, "GET", &cfg_path, None).expect("get config");
+    assert_eq!(status, 200, "get config: {body}");
+    let cfg = json(&body);
+    assert!(
+        cfg["options"]["tui"].get("max_items").is_none(),
+        "Go has no options.tui.max_items field, so the response cannot carry it: {body}"
+    );
+    assert!(
+        cfg["options"].get("differential_probe").is_none(),
+        "unmodelled options keys never reach the wire: {body}"
+    );
+    assert_eq!(
+        cfg["options"]["debug"], true,
+        "a modelled field is reported: {body}"
+    );
+    assert_eq!(
+        cfg["options"]["tui"]["compact_mode"], true,
+        "a modelled nested field is reported: {body}"
+    );
+
+    // The workspace itself carries `debug` at the top level, from
+    // `options.debug` (Go `workspaceToProto`).
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{ws_id}"),
+        None,
+    )
+    .expect("get workspace");
+    assert_eq!(status, 200, "get workspace: {body}");
+    assert_eq!(json(&body)["debug"], true, "workspace debug: {body}");
+
+    // Clearing the value is Go's "back to the zero value": `omitempty`
+    // drops it, so `debug` disappears rather than becoming `null`.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &set_path,
+        Some(r#"{"scope":1,"key":"options.debug","value":null}"#),
+    )
+    .expect("clear debug");
+    assert_eq!(status, 200, "clear debug: {status} {resp}");
+    let (status, body) = http(&server, "GET", &cfg_path, None).expect("get config after clear");
+    assert_eq!(status, 200);
+    assert!(
+        json(&body)["options"].get("debug").is_none(),
+        "a zeroed omitempty field is omitted, not null: {body}"
+    );
+    let (status, body) = http(&server, "GET", &format!("/v1/workspaces/{ws_id}"), None)
+        .expect("get workspace after clear");
+    assert_eq!(status, 200);
+    assert!(
+        json(&body).get("debug").is_none(),
+        "the workspace omits a false debug: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+/// `POST …/config/compact` and `POST …/skills/config-disabled` both persist
+/// in Go (`ConfigStore.SetCompactMode`, `SetSkillDisabledConfig`), and the
+/// skill list is written sorted. The supervisor kept both in memory only, so
+/// the next reload — every `config/set` triggers one — silently dropped
+/// them; the differential saw `options.disabled_skills` disappear between
+/// two reads.
+#[test]
+fn config_toggles_persist_across_a_reload() {
+    // File mode on purpose: the subject is what survives a reload, and a
+    // snapshot-mode workspace has no file to reload from (the write is a
+    // no-op there, which would make this test pass vacuously).
+    let mut server = Server::spawn();
+    let ws_id = create_ws(&server);
+    let base = format!("/v1/workspaces/{ws_id}");
+
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("{base}/config/compact"),
+        Some(r#"{"scope":1,"enabled":true}"#),
+    )
+    .expect("compact mode");
+    assert_eq!(status, 200, "compact mode: {status} {resp}");
+
+    // Two toggles, in an order that is not sorted, to pin the sort.
+    for name in ["pair", "charmtone"] {
+        let body = format!(r#"{{"name":"{name}","disabled":true}}"#);
+        let (status, resp) = http(
+            &server,
+            "POST",
+            &format!("{base}/skills/config-disabled"),
+            Some(&body),
+        )
+        .expect("skill toggle");
+        assert_eq!(status, 200, "toggle {name}: {status} {resp}");
+    }
+
+    // An unrelated write reloads the snapshot from disk: anything that was
+    // only in memory is gone from here on.
+    let (status, resp) = http(
+        &server,
+        "POST",
+        &format!("{base}/config/set"),
+        Some(r#"{"scope":1,"key":"options.retry_initial_delay","value":5}"#),
+    )
+    .expect("config set");
+    assert_eq!(status, 200, "config set: {status} {resp}");
+
+    let (status, body) = http(&server, "GET", &format!("{base}/config"), None).expect("get config");
+    assert_eq!(status, 200, "get config: {body}");
+    let cfg = json(&body);
+    assert_eq!(
+        cfg["options"]["disabled_skills"],
+        serde_json::json!(["charmtone", "pair"]),
+        "the skill list survives a reload, sorted as Go writes it: {body}"
+    );
+    assert_eq!(
+        cfg["options"]["tui"]["compact_mode"], true,
+        "compact mode survives a reload: {body}"
+    );
+
+    // And the values the rest of the config still carries are intact.
+    assert_eq!(cfg["options"]["retry_initial_delay"], 5, "set value: {body}");
+
+    server.shutdown_and_wait();
+}
+
 #[test]
 fn workspace_config_set_get_remove_and_model() {
     let mut server = Server::spawn_snapshot();
@@ -934,7 +1401,15 @@ fn get_workspace_config(server: &Server, ws_id: &str) -> serde_json::Value {
 }
 
 fn seed_config_set(server: &Server, ws_id: &str, key: &str, value: &str) {
-    let body = format!(r#"{{"scope":0,"key":{key:?},"value":{value}}}"#);
+    seed_config_set_at(server, ws_id, 0, key, value);
+}
+
+/// `SCOPE_WORKSPACE` (`internal/config/store.go:250`): the scope whose
+/// writes land in the workspace's own `.crush/crush.json`.
+const SCOPE_WORKSPACE: i64 = 1;
+
+fn seed_config_set_at(server: &Server, ws_id: &str, scope: i64, key: &str, value: &str) {
+    let body = format!(r#"{{"scope":{scope},"key":{key:?},"value":{value}}}"#);
     let (status, resp) = http(
         server,
         "POST",
@@ -1174,9 +1649,16 @@ fn workspace_config_provider_key_openai_oauth_removes_api_key_keeps_chatgpt_mode
         entry.get("api_key").is_none(),
         "openai oauth removes prior api_key: {cfg}"
     );
+    // The wire carries Go's catwalk model structs, whose `reasoning` and
+    // `capabilities` always serialize (see `workspace::wire_config`), so
+    // the seeded id comes back inside a full model object.
     assert_eq!(
         entry["chatgpt_models"],
-        serde_json::json!([{"id": "gpt-cx"}]),
+        serde_json::json!([{
+            "id": "gpt-cx",
+            "reasoning": {"thinking": ""},
+            "capabilities": {"vision": false, "audio": false},
+        }]),
         "Go token branch does not remove chatgpt_models (store.go:675-681): {cfg}"
     );
 
@@ -1561,13 +2043,36 @@ fn refresh_oauth_body(scope: i64, provider_id: &str) -> String {
     format!(r#"{{"scope":{scope},"provider_id":{provider_id:?}}}"#)
 }
 
+/// Stores an OAuth credential through the credential route
+/// (`config/provider-key` with `kind: "oauth"`, Go
+/// `SetProviderAPIKey`), which writes the token without reloading the
+/// config.
+///
+/// This used to seed `providers.<id>.oauth` through `config/set`. That
+/// endpoint now persists the write and reloads the chain the way Go's
+/// `ConfigStore.SetConfigFields` → `autoReload` does, and Go's `Load`
+/// drops a known provider whose arm cannot use its credential for
+/// anthropic with OAuth (`internal/config/load.go:520`) or for hyper
+/// without a resolvable API key (`:577-592`). Seeding through
+/// `config/set` therefore deletes the entry before the refresh runs —
+/// on both implementations. The credential route is what a real client
+/// uses to store a login, and it leaves the entry in place.
 fn seed_oauth_token(server: &Server, ws_id: &str, provider_id: &str, token_json: &str) {
-    seed_config_set(
-        server,
-        ws_id,
-        &format!("providers.{provider_id}.oauth"),
-        token_json,
+    seed_oauth_token_at(server, ws_id, 0, provider_id, token_json);
+}
+
+fn seed_oauth_token_at(
+    server: &Server,
+    ws_id: &str,
+    scope: i64,
+    provider_id: &str,
+    token_json: &str,
+) {
+    let body = format!(
+        r#"{{"scope":{scope},"provider_id":{provider_id:?},"kind":"oauth","api_key":{token_json}}}"#
     );
+    let (status, resp) = post_provider_key(server, ws_id, &body);
+    assert_eq!(status, 200, "seed oauth {provider_id}: {status} {resp}");
 }
 
 fn create_ws(server: &Server) -> String {
@@ -1782,13 +2287,30 @@ fn workspace_config_refresh_oauth_hyper_success_writes_back_and_mirrors() {
     );
     let mut server = spawn_with_token_env("HYPER_URL", &mock.base_url);
     let ws_id = create_ws(&server);
-    seed_oauth_token(
+    // Workspace scope: this arm is about the exchange and the mirroring
+    // write, and the workspace scope is the one both implementations
+    // persist to the workspace's own `crush.json` — a global-scope write is
+    // snapshot-only in the supervisor (the documented SCOPE_GLOBAL
+    // divergence), and the `config/set` below reloads the snapshot from
+    // disk, which would drop a token that only ever lived in memory.
+    //
+    // Order: the key goes in first. Seeding the token retires a manual key
+    // only for openai, and the mirroring write sets `api_key` to the
+    // access token, so the refresh below proves the mirror moves.
+    seed_config_set_at(
         &server,
         &ws_id,
+        SCOPE_WORKSPACE,
+        "providers.hyper.api_key",
+        r#""at-old""#,
+    );
+    seed_oauth_token_at(
+        &server,
+        &ws_id,
+        SCOPE_WORKSPACE,
         "hyper",
         r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
     );
-    seed_config_set(&server, &ws_id, "providers.hyper.api_key", r#""at-old""#);
 
     let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "hyper"));
     assert_eq!(status, 200, "hyper refresh: {status} {body}");
@@ -1853,17 +2375,24 @@ fn workspace_config_refresh_oauth_openai_success_no_api_key_mirror() {
         &format!("{}/oauth/token", mock.base_url),
     );
     let ws_id = create_ws(&server);
-    seed_oauth_token(
+    // Workspace scope for the same reason as the hyper arm. A manual key is
+    // planted first, and the OAuth write retires it — Go's rule for openai
+    // is "either token or key, never both" (`store.go` token branch removes
+    // `providers.openai.api_key`), which is what makes the
+    // no-mirroring assertion below meaningful: nothing puts a key back.
+    seed_config_set_at(
         &server,
         &ws_id,
-        "openai",
-        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
-    );
-    seed_config_set(
-        &server,
-        &ws_id,
+        SCOPE_WORKSPACE,
         "providers.openai.api_key",
         r#""sk-manual""#,
+    );
+    seed_oauth_token_at(
+        &server,
+        &ws_id,
+        SCOPE_WORKSPACE,
+        "openai",
+        r#"{"access_token":"at-old","refresh_token":"rt-old","expires_in":3600,"expires_at":1}"#,
     );
 
     let (status, body) = post_refresh_oauth(&server, &ws_id, &refresh_oauth_body(0, "openai"));
@@ -1888,9 +2417,9 @@ fn workspace_config_refresh_oauth_openai_success_no_api_key_mirror() {
         entry["oauth"]["expires_at"].as_i64().is_some_and(|v| v > 1),
         "expires_at derived: {cfg}"
     );
-    assert_eq!(
-        entry["api_key"], "sk-manual",
-        "openai is never mirrored (a manual key coexists): {cfg}"
+    assert!(
+        entry.get("api_key").is_none_or(serde_json::Value::is_null) || entry["api_key"] == "",
+        "openai is never mirrored, and the login retired the manual key: {cfg}"
     );
 
     let hits = mock.hits();
@@ -3114,9 +3643,11 @@ fn unknown_and_malformed_control_commands_are_400() {
 }
 
 #[test]
-fn wrong_method_answers_501_json() {
+fn wrong_method_answers_405_text() {
     let mut server = Server::spawn();
 
+    // A known path with an unsupported method is 405 with Go's status
+    // text, not the 501 the unmigrated-route stubs answer.
     for (method, path) in [
         ("POST", "/v1/health"),
         ("PUT", "/v1/health"),
@@ -3126,11 +3657,11 @@ fn wrong_method_answers_501_json() {
     ] {
         let (status, body) =
             http(&server, method, path, None).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
-        assert_eq!(status, 501, "{method} {path} must answer 501, not 405");
+        assert_eq!(status, 405, "{method} {path} must answer 405: {body}");
         assert_eq!(
-            json(&body).get("message").and_then(|m| m.as_str()),
-            Some("not implemented in rust supervisor"),
-            "{method} {path} 501 body must carry the supervisor message: {body}"
+            body.trim(),
+            "Method Not Allowed",
+            "{method} {path} body must be Go's status text: {body:?}"
         );
     }
 
@@ -3534,8 +4065,8 @@ fn tcp_loopback_without_token_still_open() {
 fn cross_origin_evil_host_is_403() {
     let mut server = TcpServer::spawn();
 
-    // Non-strict path that also exercises 501 fallback behind guard
-    // ordering will be covered elsewhere; use health for guard check.
+    // The 404 fallback behind guard ordering is covered separately; this
+    // test only needs a routed path for the guard check.
     let (status, body) = http_tcp_headers(
         server.addr,
         "GET",
@@ -3619,7 +4150,7 @@ fn cross_origin_no_fetch_headers_passes() {
 }
 
 #[test]
-fn cross_origin_tcp_mismatched_origin_and_501_behind_guard() {
+fn cross_origin_tcp_mismatched_origin_and_404_behind_guard() {
     let mut server = TcpServer::spawn();
 
     let (status, body) = http_tcp_headers(
@@ -3637,19 +4168,19 @@ fn cross_origin_tcp_mismatched_origin_and_501_behind_guard() {
         "403 body must name cross-origin rejection: {body}"
     );
 
-    // Passing the guard, unknown routes still 501 with supervisor JSON.
+    // Passing the guard, unknown routes answer Go's 404 text.
     let (status, body) =
         http_tcp_headers(server.addr, "GET", "/v1/nope", None, "Host: localhost\r\n")
             .expect("unknown route over tcp");
-    assert_eq!(status, 501, "unknown tcp route must answer 501");
+    assert_eq!(status, 404, "unknown tcp route must answer 404: {body}");
     assert_eq!(
-        json(&body).get("message").and_then(|m| m.as_str()),
-        Some("not implemented in rust supervisor"),
-        "501 body must carry supervisor message: {body}"
+        body.trim(),
+        "404 page not found",
+        "404 body must be Go's not-found text: {body:?}"
     );
 
-    // Wrong method to known path also 501 (method_not_allowed fallback),
-    // and guard still runs first on evil host.
+    // Wrong method to a known path answers 405, and the guard still runs
+    // before routing on an evil host.
     let (status, _) = http_tcp_headers(
         server.addr,
         "POST",
@@ -3658,7 +4189,7 @@ fn cross_origin_tcp_mismatched_origin_and_501_behind_guard() {
         "Host: evil.example\r\n",
     )
     .expect("wrong method evil host");
-    assert_eq!(status, 403, "guard must run before 501 fallback");
+    assert_eq!(status, 403, "guard must run before routing");
 
     server.shutdown_and_wait();
 }
@@ -3894,7 +4425,7 @@ fn cross_origin_unix_ignores_host() {
     .expect("unix evil host request");
     assert_eq!(status, 200, "unix listener must ignore Host/fetch headers");
 
-    // Unknown routes over unix still 501.
+    // Unknown routes over unix answer Go's 404 text, like TCP.
     let (status, body) = http_on_headers(
         &server.sock,
         "GET",
@@ -3903,11 +4434,11 @@ fn cross_origin_unix_ignores_host() {
         "Host: evil.example\r\n",
     )
     .expect("unix unknown route");
-    assert_eq!(status, 501, "unix unknown route must answer 501");
+    assert_eq!(status, 404, "unix unknown route must answer 404: {body}");
     assert_eq!(
-        json(&body).get("message").and_then(|m| m.as_str()),
-        Some("not implemented in rust supervisor"),
-        "401 body must carry supervisor message: {body}"
+        body.trim(),
+        "404 page not found",
+        "404 body must be Go's not-found text: {body:?}"
     );
 
     server.shutdown_and_wait();
@@ -6936,6 +7467,878 @@ fn mcp_toggles_config_start_and_repository_disabled() {
         http(&server, "GET", &format!("{base}/enabled"), None).expect("list enabled after enable");
     assert_eq!(status, 200, "list enabled after enable: {body}");
     assert_eq!(json(&body), serde_json::json!(["mock"]), "enabled: {body}");
+
+    server.shutdown_and_wait();
+}
+
+// =========================================================================
+// Task A: wire coverage for the read routes added by the supervisor
+// migration (skills, git, project, filetracker, user messages, worktrees).
+//
+// Contract source for every status code and JSON shape below:
+// `internal/server/endpoints.go`'s `apigen` declaration for the route
+// (`Responds`/`Fails`), the Go handler it names (`internal/server/
+// config.go`, `git.go`, `worktree.go`, `proto.go`), and the `proto`
+// structs those handlers marshal. Where the supervisor deliberately
+// differs from Go it is called out at the assertion.
+// =========================================================================
+
+/// Writes `<root>/<dir>/SKILL.md` and returns the file's path.
+fn write_skill_file(
+    root: &std::path::Path,
+    dir: &str,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> String {
+    let skill_dir = root.join(dir);
+    std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+    let file = skill_dir.join("SKILL.md");
+    let content = format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n");
+    std::fs::write(&file, content).expect("write SKILL.md");
+    file.display().to_string()
+}
+
+/// A fresh temp directory for a workspace root or fixture tree.
+fn fresh_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "crush-sup-e2e-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// `POST /v1/workspaces` carrying an explicit config and agents. With
+/// `snapshot` the request also disables file-config mode through the
+/// client `env` entry the supervisor honours
+/// (`config_file_mode_enabled_for_workspace_env`), so the carried
+/// config is the config source; without it the supervisor file-loads
+/// `<path>/crush.json` (the default) and ignores the carried snapshot.
+fn create_workspace_with(
+    server: &Server,
+    path: &std::path::Path,
+    config: Option<&serde_json::Value>,
+    snapshot: bool,
+) -> (u16, serde_json::Value) {
+    let mut body = serde_json::json!({
+        "path": path.display().to_string(),
+        "client_id": CLIENT_ID,
+        "agents": {"coder": {"id": "coder", "model": "large"}},
+    });
+    if let Some(config) = config {
+        body["config"] = config.clone();
+    }
+    if snapshot {
+        body["env"] = serde_json::json!(["CRUSH_SUPERVISOR_CONFIG_FILE=0"]);
+    }
+    let (status, resp) = http(
+        server,
+        "POST",
+        "/v1/workspaces",
+        Some(&body.to_string()),
+    )
+    .expect("create workspace");
+    (status, json(&resp))
+}
+
+/// Creates a workspace and returns its id, asserting 200.
+fn create_workspace_ok(
+    server: &Server,
+    path: &std::path::Path,
+    config: Option<&serde_json::Value>,
+    snapshot: bool,
+) -> String {
+    let (status, ws) = create_workspace_with(server, path, config, snapshot);
+    assert_eq!(status, 200, "create workspace: {ws}");
+    ws["id"].as_str().expect("workspace id").to_string()
+}
+
+/// The `name` field of every catalog entry, in wire order.
+fn catalog_names(catalog: &serde_json::Value) -> Vec<String> {
+    catalog
+        .as_array()
+        .expect("catalog array")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("skill name").to_string())
+        .collect()
+}
+
+/// The catalog entry named `name`, if present.
+fn catalog_entry<'a>(catalog: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    catalog
+        .as_array()
+        .expect("catalog array")
+        .iter()
+        .find(|entry| entry["name"] == name)
+}
+
+/// Decoded bytes of a base64 field (`proto.ReadSkillResponse.Content` is
+/// a Go `[]byte`, which marshals base64).
+fn decode_base64(value: &serde_json::Value) -> Vec<u8> {
+    use base64::Engine as _;
+    let text = value.as_str().expect("base64 string");
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .unwrap_or_else(|e| panic!("decode base64 {text:?}: {e}"))
+}
+
+#[test]
+fn read_skills_lists_builtins_for_a_workspace_without_config() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("skills-builtin");
+    let ws_id = create_workspace_ok(&server, &ws_dir, None, false);
+
+    let path = format!("/v1/workspaces/{ws_id}/skills");
+    let (status, body) = http(&server, "GET", &path, None).expect("list skills");
+    assert_eq!(status, 200, "list skills: {body}");
+    let catalog = json(&body);
+
+    // Go's `DiscoverFromConfig` always merges the embedded builtins, so a
+    // workspace with no configured paths still reports all three
+    // (`internal/skills/builtin/*`).
+    let mut names = catalog_names(&catalog);
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["crush-config", "crush-hooks", "jq"],
+        "builtin catalog: {body}"
+    );
+
+    for entry in catalog.as_array().expect("catalog array") {
+        let name = entry["name"].as_str().expect("name");
+        // `proto.SkillInfo`: id/name/description/label/source are
+        // non-omitempty in Go, so every key is present on every entry.
+        for key in ["id", "name", "description", "label", "source", "user_invocable"] {
+            assert!(
+                entry.get(key).is_some(),
+                "entry is missing {key}: {entry}"
+            );
+        }
+        assert_eq!(entry["source"], "system", "builtin source: {entry}");
+        assert_eq!(entry["label"], format!("system:{name}"), "builtin label");
+        assert_eq!(
+            entry["id"],
+            format!("crush://skills/{name}/SKILL.md"),
+            "builtin id is the virtual path (Go `Skill.SkillFilePath`)"
+        );
+        assert!(
+            entry["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "builtin description comes from the embedded frontmatter: {entry}"
+        );
+    }
+
+    // Discovery order is deterministic: `states` are sorted by lowercased
+    // path (Go `DiscoverFromConfig`) and the catalog follows `active`.
+    let (status, again) = http(&server, "GET", &path, None).expect("list skills again");
+    assert_eq!(status, 200);
+    assert_eq!(body, again, "catalog ordering must be deterministic");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_skills_discovers_configured_user_and_project_skills() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("skills-discovery-ws");
+    let shared = fresh_dir("skills-discovery-shared");
+
+    // A project skill inside the workspace and a user skill outside it.
+    let project_file = write_skill_file(&ws_dir, "skills/project-skill", "project-skill", "in the repo", "project body");
+    let user_file = write_skill_file(&shared, "user-skill", "user-skill", "outside the repo", "user body");
+
+    let config = serde_json::json!({
+        "options": {
+            "skills_paths": [
+                shared.display().to_string(),
+                ws_dir.join("skills").display().to_string(),
+            ],
+        },
+        // Discovery states ride in the create request in snapshot mode;
+        // sending none is the production shape and must leave the
+        // supervisor authoritative (the decision under review).
+    });
+    let ws_id = create_workspace_ok(&server, &ws_dir, Some(&config), true);
+
+    let path = format!("/v1/workspaces/{ws_id}/skills");
+    let (status, body) = http(&server, "GET", &path, None).expect("list skills");
+    assert_eq!(status, 200, "list skills: {body}");
+    let catalog = json(&body);
+
+    let project = catalog_entry(&catalog, "project-skill").expect("project skill discovered");
+    assert_eq!(project["source"], "project", "source for a path under the working dir");
+    assert_eq!(project["label"], "project:project-skill");
+    assert_eq!(project["id"], project_file, "id is the absolute SKILL.md path");
+
+    let user = catalog_entry(&catalog, "user-skill").expect("user skill discovered");
+    assert_eq!(user["source"], "user", "source for a path outside the working dir");
+    assert_eq!(user["label"], "user:user-skill");
+    assert_eq!(user["id"], user_file);
+
+    // Builtins are still present alongside the configured skills.
+    for builtin in ["crush-config", "crush-hooks", "jq"] {
+        assert!(
+            catalog_entry(&catalog, builtin).is_some(),
+            "builtin {builtin} must survive configured paths: {body}"
+        );
+    }
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_skills_honours_disabled_skills_from_config() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("skills-disabled");
+    let shared = fresh_dir("skills-disabled-shared");
+    write_skill_file(&shared, "kept-skill", "kept-skill", "kept", "k");
+    let disabled_file = write_skill_file(&shared, "dropped-skill", "dropped-skill", "dropped", "d");
+
+    let config = serde_json::json!({
+        "options": {
+            "skills_paths": [shared.display().to_string()],
+            "disabled_skills": ["dropped-skill"],
+        },
+    });
+    let ws_id = create_workspace_ok(&server, &ws_dir, Some(&config), true);
+
+    let path = format!("/v1/workspaces/{ws_id}/skills");
+    let (status, body) = http(&server, "GET", &path, None).expect("list skills");
+    assert_eq!(status, 200, "list skills: {body}");
+    let catalog = json(&body);
+
+    assert!(
+        catalog_entry(&catalog, "kept-skill").is_some(),
+        "enabled skill must be visible: {body}"
+    );
+    assert!(
+        catalog_entry(&catalog, "dropped-skill").is_none(),
+        "options.disabled_skills removes the skill from the active set: {body}"
+    );
+
+    // Reading a disabled skill by its (still discoverable) id fails the
+    // same way Go's `skills.ReadContent` does: the id is not in the
+    // active set, so the handler answers 500 with the not-found text
+    // (`handleError` has no skills arm). This also proves the disabled
+    // id is known but filtered, not merely absent.
+    let read_path = format!("/v1/workspaces/{ws_id}/skills/read");
+    let (status, body) = http(
+        &server,
+        "POST",
+        &read_path,
+        Some(&format!(r#"{{"skill_id":{disabled_file:?}}}"#)),
+    )
+    .expect("read disabled skill");
+    assert_eq!(status, 500, "disabled skill read must 500 as Go does: {body}");
+    let err = json(&body);
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("skill not found:")),
+        "Go `FindEffective` wraps ErrSkillNotFound with the id: {body}"
+    );
+    assert!(
+        err["message"].as_str().expect("message").contains("dropped-skill"),
+        "the error names the requested id: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_skill_content_returns_base64_and_go_metadata() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("skills-read");
+    let shared = fresh_dir("skills-read-shared");
+    let user_file = write_skill_file(&shared, "readable", "readable", "a readable skill", "BODY-MARKER\n");
+    let config = serde_json::json!({
+        "options": {"skills_paths": [shared.display().to_string()]},
+    });
+    let ws_id = create_workspace_ok(&server, &ws_dir, Some(&config), true);
+    let read_path = format!("/v1/workspaces/{ws_id}/skills/read");
+
+    // Builtin: content is the embedded SKILL.md verbatim, flagged builtin.
+    let builtin_id = "crush://skills/jq/SKILL.md";
+    let (status, body) = http(
+        &server,
+        "POST",
+        &read_path,
+        Some(&format!(r#"{{"skill_id":"{builtin_id}"}}"#)),
+    )
+    .expect("read builtin skill");
+    assert_eq!(status, 200, "read builtin: {body}");
+    let resp = json(&body);
+    let embedded = crush_supervisor::skills::builtin_skill_content(builtin_id)
+        .expect("embedded builtin content");
+    assert_eq!(
+        decode_base64(&resp["content"]),
+        embedded.as_bytes(),
+        "content must be the embedded bytes"
+    );
+    assert_eq!(resp["result"]["name"], "jq");
+    assert_eq!(resp["result"]["source"], "system");
+    assert_eq!(resp["result"]["builtin"], true);
+    assert!(
+        resp["result"]["description"].as_str().is_some_and(|d| !d.is_empty()),
+        "builtin description: {body}"
+    );
+
+    // User skill on disk.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &read_path,
+        Some(&format!(r#"{{"skill_id":{user_file:?}}}"#)),
+    )
+    .expect("read user skill");
+    assert_eq!(status, 200, "read user skill: {body}");
+    let resp = json(&body);
+    let content = String::from_utf8(decode_base64(&resp["content"])).expect("utf8 skill content");
+    assert!(content.contains("BODY-MARKER"), "content: {content}");
+    assert!(content.starts_with("---\n"), "raw SKILL.md incl. frontmatter: {content}");
+    assert_eq!(resp["result"]["name"], "readable");
+    assert_eq!(resp["result"]["source"], "user");
+    assert_eq!(resp["result"]["builtin"], false);
+
+    // Unknown id: 500 with Go's not-found text.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &read_path,
+        Some(r#"{"skill_id":"nope"}"#),
+    )
+    .expect("read unknown skill");
+    assert_eq!(status, 500, "unknown skill id: {body}");
+    assert_eq!(
+        json(&body)["message"],
+        "skill not found: nope",
+        "Go `FindEffective` error text"
+    );
+
+    // Malformed body: Go's decoder arm answers 400 with this exact text.
+    let (status, body) = http(&server, "POST", &read_path, Some("{")).expect("bad body");
+    assert_eq!(status, 400, "malformed body: {body}");
+    assert_eq!(json(&body)["message"], "failed to decode request");
+
+    // Missing workspace: 404 (Go `ErrWorkspaceNotFound`).
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/v1/workspaces/nope/skills/read",
+        Some(r#"{"skill_id":"jq"}"#),
+    )
+    .expect("read in missing workspace");
+    assert_eq!(status, 404, "missing workspace: {body}");
+    assert!(
+        json(&body)["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "error body carries a message: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_skills_lists_disabled_and_enabled_overrides() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("skills-toggles");
+    let ws_id = create_workspace_ok(&server, &ws_dir, None, false);
+
+    let disabled_path = format!("/v1/workspaces/{ws_id}/skills/disabled");
+    let enabled_path = format!("/v1/workspaces/{ws_id}/skills/enabled");
+
+    // Fresh workspace: both listings are empty JSON arrays, not null
+    // (Go's generated query returns `[]string{}`).
+    let (status, body) = http(&server, "GET", &disabled_path, None).expect("disabled list");
+    assert_eq!(status, 200);
+    assert_eq!(json(&body), serde_json::json!([]), "empty disabled list: {body}");
+    let (status, body) = http(&server, "GET", &enabled_path, None).expect("enabled list");
+    assert_eq!(status, 200);
+    assert_eq!(json(&body), serde_json::json!([]), "empty enabled list: {body}");
+
+    // Toggle on: 200 with an empty body (Go writes the status only).
+    let (status, body) = http(
+        &server,
+        "POST",
+        &disabled_path,
+        Some(r#"{"name":"jq","disabled":true}"#),
+    )
+    .expect("disable skill");
+    assert_eq!(status, 200, "disable: {body}");
+    assert!(body.is_empty(), "Go answers with no body: {body:?}");
+
+    let (status, body) = http(&server, "GET", &disabled_path, None).expect("disabled list");
+    assert_eq!(status, 200);
+    assert_eq!(json(&body), serde_json::json!(["jq"]), "repo override: {body}");
+
+    // Toggle off: the row is deleted and the list is empty again.
+    let (status, _) = http(
+        &server,
+        "POST",
+        &disabled_path,
+        Some(r#"{"name":"jq","disabled":false}"#),
+    )
+    .expect("re-enable skill");
+    assert_eq!(status, 200);
+    let (status, body) = http(&server, "GET", &disabled_path, None).expect("disabled list");
+    assert_eq!(status, 200);
+    assert_eq!(json(&body), serde_json::json!([]));
+
+    // Empty name is rejected before any DB write (Go checks this in the
+    // handler, unlike the filetracker route below).
+    let (status, body) = http(&server, "POST", &disabled_path, Some(r#"{"name":""}"#))
+        .expect("empty name");
+    assert_eq!(status, 400, "empty name: {body}");
+    assert_eq!(json(&body)["message"], "name is required");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_routes_answer_404_for_unknown_workspace() {
+    let mut server = Server::spawn();
+    let paths = [
+        "/v1/workspaces/nope/skills",
+        "/v1/workspaces/nope/skills/disabled",
+        "/v1/workspaces/nope/skills/enabled",
+        "/v1/workspaces/nope/git/branch",
+        "/v1/workspaces/nope/project/needs-init",
+        "/v1/workspaces/nope/project/init-prompt",
+        "/v1/workspaces/nope/worktrees",
+        "/v1/workspaces/nope/filetracker/lastread?path=/tmp/x",
+        "/v1/workspaces/nope/messages/user",
+    ];
+    for path in paths {
+        let (status, body) = http(&server, "GET", path, None).expect("missing workspace");
+        assert_eq!(status, 404, "{path} must answer 404: {body}");
+        assert!(
+            json(&body)["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{path} error body: {body}"
+        );
+    }
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_routes_require_the_tcp_token_on_tcp_listeners() {
+    // Unix listeners never consult the token; TCP listeners require it
+    // (`AppState::with_tcp_token`). The new read routes sit behind the
+    // same middleware as the original ones, so an unauthenticated
+    // request must be refused before any handler runs.
+    let server = TcpServer::spawn_with_token("read-route-token");
+    let (status, body) = http_tcp_headers(
+        server.addr,
+        "GET",
+        "/v1/workspaces/any/skills",
+        None,
+        "Host: localhost\r\n",
+    )
+    .expect("tcp skills without token");
+    assert_eq!(status, 401, "missing token must be 401: {body}");
+    assert!(body.contains("unauthorized"), "body: {body}");
+
+    let (status, _) = http_tcp_headers(
+        server.addr,
+        "GET",
+        "/v1/workspaces/any/skills",
+        None,
+        "Host: localhost\r\nAuthorization: Bearer read-route-token\r\n",
+    )
+    .expect("tcp skills with token");
+    assert_eq!(status, 404, "authorized request reaches the handler (unknown ws)");
+
+    // `TcpServer::shutdown_and_wait` posts the control frame without the
+    // bearer token, which a token-protected listener rejects; the Drop
+    // impl reaps the child instead.
+    drop(server);
+}
+
+/// Runs `git` in `dir` and asserts success (the e2e binary only builds on
+/// unix, and the worktree routes are Git-backed, so the tool is required).
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run git {args:?} in {}: {e}", dir.display()));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Creates a repository with one commit on `main` (a worktree needs a
+/// commit to base a new branch on) and returns its path.
+fn init_git_repo(tag: &str) -> PathBuf {
+    let repo = fresh_dir(tag);
+    // Git reports canonical paths, so compare against the canonical
+    // form (temp dirs can sit behind symlinks).
+    let repo = std::fs::canonicalize(&repo).unwrap_or(repo);
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "e2e@example.com"]);
+    git_in(&repo, &["config", "user.name", "E2E"]);
+    git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    repo
+}
+
+#[test]
+fn read_git_branch_reports_repository_subdirs_and_non_repos() {
+    let mut server = Server::spawn();
+    let repo = init_git_repo("git-branch-repo");
+    let ws_id = create_workspace_ok(&server, &repo, None, false);
+    let path = format!("/v1/workspaces/{ws_id}/git/branch");
+
+    // The workspace root is the repository: its branch is "main".
+    let (status, body) = http(&server, "GET", &path, None).expect("git branch");
+    assert_eq!(status, 200, "git branch: {body}");
+    assert_eq!(json(&body), serde_json::json!({"branch": "main"}));
+
+    // `dir` selects another directory (Go `Backend.GitBranch`); a
+    // subdirectory resolves to the same branch.
+    let nested = repo.join("nested");
+    std::fs::create_dir_all(&nested).expect("nested dir");
+    let query = format!("{path}?dir={}", nested.display());
+    let (status, body) = http(&server, "GET", &query, None).expect("git branch subdir");
+    assert_eq!(status, 200, "git branch subdir: {body}");
+    assert_eq!(json(&body), serde_json::json!({"branch": "main"}));
+
+    // Not a repository: an empty branch, not an error (the Go handler
+    // documents "empty when the directory is not a Git repository").
+    let plain = fresh_dir("git-branch-plain");
+    let plain_id = create_workspace_ok(&server, &plain, None, false);
+    let (status, body) = http(
+        &server,
+        "GET",
+        &format!("/v1/workspaces/{plain_id}/git/branch"),
+        None,
+    )
+    .expect("git branch non-repo");
+    assert_eq!(status, 200, "non-repo branch: {body}");
+    assert_eq!(json(&body), serde_json::json!({"branch": ""}));
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_project_lifecycle_needs_init_mark_and_prompt() {
+    let mut server = Server::spawn();
+    // Go `config.ProjectNeedsInitialization`: an init flag or a context
+    // file clears it, and an empty project has nothing to document, so it
+    // is cleared too. A project with entries and no context file is the
+    // only case that asks for onboarding. (Rust had the emptiness test
+    // inverted — the Go/Rust differential read `true` against `false`.)
+    let project = fresh_dir("project-empty");
+    let ws_id = create_workspace_ok(&server, &project, None, false);
+
+    let needs_path = format!("/v1/workspaces/{ws_id}/project/needs-init");
+    let (status, body) = http(&server, "GET", &needs_path, None).expect("needs-init");
+    assert_eq!(status, 200, "needs-init: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": false}),
+        "an empty project has nothing to document: {body}"
+    );
+
+    std::fs::write(project.join("main.go"), "package main").expect("write project file");
+    let (status, body) = http(&server, "GET", &needs_path, None).expect("needs-init non-empty");
+    assert_eq!(status, 200, "needs-init non-empty: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": true}),
+        "a project with entries and no context file needs onboarding: {body}"
+    );
+
+    let prompt_path = format!("/v1/workspaces/{ws_id}/project/init-prompt");
+    let (status, body) = http(&server, "GET", &prompt_path, None).expect("init-prompt");
+    assert_eq!(status, 200, "init-prompt: {body}");
+    let prompt = json(&body);
+    let text = prompt["prompt"].as_str().expect("prompt string");
+    assert!(!text.is_empty(), "the rendered prompt is non-empty: {body}");
+    let (_, again) = http(&server, "GET", &prompt_path, None).expect("init-prompt again");
+    assert_eq!(body, again, "the rendered prompt is deterministic");
+
+    let init_path = format!("/v1/workspaces/{ws_id}/project/init");
+    let (status, body) = http(&server, "POST", &init_path, None).expect("mark init");
+    assert_eq!(status, 200, "mark initialized: {body}");
+    assert!(body.is_empty(), "Go answers with no body: {body:?}");
+
+    let (status, body) = http(&server, "GET", &needs_path, None).expect("needs-init after");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"needs_init": false}),
+        "the init flag clears needs_init: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_worktrees_lists_creates_and_removes() {
+    let mut server = Server::spawn();
+    let repo = init_git_repo("worktrees-repo");
+    let ws_id = create_workspace_ok(&server, &repo, None, false);
+    let path = format!("/v1/workspaces/{ws_id}/worktrees");
+
+    let (status, body) = http(&server, "GET", &path, None).expect("list worktrees");
+    assert_eq!(status, 200, "list worktrees: {body}");
+    let entries = json(&body);
+    let list = entries.as_array().expect("worktree array");
+    assert_eq!(list.len(), 1, "a fresh repo has one worktree: {body}");
+    let main = &list[0];
+    assert_eq!(main["main"], true, "first entry is the main worktree: {body}");
+    assert_eq!(main["branch"], "main");
+    assert_eq!(main["path"], repo.display().to_string());
+    let head = main["head"].as_str().expect("head");
+    assert_eq!(head.len(), 40, "head is a full sha: {head}");
+    assert!(head.chars().all(|c| c.is_ascii_hexdigit()), "head: {head}");
+    // `omitempty` flags are absent rather than false (Go tags).
+    assert!(main.get("detached").is_none(), "detached omitted when false: {main}");
+    assert!(main.get("bare").is_none(), "bare omitted when false: {main}");
+
+    // Create: 200 with the new directory, which Git registers.
+    let (status, body) = http(&server, "POST", &path, Some(r#"{"name":"topic"}"#))
+        .expect("create worktree");
+    assert_eq!(status, 200, "create worktree: {body}");
+    let created = json(&body);
+    let directory = created["directory"].as_str().expect("directory").to_string();
+    assert!(
+        directory.ends_with("/topic"),
+        "Go joins DefaultWorktreeDir(repo) with the branch name: {body}"
+    );
+    assert!(
+        std::path::Path::new(&directory).is_dir(),
+        "the worktree directory exists on disk: {directory}"
+    );
+
+    let (status, body) = http(&server, "GET", &path, None).expect("list after create");
+    assert_eq!(status, 200);
+    let after = json(&body);
+    let list = after.as_array().expect("worktree array");
+    assert_eq!(list.len(), 2, "create adds an entry: {body}");
+    let topic = list
+        .iter()
+        .find(|entry| entry["branch"] == "topic")
+        .unwrap_or_else(|| panic!("topic worktree listed: {body}"));
+    assert_eq!(topic["path"], directory.as_str());
+    assert_ne!(topic["main"], serde_json::json!(true), "only the first entry is main");
+
+    // Creating a second worktree for the same branch fails with Go's text.
+    let (status, body) = http(&server, "POST", &path, Some(r#"{"name":"topic"}"#))
+        .expect("duplicate worktree");
+    assert_eq!(status, 500, "duplicate branch: {body}");
+    assert!(
+        json(&body)["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("already has a worktree")),
+        "Go `worktree.Create` error text: {body}"
+    );
+
+    // An invalid branch name is an untyped Go error, so 500 not 400.
+    let (status, body) = http(&server, "POST", &path, Some(r#"{"name":"bad name"}"#))
+        .expect("invalid branch");
+    assert_eq!(status, 500, "invalid branch name: {body}");
+    assert_eq!(json(&body)["message"], "invalid branch name");
+
+    // DELETE without `path` is the one 400 on this route.
+    let (status, body) = http(&server, "DELETE", &path, None).expect("delete without path");
+    assert_eq!(status, 400, "missing path: {body}");
+    assert_eq!(json(&body)["message"], "missing worktree path");
+
+    let delete_path = format!("{path}?path={directory}");
+    let (status, body) = http(&server, "DELETE", &delete_path, None).expect("delete worktree");
+    assert_eq!(status, 200, "delete worktree: {body}");
+    assert!(body.is_empty(), "Go answers with no body: {body:?}");
+    assert!(
+        !std::path::Path::new(&directory).exists(),
+        "the directory is gone after removal: {directory}"
+    );
+
+    let (status, body) = http(&server, "GET", &path, None).expect("list after delete");
+    assert_eq!(status, 200);
+    assert_eq!(
+        json(&body).as_array().expect("worktree array").len(),
+        1,
+        "delete reconciles the inventory back to one entry: {body}"
+    );
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_filetracker_records_lists_and_reports_last_read() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("filetracker-ws");
+    let ws_id = create_workspace_ok(&server, &ws_dir, None, false);
+    let sid = create_session(&server, &ws_id);
+
+    let files_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/filetracker/files");
+    let (status, body) = http(&server, "GET", &files_path, None).expect("list files");
+    assert_eq!(status, 200, "list files: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!([]),
+        "Go's `make([]string, 0, n)` marshals as [] not null: {body}"
+    );
+
+    // Record a read of a file inside the session directory (the workspace
+    // root by default), then read it back.
+    let file = ws_dir.join("notes.txt");
+    std::fs::write(&file, "notes").expect("write file");
+    let record_path = format!("/v1/workspaces/{ws_id}/filetracker/read");
+    let record_body = serde_json::json!({
+        "session_id": sid,
+        "path": file.display().to_string(),
+    });
+    let (status, body) = http(&server, "POST", &record_path, Some(&record_body.to_string()))
+        .expect("record read");
+    assert_eq!(status, 200, "record read: {body}");
+    assert!(body.is_empty(), "Go answers with no body: {body:?}");
+
+    let (status, body) = http(&server, "GET", &files_path, None).expect("list files after");
+    assert_eq!(status, 200, "list files after read: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!([file.display().to_string()]),
+        "the tracked file is the absolute path (Go joins the session dir): {body}"
+    );
+
+    // lastread: an RFC3339 UTC instant for a recorded file…
+    let lastread = format!(
+        "/v1/workspaces/{ws_id}/filetracker/lastread?session_id={sid}&path={}",
+        file.display()
+    );
+    let (status, body) = http(&server, "GET", &lastread, None).expect("lastread");
+    assert_eq!(status, 200, "lastread: {body}");
+    let stamp = json(&body);
+    let text = stamp.as_str().expect("timestamp string").to_string();
+    assert_eq!(text.len(), 20, "RFC3339 second precision: {text}");
+    assert!(text.ends_with('Z'), "UTC: {text}");
+    assert!(
+        text.as_str() > "2020-01-01T00:00:00Z",
+        "a recorded read carries a real instant: {text}"
+    );
+
+    // …and Go's zero `time.Time` when the file was never read.
+    let unread = format!(
+        "/v1/workspaces/{ws_id}/filetracker/lastread?session_id={sid}&path={}",
+        ws_dir.join("never.txt").display()
+    );
+    let (status, body) = http(&server, "GET", &unread, None).expect("lastread unread");
+    assert_eq!(status, 200, "lastread unread: {body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!("0001-01-01T00:00:00Z"),
+        "never read marshals Go's zero time: {body}"
+    );
+
+    // Known divergence: Go's handler performs no parameter validation
+    // (`handlePostWorkspaceFileTrackerRead` records and answers 200 even
+    // for an empty session id or path, because `RecordRead` swallows its
+    // error). The supervisor rejects both up front. Pinned here so the
+    // difference stays visible; see the migration ledger.
+    let (status, body) = http(
+        &server,
+        "POST",
+        &record_path,
+        Some(&serde_json::json!({"session_id": "", "path": ""}).to_string()),
+    )
+    .expect("record read empty params");
+    assert_eq!(status, 400, "supervisor rejects empty params: {body}");
+    assert_eq!(json(&body)["message"], "session_id is required");
+
+    server.shutdown_and_wait();
+}
+
+#[test]
+fn read_user_messages_by_session_and_workspace() {
+    let mut server = Server::spawn();
+    let ws_dir = fresh_dir("user-messages-ws");
+    let ws_id = create_workspace_ok(&server, &ws_dir, None, false);
+    let sid = create_session(&server, &ws_id);
+    let other_sid = create_session(&server, &ws_id);
+    let msgs_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages");
+
+    // `model` has no serde default in `proto.CreateMessageParams`, so the
+    // body must carry it (the route is supervisor-only; Go has no POST
+    // messages handler for this shape).
+    let mut user_ids: Vec<String> = Vec::new();
+    for text in ["first prompt", "second prompt"] {
+        let body = serde_json::json!({
+            "role": "user",
+            "parts": [{"text": text}],
+            "model": "large",
+        });
+        let (status, resp) = http(&server, "POST", &msgs_path, Some(&body.to_string()))
+            .expect("create user message");
+        assert_eq!(status, 200, "create user message: {resp}");
+        user_ids.push(json(&resp)["id"].as_str().expect("message id").to_string());
+    }
+    // A non-user row in the same session must not reach the user feed.
+    let body = serde_json::json!({
+        "role": "assistant",
+        "parts": [{"text": "reply"}],
+        "model": "large",
+    });
+    let (status, resp) = http(&server, "POST", &msgs_path, Some(&body.to_string()))
+        .expect("create assistant message");
+    assert_eq!(status, 200, "create assistant message: {resp}");
+
+    // Per-session feed: only the user rows, newest first per Go
+    // `ListUserMessages`. Both rows are written in the same second, so
+    // compare as a set and rely on the byte-stable ordering check below
+    // instead of pinning an order the clock cannot express.
+    let user_path = format!("/v1/workspaces/{ws_id}/sessions/{sid}/messages/user");
+    let (status, body) = http(&server, "GET", &user_path, None).expect("session user messages");
+    assert_eq!(status, 200, "session user messages: {body}");
+    let rows = json(&body);
+    let list = rows.as_array().expect("message array");
+    assert_eq!(list.len(), 2, "only user rows: {body}");
+    for row in list {
+        assert_eq!(row["role"], "user", "role filtered: {row}");
+        assert!(row.get("id").is_some(), "message id present: {row}");
+    }
+    let mut got: Vec<String> = list
+        .iter()
+        .map(|row| row["id"].as_str().expect("id").to_string())
+        .collect();
+    got.sort();
+    let mut want = user_ids.clone();
+    want.sort();
+    assert_eq!(got, want, "every user message is returned once: {body}");
+
+    let (status, again) = http(&server, "GET", &user_path, None).expect("session user messages again");
+    assert_eq!(status, 200);
+    assert_eq!(body, again, "the feed ordering is deterministic");
+
+    // Workspace-wide feed: the same rows for another session's caller, and
+    // an empty feed for a session with no prompts.
+    let all_path = format!("/v1/workspaces/{ws_id}/messages/user");
+    let (status, body) = http(&server, "GET", &all_path, None).expect("workspace user messages");
+    assert_eq!(status, 200, "workspace user messages: {body}");
+    let all = json(&body);
+    let mut all_ids: Vec<String> = all
+        .as_array()
+        .expect("message array")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id").to_string())
+        .collect();
+    all_ids.sort();
+    assert_eq!(all_ids, want, "workspace feed spans sessions: {body}");
+
+    let empty_path = format!("/v1/workspaces/{ws_id}/sessions/{other_sid}/messages/user");
+    let (status, body) = http(&server, "GET", &empty_path, None).expect("empty session feed");
+    assert_eq!(status, 200);
+    assert_eq!(json(&body), serde_json::json!([]), "empty feed is []: {body}");
+
+    // An unknown session id answers an empty feed: neither handler looks
+    // the session up (Go queries by session id and returns the rows, so a
+    // missing session is indistinguishable from a silent one).
+    let missing = format!("/v1/workspaces/{ws_id}/sessions/nope/messages/user");
+    let (status, body) = http(&server, "GET", &missing, None).expect("missing session feed");
+    assert_eq!(status, 200, "unknown session feed: {body}");
+    assert_eq!(json(&body), serde_json::json!([]), "unknown session is empty: {body}");
 
     server.shutdown_and_wait();
 }

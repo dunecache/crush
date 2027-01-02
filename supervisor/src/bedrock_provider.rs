@@ -1813,18 +1813,16 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-#[cfg(test)]
-pub(crate) static AWS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Serializes every test that reads or mutates the shared
 /// `AWS_*`/`HOME` process environment (this module's chain
 /// tests and `provider`'s bedrock resolution tests), so
-/// their env windows cannot interleave.
+/// their env windows cannot interleave. The lock itself is the
+/// crate-wide one: `HOME` is a path key, and a guard that only
+/// excluded this module's tests left the workspace-config tests
+/// free to move it underneath them.
 #[cfg(test)]
-pub(crate) fn lock_aws_env_for_tests() -> std::sync::MutexGuard<'static, ()> {
-    AWS_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) fn lock_aws_env_for_tests() -> crate::test_env::PathEnvGuard {
+    crate::test_env::blocking_lock_path_env()
 }
 
 impl std::fmt::Debug for BedrockCredentials {
@@ -2042,6 +2040,11 @@ impl Provider for BedrockProvider {
             "messages": build_messages(&req.messages, &req.prompt),
             "anthropic_version": BEDROCK_ANTHROPIC_VERSION,
         });
+        // The InvokeModel body is the Messages shape (Go `sendBedrock`),
+        // so structured sections ride the same top-level `system` field.
+        if let Some(blocks) = crate::prompt::anthropic_system_blocks(&req.system) {
+            body["system"] = json!(blocks);
+        }
         if !req.tools.is_empty() {
             body["tools"] = json!(
                 req.tools

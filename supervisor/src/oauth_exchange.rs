@@ -21,12 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-/// Serializes tests that point `CRUSH_COPILOT_TOKEN_URL` (and
-/// sibling `_TOKEN_URL` seams) at loopback mocks: the env is
-/// process-wide and `copilot_token_url` reads it per call.
-#[cfg(test)]
-pub(crate) static COPILOT_TOKEN_ENV_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+// Tests that point `CRUSH_COPILOT_TOKEN_URL` (and the sibling `_TOKEN_URL`
+// seams) at loopback mocks hold the crate-wide environment lock
+// (`crate::test_env`): the env is process-wide and `copilot_token_url` reads
+// it per call.
 
 /// OpenAI authorization server (Go `openai.Issuer`).
 pub const OPENAI_ISSUER: &str = "https://auth.openai.com";

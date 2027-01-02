@@ -2425,6 +2425,16 @@ impl Supervisor {
 
     /// `provider/model` for the snapshot's selected model (empty
     /// when nothing is selected), for subagent report display.
+    /// Go `sessionAgent.modelDisplayName`: the synced config's name for
+    /// `(provider, model)`, else the model id (empty when the model is
+    /// empty).
+    fn model_display_name(&self, provider: &str, model: &str) -> String {
+        if model.is_empty() {
+            return String::new();
+        }
+        ConfigSnapshot::from_value(self.config_snapshot_value()).model_display_name(provider, model)
+    }
+
     pub(crate) fn selected_model_display(&self) -> String {
         let (model, provider) = self.selected_model();
         if provider.is_empty() && model.is_empty() {
@@ -4598,6 +4608,9 @@ impl Supervisor {
             attachments: Vec::new(),
             tools: Vec::new(),
             provider_defined_tools: Vec::new(),
+            // Inert: this helper path folds its prefix into the prompt
+            // until the composer populates structured sections.
+            system: crate::prompt::SystemPrompt::default(),
         };
         let setup = tokio::select! {
             biased;
@@ -6548,6 +6561,18 @@ impl Supervisor {
                     messages.extend(step_messages.iter().cloned());
                     (messages, String::new())
                 };
+                // Go `PrepareStep` sends the provider's configured
+                // `system_prompt_prefix` as a leading system message, ahead of
+                // the scaffold. The scaffold itself is still folded into
+                // `prompt` (the demotion documented at `system_with_prefix`),
+                // so only the prefix is composed here: with no prefix
+                // configured no section is composed and the request is
+                // unchanged.
+                let system = crate::prompt::compose(crate::prompt::ComposeInput {
+                    provider_prefix: &self.system_prompt_prefix(),
+                    scaffold: None,
+                    ..Default::default()
+                });
                 let request = ProviderRequest {
                     workspace_id: self.inner.workspace_id.clone(),
                     session_id: session_id.to_string(),
@@ -6557,6 +6582,7 @@ impl Supervisor {
                     attachments: run_attachments.clone(),
                     tools: tool_defs.clone(),
                     provider_defined_tools: Vec::new(),
+                    system,
                 };
 
                 // Race provider setup against the run token so a cancel
@@ -6689,7 +6715,12 @@ impl Supervisor {
                                     provider_executed,
                                     call_type: String::new(),
                                     finished: true,
-                                    started_at_ms: 0,
+                                    // Go stamps the part when the call first
+                                    // appears (`message.ToolCall.StartedAtMs`,
+                                    // `internal/message/content.go`); this part
+                                    // is created once the call is complete, so
+                                    // the stamp is the completion time.
+                                    started_at_ms: now_millis(),
                                 },
                             ));
                             self.update_and_publish(&assistant_msg);
@@ -6822,7 +6853,10 @@ impl Supervisor {
                     run_id: run_id.to_string(),
                     message_id: assistant_msg.id.clone(),
                     text: message_text_content(&assistant_msg),
-                    error: String::new(),
+                    // Go publishes the run's error text for a canceled
+                    // turn (`retErr.Error()` is `context canceled`), so a
+                    // client that only reads `run_complete` still learns why.
+                    error: "context canceled".to_string(),
                     cancelled: true,
                     terminal_error: false,
                 };
@@ -6888,7 +6922,10 @@ impl Supervisor {
                                 run_id: run_id.to_string(),
                                 message_id: assistant_msg.id.clone(),
                                 text: message_text_content(&assistant_msg),
-                                error: String::new(),
+                                // Go publishes the run's error text for a canceled
+                                // turn (`retErr.Error()` is `context canceled`), so a
+                                // client that only reads `run_complete` still learns why.
+                                error: "context canceled".to_string(),
                                 cancelled: true,
                                 terminal_error: false,
                             };
@@ -7014,7 +7051,10 @@ impl Supervisor {
                         run_id: run_id.to_string(),
                         message_id: assistant_msg.id.clone(),
                         text: message_text_content(&assistant_msg),
-                        error: String::new(),
+                        // Go publishes the run's error text for a canceled
+                        // turn (`retErr.Error()` is `context canceled`), so a
+                        // client that only reads `run_complete` still learns why.
+                        error: "context canceled".to_string(),
                         cancelled: true,
                         terminal_error: false,
                     };
@@ -7183,7 +7223,10 @@ impl Supervisor {
                             run_id: run_id.to_string(),
                             message_id: assistant_msg.id.clone(),
                             text: message_text_content(&assistant_msg),
-                            error: String::new(),
+                            // Go publishes the run's error text for a canceled
+                            // turn (`retErr.Error()` is `context canceled`), so a
+                            // client that only reads `run_complete` still learns why.
+                            error: "context canceled".to_string(),
                             cancelled: true,
                             terminal_error: false,
                         };
@@ -7268,7 +7311,10 @@ impl Supervisor {
                         run_id: run_id.to_string(),
                         message_id: assistant_msg.id.clone(),
                         text: message_text_content(&assistant_msg),
-                        error: String::new(),
+                        // Go publishes the run's error text for a canceled
+                        // turn (`retErr.Error()` is `context canceled`), so a
+                        // client that only reads `run_complete` still learns why.
+                        error: "context canceled".to_string(),
                         cancelled: true,
                         terminal_error: false,
                     };
@@ -7289,7 +7335,6 @@ impl Supervisor {
             // the handoff preserves FIFO order and terminal ownership.
             if should_auto_continue(
                 self.auto_continue,
-                self.is_interactive(),
                 opts.is_subagent,
                 opts.channel.is_some(),
                 &mapped.reason,
@@ -7514,7 +7559,9 @@ impl Supervisor {
             run_id: run_id.to_string(),
             message_id: msg.id.clone(),
             text: message_text_content(&msg),
-            error: err.message.clone(),
+            // Go publishes `retErr.Error()`, which fantasy renders as
+            // `<lowercased title>: <message>`; see `go_error_string`.
+            error: err.go_error_string(),
             cancelled: false,
             terminal_error: terminal,
         }
@@ -8398,11 +8445,23 @@ impl Supervisor {
         &self,
         session_id: &str,
         role: &str,
-        parts: Vec<proto::ContentPart>,
+        mut parts: Vec<proto::ContentPart>,
         model: &str,
         provider: &str,
         is_summary_message: bool,
     ) -> Result<proto::Message, String> {
+        // Go `message.Service.Create`: every non-assistant message carries a
+        // `finish{reason:"stop"}` part, so a reader (and the UI) sees the
+        // message as complete without inferring it from the role. Assistant
+        // messages get their finish from the turn itself.
+        if role != "assistant" {
+            parts.push(proto::ContentPart::Finish(proto::Finish {
+                reason: "stop".to_string(),
+                time: now_millis(),
+                message: String::new(),
+                details: String::new(),
+            }));
+        }
         let parts_json = serde_json::to_string(&parts).map_err(|e| e.to_string())?;
         let params = db::CreateMessageParams {
             id: new_uuid(),
@@ -8414,7 +8473,16 @@ impl Supervisor {
             } else {
                 Some(model.to_string())
             },
-            model_name: None,
+            // Go `sessionAgent.modelDisplayName`: the catalog's name for the
+            // model, falling back to the model id, persisted so a client keeps
+            // a readable name after the model is renamed or removed.
+            model_name: match self
+                .model_display_name(provider, model)
+                .as_str()
+            {
+                "" => None,
+                name => Some(name.to_string()),
+            },
             provider: if provider.is_empty() {
                 None
             } else {
@@ -9285,6 +9353,14 @@ const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read", "s
 
 /// Go auto-continue: short end_turn narration after real tool work,
 /// or a user/hidden continuation, is re-driven at most twice.
+///
+/// Go gates this on `AutoContinue` (`internal/agent/coordinator.go`:
+/// `AutoContinue: !isSubAgent`) and on the *call*'s `NonInteractive`, which
+/// only the internal title/summarize agent sets — never on the coordinator's
+/// interactive flag, which decides the question tool, the MCP init wait and
+/// subagent backgrounding instead. A workspace initialized
+/// `interactive: false` is therefore still re-driven, and so is the
+/// supervisor.
 const MAX_AUTO_CONTINUES: usize = 2;
 const AUTO_CONTINUE_MAX_OUTPUT_TOKENS: i64 = 80;
 const AUTO_CONTINUE_MAX_CHARS: usize = 320;
@@ -9303,7 +9379,6 @@ fn is_continuation_prompt(prompt: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn should_auto_continue(
     enabled: bool,
-    interactive: bool,
     is_subagent: bool,
     channel: bool,
     finish_reason: &str,
@@ -9314,7 +9389,6 @@ fn should_auto_continue(
     continuation_prompt: bool,
 ) -> bool {
     if !enabled
-        || !interactive
         || is_subagent
         || channel
         || finish_reason != "end_turn"
@@ -14232,29 +14306,30 @@ mod tests {
             })],
             ..Default::default()
         };
+        // Go's `shouldAutoContinue` arguments, minus the coordinator's
+        // interactive flag: Go has no such input here (see the fn's docs).
         assert!(should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 15, true, 0, false
+            true, false, false, "end_turn", &assistant, 15, true, 0, false
         ));
         assert!(should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 15, false, 0, true
+            true, false, false, "end_turn", &assistant, 15, false, 0, true
         ));
         assert!(!should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 15, false, 0, false
+            true, false, false, "end_turn", &assistant, 15, false, 0, false
+        ));
+        // A subagent is never re-driven (`AutoContinue: !isSubAgent`).
+        assert!(!should_auto_continue(
+            true, true, false, "end_turn", &assistant, 15, true, 0, false
+        ));
+        // A channel turn replies through `sendChannelReply`; Go bails on it.
+        assert!(!should_auto_continue(
+            true, false, true, "end_turn", &assistant, 15, true, 0, false
+        ));
+        // Long output is a real answer, not a mid-task stop.
+        assert!(!should_auto_continue(
+            true, false, false, "end_turn", &assistant, 81, true, 0, false
         ));
         assert!(!should_auto_continue(
-            true, false, false, false, "end_turn", &assistant, 15, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true, true, true, false, "end_turn", &assistant, 15, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true, true, false, true, "end_turn", &assistant, 15, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 81, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true,
             true,
             false,
             false,
@@ -14265,11 +14340,15 @@ mod tests {
             MAX_AUTO_CONTINUES,
             false
         ));
+        // Only `end_turn` counts.
+        assert!(!should_auto_continue(
+            true, false, false, "max_tokens", &assistant, 15, true, 0, false
+        ));
         let mut call = assistant.clone();
         call.parts
             .push(proto::ContentPart::ToolCall(proto::ToolCall::default()));
         assert!(!should_auto_continue(
-            true, true, false, false, "end_turn", &call, 15, true, 0, false
+            true, false, false, "end_turn", &call, 15, true, 0, false
         ));
     }
 
@@ -14311,6 +14390,72 @@ mod tests {
         let requests = provider.requests();
         assert!(requests[2].messages.iter().any(|message| message.role == "user" && message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))), "{:?}", requests[2]);
         assert!(messages(&h, "s1").iter().any(|message| message.role == "user" && message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))));
+    }
+
+    /// Go's `AutoContinue` is `!isSubAgent` and its per-call gate is
+    /// `call.NonInteractive`, which the HTTP run path never sets, so a
+    /// workspace created `interactive: false` is re-driven exactly like an
+    /// interactive one. The supervisor used to require interactivity here,
+    /// which meant the same request produced one run on Rust and a re-driven
+    /// one on Go (ledger RUN-6).
+    #[tokio::test]
+    async fn auto_continue_headless_tool_narration_nudges_like_go() {
+        let provider = StepProvider::new(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+                vec![
+                    text("Now writing the fix."),
+                    ProviderPart::finish("end_turn"),
+                ],
+                vec![
+                    text("The fix is complete and all tests pass."),
+                    ProviderPart::Finish {
+                        reason: "end_turn".into(),
+                        usage: Usage {
+                            output_tokens: 81,
+                            ..Default::default()
+                        },
+                    },
+                ],
+            ],
+            false,
+        );
+        let h = harness("autocontinue-headless", provider.clone());
+        h.supervisor.set_interactive(false);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_auto_continue(true)
+            .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+        seed_session(&h, "s1");
+        let rc = supervisor
+            .run(&supervisor.workspace_token(), "s1", "fix it", "run-nudge-off")
+            .await
+            .expect("terminal");
+        assert_eq!(rc.text, "The fix is complete and all tests pass.", "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "the non-interactive run must still be re-driven"
+        );
+        let requests = provider.requests();
+        let nudge = requests[2]
+            .messages
+            .iter()
+            .any(|message| message.role == "user"
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT)));
+        assert!(nudge, "second request must carry the hidden nudge");
+        assert!(
+            messages(&h, "s1").iter().any(|message| message.role == "user"
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))),
+            "the nudge is persisted like Go's hidden user message"
+        );
     }
 
     #[tokio::test]
@@ -14414,36 +14559,28 @@ mod tests {
         assert_eq!(order, ["run-b", "run-a"]);
     }
 
+    /// A one-step reply to a fresh question is a genuine answer, so neither
+    /// implementation re-drives it (Go's `turnHadToolCalls` is false and the
+    /// prompt is not a continuation).
     #[tokio::test]
-    async fn auto_continue_headless_and_fresh_answers_do_not_nudge() {
-        for (tag, interactive, prompt, with_tool) in [
-            ("headless", false, "fix it", true),
-            ("fresh", true, "what is 2+2", false),
-        ] {
-            let mut script = Vec::new();
-            if with_tool {
-                script.push(vec![
-                    shell_tool_call("c1"),
-                    ProviderPart::finish("tool_use"),
-                ]);
-            }
-            script.push(vec![text("4"), ProviderPart::finish("end_turn")]);
-            let provider = StepProvider::new(script, false);
-            let h = harness(tag, provider.clone());
-            let supervisor = h
-                .supervisor
-                .clone()
-                .with_auto_continue(true)
-                .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
-            supervisor.set_interactive(interactive);
-            seed_session(&h, "s1");
-            let rc = supervisor
-                .run(&supervisor.workspace_token(), "s1", prompt, "run-no-nudge")
-                .await
-                .expect("terminal");
-            assert_eq!(rc.text, "4", "{rc:?}");
-            assert_eq!(provider.call_count(), if with_tool { 2 } else { 1 });
-        }
+    async fn auto_continue_fresh_answers_do_not_nudge() {
+        let provider = StepProvider::new(
+            vec![vec![text("4"), ProviderPart::finish("end_turn")]],
+            false,
+        );
+        let h = harness("fresh-no-nudge", provider.clone());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_auto_continue(true)
+            .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+        seed_session(&h, "s1");
+        let rc = supervisor
+            .run(&supervisor.workspace_token(), "s1", "what is 2+2", "run-no-nudge")
+            .await
+            .expect("terminal");
+        assert_eq!(rc.text, "4", "{rc:?}");
+        assert_eq!(provider.call_count(), 1, "a fresh answer is not re-driven");
     }
 
     #[tokio::test]
@@ -16987,12 +17124,11 @@ mod tests {
         );
     }
 
-    /// Serializes the copilot loop-mint tests: they share the
-    /// process-wide `CRUSH_COPILOT_TOKEN_URL` exchange-endpoint
-    /// override seam (`oauth_exchange::copilot_token_url` reads
-    /// the env per call). Shared with the subagent child-mint
-    /// tests via `oauth_exchange::COPILOT_TOKEN_ENV_LOCK`.
-    use crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK as COPILOT_MINT_ENV_LOCK;
+    // The copilot loop-mint tests share the process-wide
+    // `CRUSH_COPILOT_TOKEN_URL` exchange-endpoint override seam
+    // (`oauth_exchange::copilot_token_url` reads the env per call), so they
+    // hold the crate-wide environment lock (`crate::test_env`) rather than a
+    // module-local one — as the subagent child-mint tests do.
 
     fn test_now_unix() -> i64 {
         std::time::SystemTime::now()
@@ -17135,7 +17271,7 @@ mod tests {
         // request; the minted token mirrors into
         // `providers.copilot.api_key` + `oauth`, and the run
         // serves with the minted bearer.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
@@ -17211,7 +17347,7 @@ mod tests {
         // custom map key (`id: "copilot"`) resolves as copilot
         // and its expired token mints — the exchange dispatches
         // on the literal kind, not the snapshot map key.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
@@ -17266,7 +17402,7 @@ mod tests {
         // Inside Go `IsExpired`'s validity (outside the
         // proactive buffer): no mint, the snapshot credential
         // serves directly.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
             200,
@@ -17314,7 +17450,7 @@ mod tests {
         // Go `retryAfterUnauthorized` parity: a 401 with an
         // oauth refresh token mints (forced), rebuilds the
         // provider, and retries the step exactly once.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
@@ -17379,7 +17515,7 @@ mod tests {
         // Mint failure on 403: Go `ErrNotAvailable` text, clean
         // non-retryable provider error, NO chat request, NO
         // credential write-back.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (exchange_base, exchange_cap) = spawn_mock_upstream(403, "{}".to_string()).await;
         unsafe {
@@ -17430,7 +17566,7 @@ mod tests {
         // Api-key-only copilot entry (no oauth at all): the
         // loop never attempts a mint (Go gates refresh on a
         // present OAuthToken); the 401 surfaces once.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
             200,
@@ -20509,7 +20645,10 @@ mod tests {
             .expect("run task joins")
             .expect("terminal payload");
         assert!(rc.cancelled, "cancelled terminal: {rc:?}");
-        assert!(rc.error.is_empty(), "no compaction error surfaces: {rc:?}");
+        // The cancel itself is the only error reported (Go publishes
+        // `retErr.Error()`, which is `context canceled`): no compaction
+        // failure leaks into the terminal.
+        assert_eq!(rc.error, "context canceled", "no compaction error: {rc:?}");
         assert_eq!(provider.summary_call_count(), 1, "one gated summary call");
         assert!(
             summary_messages(&h, "s1").is_empty(),
@@ -21145,6 +21284,35 @@ mod tests {
         );
     }
 
+    /// F-Q1 (the trigger half): a session that already carries a title is never
+    /// re-titled. Go's only condition is "the loaded history has no user text
+    /// message yet" (`internal/agent/agent.go:1041-1048`), so Go generates a
+    /// title for a first prompt even when the session was created with one, and
+    /// the supervisor does not. Pinned here so that closing the divergence has
+    /// to change this test deliberately rather than the test quietly following
+    /// the code.
+    #[tokio::test]
+    async fn compact_title_skips_a_session_that_already_has_a_title() {
+        let provider = CompactTitleProvider::new(Duration::ZERO);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compacttitleset", provider_dyn);
+        seed_session_with(&h, CreateSessionParams::new("s1", "Already Named"));
+
+        h.supervisor.generate_title("s1", "a fresh prompt").await;
+
+        assert_eq!(
+            provider.title_calls(),
+            0,
+            "F-Q1: the supervisor skips title generation for a titled session; Go would \
+             have generated one. If this changed, update the divergence register."
+        );
+        assert_eq!(
+            session_row(&h, "s1").title,
+            "Already Named",
+            "the stored title is untouched"
+        );
+    }
+
     #[test]
     fn compact_build_summary_prompt_keeps_recent_context() {
         let mk = |role: &str, text: &str| proto::Message {
@@ -21469,6 +21637,116 @@ mod tests {
         );
     }
 
+    /// The run path composes Go's leading system message: the selected
+    /// provider's configured `system_prompt_prefix`. Asserted on the request the
+    /// provider actually receives, not on an intermediate string.
+    #[tokio::test]
+    async fn run_path_sends_configured_prefix_as_a_system_section() {
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("done"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"system_prompt_prefix": "PREFIX-MARKER"}}
+        });
+        let h = harness_with_prompts(
+            "runprefixsection",
+            provider_dyn,
+            Some(config),
+            std::collections::BTreeMap::new(),
+        );
+        seed_session(&h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        let _rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-prefix-section",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one provider step");
+        let names: Vec<&str> = requests[0]
+            .system
+            .sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["provider_prefix"],
+            "the configured prefix is the only composed section in this slice"
+        );
+        assert_eq!(requests[0].system.render(), "PREFIX-MARKER");
+        assert_eq!(
+            requests[0].system.sections[0].role,
+            crate::prompt::InstructionRole::System
+        );
+        assert!(
+            !requests[0].prompt.contains("PREFIX-MARKER"),
+            "the prefix must not also be folded into the prompt (one composer): {:?}",
+            requests[0].prompt
+        );
+    }
+
+    /// With no prefix configured, composition yields nothing and the request is
+    /// byte-identical to what the pre-composer build sent.
+    #[tokio::test]
+    async fn run_path_without_a_prefix_sends_no_system_sections() {
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("done"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {}}
+        });
+        let h = harness_with_prompts(
+            "runprefixempty",
+            provider_dyn,
+            Some(config),
+            std::collections::BTreeMap::new(),
+        );
+        seed_session(&h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        let _rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-prefix-empty",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one provider step");
+        assert!(
+            requests[0].system.sections.is_empty(),
+            "no sections without a configured prefix: {:?}",
+            requests[0].system
+        );
+        assert!(requests[0].system.is_empty());
+    }
+
     /// Harness variant carrying a workspace `prompts` map (proto
     /// `Workspace.Prompts`) for the custom-prompt tests.
     fn harness_with_prompts(
@@ -21656,7 +21934,10 @@ mod tests {
             .expect("run task joins")
             .expect("terminal payload");
         assert!(rc.cancelled, "cancelled terminal: {rc:?}");
-        assert!(rc.error.is_empty(), "no overflow error surfaces: {rc:?}");
+        // The cancel itself is the only error reported (Go publishes
+        // `retErr.Error()`, which is `context canceled`): no overflow
+        // failure leaks into the terminal.
+        assert_eq!(rc.error, "context canceled", "no overflow error: {rc:?}");
         assert!(
             summary_messages(&h, "s1").is_empty(),
             "aborted compaction persisted no summary"
