@@ -3644,12 +3644,47 @@ impl Registry {
             (override_path, initialize_as(ws.config.as_value()))
         };
         let template = match override_path {
-            Some(path) => std::fs::read_to_string(&path).map_err(|e| {
-                RegistryError::Io(format!("reading initialize prompt: {path} ({e})"))
-            })?,
+            Some(path) => {
+                // Go reads the prompt file through `prompt.ExpandPath` and
+                // `SmartJoin(store.WorkingDir(), …)` (`internal/agent/prompts.go:65-74`),
+                // so a relative or `~`-rooted `options.prompts.initialize`
+                // resolves against the workspace, not against the server's
+                // process directory.
+                let resolved = self.resolve_prompt_file(workspace_id, &path)?;
+                std::fs::read_to_string(&resolved).map_err(|e| {
+                    RegistryError::Io(format!(
+                        "reading initialize prompt: {} ({e})",
+                        resolved.display()
+                    ))
+                })?
+            }
             None => INITIALIZE_PROMPT.to_string(),
         };
         Ok(crate::prompt::render_initialize_prompt(&template, &initialize_as))
+    }
+
+    /// Resolves a configured prompt-file path the way Go does when it
+    /// opens the file: `SmartJoin(store.WorkingDir(), ExpandPath(path))`
+    /// (`internal/agent/prompts.go:73`). `ExpandPath`
+    /// (`internal/agent/prompt/prompt.go:235`) expands a leading `~` through
+    /// `home.Long` — `~` alone or `~/…`, never `~user` — and then resolves a
+    /// leading `$` from the environment; `SmartJoin` leaves an absolute
+    /// result alone and joins everything else onto the workspace directory.
+    ///
+    /// Only the read is affected: an anchored `options.prompts` path arrives
+    /// here already absolute (Go `anchorPromptPaths`, mirrored by
+    /// `config_file::anchor_prompt_paths`), so this changes nothing for it.
+    fn resolve_prompt_file(
+        &self,
+        workspace_id: &str,
+        configured: &str,
+    ) -> Result<PathBuf, RegistryError> {
+        let working_dir = self.workspace_path(workspace_id)?;
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        Ok(resolve_prompt_file(configured, &working_dir, home.as_deref()))
     }
 
     /// The workspace's data and working directories.
@@ -3861,6 +3896,49 @@ const PROJECT_INIT_FLAG: &str = "init";
 /// The built-in `initialize` prompt (Go
 /// `internal/agent/templates/initialize.md.tpl`, embedded in the Go
 /// binary the same way).
+/// Go `filepathext.SmartJoin(working_dir, prompt.ExpandPath(configured))`,
+/// the pair every prompt file is opened through. Pure but for the environment
+/// lookup the caller resolves: `home` and the expansion of a leading `$` are
+/// injected, so the function itself reads no process state.
+fn resolve_prompt_file(configured: &str, working_dir: &Path, home: Option<&Path>) -> PathBuf {
+    let expanded = match home {
+        Some(home) => expand_home(configured, home),
+        None => configured.to_string(),
+    };
+    // Go only resolves a leading `$` (`prompt.ExpandPath`); anything else is
+    // left alone, so a `$` later in the path stays literal on both sides.
+    let expanded = if expanded.starts_with('$') {
+        crate::provider::expand_env(&expanded)
+    } else {
+        expanded
+    };
+    let path = Path::new(&expanded);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        working_dir.join(path)
+    }
+}
+
+/// Go `home.Long` (`internal/home/home.go:71`): `~` alone is the home
+/// directory, `~/…` is rewritten to it, and `~user/…` is left untouched.
+fn expand_home(path: &str, home: &Path) -> String {
+    if home.as_os_str().is_empty() || !path.starts_with('~') {
+        return path.to_string();
+    }
+    let Some(rest) = path.strip_prefix('~') else {
+        return path.to_string();
+    };
+    if rest.is_empty() {
+        return home.display().to_string();
+    }
+    let separator = rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
+    if !separator {
+        return path.to_string();
+    }
+    format!("{}{}", home.display(), rest)
+}
+
 const INITIALIZE_PROMPT: &str =
     include_str!("../../internal/agent/templates/initialize.md.tpl");
 
@@ -5515,6 +5593,55 @@ mod tests {
         assert_eq!(
             initialize_as(&serde_json::json!({"options": {"initialize_as": "AGENTS.md"}})),
             "AGENTS.md"
+        );
+    }
+
+    /// Go `prompt.ExpandPath` + `SmartJoin(workingDir, …)` for a prompt
+    /// file, transcribed case by case from `internal/agent/prompt/prompt.go:235`
+    /// and `internal/home/home.go:71`.
+    #[test]
+    fn prompt_file_resolution_mirrors_go_expand_and_smart_join() {
+        let working = Path::new("/workspace/project");
+        let home = Path::new("/home/tester");
+
+        // An absolute path is used as given (the anchored `options.prompts`
+        // case: the loader already made it absolute).
+        assert_eq!(
+            resolve_prompt_file("/abs/init.md", working, Some(home)),
+            PathBuf::from("/abs/init.md")
+        );
+        // A relative path joins onto the workspace, not onto the process
+        // directory: Go's `SmartJoin(store.WorkingDir(), …)`.
+        assert_eq!(
+            resolve_prompt_file("data/init.md", working, Some(home)),
+            PathBuf::from("/workspace/project/data/init.md")
+        );
+        // `~/…` expands to the home directory.
+        assert_eq!(
+            resolve_prompt_file("~/init.md", working, Some(home)),
+            PathBuf::from("/home/tester/init.md")
+        );
+        // `~` alone is the home directory.
+        assert_eq!(
+            resolve_prompt_file("~", working, Some(home)),
+            PathBuf::from("/home/tester")
+        );
+        // `~user/…` is NOT expanded (`home.Long` only rewrites a leading `~`
+        // followed by a separator), so it stays relative and joins.
+        assert_eq!(
+            resolve_prompt_file("~tester/init.md", working, Some(home)),
+            PathBuf::from("/workspace/project/~tester/init.md")
+        );
+        // No home directory: `~` stays literal, exactly as Go's
+        // `homedir == ""` short-circuit leaves it.
+        assert_eq!(
+            resolve_prompt_file("~/init.md", working, None),
+            PathBuf::from("/workspace/project/~/init.md")
+        );
+        // A `$` that is not leading is literal: Go only resolves a leading one.
+        assert_eq!(
+            resolve_prompt_file("data/$HOME/init.md", working, Some(home)),
+            PathBuf::from("/workspace/project/data/$HOME/init.md")
         );
     }
 
