@@ -4060,3 +4060,94 @@ The complete package-by-package replacement matrix (recounted from the tree, not
 from the 101-directory inventory), the crate/CLI/TUI architecture section, and the
 removal-phase plan are the next ledger work; they are **not** done, and no gate
 above depends on prose about them.
+
+---
+
+## Stage Q — Sequence 1: composer and prefix parity (2027-01-01)
+
+### Q.1 State and evidence base
+
+- Start `bfe53d8`; branch `arena/2621d6fa-crush`; worktree clean; no toolchain
+  locally (`go`, `cargo`, `rustc` absent), so every result below is CI-executed.
+- A CI fact that changes the plan for Sequence 2: the repository **already runs a
+  Go/Rust differential suite** — `parity_http`, `parity_sse`, `parity_run` — with a
+  built Go reference binary (`CRUSH_SUPERVISOR_GO_BIN`, `CRUSH_DIFF_REQUIRE=1`,
+  `.github/workflows/supervisor.yml:86-136`). Two real servers, one request script,
+  field-by-field comparison. That is the harness Sequence 2 should extend rather
+  than invent.
+
+### Q.2 What Sequence 1 implemented (`c0289ec`)
+
+`prompt::compose(ComposeInput) -> SystemPrompt`:
+
+- explicit inputs only — the function takes the provider prefix and an optional
+  scaffold, and reads no filesystem, database, network or global state;
+- Go's order: `provider_prefix` first, then `scaffold`;
+- provenance names on every section, verbatim text (no trim, no re-wrap, no join),
+  cache flag on the scaffold section only, per Go marking the last system message;
+- a blank prefix composes nothing (no empty system message on the wire); a blank
+  scaffold still yields its section so provenance survives composition;
+- deterministic, does not consume or mutate its input, cannot duplicate a section.
+
+Run path (`supervisor.rs`, step request construction): `ProviderRequest::system` now
+comes from the composer with `scaffold: None`. **The scaffold is not split** — it is
+still folded into the prompt exactly as before, because no differential evidence
+supports splitting it yet. With no prefix configured the composer returns empty and
+every existing request stays byte-identical.
+
+Tests added: six composer unit tests (ordering, blank prefix, blank scaffold,
+determinism/no duplication, unicode and newlines verbatim, cache flag) and two
+run-path integration tests asserting the recorded `ProviderRequest` — prefix present
+as a `provider_prefix` section and absent from the prompt, and no sections at all
+without a prefix.
+
+### Q.3 Verification
+
+- `c0289ec` `Cargo test` (job step 5): **success** — the composer, its tests, the
+  run-path wiring and both integration tests compile and pass, clippy clean
+  (`-D warnings`).
+- `c0289ec` Linux CI: build `53338456090` success, lint `53338456115` success,
+  security `53338456139` success.
+- Supervisor `53338456250`: **first attempt failed**, `differential_http_parity`
+  panicked at `parity_http.rs:761` with
+  `[project_init] POST /v1/workspaces/<id>/project/init failed: read response:
+  Connection reset by peer (os error 104)`. A rerun of the same job **passed**,
+  including that test.
+- Classification: **flaky, cause not established**. It is not attributable to this
+  change by inspection — `post_project_init` (`server.rs:3999-4012`) only calls
+  `mark_project_initialized` and announces a config change; it composes no prompt
+  and never reaches the composer — and the same test passed on `993fc9e` and
+  `bfe53d8`. Recorded as an open flake with its exact signature rather than
+  dismissed. It is not fixed, not weakened, and not evidence against the change.
+
+### Q.4 Sequences 2-5: not started
+
+No part of Sequences 2-5 is done, and nothing here may be read as parity:
+
+- **Gate 2 (Go capture) is unproven.** There is still no test that runs a real Go
+  coordinator and captures its outbound provider request.
+- Prompt coverage beyond `provider_prefix` (scaffold, MCP, skills, subagents,
+  initialize, title/summary reconciliation) is unchanged from Stage O/P.
+- Plan mode still has no supervisor execution path.
+- The package-by-package replacement matrix, TUI, Windows/macOS, and Go removal are
+  untouched.
+
+### Q.5 Exact next task (Sequence 2)
+
+Build the Go capture harness and run it in CI (the `build` job already executes
+`go test ./...`):
+
+1. `internal/agent/agenttest`: add a constructor that keeps the coder's real tools
+   and accepts real services instead of nil (`Session`/`Message` come from
+   `session.NewService(q, conn)` and `message.NewService(q)` over a temp sqlite DB;
+   `history.NewService(q, conn)` and `filetracker.NewService(q, dir)` for the rest),
+   plus a configurable provider `BaseURL`.
+2. A `_test.go` that runs `Coordinator.RunAccepted` against an `httptest` loopback
+   OpenAI-compatible provider returning a fixed SSE stream, capturing the request
+   body.
+3. Assert the captured body carries: the prefix as a system message, the scaffold
+   as a second system message, the transcript turns in order.
+4. Mirror it on the Rust side and compare structurally (object order irrelevant,
+   instruction text byte-exact).
+
+Only then can Gate 2 pass and Sequence 3 begin.
