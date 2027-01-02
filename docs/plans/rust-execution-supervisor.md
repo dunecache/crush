@@ -2151,3 +2151,138 @@ equivalent or a recording HTTP provider both sides can replay — which is
 implementation work this PR does not contain. Until then this branch does
 **not** claim full SSE/run parity, and the ledger says so in the same place
 it says everything else is green.
+
+## The run-stream differential (2027-01-01, PR #133)
+
+Item 1 of *Unverified* above — a run's frames — is closed on this branch, and
+closing it turned up more than the silence it replaced.
+
+### How it works
+
+`supervisor/tests/parity_run.rs` runs **both servers over HTTP**, as a client
+does: workspace create, session create, `agent/init`, two SSE clients on the
+same workspace, then each scenario's run. Both servers are pointed at the same
+deterministic provider — a mock `/chat/completions` served from the test
+process (`MockModel`), which answers by mode: `hello` (a streamed greeting),
+`tool` (a streamed `read` call against the fixture project, then the text that
+follows its result), `boom` (a 400 the provider refuses outright), `retry` (a
+429 with `Retry-After: 1`, then a normal answer), `slow` (a delayed stream, for
+the cancel scenario) and `unexpected` (any request the mock did not predict: it
+404s, and the test fails).
+
+The scenarios are a greeting, a second greeting, a refused run, a
+rate-limited-and-retried run, a tool-calling run and a cancelled run — each
+observed on two SSE clients. Afterwards the harness compares what both servers
+*persisted* (roles, finish reasons, text, tool results) and what the mock saw:
+`mock_modes` is a **set**, so "both sides asked the model the same things in the
+same order" cannot pass by accident of ordering.
+
+Comparison is verbatim except for two things that cannot agree between two
+runs: wall-clock timestamps become `<time>`, and generated ids become `<id:N>`
+by first appearance — so a missing or an extra id still changes the comparison.
+Frames, payload keys, values, ordering and counts are compared strictly.
+`CRUSH_DIFF_VERBOSE=1` prints both sides of every mismatching frame, and CI
+uploads the log as `parity-run-log`.
+
+### What the first honest comparison found, and what was fixed
+
+Six differences in the run path itself, each fixed against the Go source
+rather than described:
+
+| # | Difference | Fix |
+| --- | --- | --- |
+| 1 | `message.Service.Create` appends `finish{reason:"stop"}` to every **non-assistant** message; the supervisor appended none, so every user and tool message it persisted lacked the marker a client reads to know a message is complete | `persist_message_flagged` and the tool-result path append it |
+| 2 | Go persists the catalog's display name on assistant messages (`modelDisplayName`), falling back to the id; the supervisor persisted no `model_name` | `ConfigSnapshot::model_display_name` |
+| 3 | fantasy renders a provider failure as `<status>: <message>` and titles the finish part with `http.StatusText`; the supervisor published the bare message and titled every 4xx/5xx `"Provider error"` | `ProviderError::go_error_string()` in `provider.rs`, `transport.rs`, `config_sync.rs`, `tools.rs`; `title_for_status` is now the full `http.StatusText` table |
+| 4 | Go's `readTextFile` keeps the empty string `ReadString` returns after a file's final newline, so the numbered output has a trailing blank line and its metadata keeps the newline; the supervisor dropped it | `read_text_lines` |
+| 5 | A cancelled turn publishes `run_complete.error` = `context canceled` (Go's `retErr.Error()`); the supervisor published an empty error | the three cancel terminals publish it, and the two unit tests that pinned the old empty shape now assert the Go string |
+| 6 | `provider_http.rs` asserted the pre-`StatusText` banner title for a 500 | the test follows the lookup; the 200-with-a-JSON-body case keeps the generic fallback |
+
+Four corrections in the harness itself, none of which relaxes a comparison:
+
+* **the register read the wrong field.** An `agent_event` envelope is
+  `{type, payload: {type: "created"|"updated", payload: {type: …}}}`, so the
+  notification's type sits two levels down; the matchers read `payload.type`,
+  matched nothing, and stripped nothing.
+* **encoded JSON is compared structurally.** A tool result's `metadata` is a
+  JSON *string*; comparing it as text made map key order — an encoding detail —
+  a diff. It is parsed and compared field by field, so every field still
+  counts.
+* **`started_at_ms`** on a tool-call part was never stamped (Go's
+  `message.ToolCall.StartedAtMs`). The value normalizes to `<time>`, so what the
+  comparison asserts is that the field exists at all.
+* **window settling.** Frames after `run_complete`, the terminal's position
+  against the turn's last message update, and the concurrent title request all
+  made the window noisy. `run_window()` reads to the terminal, lets the client
+  settle, then orders the terminal last.
+
+### The register
+
+| Id | Divergence | Where it comes from |
+| --- | --- | --- |
+| RUN-1 | Go publishes `session` created/updated events during a run; the supervisor publishes none | Go notifies the session service from the agent; the supervisor's run path writes without a session publish |
+| RUN-2 | Go publishes `agent_finished` when a turn ends; the supervisor publishes none | Go's run-complete hook and the agent-finished notification are one path; Rust's are separate |
+| RUN-3 | Go publishes an `error` `agent_event` on a failed turn; the supervisor reports the failure only through the errored `run_complete` and the finish part | as above |
+| RUN-4 | The retry notification's created/updated pair is published in the opposite order, with the payload split differently between the two frames | `internal/agent/retry.go` vs the supervisor's retry notice |
+| RUN-5 | Go publishes a tool-call part with an empty `input` as soon as the call streams in, then updates it; the supervisor publishes the part once complete | Rust maps the part at step end |
+| RUN-6 | **Auto-continue.** Go re-drives a top-level turn that ends on a short narration after tool work (`shouldAutoContinue`; `AutoContinue: !isSubAgent` in `internal/agent/coordinator.go`) even when the workspace was initialized `interactive: false`. The supervisor gates the same nudge on its interactive flag. Go re-drives *inside* the run; the supervisor queues a follow-up run | `should_auto_continue` and the requeue path in `supervisor/src/supervisor.rs` |
+
+RUN-1…RUN-5 are stripped from both sides by `KNOWN_DIVERGENCES`, with usage
+counted and reported; an entry that matches nothing fails the run, so a fixed
+divergence cannot linger as a standing permission. RUN-6 has no entry because
+it is not a frame: the scenarios report a completion-token count neither side
+calls short, so the nudge does not fire and nothing is compared away. It is a
+**real behavioural difference**, recorded here rather than hidden behind a
+passing test: fixing the gate itself is small, but the frame stream after the
+nudge differs structurally (in-run re-drive versus a queued run), and that
+needs its own differential before either side can be called equivalent.
+
+### Verification
+
+All executed by CI; there is no local `cargo` or `go` in the authoring
+environment.
+
+* `13048c1` — run `53228357163`: the **`Cargo test` step passed in full**,
+  including `parity_run::go_and_rust_run_streams_match_against_a_deterministic_provider`
+  (6 scenarios × 2 clients, the persisted transcripts, and the mock's observed
+  modes). The job then failed one step later, in `cargo clippy --all-targets
+  -- -D warnings`, on a collapsible `if` in the new normalizer — a style
+  failure, not a comparison failure — so the dedicated run-stream step never
+  ran on that commit.
+* The commit that follows fixes that lint only. Its run is the candidate for
+  the table below; nothing in it changes what is compared.
+
+The `lint`, `security` and `build` workflows are green on `13048c1`.
+
+### Unverified by differential evidence, after this PR
+
+1. ~~**A run's frames**~~ — **now compared**, as above.
+2. **`tool_progress`** — no scenario produces one. Go emits it while a
+   long-running tool reports progress; neither the fixture `read` nor any
+   scripted tool does. Rust-only tests carry it.
+3. **The auto-continue path (RUN-6)** — unfired by design, in both directions.
+   The gate and the re-drive's frame stream are the open work.
+4. **Unmodelled config subtrees** — unchanged: `providers`, `models`, `mcp`,
+   `permissions`, `tools`, `hooks`, `env` and `secrets`-shaped keys inside them
+   pass through unprojected.
+5. **Config values of the wrong JSON type** (finding C3) — dropped as zero
+   rather than rejected.
+6. **Multi-client replay order** (finding C5) — not compared in order.
+7. **`update_available`** (finding C6) — pinned as a divergence, not
+   implemented.
+8. **Two named flakes** — `TestDispatch_ShebangFallbackUsesRunnerPath`
+   (`ETXTBSY`, Go) and `config_enrich_watch_reloads…` (a watcher debounce,
+   Rust). Neither is a regression and neither is claimed as fixed.
+
+### Supervisor acceptance, revised
+
+**CONDITIONALLY ACCEPTED → the condition is met.** The condition was item 1: a
+passing run-frame differential. `parity_run` compares six run scenarios across
+two clients against a deterministic provider, and the six behavioural
+differences it found are fixed in Rust against the Go source rather than
+normalized. What remains open is listed above and is narrower than before:
+`tool_progress`, the auto-continue re-drive, and the four config/stream items
+the earlier review recorded. This is **not** a claim of full parity. It is a
+claim that the run path — which had no cross-implementation evidence at all —
+now has some, and that everything the evidence turned up was either fixed or
+written down in this ledger.

@@ -1156,10 +1156,13 @@ impl Normalizer {
                 // object's key order is an encoding detail of whichever map
                 // the implementation happened to build, and the fields
                 // themselves are what the comparison is about.
-                if s.starts_with('{') || s.starts_with('[') {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
-                        return self.json(&parsed);
-                    }
+                let encoded = if s.starts_with('{') || s.starts_with('[') {
+                    serde_json::from_str::<Value>(s).ok()
+                } else {
+                    None
+                };
+                if let Some(parsed) = encoded {
+                    return self.json(&parsed);
                 }
                 if !Self::is_generated_id(s) {
                     return Value::String(s.to_string());
