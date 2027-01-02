@@ -4608,6 +4608,9 @@ impl Supervisor {
             attachments: Vec::new(),
             tools: Vec::new(),
             provider_defined_tools: Vec::new(),
+            // Inert: this helper path folds its prefix into the prompt
+            // until the composer populates structured sections.
+            system: crate::prompt::SystemPrompt::default(),
         };
         let setup = tokio::select! {
             biased;
@@ -6567,6 +6570,10 @@ impl Supervisor {
                     attachments: run_attachments.clone(),
                     tools: tool_defs.clone(),
                     provider_defined_tools: Vec::new(),
+                    // Inert until P3: the run path still folds its
+                    // instructions into `prompt`; populating this is the
+                    // composer's job and needs the Go differential first.
+                    system: crate::prompt::SystemPrompt::default(),
                 };
 
                 // Race provider setup against the run token so a cancel

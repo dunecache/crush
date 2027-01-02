@@ -340,6 +340,13 @@ impl Provider for AnthropicProvider {
             "stream": true,
             "messages": build_messages(&req.messages, &req.prompt),
         });
+        // Structured instruction sections become the Messages `system`
+        // blocks, in order, with cache markers preserved. Empty until a
+        // composer populates the request, so this is behaviour-neutral
+        // for every existing path.
+        if let Some(blocks) = crate::prompt::anthropic_system_blocks(&req.system) {
+            body["system"] = json!(blocks);
+        }
         if !req.tools.is_empty() || !req.provider_defined_tools.is_empty() {
             let mut tools: Vec<Value> = req
                 .tools

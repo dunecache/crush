@@ -264,7 +264,7 @@ impl Provider for OpenAiProvider {
         let token = ctx.token.clone();
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let query = self.query.clone();
-        let wire_messages = build_messages(&req.messages, &req.prompt);
+        let mut wire_messages = build_messages(&req.messages, &req.prompt);
         let mut headers: Vec<(String, String)> = Vec::new();
         // M6: a snapshot `Authorization` in the merged
         // extra_headers suppresses the generated auth header
@@ -297,6 +297,11 @@ impl Provider for OpenAiProvider {
                 copilot_initiator(&wire_messages, ctx.is_subagent).to_string(),
             ));
         }
+        // Structured instruction sections are prepended as `role:"system"`
+        // messages (Go `chat_prompt.go:20`). Inserted after the copilot
+        // `X-Initiator` scan so that header keeps observing the same
+        // transcript it always has.
+        wire_messages.splice(0..0, crate::prompt::openai_system_messages(&req.system));
         let mut body = json!({
             "model": self.model,
             "stream": true,

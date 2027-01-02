@@ -169,6 +169,13 @@ impl Provider for GoogleProvider {
         let mut body = json!({
             "contents": build_contents(&req.messages, &req.prompt),
         });
+        // Structured instruction sections become `systemInstruction`
+        // (Go `liteprovider/google/request.go:16,234`). The Gemma
+        // relocation into the first user turn is the adapter's, not this
+        // module's, and lands with the differential that pins it.
+        if let Some(instruction) = crate::prompt::google_system_instruction(&req.system) {
+            body["systemInstruction"] = instruction;
+        }
         if self.max_tokens > 0 {
             body["generationConfig"] = json!({"maxOutputTokens": self.max_tokens});
         }

@@ -293,6 +293,11 @@ pub struct ProviderRequest {
     /// production today: Go registers none; see
     /// [`ProviderDefinedToolDef`]).
     pub provider_defined_tools: Vec<ProviderDefinedToolDef>,
+    /// Ordered instruction sections for this step, emitted by the
+    /// adapters in their native system field (see [`crate::prompt`]).
+    /// Empty until a composer populates it; adapters emit no system
+    /// field for an empty or all-blank prompt.
+    pub system: crate::prompt::SystemPrompt,
 }
 
 /// A provider step's part stream.

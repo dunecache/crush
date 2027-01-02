@@ -18,6 +18,7 @@ use crush_supervisor::events;
 use crush_supervisor::google_provider::GoogleProvider;
 use crush_supervisor::openai_provider::OpenAiProvider;
 use crush_supervisor::proto::{self, ContentPart, Message, ReasoningContent, TextContent};
+use crush_supervisor::prompt::{PromptSection, SystemPrompt};
 use crush_supervisor::provider::{
     NotConfiguredProvider, Provider, ProviderCtx, ProviderDefinedToolDef, ProviderError,
     ProviderPart, ProviderRequest, ToolDef, Usage, resolve_provider, resolve_provider_config,
@@ -5000,6 +5001,109 @@ async fn vertex_claude_route_drops_reasoning_effort_like_go() {
     assert!(
         cap.body.get("output_config").is_none() && cap.body.get("thinking").is_none(),
         "no effort fields on the vertex-claude body (Go parity): {}",
+        cap.body
+    );
+}
+
+
+/// The structured instruction sections a composer would hand a provider: the
+/// provider prefix (cacheable) then the scaffold. Nothing populates this in
+/// production yet; these tests pin the adapter mapping so the channel cannot
+/// rot while the composer lands.
+fn structured_system() -> SystemPrompt {
+    SystemPrompt::new(vec![
+        PromptSection::system("provider_prefix", "you are crush").cached(),
+        PromptSection::system("scaffold", "env: linux"),
+    ])
+}
+
+#[tokio::test]
+async fn openai_prepends_structured_system_sections_as_system_messages() {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = OpenAiProvider::new(base, "k".to_string(), "gpt-x".to_string());
+    let mut req = request("current prompt");
+    req.system = structured_system();
+    let _ = collect(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["messages"],
+        serde_json::json!([
+            {"role": "system", "content": "you are crush"},
+            {"role": "system", "content": "env: linux"},
+            {"role": "user", "content": "current prompt"},
+        ]),
+        "the sections lead the transcript, in order, as system messages: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn anthropic_sends_structured_system_blocks_with_cache_control() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = AnthropicProvider::new(base, "k".to_string(), "claude-x".to_string(), 8192);
+    let mut req = request("current prompt");
+    req.system = structured_system();
+    let _ = collect_anthropic(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["system"],
+        serde_json::json!([
+            {"type": "text", "text": "you are crush", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "env: linux"},
+        ]),
+        "the sections become top-level system blocks and keep their cache marker: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn google_sends_structured_system_as_system_instruction() {
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = GoogleProvider::new(base, "k".to_string(), "gemini-x".to_string());
+    let mut req = request("current prompt");
+    req.system = structured_system();
+    let _ = collect_google(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["systemInstruction"],
+        serde_json::json!({"parts": [{"text": "you are crush\n\nenv: linux"}]}),
+        "the sections collapse into one systemInstruction, ordered: {}",
+        cap.body
+    );
+}
+
+#[tokio::test]
+async fn responses_sends_structured_system_as_instructions() {
+    let body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let (base, cap) = spawn_mock(200, vec![], vec![body.as_bytes().to_vec()]).await;
+    let provider = ResponsesProvider::new(
+        Arc::new(Transport::new()),
+        base,
+        "k".to_string(),
+        "gpt-5".to_string(),
+    );
+    let mut req = request("current prompt");
+    req.system = structured_system();
+    let _ = collect_responses(&provider, req).await;
+    let cap = cap.lock().expect("capture mutex");
+    assert_eq!(
+        cap.body["instructions"], "you are crush\n\nenv: linux",
+        "the sections ride instructions in order (target field still open, O-6): {}",
+        cap.body
+    );
+    assert!(
+        cap.body.get("system").is_none(),
+        "no invented system field: {}",
         cap.body
     );
 }

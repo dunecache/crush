@@ -20,6 +20,7 @@ pub mod oauth_exchange;
 pub mod openai_provider;
 pub mod pinentry;
 pub mod pinentry_watcher;
+pub mod prompt;
 pub mod prompt_service;
 pub mod proto;
 pub mod provider;

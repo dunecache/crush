@@ -2040,6 +2040,11 @@ impl Provider for BedrockProvider {
             "messages": build_messages(&req.messages, &req.prompt),
             "anthropic_version": BEDROCK_ANTHROPIC_VERSION,
         });
+        // The InvokeModel body is the Messages shape (Go `sendBedrock`),
+        // so structured sections ride the same top-level `system` field.
+        if let Some(blocks) = crate::prompt::anthropic_system_blocks(&req.system) {
+            body["system"] = json!(blocks);
+        }
         if !req.tools.is_empty() {
             body["tools"] = json!(
                 req.tools
