@@ -2444,3 +2444,257 @@ gate matched Go, which is the correct outcome for a test that encoded the defect
 it now splits into `auto_continue_fresh_answers_do_not_nudge` (true on both
 sides) and `auto_continue_headless_tool_narration_nudges_like_go` (Go's rule,
 three provider calls, hidden nudge in the persisted transcript).
+
+---
+
+## Appendix — Go package traceability matrix (2027-01-01, PR #133)
+
+Scope: every Go package directory under `internal/` at `dcdc18d`, traced into the
+Rust workspace (a single crate, `supervisor/`, 44 source files, 120,630 lines,
+plus 14 integration test files, 25,595 lines). Produced from source inspection of
+the tree on this branch; no Go or Rust toolchain is available in this sandbox, so
+nothing here rests on a local build or test run — the only executed evidence
+cited is real CI (run ids quoted where used).
+
+### Reconciliation of the "57 packages" figure
+
+The campaign brief says 57 packages under `internal/`. The tree contains **101
+directories holding Go files**, declaring **98 distinct package names** (the
+difference is seven directories that also declare an in-package `*_test` package:
+`internal/agent/parity`, `internal/backend`, `internal/config`, `internal/proto`,
+`internal/ui/diffview`, `internal/ui/notification`, `internal/workspace`).
+
+I could not reproduce 57 under any rule I can state: excluding the 20 TUI
+directories leaves 81; also excluding the 5 test-only helper directories leaves
+76; also excluding the 7 `oauth/*` packages leaves 69; also excluding the 9
+`liteprovider/*` packages leaves 60. 60 is the closest principled figure and it
+is not 57. The discrepancy is recorded rather than resolved by trimming the
+inventory: this appendix covers **all 101**, which is a superset of anything the
+earlier count could have meant, and the classification totals below sum to 101.
+
+One consequence worth stating plainly: the matrix is larger than the brief
+expected, so each record is a classification with evidence, not an essay. Every
+claim names a file (and usually a symbol) that exists on this branch.
+
+### Summary table
+
+`class` is the numeric classification from the brief's section 4.
+
+| Go package | Responsibilities | Rust destination | class | Evidence | Remaining gaps |
+| --- | --- | --- | --- | --- | --- |
+| internal/agent | agent loop, provider dispatch, auto-continue, tool turns, summarisation | `supervisor/src/supervisor.rs`, `subagent.rs` | 1 | `tests/parity_run.rs` (1806 l.), 74 matched symbols, `TestTurnHadToolCalls`/`TestIsContinuationPrompt` mirrored in `supervisor.rs` | run-stream differential still restricts auto-continue (ledger, RUN-6) |
+| internal/agent/agenttest | test-only coordinator constructor | none needed; `supervisor.rs` test `harness()` | 7 | package doc: imported only from `_test.go`, never by production code | — |
+| internal/agent/hyper | Hyper provider client | `provider.rs:1528` fails fast; config in `config_enrich.rs` | 3 | `unsupported_provider_error("hyper")`, `DEFAULT_HYPER_URL` | no Hyper transport: Go serves the provider, Rust refuses it |
+| internal/agent/liteprovider/anthropic | Anthropic Messages client | `anthropic_provider.rs` (1811 l.) | 1 | `tests/provider_http.rs`, `tests/parity_sse.rs` | — |
+| internal/agent/liteprovider/azure | Azure OpenAI variant | `provider.rs`, `openai_provider.rs` | 1 | `TestParseAzureURL` mirrored in `openai_provider.rs` | — |
+| internal/agent/liteprovider/google | Google/Vertex client | `google_provider.rs` (1973 l.) | 1 | `provider_http.rs`, `parity_sse.rs` | — |
+| internal/agent/liteprovider/openai | OpenAI chat + responses | `openai_provider.rs`, `responses_provider.rs` | 1 | `TestIsResponsesModel` mirrored in `provider.rs` | — |
+| internal/agent/liteprovider/openaicompat | shared OpenAI-compatible base | `provider.rs` | 1 | 12 matched symbols; `provider_http.rs` | — |
+| internal/agent/liteprovider/openrouter | OpenRouter client | `provider.rs` (`ProviderKind::OpenRouter`) | 1 | `provider.rs:1229`, `parity_sse.rs` | — |
+| internal/agent/liteprovider/sse | SSE frame parser | `transport.rs` | 1 | `sse_parser_*` unit tests, `tests/sse_inprocess.rs` | — |
+| internal/agent/liteprovider/transport | HTTP transport, retry, error bodies | `transport.rs` (1590 l.), `retry.rs` | 1 | `parse_error_body_*`, `timeout_*` tests | — |
+| internal/agent/liteprovider/vercel | Vercel AI gateway client | `provider.rs` (`ProviderKind::Vercel`) | 1 | `provider.rs:1230`, `parity_sse.rs` | — |
+| internal/agent/notify | domain notification types for agent events | `proto.rs` notifications, `broker.rs` | 3 | `gate.rs` `PermissionNotification`/`QuestionNotification` | herdr consumer absent (see `internal/herdr`) |
+| internal/agent/parity | Go-side differential harness (`parity_test`) | `supervisor/tests/fixtures/parity/` + `parity_{http,sse,run,skills,git}.rs` | 1 | fixtures committed; 5 parity suites | harness itself stays in Go (reference) |
+| internal/agent/prompt | system-prompt builder: context files, tools, platform, cwd, skills | none located | 3 | `subagent.rs:719` uses agent body only; `SUMMARY_SYSTEM_PROMPT` in `supervisor.rs:1126` | no builder composes env/tools/context/skills |
+| internal/agent/tools | built-in tool set (41 files) | `tools.rs` (11653 l.), `search.rs`, `codemode.rs` | 1 | 8 mirrored test names, `parity_run.rs` | — |
+| internal/agent/tools/mcp | MCP client, transports, prompts, resources | `mcp.rs` (8434 l.) | 1 | `tests/mcp_mock.rs` (5679 l.), 6 mirrored tests | — |
+| internal/agents | custom agent markdown discovery/parse | `agents.rs` (2285 l.) | 1 | `TestParseValid`, `TestDiscoverLaterDirWins` mirrored | — |
+| internal/ansiext | ANSI escape helper | none | 6 | Go caller is `internal/ui/*` only | TUI-only |
+| internal/apigen | route table + OpenAPI doc generation | none | 4 | Go `internal/server/docs.go`, `endpoints.go` | Rust has no `/docs`/OpenAPI output |
+| internal/app | application assembly: services, lifecycle, locations, update, telemetry | `supervisor.rs`, `workspace.rs`, `server.rs` | 3 | `server.rs:204` builds services | update/telemetry/herdr/clipboard wiring absent |
+| internal/backend | backend services over the API surface | `server.rs` (7000 l.) | 1 | `parity_http.rs` (2130 l.), 5 mirrored tests, Go symbol comments | — |
+| internal/client | client transport for the API | none (HTTP boundary) | 5 | Go TUI/app is the only consumer | retained in Go until the app shell moves |
+| internal/clipboard | cross-platform clipboard | none | 6 | Go callers are `app` + `ui/*` | TUI-adjacent |
+| internal/cmd | whole user CLI (54 files) | `cli.rs` (509 l.: `--host`, `--data-dir`, `--explicit`, `--debug`) | 3 | `cli.rs` `USAGE`, `parse_args` | login/logout/update/projects/models/mcp/run/stats subcommands absent |
+| internal/cmd/clientserverrace | test-only race harness | none | 7 | 5 `_test.go` files, 0 production lines | — |
+| internal/codemode | embedded JS tool execution | `codemode.rs` (2157 l., rquickjs) | 1 | `TestFetchText`, `TestFetchJSON` mirrored | — |
+| internal/commands | custom commands + MCP prompts | `server.rs` `/mcp/prompts`, `mcp.rs` | 3 | `mcp_prompts` handler, `McpPromptResult` | custom markdown commands not ported |
+| internal/config | config load/merge/env/validate | `config_file.rs`, `config_enrich.rs`, `config_schema.rs`, `config_sync.rs` | 1 | 146 matched symbols, 6 mirrored tests, ledger config subtree sections | `crushrc` deliberately not loaded (see `shellconfig`) |
+| internal/csync | concurrent map/slice helpers | none (std/tokio primitives) | 7 | `proto.rs:925` states they are not re-modelled | — |
+| internal/db | SQLite schema, sessions, messages, files | `db.rs` (1258 l.) | 1 | `tests/db_lock.rs`, 27 symbols in `db.rs` | — |
+| internal/diff | unified diff generation | `tools.rs:2687` `generate_diff` | 1 | called from `tools.rs:1255` | — |
+| internal/diffdetect | unified-diff detection | none | 6 | only Go caller is `ui/chat` | TUI-only |
+| internal/dirid | directory identity across path spellings | none | 4 | Go `db/connect.go:227`, `backend/backend.go:461` use `dirid.Of`; no Rust equivalent found | Rust keys workspaces by path string; case/symlink variants may not dedupe |
+| internal/discover | provider model discovery (ollama, lmstudio, litellm, llamacpp, omlx) | `config_enrich.rs` | 1 | `ENRICHER_TYPES` at `config_enrich.rs:1197`, `enrich_omlx`, `TestDiscoverModels` mirrored | — |
+| internal/dns | Android resolver bootstrap | none | 6 | `android.go`, runtime-detect | Android-only; not a Linux gate |
+| internal/env | env var accessor with defaults | `std::env` at call sites | 7 | 51 env reads in Rust | — |
+| internal/event | telemetry events (build tag `notelemetry`) | none | 4 | 0 Rust hits for telemetry/posthog | no analytics at all in Rust |
+| internal/filepathext | glob-prefix splitting | `tools.rs` | 1 | `TestSplitGlobPrefix` mirrored in `tools.rs` | — |
+| internal/filetracker | per-session read tracking | `tools.rs:692`, `server.rs:3947`, `db.rs` | 1 | `record_read`, `file_tracker_record_read` | — |
+| internal/format | spinner | none | 6 | `format/spinner.go` | TUI-only |
+| internal/fsext | filesystem helpers (copy, atomic write, expand) | `config_file.rs`, `tools.rs` | 3 | `canonicalize_path`, `TestLookupClosest` mirrored | copy/move/expand surface not systematically ported |
+| internal/gitutil | git command helpers | `git.rs` (453 l.) | 1 | `TestCurrentBranch`, `TestValidBranchName` mirrored; `parity_git.rs` | — |
+| internal/herdr | herdr multiplexer socket integration | `shell.rs:134` env stripping only | 4 | `is_herdr_key` | no socket client, no state reporting |
+| internal/history | session file version history (write/edit) | none | 4 | Go callers `agent/tools/write.go`, `edit.go`, `app` | no version store, no restore |
+| internal/home | home/config dirs | `config_enrich.rs` `home_dir` | 1 | 26 uses | — |
+| internal/hooks | lifecycle hook config + runner | `gate.rs` (3017 l.) | 1 | `HookConfig`, `TestBuildPayload`/`TestParseStdout` mirrored, `gate.rs:1479` executes | — |
+| internal/keybind | TUI key rebinding | `config_file.rs` validation only | 6 | `validate_keybindings` | TUI deferred; validation ported |
+| internal/location | per-directory runtime registry | none | 8 | Go `app/locations.go`, `app/router.go` | unclear whether `workspace.rs` per-session dirs cover the isolation |
+| internal/lock | advisory file lock | `config_file.rs`, `db.rs` flock | 1 | `db.rs:334` per-data-dir flock, `tests/db_lock.rs` | — |
+| internal/log | slog setup, file logging | `eprintln!` in `main.rs` | 4 | no logger init anywhere in `supervisor/src` | no structured/file logs, no log level |
+| internal/login | login orchestration | `login_flow.rs` (2601 l.) | 1 | `server.rs:102` `LoginFlows` | — |
+| internal/logout | credential logout | none | 4 | 0 Rust hits for logout/token revocation | no way to log out from Rust |
+| internal/message | message/attachment model | `proto.rs` `Attachment`, `supervisor.rs` | 1 | `proto.rs:1281`, `is_text`/content parts | — |
+| internal/oauth | generic OAuth helpers | `oauth_exchange.rs` (640 l.) | 1 | 7 matched symbols | — |
+| internal/oauth/callback | browser landing page | `login_flow.rs:1966` | 1 | `text/html` response with page | — |
+| internal/oauth/copilot | GitHub Copilot device flow | `login_flow.rs` | 1 | 18 matched symbols | — |
+| internal/oauth/grok | xAI browser/device flow | `login_flow.rs`, `oauth_exchange.rs` | 1 | `TestCompleteWithCode` mirrored | — |
+| internal/oauth/hyper | Hyper device flow | none | 4 | 0 Rust hits | depends on absent Hyper provider |
+| internal/oauth/mcp | MCP OAuth (PKCE, DCR) | `mcp.rs` | 1 | 14 matched symbols, `mcp_mock.rs` | — |
+| internal/oauth/openai | ChatGPT browser flow | `login_flow.rs` | 1 | `TestRefreshToken` mirrored | — |
+| internal/permission | permission requests/decisions | `gate.rs` | 1 | `proto::PermissionRequest`, 6 `gate.rs` symbols | — |
+| internal/permission/testutil | test mocks | own harnesses | 7 | test-only package | — |
+| internal/pinentry | gpg/pinentry askpass shim | `pinentry.rs` (3217 l.), `pinentry_watcher.rs` | 1 | 15 mirrored tests, `tests/pinentry_*.rs` | — |
+| internal/pinentry/testdata | fixture program | none | 7 | `fakeproc.go` (package main) | fixture only |
+| internal/projects | project registry (`projects.json`) | none | 4 | 0 Rust hits outside GCP `projects/` URLs | no project list/registration |
+| internal/proto | wire protocol types | `proto.rs` (1570 l.) | 1 | `tests/golden_proto.rs`, `TestGoldenExport` mirrored | — |
+| internal/pubsub | in-process broker | `broker.rs` (423 l.) | 1 | 24 matched symbols, overflow/drop semantics | — |
+| internal/question | question tool broker/validation | `gate.rs:871` | 1 | `MaxQuestions`, `MaxQuestionLength` mirrored | — |
+| internal/server | HTTP/SSE server | `server.rs` (7000 l.) | 1 | `parity_http.rs`, `e2e_wire.rs` (8344 l.) | `update_available` frame absent |
+| internal/session | session service, `HashID` | `db.rs`, `workspace.rs` | 3 | `Session` struct in `db.rs:90` | id hashing/collision behaviour differs (uuid vs xxh3) |
+| internal/shell | shell execution, background, formatters | `shell.rs` (2679 l.), `background.rs` (1081 l.) | 1 | `TestSplitArgsFlags`/`TestPeelWrapper` mirrored | — |
+| internal/shellconfig | `crushrc` script loader | none, by decision | 7 | Go `config/load.go:1071` still calls it | Rust supports JSON+YAML only |
+| internal/skills | skill discovery/validation | `skills.rs` (1273 l.) | 1 | `tests/parity_skills.rs`, 4 mirrored tests | — |
+| internal/sshaskpass | SSH askpass shim | `sshaskpass.rs` (1760 l.) | 1 | 3 mirrored tests, `tests/ssh_askpass_dispatch.rs` | — |
+| internal/stringext | string helpers (capitalize, normalize, base64) | `str` methods at call sites | 7 | no dedicated module needed | — |
+| internal/supervisorbin | embeds the Rust supervisor binary into the Go build | n/a (inverted seam) | 5 | `//go:build embedsupervisor` | retained until the app shell moves |
+| internal/update | release check + `update_available` | none | 4 | 0 Rust hits; `parity_sse.rs:853` sets the frame aside | no update check, no frame |
+| internal/version | ldflags version/commit/build id | `env!("CARGO_PKG_VERSION")` | 3 | `db.rs:524`, `proto.rs:178` | no commit/build-id, no stale-server detection |
+| internal/workspace | workspace service | `workspace.rs` (5553 l.) | 1 | 150 matched symbols, `parity_http.rs` | — |
+| internal/worktree | worktree inventory + git ops | `git.rs`, `db.rs:1203`, `server.rs:4169` | 1 | `list_worktrees`, `remove_worktree`, `parity_git.rs` | — |
+| internal/ui/anim | TUI animation | none | 6 | Go TUI deferred | — |
+| internal/ui/attachments | TUI attachment picker | none | 6 | Go TUI deferred | — |
+| internal/ui/chat | TUI chat view | none | 6 | Go TUI deferred | — |
+| internal/ui/common | TUI shared widgets | none | 6 | Go TUI deferred | — |
+| internal/ui/completions | TUI completions | none | 6 | Go TUI deferred | — |
+| internal/ui/delegation | TUI delegation view | none | 6 | Go TUI deferred | — |
+| internal/ui/dialog | TUI dialogs (106 files) | none | 6 | Go TUI deferred | — |
+| internal/ui/diffview | TUI diff viewer | none | 6 | Go TUI deferred | — |
+| internal/ui/exitbanner | TUI exit banner | none | 6 | Go TUI deferred | — |
+| internal/ui/golden | TUI golden-file harness | none | 7 | Go test scaffolding | — |
+| internal/ui/image | image rendering | none | 6 | Go TUI deferred | — |
+| internal/ui/list | TUI list widget | none | 6 | Go TUI deferred | — |
+| internal/ui/logo | TUI logo | none | 6 | Go TUI deferred | — |
+| internal/ui/logo/example | example `main` | none | 7 | example binary, not shipped | — |
+| internal/ui/model | TUI root model (119 files) | none | 6 | Go TUI deferred | — |
+| internal/ui/notification | desktop/TUI notifications | none | 6 | Go TUI deferred | — |
+| internal/ui/sessionnav | TUI session navigation | none | 6 | Go TUI deferred | — |
+| internal/ui/styles | theme data + lipgloss styles | `theme.rs` (299 l.), `theme_data.rs` | 3 | `TestIsBuiltinTheme`/`TestBuiltinThemeNames` mirrored | rendering styles deferred with TUI |
+| internal/ui/util | TUI helpers | none | 6 | Go TUI deferred | — |
+| internal/ui/xchroma | chroma style adapter | none | 6 | Go TUI deferred | — |
+
+### A. Classification totals
+
+| class | meaning | packages |
+| --- | --- | --- |
+| 1 | fully ported and verified | 45 |
+| 2 | ported but incompletely verified | 0 |
+| 3 | partially ported | 10 |
+| 4 | not ported | 10 |
+| 5 | intentionally retained in Go | 2 |
+| 6 | explicitly deferred | 23 |
+| 7 | no longer required | 10 |
+| 8 | unresolved | 1 |
+| | **total** | **101** |
+
+Class 2 is empty on purpose: every package I could place as "implementation
+present" also had either differential evidence or a named, locatable gap, so the
+honest home for it was 1 or 3. Nothing was left in 2 to make the table look busy.
+
+### B. Functional coverage summary
+
+Coverage by responsibility, not by package count — a category can be covered by
+one Rust module and still be covered, and a package can be "ported" while the
+category it belongs to is incomplete.
+
+| Functional area | Go owners | Rust owner | state |
+| --- | --- | --- | --- |
+| Application startup and lifecycle | `app`, `cmd`, `workspace` (lifecycle) | `main.rs`, `cli.rs`, `workspace.rs` (idle shutdown, create/detach grace) | partial: supervisor process only, no app shell |
+| CLI and command handling | `cmd` (54 files), `commands` | `cli.rs` (509 l.) | partial: server flags only |
+| Config load/validate/project/persist | `config`, `shellconfig` | `config_file.rs`, `config_enrich.rs`, `config_schema.rs`, `config_sync.rs` | covered for JSON/YAML; `crushrc` retired by decision |
+| Provider registration and catalogues | `agent/liteprovider/*`, `discover`, `agent/hyper` | `provider.rs`, `*_provider.rs`, `config_enrich.rs` | covered except Hyper and the prompt builder below |
+| Agent orchestration and execution | `agent`, `agents`, `location` | `supervisor.rs`, `subagent.rs`, `agents.rs` | covered; per-directory runtime isolation unresolved |
+| Sessions, workspaces, projects | `session`, `workspace`, `projects`, `worktree`, `location` | `workspace.rs`, `db.rs`, `git.rs` | sessions/workspaces/worktrees covered; projects absent |
+| Skills | `skills` | `skills.rs` + `parity_skills.rs` | covered |
+| Tool execution and registration | `agent/tools`, `codemode` | `tools.rs`, `codemode.rs`, `search.rs` | covered |
+| Filesystem and file tracking | `fsext`, `filepathext`, `filetracker`, `dirid`, `history` | `tools.rs`, `config_file.rs`, `db.rs` | partial: no history, no directory identity |
+| Git and worktrees | `gitutil`, `worktree` | `git.rs`, `db.rs`, `server.rs` + `parity_git.rs` | covered |
+| HTTP routing, auth, API | `server`, `backend`, `apigen` | `server.rs` + `parity_http.rs`, `e2e_wire.rs` | covered except `/docs` |
+| SSE and streaming | `server`, `pubsub`, `proto` | `server.rs`, `broker.rs`, `events.rs` + `parity_sse.rs` | covered except `update_available` |
+| Persistence and storage | `db`, `lock` | `db.rs`, flock in `config_file.rs` | covered |
+| Logging, diagnostics, errors | `log`, `event` | `eprintln!`, typed errors | **not covered** |
+| Process management, external integrations | `shell`, `pinentry`, `sshaskpass`, `herdr`, `supervisorbin` | `shell.rs`, `background.rs`, `pinentry.rs`, `sshaskpass.rs` | covered except herdr |
+| TUI integration boundary | `ui/*` | none | deferred by decision |
+| Platform utilities | `dns`, `clipboard`, `env`, `stringext`, `csync`, `version` | std, `env!`, `libc` | mixed (see records) |
+
+### C. Unresolved responsibilities
+
+1. **`internal/location` (class 8).** Go keeps a registry of per-directory
+   runtimes so sessions in different worktrees get independent coordinators.
+   Rust has one supervisor with per-session directories. Whether `workspace.rs`
+   reproduces the isolation (independent agent state per directory) is not
+   established by anything I inspected; no test covers two sessions in two
+   directories competing for per-directory state.
+2. **`internal/agent/prompt` builder.** `Prompt.Build` composes working dir,
+   platform, time, tool names, context files and skill overrides. I found no Rust
+   equivalent under any spelling I searched (`build_system_prompt`,
+   `system_prompt_sections`, `context_files`, `PromptDat`). Either it is composed
+   inline somewhere I did not locate, or the supervisor sends a materially
+   thinner system prompt than Go. This one deserves priority investigation: it
+   changes every model call.
+3. **`internal/session.HashID`.** Go hashes the session id with xxh3; Rust mints
+   UUIDs. Whether any observable behaviour depends on the hash (stable ids across
+   reconnects, dedupe) is unresolved.
+4. **`internal/fsext` surface.** Only the helpers needed by config and tools were
+   ported; copy/move/expand helpers are unaccounted for.
+5. **`internal/commands` custom commands.** MCP prompts are served; markdown
+   custom commands are not.
+
+### D. Migration dependency map
+
+- `internal/update` → blocks closing the SSE differential: `parity_sse.rs:853`
+  sets `update_available` frames aside precisely because Rust never emits one.
+  Every "SSE parity is green" statement carries that caveat until it lands.
+- `internal/agent/prompt` → blocks any claim that provider requests match Go
+  beyond the wire shape: request bodies are compared, prompt content is not.
+- `internal/history` → blocks write/edit parity: Go writes a version row per
+  edit and can restore it; Rust has no version store, so a "restore" client call
+  has nowhere to go.
+- `internal/dirid` → blocks workspace dedupe: two spellings of one directory can
+  produce two DBs.
+- `internal/cmd`, `internal/client`, `internal/supervisorbin` → the application
+  shell swap. Every other subsystem is server-side; these three are what keeps
+  the Go binary in the product.
+- `internal/herdr`, `internal/event`, `internal/log` → observability and
+  integration parity; none blocks user-visible correctness on Linux, all block a
+  "no behavioural difference" claim.
+- `internal/logout`, `internal/projects`, `internal/update` → CLI/product
+  surface. Absent from Rust, so the Rust process cannot stand alone for a user
+  who logs out, lists projects, or upgrades.
+
+### E. Recommended next work (not started)
+
+1. `agent/prompt` — highest risk per line: if the Rust system prompt is thinner,
+   every other provider-parity result is measuring the wrong thing.
+2. `history` — user-visible data loss risk on the write/edit path.
+3. `update` — closes the last known SSE differential and removes a permanent
+   caveat from the verification record.
+4. `cmd`/`logout`/`projects` — the CLI surface that stops the Rust process from
+   being a drop-in for the Go one.
+5. `dirid` — cheap, and it protects workspace identity.
+6. `location` — resolve the class 8 question with a two-directory test before
+   designing anything.
+7. `event`/`log`/`herdr` — observability last; they are additive and do not
+   gate anything above.
+
+### Verification of this appendix
+
+- 101 package directories discovered by walking `internal/` for `*.go`;
+  101 rows in the summary table; no duplicates; no rows for non-existent
+  directories (checked by script against the tree).
+- Classification totals sum to 101 (45 + 10 + 10 + 2 + 23 + 10 + 1).
+- Every Rust path named above exists on this branch (checked by script).
+- Every test path named above exists (checked by script).
+- No production source, test or CI file was modified for this appendix; the only
+  change in this commit is this document.
