@@ -190,11 +190,16 @@ impl MockMode {
 
 /// One request the mock answered, for the "both sides asked for the same
 /// thing" assertion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `body` is the parsed request body as the server serialized it. The
+/// prompt-request differential reads it to compare what each implementation
+/// actually sent to the provider; the run-stream differential ignores it.
+#[derive(Debug, Clone, PartialEq)]
 struct MockCall {
     method: String,
     path: String,
     mode: String,
+    body: Value,
 }
 
 /// A loopback OpenAI-compatible endpoint serving canned, deterministic
@@ -321,6 +326,7 @@ fn serve_mock(
             method,
             path,
             mode: "unexpected".to_string(),
+            body: Value::Null,
         });
         let body = r#"{"error":{"message":"mock: unexpected path","type":"mock_error"}}"#;
         write!(
@@ -366,6 +372,7 @@ fn serve_mock(
         method,
         path,
         mode: mode_label,
+        body: body_json.clone(),
     });
 
     if mode == MockMode::Boom {
@@ -500,6 +507,15 @@ fn serve_mock(
 /// The fixture both implementations load: one custom OpenAI-compatible
 /// provider pointing at the mock, and the model selection that uses it.
 fn provider_fixture(base_url: &str) -> String {
+    provider_fixture_with_prefix(base_url, "")
+}
+
+/// The same fixture with the provider's `system_prompt_prefix` set. Both
+/// implementations read that field, so a run's request shows what each one does
+/// with it: Go prepends it as a system message (`agent.go:1168`), the supervisor
+/// composes it through `prompt::compose`.
+fn provider_fixture_with_prefix(base_url: &str, system_prompt_prefix: &str) -> String {
+    let prefix = serde_json::to_string(system_prompt_prefix).expect("encode the fixture prefix");
     format!(
         r#"{{
   "providers": {{
@@ -509,6 +525,7 @@ fn provider_fixture(base_url: &str) -> String {
       "type": "completions",
       "base_url": "{base_url}",
       "api_key": "diff-key",
+      "system_prompt_prefix": {prefix},
       "models": [
         {{
           "id": "diff-model",
@@ -545,6 +562,10 @@ struct Fixture {
 
 impl Fixture {
     fn build(root: &Path, base_url: &str) -> Fixture {
+        Fixture::build_with_prefix(root, base_url, "")
+    }
+
+    fn build_with_prefix(root: &Path, base_url: &str, system_prompt_prefix: &str) -> Fixture {
         let _ = std::fs::remove_dir_all(root);
         let fixture = Fixture {
             root: root.to_path_buf(),
@@ -562,7 +583,7 @@ impl Fixture {
         }
         std::fs::write(
             fixture.root.join("global-cfg").join("crush.json"),
-            provider_fixture(&fixture.base_url),
+            provider_fixture_with_prefix(&fixture.base_url, system_prompt_prefix),
         )
         .expect("write the shared provider fixture");
         let project = fixture.project();
@@ -1803,4 +1824,353 @@ fn go_and_rust_run_streams_match_against_a_deterministic_provider() {
     if let Err(problems) = compare(&go, &rust) {
         panic!("{problems}\n--- go record ---\n{go:#?}\n--- rust record ---\n{rust:#?}");
     }
+}
+
+// --- prompt-request differential -----------------------------------------
+//
+// The run-stream differential compares frames. This section compares the other
+// end of the same run: the **provider request** each implementation serializes
+// and sends. Both servers are real, both reach the same loopback mock through
+// the fixture's `base_url`, and the mock records the body it received — so the
+// bytes under comparison are the bytes each implementation actually produced,
+// not a structure assembled by the test.
+
+/// The prompt both implementations are asked to run. It carries unicode and a
+/// newline so a mangled encoding or a truncated message shows up as a
+/// difference instead of a silent match.
+const PROMPT_TEXT: &str = "hello ünïcode ✓\nsecond line of the prompt";
+
+/// The configured `system_prompt_prefix`. Go prepends it verbatim as a system
+/// message (`internal/agent/agent.go:1168`), so byte equality is the
+/// requirement, not "both mention it".
+const PROMPT_PREFIX: &str = "DIFF-PREFIX-🚀\nprefixed instructions, line two";
+
+/// Known prompt divergences, pinned so neither side can drift silently.
+///
+/// An entry must still describe reality: the assertions next to it check the
+/// exact shape each side produces, so when an implementation changes the test
+/// fails and the register has to be updated deliberately instead of the
+/// comparison quietly following along.
+const KNOWN_PROMPT_DIVERGENCES: &[(&str, &str)] = &[(
+    "P-D1",
+    "Rust composes only the provider prefix as a system message and folds the \
+     scaffold (environment, MCP instructions, agent instructions) into the user \
+     prompt; Go sends the scaffold as a second system message.",
+)];
+
+/// One message's text: a string body, or its text parts joined.
+fn message_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn request_messages(body: &Value) -> Vec<&Value> {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| messages.iter().collect())
+        .unwrap_or_default()
+}
+
+fn request_roles(body: &Value) -> Vec<String> {
+    request_messages(body)
+        .iter()
+        .map(|message| {
+            message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+fn system_texts(body: &Value) -> Vec<String> {
+    request_messages(body)
+        .iter()
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+        .map(|message| message_text(*message))
+        .collect()
+}
+
+fn all_text(body: &Value) -> String {
+    request_messages(body)
+        .iter()
+        .map(|message| message_text(*message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack.matches(needle).count()
+}
+
+/// Runs one real server, dispatches one prompt, and returns the body of the
+/// first provider request the loopback endpoint received.
+fn capture_prompt_request(
+    implementation: Implementation,
+    root: &Path,
+    system_prompt_prefix: &str,
+) -> Value {
+    let mock = MockModel::start();
+    let fixture = Fixture::build_with_prefix(root, &mock.base_url(), system_prompt_prefix);
+    let project = fixture.project().display().to_string();
+    let server = Server::start(implementation, &fixture, &[]);
+
+    let created = server
+        .call(
+            "POST",
+            "/v1/workspaces",
+            Some(json!({ "path": project, "client_id": CLIENT_A })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] create workspace: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    let workspace = id_of(&created);
+    assert!(
+        !workspace.is_empty(),
+        "[{}] workspace create returned no id: {}",
+        implementation.label(),
+        created.text()
+    );
+
+    let session = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/sessions"),
+            Some(json!({ "title": "prompt capture" })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] create session: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    let session_id = id_of(&session);
+    assert!(
+        !session_id.is_empty(),
+        "[{}] session create returned no id: {}",
+        implementation.label(),
+        session.text()
+    );
+
+    let init = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent/init"),
+            Some(json!({ "interactive": false })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] init agent: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    assert!(
+        init.status == 200 || init.status == 204,
+        "[{}] init agent status {}: {}",
+        implementation.label(),
+        init.status,
+        init.text()
+    );
+
+    let dispatch = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-prompt-capture",
+                "prompt": PROMPT_TEXT,
+            })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] dispatch prompt: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    assert_eq!(
+        dispatch.status,
+        202,
+        "[{}] dispatch accepted: {} {}",
+        implementation.label(),
+        dispatch.status,
+        dispatch.text()
+    );
+
+    // The provider request is the evidence: wait for the mock to have received
+    // it rather than for the run to finish, so a provider refusal still leaves
+    // the request under comparison.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(call) = mock
+            .calls()
+            .into_iter()
+            .find(|call| call.body.get("messages").is_some())
+        {
+            return call.body;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "[{}] the mock provider received no request within 30s; server log:\n{}",
+                implementation.label(),
+                server.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn go_and_rust_prompt_requests_carry_the_configured_prefix() {
+    if !differential_enabled() {
+        return;
+    }
+    let go = capture_prompt_request(
+        Implementation::Go,
+        &scratch_root("go-prompt-prefix"),
+        PROMPT_PREFIX,
+    );
+    let rust = capture_prompt_request(
+        Implementation::Rust,
+        &scratch_root("rust-prompt-prefix"),
+        PROMPT_PREFIX,
+    );
+
+    for (label, body) in [("go", &go), ("rust", &rust)] {
+        assert!(
+            !request_messages(body).is_empty(),
+            "[{label}] the captured request has no messages: {body}"
+        );
+        assert_eq!(
+            request_roles(body).first().map(String::as_str),
+            Some("system"),
+            "[{label}] a system message must lead the request: {:?}",
+            request_roles(body)
+        );
+        let roles = request_roles(body);
+        let first_non_system = roles.iter().position(|role| role != "system");
+        if let Some(index) = first_non_system {
+            assert!(
+                roles[index..].iter().all(|role| role != "system"),
+                "[{label}] system messages must precede the transcript, got {roles:?}"
+            );
+        }
+        assert_eq!(
+            count_occurrences(&all_text(body), PROMPT_PREFIX),
+            1,
+            "[{label}] the prefix must appear exactly once (no double-prefixing): {body}"
+        );
+        assert!(
+            last_user_text(body).contains("hello"),
+            "[{label}] the run prompt must be the last user turn: {}",
+            last_user_text(body)
+        );
+    }
+
+    let go_systems = system_texts(&go);
+    let rust_systems = system_texts(&rust);
+    assert_eq!(
+        go_systems.first().map(String::as_str),
+        Some(PROMPT_PREFIX),
+        "go's first system message is the configured prefix verbatim: {go_systems:#?}"
+    );
+    assert_eq!(
+        rust_systems.first().map(String::as_str),
+        Some(PROMPT_PREFIX),
+        "rust's first system message is the configured prefix verbatim: {rust_systems:#?}"
+    );
+    assert_eq!(
+        go_systems[0], rust_systems[0],
+        "the prefix is byte-identical on both sides"
+    );
+
+    // P-D1, pinned: exact shapes, not a tolerant comparison.
+    assert_eq!(
+        go_systems.len(),
+        2,
+        "P-D1: go sends the prefix and the scaffold as two system messages. If this changed, \
+         update KNOWN_PROMPT_DIVERGENCES: {go_systems:#?}"
+    );
+    assert!(
+        go_systems[1].contains("<env>"),
+        "P-D1: go's second system message is the scaffold, which carries the <env> block: {go_systems:#?}"
+    );
+    assert_eq!(
+        rust_systems.len(),
+        1,
+        "P-D1: rust composes only the prefix. If rust started sending the scaffold, \
+         remove P-D1: {rust_systems:#?}"
+    );
+    assert!(
+        !rust_systems[0].contains("<env>"),
+        "P-D1: rust's system text carries no scaffold: {rust_systems:#?}"
+    );
+    assert!(
+        !KNOWN_PROMPT_DIVERGENCES.is_empty(),
+        "the register describes the divergence the assertions above pin"
+    );
+}
+
+#[test]
+fn go_and_rust_prompt_requests_without_a_prefix_keep_the_transcript_intact() {
+    if !differential_enabled() {
+        return;
+    }
+    let go = capture_prompt_request(Implementation::Go, &scratch_root("go-prompt-plain"), "");
+    let rust = capture_prompt_request(Implementation::Rust, &scratch_root("rust-prompt-plain"), "");
+
+    for (label, body) in [("go", &go), ("rust", &rust)] {
+        assert!(
+            !request_messages(body).is_empty(),
+            "[{label}] the captured request has no messages: {body}"
+        );
+        assert!(
+            last_user_text(body).contains("hello"),
+            "[{label}] the run prompt must be the last user turn: {}",
+            last_user_text(body)
+        );
+    }
+
+    // P-D1 without a prefix: Go still sends the scaffold system message, the
+    // supervisor composes nothing.
+    let go_systems = system_texts(&go);
+    let rust_systems = system_texts(&rust);
+    assert_eq!(
+        go_systems.len(),
+        1,
+        "P-D1: without a prefix go sends only the scaffold system message: {go_systems:#?}"
+    );
+    assert!(
+        go_systems[0].contains("<env>"),
+        "P-D1: go's system message is the scaffold: {go_systems:#?}"
+    );
+    assert!(
+        rust_systems.is_empty(),
+        "P-D1: without a prefix the supervisor composes no system section (register update \
+         required if this changed): {rust_systems:#?}"
+    );
+    assert_eq!(
+        request_roles(&rust).first().map(String::as_str),
+        Some("user"),
+        "without a prefix rust's transcript starts on the user turn: {:?}",
+        request_roles(&rust)
+    );
 }
