@@ -2405,3 +2405,42 @@ added it: the migration plan is `docs/plans/rust-execution-supervisor.md`
 divergence register and the evidence. A second migration document is not
 created here; the brief's remaining requirements are being recorded in this
 one, so the single-source-of-truth rule survives the campaign.
+
+### Green CI on the fixed head (2027-01-01)
+
+`31b384a` is green on all four workflows, with real run ids:
+
+| workflow | run | result |
+| --- | --- | --- |
+| supervisor | 53308542264 | success |
+| lint | 53308542373 | success |
+| security | 53308542282 | success |
+| build | 53308542243 | success (second attempt) |
+
+The supervisor job ran 979 lib tests plus the integration and differential
+suites in ~37 s; the watcher test no longer depends on a sleep and the run no
+longer hangs. Recorded rather than tidied away: the build workflow's
+`scripts/check-build-tags.sh` job failed on the first attempt at this commit and
+passed on rerun with no code change between the two, so it was environmental
+(no Go file was touched in any commit of this campaign). It is listed here
+because a rerun that passes is not the same as a job that never failed.
+
+Two regressions were introduced and fixed inside this window, both in the
+shared env lock, both worth knowing if it is ever touched again:
+
+1. A single `tokio::sync::Mutex` deadlocked CI, because
+   `resolve_provider_kind_matrix_covers_every_kind` holds three provider env
+   guards at once and a plain mutex is not re-entrant. The run hung ~30 min in
+   `Cargo test` and had to be cancelled.
+2. The re-entrant lock's first thread token hashed `ThreadId` through a fresh
+   `RandomState` per call, so a thread could not recognise a lock it already
+   held and waited for itself — the same test hung the same way. The token is
+   now a lazily assigned per-thread value, stable for the thread's life.
+
+RUN-6's last mile: the pre-existing test
+`auto_continue_headless_and_fresh_answers_do_not_nudge` asserted the Rust
+divergence itself (a headless run is never re-driven). It failed as soon as the
+gate matched Go, which is the correct outcome for a test that encoded the defect;
+it now splits into `auto_continue_fresh_answers_do_not_nudge` (true on both
+sides) and `auto_continue_headless_tool_narration_nudges_like_go` (Go's rule,
+three provider calls, hidden nudge in the persisted transcript).
