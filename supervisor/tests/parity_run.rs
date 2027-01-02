@@ -2432,11 +2432,19 @@ fn assert_initialize_parity(
         "[{case}] the template action is substituted in rust"
     );
 
+    // The dispatched prompt is the one under comparison, so the marker is taken
+    // from the captured prompt rather than from a built-in phrase: a custom
+    // override does not contain the built-in wording.
+    let marker = head(&go.prompt, 40).to_string();
+    assert!(
+        !marker.trim().is_empty(),
+        "[{case}] the captured initialize prompt has no text to dispatch"
+    );
     for (label, capture) in [("go", go), ("rust", rust)] {
         assert!(
-            last_user_text(&capture.request).contains("Analyze this codebase"),
+            last_user_text(&capture.request).contains(&marker),
             "[{label}] the initialize prompt is the run's last user turn: {}",
-            head(&last_user_text(&capture.request), 120)
+            head(&last_user_text(&capture.request), 160)
         );
     }
     let go_systems = system_texts(&go.request);
