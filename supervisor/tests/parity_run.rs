@@ -181,9 +181,6 @@ struct MockCall {
 struct MockModel {
     addr: SocketAddr,
     calls: Arc<Mutex<Vec<MockCall>>>,
-    /// Per-mode request count, so a retry scenario can answer differently
-    /// the first time and the second time without any clock involved.
-    attempts: Arc<Mutex<HashMap<String, u32>>>,
     stop: Arc<Mutex<bool>>,
 }
 
@@ -210,12 +207,7 @@ impl MockModel {
                 });
             }
         });
-        MockModel {
-            addr,
-            calls,
-            attempts,
-            stop,
-        }
+        MockModel { addr, calls, stop }
     }
 
     fn base_url(&self) -> String {
