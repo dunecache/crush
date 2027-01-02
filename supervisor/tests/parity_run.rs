@@ -1555,9 +1555,9 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     },
 ];
 
-/// Strips every registered divergence from `frames`, returning the remaining
-/// frames and the per-entry counts for both sides.
-fn strip_known(frames: &[Frame], label: &str) -> (Vec<Frame>, Vec<(&'static str, usize)>) {
+/// Strips every registered divergence from `frames`: the frames that survive,
+/// and how many frames each register entry removed.
+fn strip_known(frames: &[Frame], label: &str) -> (Vec<Frame>, Vec<usize>) {
     let mut counts = vec![0usize; KNOWN_DIVERGENCES.len()];
     let remaining: Vec<Frame> = frames
         .iter()
