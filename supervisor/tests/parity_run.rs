@@ -511,10 +511,6 @@ fn serve_mock(
 /// implementations read that field, so a run's request shows what each one does
 /// with it: Go prepends it as a system message (`agent.go:1168`), the supervisor
 /// composes it through `prompt::compose`.
-fn provider_fixture_with_prefix(base_url: &str, system_prompt_prefix: &str) -> String {
-    provider_fixture_full(base_url, system_prompt_prefix, None, None)
-}
-
 /// The fixture with optional initialize settings: `options.initialize_as` and an
 /// `options.prompts.initialize` override file (already written by the caller,
 /// which is the only way to know its absolute path).
