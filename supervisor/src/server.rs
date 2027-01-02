@@ -5568,7 +5568,7 @@ mod tests {
         workspace_id: String,
         root: PathBuf,
         saved_env: Vec<(String, Option<String>)>,
-        _env_guard: tokio::sync::MutexGuard<'static, ()>,
+        _env_guard: crate::test_env::PathEnvGuard,
     }
 
     impl LoginHarness {
