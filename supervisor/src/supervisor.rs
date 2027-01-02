@@ -6699,7 +6699,12 @@ impl Supervisor {
                                     provider_executed,
                                     call_type: String::new(),
                                     finished: true,
-                                    started_at_ms: 0,
+                                    // Go stamps the part when the call first
+                                    // appears (`message.ToolCall.StartedAtMs`,
+                                    // `internal/message/content.go`); this part
+                                    // is created once the call is complete, so
+                                    // the stamp is the completion time.
+                                    started_at_ms: now_millis(),
                                 },
                             ));
                             self.update_and_publish(&assistant_msg);

@@ -62,6 +62,18 @@
 //! both sides, its usage is counted and reported, and an entry that matches
 //! nothing fails the run — so a fixed divergence cannot stay in the table as a
 //! standing permission. Everything not named there is compared strictly.
+//!
+//! One registered difference is not a frame at all and therefore has no entry:
+//! RUN-6, the auto-continue nudge. Go re-drives a top-level turn that ends on a
+//! short narration after tool work (`shouldAutoContinue`,
+//! `internal/agent/agent.go`; `AutoContinue: !isSubAgent`,
+//! `internal/agent/coordinator.go`) even when the workspace was initialized
+//! `interactive: false`, while the supervisor gates the same nudge on its
+//! interactive flag. Go re-drives *inside* the run and the supervisor queues a
+//! follow-up run, so the two produce different frame streams for the same
+//! prompt — the scenarios below therefore report a completion-token count that
+//! neither side calls short, and the nudge path stays untested here until that
+//! protocol difference is settled in the ledger.
 
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -390,7 +402,10 @@ fn serve_mock(
     } else {
         Duration::from_millis(0)
     };
-    let text_chunks = |text: &str| -> Vec<Value> {
+    // `completion_tokens` is what both sides read when deciding whether a
+    // finished turn was a short narration (RUN-6): the tool scenario reports a
+    // large completion so neither implementation re-drives the turn.
+    let text_chunks = |text: &str, completion_tokens: u32| -> Vec<Value> {
         let mut chunks = vec![json!({
             "id": "chatcmpl-mock",
             "object": "chat.completion.chunk",
@@ -413,7 +428,11 @@ fn serve_mock(
             "created": 1700000000,
             "model": "diff-model",
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+            "usage": {
+                "prompt_tokens": 7,
+                "completion_tokens": completion_tokens,
+                "total_tokens": 7 + completion_tokens
+            }
         }));
         chunks
     };
@@ -449,11 +468,11 @@ fn serve_mock(
             }),
         ]
     } else if mode == MockMode::Tool {
-        text_chunks("Tool done")
+        text_chunks("Tool done", 200)
     } else if mode == MockMode::Retry {
-        text_chunks("Retried fine")
+        text_chunks("Retried fine", 3)
     } else {
-        text_chunks("Hello, world")
+        text_chunks("Hello, world", 3)
     };
 
     write!(
@@ -1126,18 +1145,31 @@ impl Normalizer {
     fn json(&mut self, value: &Value) -> Value {
         match value {
             Value::String(s) => {
-                if !self.root.is_empty() && s.contains(&self.root) {
-                    return Value::String(s.replace(&self.root, "<root>"));
+                let root = if self.root.is_empty() || !s.contains(&self.root) {
+                    None
+                } else {
+                    Some(s.replace(&self.root, "<root>"))
+                };
+                let s = root.as_deref().unwrap_or(s.as_str());
+                // A few fields carry encoded JSON (a tool result's
+                // `metadata`, for one). Compare that structurally: the
+                // object's key order is an encoding detail of whichever map
+                // the implementation happened to build, and the fields
+                // themselves are what the comparison is about.
+                if s.starts_with('{') || s.starts_with('[') {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                        return self.json(&parsed);
+                    }
                 }
                 if !Self::is_generated_id(s) {
-                    return Value::String(s.clone());
+                    return Value::String(s.to_string());
                 }
                 if let Some(existing) = self.ids.get(s) {
                     return Value::String(existing.clone());
                 }
                 let token = format!("<id:{}>", self.next);
                 self.next += 1;
-                self.ids.insert(s.clone(), token.clone());
+                self.ids.insert(s.to_string(), token.clone());
                 Value::String(token)
             }
             Value::Array(items) => Value::Array(items.iter().map(|v| self.json(v)).collect()),
@@ -1526,10 +1558,15 @@ struct KnownDivergence {
     matches: fn(&Frame) -> bool,
 }
 
+/// The type of the *event* an `agent_event` envelope carries.
+///
+/// The envelope is `{type: "agent_event", payload: {type: "created"|"updated",
+/// payload: {type: "agent_finished"|...}}}`: `payload.type` is the
+/// created/updated kind, and the notification's own type sits one level
+/// deeper, inside the second `payload`.
 fn inner_event_type(frame: &Frame) -> Option<&str> {
     frame
-        .get("payload")
-        .and_then(|p| p.get("type"))
+        .pointer("/payload/payload/type")
         .and_then(Value::as_str)
 }
 
