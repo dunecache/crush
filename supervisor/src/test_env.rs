@@ -53,15 +53,27 @@ impl Drop for PathEnvGuard {
     }
 }
 
+// A token per OS thread, assigned on first use.
+//
+// It must be *stable for a thread*: the re-entrancy check compares the token
+// of the caller with the owner's, so a value that changed per call would make
+// a thread fail to recognise its own lock and wait for itself. (Hashing
+// `ThreadId` with a fresh `RandomState` does exactly that.)
+thread_local! {
+    static THREAD_TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 /// A token that identifies the calling thread, and is never 0.
 fn thread_token() -> u64 {
-    use std::hash::{BuildHasher, RandomState};
-    // `ThreadId` is opaque and not stable across a conversion to an integer,
-    // but it is `Hash`; a per-thread random map keyed by it is overkill, so
-    // hash the id with a per-process random state and force it nonzero.
-    let mut hasher = RandomState::new().build_hasher();
-    std::hash::Hash::hash(&std::thread::current().id(), &mut hasher);
-    std::hash::Hasher::finish(&hasher) | 1
+    THREAD_TOKEN.with(|cell| {
+        let mut token = cell.get();
+        if token == 0 {
+            token = NEXT_TOKEN.fetch_add(1, Ordering::SeqCst);
+            cell.set(token);
+        }
+        token
+    })
 }
 
 fn try_acquire() -> bool {
