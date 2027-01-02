@@ -4120,9 +4120,11 @@ without a prefix.
   `bfe53d8`. Recorded as an open flake with its exact signature rather than
   dismissed. It is not fixed, not weakened, and not evidence against the change.
 
-### Q.4 Sequences 2-5: not started
+### Q.4 Sequences 2-5 at `c0289ec`: not started (historical)
 
-No part of Sequences 2-5 is done, and nothing here may be read as parity:
+This section records the state at `c0289ec` and is superseded by Q2 and Q3
+below for Sequences 2 and 3. At `c0289ec` no part of Sequences 2-5 was done, and
+nothing there could be read as parity:
 
 - **Gate 2 (Go capture) is unproven.** There is still no test that runs a real Go
   coordinator and captures its outbound provider request.
@@ -4151,3 +4153,223 @@ Build the Go capture harness and run it in CI (the `build` job already executes
    instruction text byte-exact).
 
 Only then can Gate 2 pass and Sequence 3 begin.
+
+## Stage Q — Sequence 2: the real Go capture, Gate 2 (2027-01-01)
+
+### Q2.1 What the harness is
+
+`supervisor/tests/parity_run.rs` — the run-stream differential suite that CI
+already ran as step 15 — now captures the **provider request** each
+implementation serializes and sends:
+
+- `MockModel`: a loopback TCP server that answers `POST /v1/chat/completions`
+  with a deterministic OpenAI-compatible SSE stream and records the method,
+  path, and parsed JSON body of every request it receives. The answer depends
+  on the run prompt (`hello`, `tool`, `retry`, `slow`, `boom`), so a scenario
+  picks its behaviour with the prompt text it sends.
+- `Fixture`: an isolated home/XDG/global-config tree holding one custom
+  OpenAI-compatible provider whose `base_url` is the mock, plus the model
+  selection that uses it, `options.system_prompt_prefix`, and a project
+  directory with a README and a real git repository.
+- `Server::start`: launches **the real Go server binary** (built by CI step 12,
+  `CRUSH_SUPERVISOR_GO_BIN`) or the Rust supervisor, each with its own isolated
+  environment; `call` issues the HTTP request and `logs` surfaces stdout/stderr
+  when something fails.
+- `capture_prompt_request`: creates a workspace and a session, `POST
+  /agent/init`, `POST /agent` (expects 202), and waits for the provider request
+  that carries tools. The body under comparison is what the implementation
+  actually wrote to the socket. No prompt string is ever hand-built in the
+  test.
+
+**`internal/agent/agenttest` was not used, deliberately.** The requirement was
+that the real Go prompt construction, serialization and transport run; the real
+coordinator behind the real HTTP server behind the real client satisfies that
+more directly than a test constructor, and nothing here demonstrated that
+`agenttest` keeps the coder's real tools and accepts real services. The
+Sequence 2 plan in Q.5 named `agenttest`; the harness reached the same evidence
+by a different route, and the route is recorded rather than the plan being
+rewritten after the fact.
+
+### Q2.2 Gate 2: passed
+
+Evidence — CI run `53348221188` (supervisor, head `236a9ac`), every step green:
+
+| step | result |
+| --- | --- |
+| 5 `Cargo test` | success |
+| 6 `Cargo clippy` (`-D warnings`) | success |
+| 7 migration drift check | success |
+| 8 release build smoke | success |
+| 9-12 Go reference tests, Windows vet, Go server build | success |
+| 13 Go/Rust HTTP differential | success |
+| 14 Go/Rust SSE differential | success |
+| 15 **Go/Rust run-stream differential** (the capture) | success |
+| 16 upload differential report | success |
+
+`build` `53348221157`, `lint` `53348221140` and `security` `53348221199` (same
+head) are also green. The repo's `CLA Assistant` workflow reports
+`startup_failure` on every push of this branch, including commits that predate
+this work; it is unrelated to the migration and is not counted as evidence.
+
+The Gate's four conditions, against that run:
+
+1. **A real Go capture matching the Rust capture** — yes, in both prefix
+   scenarios (configured prefix and empty prefix), byte-for-byte on the prefix.
+2. **Reproducible** — the mock, fixture and both servers are started per test;
+   the requests are deterministic and the assertions do not tolerate drift.
+3. **The harness fails on intentional prompt differences** — demonstrated
+   twice, on real differences rather than synthetic ones: `53345760607` failed
+   because the capture had selected Go's *title* request, and `53347026593`
+   failed because the initialize marker was the built-in wording in a scenario
+   that replaces the template. Both were test defects, both were fixed by
+   correcting the test's premise, and both failures are why the current
+   assertions are exact.
+4. **Gate 2 passed only on real evidence** — the evidence above is a CI run of
+   the real Go binary; nothing was inferred from the Rust side alone.
+
+### Q2.3 What the capture proves, and what it does not
+
+Proven, on both prefix scenarios: the configured prefix is the leading system
+message, verbatim and byte-identical; it appears exactly once (no
+double-prefixing); system messages precede the transcript; the run prompt is
+the last user turn.
+
+Registered divergence **P-D1** (already true before this stage, now pinned by
+assertions instead of prose): Go sends the prefix *and* the scaffold
+(`<env>`, MCP instructions, agent instructions) as two system messages; the
+supervisor composes only the prefix and still folds the scaffold into the
+prompt. The test asserts Go's two-message shape *and* the supervisor's
+one-message shape, so closing P-D1 requires deleting the pin.
+
+Not proven: anything about title, summary, subagent or plan-mode requests (the
+capture selects the step request), and nothing about initialize beyond the
+prompt text and the run it starts — see Q3.
+
+### Q2.4 Defects the capture found (all closed before Gate 2)
+
+| commit | defect | how it surfaced |
+| --- | --- | --- |
+| `fd9b849` | the supervisor defaulted `initialize_as` to `CRUSH.md`; Go's `defaultInitializeAs` is `AGENTS.md` (`internal/config/config.go:30`, applied at `load.go:819`) | tracing Go's template rendering |
+| `fd9b849` | rendering lived in `workspace.rs`; it belongs to the prompt component | same |
+| `d4625be` | clippy `dead_code` on the fixture wrapper the split left behind | CI step 6 |
+| `560fa29` | the capture selected Go's title request (no tools) as "the run request" | CI step 15, `53345760607` |
+| `236a9ac` | the initialize assertion required the built-in wording in a custom-template scenario | CI step 15, `53347026593` |
+
+## Stage Q — Sequence 3: initialize vertical slice (in progress)
+
+### Q3.1 The traced Go behaviour (source-traceable facts only)
+
+- **Template source**: `internal/agent/templates/initialize.md.tpl`, embedded at
+  `internal/agent/prompts.go:143` (`InitializePrompt`), which calls
+  `loadPrompt(store, "initialize")` and then `prompt.Build(...)`.
+- **Context inputs**: exactly one. The template carries three occurrences of
+  `{{.Config.Options.InitializeAs}}` and no other action — no working
+  directory, date, platform, git state, tool list, MCP state or skills reach
+  it. Two consequences worth stating because they look surprising: the
+  initialize prompt is byte-identical in different working directories, and it
+  cannot vary with skills or MCP presence. Any scenario claiming otherwise
+  would be inventing an input.
+- **Default**: `options.initialize_as` defaults to `AGENTS.md`
+  (`internal/config/config.go:30`, applied in `load.go:819`); the supervisor's
+  fallback for a snapshot that carries no defaulted value is the same string.
+- **Override**: `options.prompts.initialize` names a file whose contents replace
+  the template; rendering still substitutes `InitializeAs`.
+- **Delivery**: `GET /v1/workspaces/{id}/project/init-prompt` returns the
+  rendered text as data (`internal/server/config.go:158`); the client then
+  dispatches it as an ordinary run through `POST /v1/workspaces/{id}/agent`.
+  Initialization is therefore a prompt *and* a run, and both are compared.
+- **Persistence**: `POST /v1/workspaces/{id}/project/init` calls
+  `MarkProjectInitialized` (`internal/server/config.go:148`), which creates an
+  `init` flag file in the workspace data directory
+  (`internal/config/init.go:104`, flag name `init`). The supervisor creates the
+  same file (`workspace.rs:3599`, `PROJECT_INIT_FLAG = "init"`) — the route and
+  flag are already differentially covered by `parity_http`; the *effect of the
+  flag on `ProjectNeedsInitialization`* is not yet in the run-stream suite.
+- **Project info, tools, MCP, skills**: none are inputs to the initialize
+  prompt. They are inputs to the *run* the prompt starts, which is covered by
+  the step-request assertions (P-D1).
+
+### Q3.2 What landed (`fd9b849`, `fb2a3c6`, `d4625be`, `560fa29`, `236a9ac`)
+
+- `prompt::render_initialize_prompt(template, initialize_as)`: pure, replaces
+  every occurrence of `INITIALIZE_AS_PLACEHOLDER`, leaves a template without the
+  action untouched, tolerates an empty name — unit-tested for each case.
+- `workspace::initialize_prompt`: chooses the override file when configured,
+  else the embedded template, and delegates rendering to the prompt component.
+  Context collection, composition and provider adaptation stay separate; no
+  template lives in the execution path.
+- `parity_run.rs`: `capture_initialize_run` fetches the prompt, creates a
+  session, initializes the agent, dispatches the returned prompt, and returns
+  both the rendered prompt and the step request; `assert_initialize_parity`
+  compares them.
+
+### Q3.3 Scenarios: covered and remaining
+
+Covered by CI (`53348221188`, step 15):
+
+| scenario | assertions |
+| --- | --- |
+| default settings (`AGENTS.md`) | prompts non-empty and byte-identical Go↔Rust; the prompt names the context file; no `{{.Config.Options.InitializeAs}}` survives; the prompt is the last user turn of the run it started on both sides; P-D1 shape |
+| configured context file (`docs/LLMs.md`) | same, with the configured name in place of the default |
+| custom override prompt (`options.prompts.initialize`) | same; the marker is derived from the captured prompt, so a custom template is compared on its own text |
+
+Remaining for this sequence:
+
+1. persistence: the `init` flag file exists after `POST /project/init` on both
+   sides, and `ProjectNeedsInitialization` answers identically before and after;
+2. a workspace whose config is empty versus populated (the prompt itself cannot
+   change — the *run* must still agree);
+3. a working directory different from the workspace root (again: the prompt
+   cannot change; the run must agree);
+4. error cases: a `prompts.initialize` path that does not exist, a directory
+   that is empty, and an unreadable/oversized override file;
+5. skills/MCP present — these cannot reach the initialize prompt (Q3.1), so the
+   scenario exists to prove the *absence* of an effect on the run, not to
+   invent one.
+
+### Q3.4 Divergence register: `F-Q1` (title), `P-D2` (title shape)
+
+Found while wiring the capture, and the reason the capture once selected the
+wrong request. Two distinct facts, one id:
+
+- **`F-Q1` trigger.** Go generates a session title from the first prompt
+  whenever the loaded history has no user text message yet
+  (`internal/agent/agent.go:1041-1048`). The supervisor additionally requires
+  that the session carries no title (`supervisor.rs:4971` and `supervisor.rs:6188`),
+  so it never titles a session that was created with a title, where Go does.
+  Pinned by the unit test
+  `compact_title_skips_a_session_that_already_has_a_title` (asserts zero title
+  calls for a titled session), so closing the divergence has to change that
+  test deliberately.
+- **`P-D2` shape.** When the title call happens, Go sends the prefix and the
+  title prompt as two separate system messages and the instruction as the user
+  turn (`agent.go:2199-2205`); the supervisor's collection path has no system
+  channel and folds prefix, title prompt and instruction into one prompt
+  (`supervisor.rs:8212`, `supervisor.rs:4991`). Pinned by
+  `go_and_rust_title_requests_send_the_same_text_in_different_shapes`, which
+  asserts Go's exact two-system-message shape, the supervisor's exact folded
+  text (derived from Go's captured title prompt, so the text must agree
+  byte-for-byte), and that the instruction appears once.
+
+Disposition: **registered, not fixed, in this sequence.** Fixing `P-D2` means
+giving the collection path the system channel the run path already has
+(`ProviderRequest::system`), and then re-verifying the title *and* summary
+requests per adapter (Anthropic blocks, Google `systemInstruction`, Responses
+`instructions`) — that is Sequence 4's title/summary scope, and doing it here
+would ship an unverified adapter change under an initialize sequence. `F-Q1`
+is a session-semantics difference, not a prompt-composition one; it is
+registered so the supervisor is not described as titling like Go until it does.
+
+### Q3.5 Deliberate non-claims
+
+Initialize parity does **not** imply coder, plan, custom-agent, subagent,
+title, summary or skill-refresh parity. The scaffold is still folded (P-D1),
+plan mode still has no supervisor execution path, and the title path is a
+registered divergence (P-D2).
+
+### Q3.6 Exact next task
+
+Finish the Sequence 3 scenario matrix above (persistence, empty/populated
+config, differing working directory, error cases, skills/MCP absence), then
+close the sequence with its report; Sequence 4 starts with the title/summary
+system channel that closes P-D2.
