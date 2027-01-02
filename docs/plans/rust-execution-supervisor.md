@@ -3049,3 +3049,497 @@ moved, not to make the table read better.
 - **No new runtime verification was performed in this stage.** No Go or Rust
   toolchain exists in this sandbox; every claim here is source evidence plus the
   CI run ids quoted in M.2.
+
+---
+
+## Stage N — Prompt architecture and behavioural parity design (2027-01-01, PR #133)
+
+Design only. No Go or Rust production code, test, assertion, harness or CI file is
+changed by this stage; this section is the entire deliverable. Where a statement
+is a proposal rather than an observation, it says **proposal**.
+
+### N.1 Executive summary
+
+Stage M established that Rust builds no coder/task/plan scaffold. This stage
+traced both sides to the outbound request and found the gap is wider than a
+missing template:
+
+1. Go sends **two** system messages and these adapters map them per API:
+   a provider-configured prefix (`promptPrefix`) prepended at step time, then the
+   rendered prompt (scaffold + env + skills + context files) with an
+   `<mcp-instructions>` block appended. Rust sends **no system message at all** —
+   `ProviderRequest` has no field for one (`provider.rs:283-295`) and every
+   adapter drops `role: "system"` transcript turns
+   (`anthropic_provider.rs:1264-1282`, `openai_provider.rs:712-728`,
+   `responses_provider.rs:255-262`, `google_provider.rs:838-844`).
+2. Go injects a synthetic `<system_reminder>` user turn on every non-subagent
+   request (`agent.go:1919-1927`) and re-orders tool results to sit next to the
+   call that produced them (`agent.go:1929-2003`). Rust has the directory-switch
+   reminder (`workspace.rs:3437-3444`) and none of the rest.
+3. Go marks cache-control breakpoints on the last system message and the last two
+   messages, and on the final tool definition (`agent.go:1013-1022`,
+   `1150-1172`). Rust has no `cache_control` anywhere in `supervisor/src`.
+4. Go's custom-agent body rides *inside the system prompt* as an
+   `<agent_instructions>` block (`prompts.go:115-118`); Rust appends it to the
+   **user** prompt (`supervisor.rs:6244-6252`).
+
+The recommendation is ownership model **D**: a dedicated prompt component inside
+the supervisor crate, split into context collection, composition, agent policy,
+provider adaptation and transport, with an explicit system-message channel added
+to the provider boundary. The differential design captures the *final outbound
+HTTP body* on both sides behind loopback mocks, canonicalises only named
+nondeterministic fields, and fails on missing sections by name.
+
+### N.2 Verified state
+
+- Branch `arena/2621d6fa-crush`; HEAD at start `da15efe371e4a358cd3fa1e5119b069ad9b80252`
+  (= `origin/arena/2621d6fa-crush`), worktree clean. PR #133 OPEN, MERGEABLE,
+  head `da15efe`.
+- No commits after Stage M (`git log --oneline da15efe..HEAD` is empty).
+- CI for `da15efe`: lint `53315939035` ✅, security `53315938907` ✅; supervisor
+  `53315938949` and build `53315938910` were still running when this stage
+  started, and `da15efe` is a **documentation-only** commit — its code-bearing
+  predicate is unchanged from `31b384a`, whose four workflows are the ones that
+  evidence code (supervisor `53308542264`, build `53308542243`, lint
+  `53308542373`, security `53308542282`). A `CLA Assistant` run on the same SHA
+  reports `startup_failure`, which is unrelated to compilation or tests.
+- Ledger: 2700 lines before this section; matrix appendix at line 2450, Stage M
+  at 2704. Both read in full.
+
+### N.3 Go prompt execution paths (inventory)
+
+| # | path | entry point | construction | template | final ordering |
+| --- | --- | --- | --- | --- | --- |
+| G1 | top-level coder agent | `coordinator.go:271` `newPrompt("coder", skillOverrideOptions()...)` | `prompt.Build` → `SetSystemPrompt` (`coordinator.go:660`) | `coder.md.tpl` | prefix system msg → rendered prompt (+`<mcp-instructions>`) system msg |
+| G2 | plan-mode agent | `coordinator.go:287` `newPrompt("plan", WithToolNames(...))` | same | `plan.md.tpl` | as G1 |
+| G3 | custom agent (top-level) | `coordinator.go:324` `newAgentPrompt(agentCfg, …)` | `newPrompt` + `WithAgentInstructions(agent.SystemPrompt)` (`prompts.go:115-118`) | agent's `BasePrompt` (template) | as G1, with `<agent_instructions>` appended to the template text |
+| G4 | task subagent (read) | `agent_tool.go:133` `newPrompt("task", WithWorkingDir, WithCanWrite(false))` | as G1 but `isSubAgent` | `task.md.tpl` | as G1 **minus** the todo `<system_reminder>` |
+| G5 | write subagent | `agent_tool.go:133` with `canWrite=true` (`writeAgentConfig`) | same | `task.md.tpl` | as G4 |
+| G6 | custom subagent | `agent_tool.go:131`, `:287` `newAgentPrompt(agentCfg, WithCanWrite)` | as G3 | agent `BasePrompt` | as G4 |
+| G7 | initialize (project init) | `prompts.go:140` `loadPrompt(store, "initialize")` | one-shot run | `initialize.md.tpl` | system prompt only |
+| G8 | title generation | `agent.go:2187` `fantasy.WithSystemPrompt(p + "\n /no_think")` | `promptOrBuiltin(prompts, "title")` | `title.md` | system + `/no_think` |
+| G9 | compaction/summary | `agent.go:1748` `WithSystemPrompt(promptOrBuiltin(a.prompts, "summary"))` + `PrepareStep` prefix (`:1774-1777`) | | `summary.md` | prefix → summary system |
+| G10 | skill-toggle refresh | `coordinator.go:751`, `refreshSkillPrompt` | rebuilds G1/G2/G3 prompt when the toggle fingerprint changes (`skillToggleKey`) | as G1 | as G1 |
+| G11 | agent-tool description | `agent_tool.go:19` embed `templates/agent_tool.md` | tool description, not a system prompt | `agent_tool.md` | tool def |
+| G12 | per-step request assembly | `agent.go:1105-1180` (`PrepareStep`) | tool filtering, queued-prompt folding, media workarounds, cache markers, prefix insertion | — | prefix prepended last |
+
+Shared pieces: templates embedded at `prompts.go:14-31` into `builtinPrompts`
+(`:35-42`), overridable per name through `options.prompts` / `--prompt`
+(`promptText`, `promptPath`, `:44-72`), loaded once at startup
+(`loadPromptTexts`, `:74-90`); skill discovery/dedup/filter at
+`prompt.go:261-320` with `skills.ToPromptXML` (`internal/skills/skills.go:300-323`);
+MCP server instructions appended at `agent.go:1014-1022`.
+
+Message-level contract (all runs): tool results are re-emitted immediately after
+the assistant message that requested them, orphaned results and duplicate results
+are dropped with a log, empty assistant turns are skipped, file parts are filtered
+when the model has no image support (`preparePrompt`, `agent.go:1919-2010`).
+
+**Token accounting correction:** the todo reminder is injected for
+`!a.isSubAgent` only, so a reader who assumed "the reminder is always there" would
+get subagent requests wrong.
+
+### N.4 The Go prompt contract (sections, ordering, conditions)
+
+Ordering inside the rendered template is fixed by `coder.md.tpl`; the prefix and
+the MCP block sit outside it. Sections:
+
+| section | source | condition | order | format / missing data |
+| --- | --- | --- | --- | --- |
+| system prompt prefix | `providers[<large>].system_prompt_prefix` (`agent.go:1168`) | prefix non-empty | separate **first** system message | verbatim; absent when unset |
+| base instructions | `coder.md.tpl` head | always | 1st in prompt | static text |
+| critical rules / style / workflow / tools / editing | `coder.md.tpl` | always | 2..n | static text |
+| `<env>` | `PromptDat` (`prompt.go:261-300`) | always | after static blocks | working dir `filepath.ToSlash`, `IsGitRepo` yes/no, platform, date `1/2/2006`; always present |
+| git snapshot | `getGitStatus` (`prompt.go:376-400`) | git repo **and** template references it | inside `<env>` | branch, `status --short` first 20 lines, `log --oneline -n 3`; omitted when clean status yields no lines |
+| `<skills_usage>` + `<available_skills>` | `skills.ToPromptXML` (`skills.go:300`) | non-empty skills **and** template references it | after `<env>` | XHTML-ish block per skill: name, description, location, `builtin`; XML-escaped |
+| project context | `Options.ContextPaths` (`loadContextFiles`) | paths configured **and** files read | `# Project-Specific Context` | `<file path=…>` blocks; a dir is walked; dedupe by lowercased expanded path |
+| user context | `Options.GlobalContextPaths` | as above | `# User context` | `<user_preferences>` blocks |
+| tool names | `WithToolNames` (`coordinator.go:289`) | template references it (plan) | inside `<capabilities>` | comma list; absent otherwise |
+| can-write flag | `WithCanWrite` | task/custom agents | inline rule 5 | switches the sentence |
+| agent instructions | `agent.SystemPrompt` (`prompts.go:117`) | custom agent | appended to template end | `<agent_instructions>` block, body rendered as **data**, never template-parsed |
+| `<mcp-instructions>` | MCP `InitializeResult().Instructions` (`agent.go:1014-1022`) | any connected server supplies instructions | appended after the template | concatenated with `\n\n` between servers, wrapped once |
+
+Nondeterministic fields: date, git status/commits, working directory, skill
+`location` paths, and MCP instructions. Everything else is deterministic given
+config, skills and the filesystem.
+
+Semantic vs incidental: the section *contents* above are semantic. Incidental
+formatting that must still be preserved for byte parity includes the `yes`/` no `
+whitespace difference between `coder.md.tpl`'s `<env>` and `task.md.tpl`'s — a
+design that "normalises whitespace" would silently claim parity it does not have.
+
+### N.5 The Rust provider request, traced to the wire
+
+- `ProviderRequest` (`provider.rs:283-295`): workspace/session/run ids, `prompt:
+  String`, `messages: Vec<proto::Message>`, `attachments`, `tools:
+  Vec<ToolDef>`, `provider_defined_tools` (empty in production).
+- `Provider::stream` (`provider.rs:304-313`) is the only entry point; there is no
+  system field, no cache-control field, and no notion of instruction sections.
+- Composition happens at `supervisor.rs:6196-6252`: `model_context` =
+  `host_context_prompt` (`:9959`) + `notes_prompt` (`:9948`), then
+  `effective_prompt = model_context + agent_instructions_block + prompt`; the
+  per-step prefix is spliced into the same string by `system_with_prefix`
+  (`:8196`) for title/summary only.
+- Adapters drop system turns: `anthropic_provider.rs:1264-1282` asserts it in a
+  test (`build_messages_keeps_text_turns_and_appends_prompt`, transcript system
+  message absent from the expected array), `openai_provider.rs:712-728` the same,
+  `responses_provider.rs:255-262` and `google_provider.rs:838-844` state it in
+  prose. Anthropic therefore never sends a `system` parameter; Google never sends
+  `systemInstruction`; OpenAI never sends a leading system message.
+- `proto::TextContent` (`proto.rs:964-968`) has `text` and `hidden` but no
+  `context` field, so Go's separate "context ahead of the prompt"
+  (`internal/message/content.go:81-84`, rendered at `:677`) is flattened into the
+  prompt string in Rust.
+- Tools: `ToolDef` list is built per step, with no provider-options/cache marker.
+
+### N.6 Divergence inventory
+
+| id | divergence | severity | evidence |
+| --- | --- | --- | --- |
+| D1 | no base instructions at all (coder/task/plan/initialize scaffolds absent) | blocking | `supervisor.rs:6238-6242` states it; 0 hits for template text in `supervisor/src` |
+| D2 | no system channel in the provider boundary; system content folded into the user prompt | blocking | `provider.rs:283-295`, adapter drops |
+| D3 | no `<env>` metadata (working dir, platform, date, git snapshot) | high | absent from `model_context` |
+| D4 | no project/user context files | high | `context_paths` present in config handling (`config_enrich.rs:489` region) but no injection |
+| D5 | no `<available_skills>` block | high | 0 hits |
+| D6 | no `<mcp-instructions>` | medium | 0 hits |
+| D7 | custom-agent body placed in the user prompt instead of the system prompt | medium | `supervisor.rs:6244-6252` |
+| D8 | no todo `<system_reminder>` user turn for top-level runs | medium | `agent.go:1921-1927` vs absent |
+| D9 | no cache-control breakpoints on system message / last messages / last tool | medium | 0 `cache_control` hits |
+| D10 | no tool-result adjacency reordering or orphan/duplicate suppression at request time | medium | `agent.go:1929-2003` |
+| D11 | no tool-name advertisement for plan mode | low | `plan.md.tpl` `.ToolNames` |
+| D12 | `hidden` user text and `context` are conflated at storage time | low | `proto.rs:964` |
+
+### N.7 Architectural ownership evaluation
+
+Criteria scored against repository evidence, not preference:
+
+| criterion | A. app shell | B. supervisor as one function | C. orchestration layer | D. dedicated prompt component |
+| --- | --- | --- | --- | --- |
+| access to workspace/skills/DB/git | poor — the shell would need registry, skills store, DB and git reads over the wire or duplicated | good | good | good, via explicit context source |
+| separation of responsibilities | good for the shell, bad for the supervisor | **poor** — this is the current failure: one `effective_prompt` string at `supervisor.rs:6252` | medium | good (5 named stages) |
+| testability | poor (needs a live supervisor) | poor | medium | good (pure composer) |
+| reusability (title/summary/subagent) | duplicated per client | ad hoc | medium | good |
+| subagent support | needs a round trip per child | tangled with run loop | medium | good (`AgentPromptPolicy`) |
+| provider independence | good | good | good | good (sections, not strings) |
+| future agent types | client-side churn | code edits in the run loop | medium | policy + template registration |
+| lifecycle/session | natural (has session state) | natural | natural | needs inputs passed in, which is the point |
+| coupling to app services | high | high | high | low |
+| fit with existing crate | new crate or client crate | none | fits | fits (`supervisor/src/prompt/` beside `skills.rs`, `agents.rs`) |
+| migration complexity | high (new boundary in the Go TUI first) | low but forecloses D2 | medium | medium, phaseable |
+| duplicate-logic risk | **high** (Go shell + Rust supervisor both building prompts) | low | medium | low |
+
+**Recommendation: D.** Two facts decide it. First, the supervisor already holds
+everything composition needs — `registry.with_db` for skill overrides, `skills.rs`
+for discovery, `git.rs` for branch/status, `config_snapshot_value` for
+`options.prompts` — while the app shell today is the Go TUI, which is explicitly
+deferred. Second, the current defect *is* model B: one function string-concatenates
+context, instructions and the prompt, which is why D1–D7 could all hide in one
+place. Model D splits that concatenation into stages that can be tested
+separately.
+
+Rejections: **A** would require the deferred TUI to own the contract, inverting
+the migration; **B** is the status quo with a fix bolted on; **C** overlaps D but
+names the wrong boundary — the run loop should not know template internals, and
+"immediately before dispatch" is exactly where the fold-in happens today.
+
+The five stages the design keeps apart: **context collection** (`PromptContext`,
+gathered from registry/DB/fs/git), **composition** (`PromptComposer`: sections +
+ordering + formatting, pure), **agent instruction policy** (`AgentPromptPolicy`:
+which template, which sections, can-write, tool names), **provider request
+adaptation** (`PromptAdapter`: canonical sections → a provider's native system
+representation), **transport** (unchanged adapters/serialisation).
+
+### N.8 Proposed Rust interfaces (**proposal**)
+
+```rust
+// Context collection: the only part that touches the outside world.
+pub struct PromptContext {
+    pub working_dir: PathBuf,
+    pub platform: String,
+    pub date: String,              // "1/2/2006" equivalent, injected clock
+    pub is_git_repo: bool,
+    pub git: Option<GitSnapshot>,  // branch, status lines (<=20), last 3 commits
+    pub project_context: Vec<ContextFile>,
+    pub user_context: Vec<ContextFile>,
+    pub skills: Vec<SkillSummary>, // name, description, location, builtin
+    pub host_context: proto::HostContext,
+    pub notes: Vec<String>,
+    pub mcp_instructions: Vec<String>,
+}
+pub trait PromptContextSource {
+    fn collect(&self, ws: &str, session: &str, clock: &dyn Clock) -> Result<PromptContext, PromptError>;
+}
+
+// Composition: pure, no IO, no config lookups.
+pub enum SectionRole { System, User }
+pub struct PromptSection {
+    pub name: &'static str,        // "scaffold", "env", "skills", "agent_instructions", …
+    pub role: SectionRole,
+    pub body: String,
+    pub cacheable: bool,           // Go marks the last system message
+}
+pub struct CanonicalPrompt {
+    pub sections: Vec<PromptSection>, // ordered; never a map
+    pub tools: Vec<ToolDef>,
+}
+pub trait PromptComposer {
+    fn compose(&self, policy: &dyn AgentPromptPolicy, ctx: &PromptContext) -> CanonicalPrompt;
+}
+
+// Agent policy: identity, template, section set, write/tool advertisement.
+pub trait AgentPromptPolicy {
+    fn id(&self) -> &str;                       // "coder", "plan", "task", custom id
+    fn template(&self) -> PromptTemplate;       // embedded text, overridable by options.prompts
+    fn can_write(&self) -> bool;
+    fn tool_names(&self) -> &[String];
+    fn inherits_parent_scaffold(&self) -> bool; // false for subagents (Go G4-G6)
+    fn wants_todo_reminder(&self) -> bool;      // Go: !is_subagent
+}
+
+// Provider adaptation: canonical sections -> native shape.
+pub trait PromptAdapter {
+    fn adapt(&self, prompt: &CanonicalPrompt) -> AdaptedPrompt;
+}
+pub struct AdaptedPrompt {
+    pub system: Vec<SystemBlock>,   // ordered; empty only when the policy emits none
+    pub messages: Vec<WireMessage>,
+    pub tools: Vec<WireTool>,
+}
+```
+
+`ProviderRequest` gains `system: Vec<PromptSection>` (ordered, allowed to be
+multiple). It must **not** be a single `Option<String>`: Go sends prefix and
+scaffold separately, Anthropic merges them into `system` blocks, Google into
+`systemInstruction`, and cache markers attach to the *last* system message —
+all of which a single string cannot express.
+
+Roles: system messages are modelled explicitly; `developer` messages are **not**
+adopted (Go never emits one, so introducing the role would be a new divergence);
+user-visible instructions stay user messages; tool messages keep their own role.
+`hidden` remains a persistence flag, not a role.
+
+Per-adapter mapping (**to be confirmed against `internal/agent/liteprovider/*`
+during P1**): Anthropic Messages → top-level `system` (string or block array,
+matching `internal/agent/liteprovider/anthropic/request.go:235-290`); Google/Vertex
+→ `systemInstruction` (`google/request.go:16`, `:234`, with the Gemma special
+case at `:152`); OpenAI chat → leading `{"role":"system"}` messages
+(`openai/chat_prompt.go:20`); OpenAI Responses → `instructions`
+(`openai/responses_prompt.go`); Bedrock Anthropic → the Anthropic-shaped `system`
+field. Rust must reproduce the same target shape per adapter, and the prompt
+differential must capture at the HTTP body so the shape is compared, not assumed.
+
+### N.9 Subagent inheritance and isolation (**proposal**, from Go G4–G6)
+
+Inherited: nothing of the parent's rendered prompt. Rebuilt per child: scaffold
+(`task.md.tpl` for read/write variants, the agent's own base prompt for custom
+subagents), `<env>` (working dir, git-repo flag, platform, date), skills XML
+(discovered with the same config filters plus repo overrides), `can_write`
+sentence, agent instructions body.
+
+Withheld: the parent's `<system_reminder>`, tool-name advertisement (task template
+does not reference it), and the parent's conversation — the child gets only the
+brief as its user turn. `plan.md.tpl` advertising `ToolNames` is a top-level
+policy, not inherited by children.
+
+Isolation rules to test: child `working_dir` comes from the child's session
+directory, not the parent's; skill toggle overrides are read per workspace at
+build time (`skillToggleKey` in Go), so a child built after a toggle sees the new
+set; two concurrent children with different `can_write` must not share a cached
+prompt string. Rust must therefore key any prompt cache by (agent id, workspace,
+toggle fingerprint, can_write) or not cache at all.
+
+### N.10 Differential testing design
+
+The failure this must catch is *silent absence*, so the harness compares the
+final outbound HTTP body, per section, by name, in order.
+
+**Capture points.** Rust: the existing mock-provider harness already records
+requests — `tests/provider_http.rs` has `Captured` and `spawn_mock`/`spawn_mock_n`
+(`:405` and call sites) and asserts on captured headers. Go: `httptest` servers
+are the established pattern (`internal/agent/parity/*_test.go`,
+`internal/agent/liteprovider/*/…`) and `internal/agent/agenttest.NewCoordinator`
+builds a real coordinator without `app.App`, so a scenario can drive the real
+`Run` path with a recording loopback provider. Both sides therefore capture at
+the same layer: the HTTP request, not an internal string.
+
+**Canonical artifact.** One JSON document per scenario:
+
+```
+{ "scenario": "top_level_basic",
+  "system": [ {"index":0,"name":"prefix|scaffold","body":"…"} ],
+  "tools": [ {"index":0,"name":"read","description_sha256":"…"} ],
+  "messages": [ {"index":0,"role":"user","parts":[{"type":"text","text":"…"}]} ],
+  "normalized": ["workdir","date","git_status","ids"] }
+```
+
+Sections are a **list**, never a set, and carry their name so a missing section is
+reported as `missing section: skills` rather than as a byte diff at offset 0.
+
+**Comparison rules.**
+
+| class | treatment |
+| --- | --- |
+| byte-level | every section body, every message text, tool descriptions and order — compared with `==`, first divergence reported with offset and 80-byte context on both sides |
+| structural | message count, roles, part types, section count and order — compared as sequences |
+| semantic | asserted separately by named invariants (e.g. "the plan prompt states the tools it was given") so a byte-identical-but-wrong prompt still fails |
+| nondeterministic | substituted with the token **and recorded** in `normalized`, so the reader sees what was removed: absolute temp dir → `<workdir>`, date → `<date>`, git branch/status/commits → `<git_status>` (line count preserved), UUIDs → `<id:N>` by first appearance, model/provider ids → `<model>`, request ids → `<request_id>`, token counts → `<usage>` |
+| intentional divergence | must carry an id in a `KNOWN_PROMPT_DIVERGENCES` table with the ledger section that authorised it; an entry that matches nothing fails, mirroring `parity_run.rs`'s rule |
+
+Explicitly forbidden by this design: dropping whole system messages before
+comparison, comparing only suffix/prefix, sorting sections, collapsing whitespace,
+or ignoring a section because it is "metadata". Metadata differences are
+substituted, not deleted — `<date>` still has to appear where Go put it.
+
+**Scenario matrix** (each run twice: Go capture, Rust capture; both artifacts
+committed):
+
+| # | scenario | exercises | required sections |
+| --- | --- | --- | --- |
+| S1 | basic user request, no tools | scaffold, env, order | scaffold, env |
+| S2 | tool-enabled turn | tool defs, ordering, cache marker | tools, scaffold |
+| S3 | in a git repo with dirty status | git snapshot, line cap | env, git |
+| S4 | not a git repo | `IsGitRepo: no` | env |
+| S5 | skills enabled | skills XML | skills |
+| S6 | skills disabled by config | filtering | skills(empty) |
+| S7 | repo-scoped enable/disable override | override precedence | skills |
+| S8 | project context paths (file and dir) | context files, dedupe | project_context |
+| S9 | global user context | `user_preferences` | user_context |
+| S10 | no optional context at all | absent sections stay absent | scaffold, env only |
+| S11 | empty context file set | empty vs missing distinction | — |
+| S12 | read subagent | task scaffold, no todo reminder | task, env |
+| S13 | write subagent | `can_write` sentence | task, env |
+| S14 | custom agent + body | `<agent_instructions>` placement | scaffold, agent_instructions |
+| S15 | plan mode | tool-name advertisement | plan, capabilities |
+| S16 | initialize run | initialize template | initialize |
+| S17 | title and summary runs | prefix splicing, `/no_think` | title/summary |
+| S18 | session resume / continuation turn | transcript shape, tool-result adjacency | messages |
+| S19 | retry after 429 | request bytes identical across attempts | all |
+| S20 | provider-specific adaptation (anthropic, google, openai chat, responses, bedrock) | native system shape | all + adapter |
+
+**Failures and CI.** A scenario is a Go test that writes its artifact and a Rust
+test that reads it, compares, and on mismatch prints the section-level diff and
+exits non-zero. Regeneration is a separate target; a `--check` mode fails when a
+committed artifact differs from a fresh capture, so Go-side changes cannot land
+without a fixture diff. New scenarios are added by adding a row, not by editing
+the comparator. An empty or absent `system` array on the Rust side fails every
+top-level scenario by construction — which is the property Stage M showed is
+missing today.
+
+### N.11 Migration plan (**proposal**, no phase started)
+
+| phase | objective | likely files | tests | acceptance | rollback |
+| --- | --- | --- | --- | --- | --- |
+| P0 | capture harness only (Go + Rust), scenarios S1/S10/S12 | new Go test file + `internal/agent/agenttest` reuse; new `supervisor/tests/prompt_parity.rs` | the harness itself; Rust side expected-red for D1 | artifacts committed; failures name the missing section | delete the harness; no production change |
+| P1 | system channel in the provider boundary; adapters map it; **no behaviour change** (empty sections) | `provider.rs`, `*_provider.rs`, `proto.rs` | existing `provider_http.rs` + adapter unit tests | byte-identical requests to today for every existing suite | revert the trait field |
+| P2 | composer + context source behind a flag (default off) | new `supervisor/src/prompt/` module; `config_schema.rs` for the flag | S1–S11 for the composer in isolation | composer reproduces Go bytes for S1–S11 with a stubbed clock | flag off |
+| P3 | enable for top-level runs; add `<mcp-instructions>` | `supervisor.rs` run path, `mcp.rs` | S1–S11, S15–S17, S19, S20 | full top-level parity; frames unchanged (`parity_run`, `parity_sse` stay green) | flag off restores today's behaviour |
+| P4 | subagent policies (task/plan/custom) + isolation tests | `subagent.rs`, `prompt/` policies | S12–S14 | child prompts match Go; no parent leak | flag off |
+| P5 | message-level contract: todo reminder, tool-result adjacency, cache markers, `context` field | `supervisor.rs`, `proto.rs` | S18, plus adjacency unit tests | transcript-level artifacts equal | revert per-item |
+| P6 | remove the folded string path, document the final contract | `supervisor.rs` | full suite | no dead code, ledger contract frozen | tag before removal |
+
+Order matters: P1 is representation-only so it cannot break behaviour, P2 is
+inert until P3 flips it, and P5 is last because it changes the *transcript* rather
+than the instructions and therefore touches persistence.
+
+### N.12 Acceptance criteria for declaring prompt parity
+
+1. Every Go path G1–G12 has a scenario in S1–S20 and a Rust policy that names it.
+2. For each scenario, the captured Go and Rust **final request bodies** are equal
+   after the named substitutions only.
+3. A missing section fails with its name; a reordered section fails with both
+   orders; a whitespace difference fails as a byte diff.
+4. Every adapter (anthropic, google, openai chat, openai responses, bedrock,
+   vercel/openrouter if they shape system content differently) is captured at
+   least once, so adaptation is proven per provider rather than inferred.
+5. Every intentional divergence has an id, a ledger reference and a matching rule.
+6. The existing suites (`parity_run`, `parity_sse`, `parity_http`, `e2e_wire`,
+   `provider_http`) remain green, unchanged.
+7. No claim of prompt parity is made from a Rust-only suite — the artifacts are
+   two-sided by construction, and a missing Go artifact is a build failure, not a
+   skip.
+
+### N.13 Independent design reviews (read-only)
+
+Three passes, each re-reading the draft against the source rather than against
+intent. Findings are recorded whether or not they were resolved; a finding that
+needed a design change says so, and the changed text is marked in N.4/N.10.
+
+**Correctness review.**
+
+| id | finding | severity | resolution |
+| --- | --- | --- | --- |
+| R1-F1 | The `<mcp-instructions>` block is appended unconditionally inside `run()` (`agent.go:1014-1022`), so it applies to **subagent runs too**, not just top-level ones. The section table implied otherwise by leaving the subagent column blank. | medium | resolved — N.4 now states it applies to every run that has a connected server supplying instructions |
+| R1-F2 | MCP instructions are sorted by server name on purpose, "so the system-prompt prefix is byte-identical across requests … any reordering invalidates the provider's prompt cache" (`agent.go:989-994`). A port that iterates a `HashMap` loses this silently and is only visible as cache misses and cost. | medium | resolved — added to N.4's MCP row and to P3's acceptance ("block is stable across two consecutive requests") |
+| R1-F3 | `systemPrompt` and `systemPromptPrefix` are read per run from `csync.Value` (`agent.go:986-987`), so a skill-toggle refresh applies on the next run, not the next step. The design's "compose per dispatch" phrasing could be read as per step. | low | resolved — P3/P5 say "composed per run, refreshed when the toggle fingerprint changes" |
+| R1-F4 | No prompt path was found beyond G1–G12. Checked: `cmd/run.go` (non-interactive CLI) reaches the same coordinator; retry re-uses the prepared request; session resume rebuilds messages but not instructions; the `herdr` integration consumes events, not prompts. | — | confirmed, no change |
+| R1-F5 | The draft called `<system_reminder>` "for top-level runs"; the guard is `!a.isSubAgent` (`agent.go:1921`), which also excludes plan-mode children. Wording was imprecise. | low | resolved |
+
+**Architecture review.**
+
+| id | finding | severity | resolution |
+| --- | --- | --- | --- |
+| R2-F1 | `supervisor/src/prompt_service.rs` already exists (interactive prompt / pinentry service). A new `prompt` module risks a name collision in reading and in `use` lines. | medium | resolved — the design names `supervisor/src/prompt/` and explicitly does not touch or rename `prompt_service.rs` |
+| R2-F2 | Adding a `system` field to `ProviderRequest` touches five construction sites (`provider.rs:283`, `supervisor.rs` ×2, `tests/provider_http.rs` ×2), so P1 is not purely additive. | low | resolved — P1's acceptance now names the blast radius |
+| R2-F3 | Ownership D places composition in the supervisor, but the Go TUI still builds prompts during the transition, so both implementations can run against one workspace. The design has no protocol for "who owns the prompt for this run". | **high** | **open decision (O1)** — needs an explicit rule before P3: the supervisor owns prompting once a run is served by it, and the Go side must not build a competing system prompt for the same session |
+| R2-F4 | Splitting the composer from the adapter is justified by evidence (Anthropic merges into `system`, Google into `systemInstruction`, OpenAI into role messages), so a single folded string cannot be adapted correctly for all three. | — | confirmed, no change |
+
+**Testing review.**
+
+| id | finding | severity | resolution |
+| --- | --- | --- | --- |
+| R3-F1 | The Go capture seam is **not proven**. `internal/agent/agenttest.NewCoordinator` documents that it clears allowed tools and passes nil services, and that it exists for the cancel-on-entry path. Driving a full scenario with skills, context files and messages may need more wiring than the package offers. | **high** | **open decision (O2)** — P0 must establish the seam before any parity claim; if the coordinator cannot be driven, capture at `prompt.Build` + `PrepareStep` is a *weaker* artifact and must be labelled as such, not presented as final-request parity |
+| R3-F2 | Byte-comparing whole HTTP bodies would fail for incidental reasons: JSON object key order differs between Go struct marshalling and serde field order. | **high** | resolved — N.10 now separates envelope (structural compare of parsed JSON: keys, shapes, ordering of arrays) from content (byte-exact equality of every instruction string) |
+| R3-F3 | The mock in `tests/provider_http.rs` records `body` as `serde_json::Value` plus `raw_body` (`:32-39`), so non-JSON bodies are already handled; the design's artifact should carry both. | low | resolved — artifact includes raw bytes for non-JSON adapters |
+| R3-F4 | S19 (retry) does not need new machinery: `parity_run.rs`'s `retry` mode already returns 429 then 200 and records both attempts. | low | resolved — noted as reuse |
+| R3-F5 | The scenario matrix has no case for **two consecutive requests in one run** (step 1 and step 2), which is where a per-step fold differs from a per-run compose. | medium | resolved — added to S18 ("transcript shape and instruction stability across steps") |
+
+No reviewer modified a file. R2-F3 and R3-F1 are blocking for *implementation*
+stages, not for this design stage; they are carried forward as open decisions.
+
+### N.14 Open decisions and known uncertainties
+
+- **O1 (from R2-F3, blocks P3).** Which side owns prompt construction for a
+  session during and after the transition, and how a double-build is prevented.
+- **O2 (from R3-F1, blocks P1's usefulness).** Whether the Go final request can
+  be captured end to end through `agenttest`; until it can, no prompt parity may
+  be claimed.
+- **O3. Cache-control markers** need a provider-options channel on `ToolDef` and
+  on messages; the design assumes it can be added without changing adapter
+  behaviour, which is unverified.
+- **O4. `context` on `TextContent`.** Go stores host context separately and
+  renders it at request time (`internal/message/content.go:81-84`); Rust
+  concatenates. Adding the field changes persisted JSON, so it needs a migration
+  decision before P5.
+- **O5. Scope of immediate parity.** Whether title/summary/initialize parity is
+  required now or after the top-level coder path; the design assumes coder first.
+- **O6. Per-provider system shapes are unverified in Rust** — the Go mapping is
+  cited from `liteprovider/*` (`anthropic/request.go:235-290`,
+  `google/request.go:16,234`, `openai/chat_prompt.go:20`,
+  `openai/responses_prompt.go`), but I did not confirm how Bedrock's Anthropic
+  body or the Vercel/OpenRouter adapters place system content. S20 exists for
+  this; until it runs, the adapter table is a proposal.
+- **O7.** Whether the Go prompt's incidental formatting (for example the
+  `yes`/` no ` difference between templates) must be preserved byte-for-byte in
+  Rust. The design says yes; a future decision to normalise would be a
+  deliberate divergence needing a ledger entry.
+
+### N.15 Verification of this section
+
+- Every Go path cited was read in place: `prompt.go`, `prompts.go`, all seven
+  templates, `coordinator.go:271-330,600-640,660,711,751`,
+  `agent_tool.go:100-180,255-300`, `agent.go:986-1025,1105-1180,1714-1780,
+  1896-2010,2187-2201`, `internal/skills/skills.go:300-323`,
+  `internal/message/content.go:81-84,677`.
+- Every Rust path cited was read in place: `provider.rs:283-313`,
+  `supervisor.rs:6196-6252,8155-8200,9948-9990`, `anthropic_provider.rs:1240-1295`,
+  `openai_provider.rs:690-728`, `responses_provider.rs:250-262`,
+  `google_provider.rs:825-844`, `proto.rs:964-968`, `workspace.rs:3437-3444`,
+  `db.rs:755-790`, `server.rs:843,2548`.
+- Absence claims were established by grep, not by assumption:
+  `mcp-instructions` 0 hits in `supervisor/src`; `cache_control` 0;
+  `system_reminder` only the directory-switch case; template scaffold strings 0.
+- Only `docs/plans/rust-execution-supervisor.md` changed; the matrix and Stage M
+  are unedited, and no production code, test, assertion, harness or CI file was
+  touched.
+- No runtime verification was performed: there is no Go or Rust toolchain in this
+  sandbox, and this stage is design-only by instruction.
