@@ -1973,6 +1973,51 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
+/// Waits for the provider request that carries tools, i.e. the agent step.
+///
+/// A server can call the provider before the run's first step: Go generates a
+/// session title on the first prompt, and that request has no tools. Selecting
+/// by tools picks the step request on both implementations regardless of which
+/// of them happens to issue a title request first.
+fn wait_for_step_request(mock: &MockModel, label: &str, server: &Server) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let calls = mock.calls();
+        if let Some(call) = calls.iter().find(|call| {
+            call.body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty())
+        }) {
+            return call.body.clone();
+        }
+        if Instant::now() >= deadline {
+            let observed: Vec<String> = calls
+                .iter()
+                .map(|call| {
+                    format!(
+                        "{} {} roles={:?} tools={}",
+                        call.method,
+                        call.path,
+                        request_roles(&call.body),
+                        call.body
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0)
+                    )
+                })
+                .collect();
+            panic!(
+                "[{label}] no provider request carried tools within 30s; observed requests: \
+                 {observed:?}\nserver log:\n{}",
+                server.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Runs one real server, dispatches one prompt, and returns the body of the
 /// first provider request the loopback endpoint received.
 fn capture_prompt_request(
@@ -2074,27 +2119,10 @@ fn capture_prompt_request(
         dispatch.text()
     );
 
-    // The provider request is the evidence: wait for the mock to have received
-    // it rather than for the run to finish, so a provider refusal still leaves
-    // the request under comparison.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(call) = mock
-            .calls()
-            .into_iter()
-            .find(|call| call.body.get("messages").is_some())
-        {
-            return call.body;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "[{}] the mock provider received no request within 30s; server log:\n{}",
-                implementation.label(),
-                server.logs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The provider request is the evidence: wait for the step request rather
+    // than for the run to finish, so a provider refusal still leaves the request
+    // under comparison.
+    wait_for_step_request(&mock, implementation.label(), &server)
 }
 
 #[test]
@@ -2374,26 +2402,9 @@ fn capture_initialize_run(
         dispatch.text()
     );
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(call) = mock
-            .calls()
-            .into_iter()
-            .find(|call| call.body.get("messages").is_some())
-        {
-            return InitCapture {
-                prompt,
-                request: call.body,
-            };
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "[{}] the mock provider received no request within 30s; server log:\n{}",
-                implementation.label(),
-                server.logs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    InitCapture {
+        prompt,
+        request: wait_for_step_request(&mock, implementation.label(), &server),
     }
 }
 
