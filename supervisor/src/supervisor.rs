@@ -7319,7 +7319,6 @@ impl Supervisor {
             // the handoff preserves FIFO order and terminal ownership.
             if should_auto_continue(
                 self.auto_continue,
-                self.is_interactive(),
                 opts.is_subagent,
                 opts.channel.is_some(),
                 &mapped.reason,
@@ -9338,6 +9337,14 @@ const PLAN_TOOLS: &[&str] = &["subagent", "glob", "grep", "question", "read", "s
 
 /// Go auto-continue: short end_turn narration after real tool work,
 /// or a user/hidden continuation, is re-driven at most twice.
+///
+/// Go gates this on `AutoContinue` (`internal/agent/coordinator.go`:
+/// `AutoContinue: !isSubAgent`) and on the *call*'s `NonInteractive`, which
+/// only the internal title/summarize agent sets — never on the coordinator's
+/// interactive flag, which decides the question tool, the MCP init wait and
+/// subagent backgrounding instead. A workspace initialized
+/// `interactive: false` is therefore still re-driven, and so is the
+/// supervisor.
 const MAX_AUTO_CONTINUES: usize = 2;
 const AUTO_CONTINUE_MAX_OUTPUT_TOKENS: i64 = 80;
 const AUTO_CONTINUE_MAX_CHARS: usize = 320;
@@ -9356,7 +9363,6 @@ fn is_continuation_prompt(prompt: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn should_auto_continue(
     enabled: bool,
-    interactive: bool,
     is_subagent: bool,
     channel: bool,
     finish_reason: &str,
@@ -9367,7 +9373,6 @@ fn should_auto_continue(
     continuation_prompt: bool,
 ) -> bool {
     if !enabled
-        || !interactive
         || is_subagent
         || channel
         || finish_reason != "end_turn"
@@ -14285,29 +14290,30 @@ mod tests {
             })],
             ..Default::default()
         };
+        // Go's `shouldAutoContinue` arguments, minus the coordinator's
+        // interactive flag: Go has no such input here (see the fn's docs).
         assert!(should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 15, true, 0, false
+            true, false, false, "end_turn", &assistant, 15, true, 0, false
         ));
         assert!(should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 15, false, 0, true
+            true, false, false, "end_turn", &assistant, 15, false, 0, true
         ));
         assert!(!should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 15, false, 0, false
+            true, false, false, "end_turn", &assistant, 15, false, 0, false
+        ));
+        // A subagent is never re-driven (`AutoContinue: !isSubAgent`).
+        assert!(!should_auto_continue(
+            true, true, false, "end_turn", &assistant, 15, true, 0, false
+        ));
+        // A channel turn replies through `sendChannelReply`; Go bails on it.
+        assert!(!should_auto_continue(
+            true, false, true, "end_turn", &assistant, 15, true, 0, false
+        ));
+        // Long output is a real answer, not a mid-task stop.
+        assert!(!should_auto_continue(
+            true, false, false, "end_turn", &assistant, 81, true, 0, false
         ));
         assert!(!should_auto_continue(
-            true, false, false, false, "end_turn", &assistant, 15, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true, true, true, false, "end_turn", &assistant, 15, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true, true, false, true, "end_turn", &assistant, 15, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true, true, false, false, "end_turn", &assistant, 81, true, 0, false
-        ));
-        assert!(!should_auto_continue(
-            true,
             true,
             false,
             false,
@@ -14318,11 +14324,15 @@ mod tests {
             MAX_AUTO_CONTINUES,
             false
         ));
+        // Only `end_turn` counts.
+        assert!(!should_auto_continue(
+            true, false, false, "max_tokens", &assistant, 15, true, 0, false
+        ));
         let mut call = assistant.clone();
         call.parts
             .push(proto::ContentPart::ToolCall(proto::ToolCall::default()));
         assert!(!should_auto_continue(
-            true, true, false, false, "end_turn", &call, 15, true, 0, false
+            true, false, false, "end_turn", &call, 15, true, 0, false
         ));
     }
 
@@ -14364,6 +14374,72 @@ mod tests {
         let requests = provider.requests();
         assert!(requests[2].messages.iter().any(|message| message.role == "user" && message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))), "{:?}", requests[2]);
         assert!(messages(&h, "s1").iter().any(|message| message.role == "user" && message.parts.iter().any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))));
+    }
+
+    /// Go's `AutoContinue` is `!isSubAgent` and its per-call gate is
+    /// `call.NonInteractive`, which the HTTP run path never sets, so a
+    /// workspace created `interactive: false` is re-driven exactly like an
+    /// interactive one. The supervisor used to require interactivity here,
+    /// which meant the same request produced one run on Rust and a re-driven
+    /// one on Go (ledger RUN-6).
+    #[tokio::test]
+    async fn auto_continue_re_drives_a_non_interactive_run_like_go() {
+        let provider = StepProvider::new(
+            vec![
+                vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
+                vec![
+                    text("Now writing the fix."),
+                    ProviderPart::finish("end_turn"),
+                ],
+                vec![
+                    text("The fix is complete and all tests pass."),
+                    ProviderPart::Finish {
+                        reason: "end_turn".into(),
+                        usage: Usage {
+                            output_tokens: 81,
+                            ..Default::default()
+                        },
+                    },
+                ],
+            ],
+            false,
+        );
+        let h = harness("autocontinue-noninteractive", provider.clone());
+        h.supervisor.set_interactive(false);
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_auto_continue(true)
+            .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+        seed_session(&h, "s1");
+        let rc = supervisor
+            .run(&supervisor.workspace_token(), "s1", "fix it", "run-nudge-off")
+            .await
+            .expect("terminal");
+        assert_eq!(rc.text, "The fix is complete and all tests pass.", "{rc:?}");
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "the non-interactive run must still be re-driven"
+        );
+        let requests = provider.requests();
+        let nudge = requests[2]
+            .messages
+            .iter()
+            .any(|message| message.role == "user"
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT)));
+        assert!(nudge, "second request must carry the hidden nudge");
+        assert!(
+            messages(&h, "s1").iter().any(|message| message.role == "user"
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, proto::ContentPart::Text(t) if t.hidden && t.text == AUTO_CONTINUE_PROMPT))),
+            "the nudge is persisted like Go's hidden user message"
+        );
     }
 
     #[tokio::test]
