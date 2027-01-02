@@ -1573,6 +1573,13 @@ fn inner_event_type(frame: &Frame) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// The created/updated kind of an enveloped frame (`payload.type`).
+fn envelope_kind(frame: &Frame) -> Option<&str> {
+    frame
+        .pointer("/payload/type")
+        .and_then(Value::as_str)
+}
+
 fn is_agent_event(frame: &Frame, wanted: &[&str]) -> bool {
     frame.get("type").and_then(Value::as_str) == Some("agent_event")
         && inner_event_type(frame).is_some_and(|inner| wanted.contains(&inner))
@@ -1616,6 +1623,26 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
                                     .and_then(|data| data.get("input"))
                                     .and_then(Value::as_str)
                                     == Some("")
+                        })
+                    })
+        },
+    },
+    KnownDivergence {
+        id: "RUN-7",
+        what: "Go coalesces a streaming assistant message's updates on a timer and publishes one settled update (text and finish part together); the supervisor publishes every delta as its own update, so its in-progress updates carry no finish part at all",
+        matches: |frame| {
+            frame.get("type").and_then(Value::as_str) == Some("message")
+                && envelope_kind(frame) == Some("updated")
+                && frame
+                    .pointer("/payload/payload/role")
+                    .and_then(Value::as_str)
+                    == Some("assistant")
+                && frame
+                    .pointer("/payload/payload/parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        !parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("finish")
                         })
                     })
         },

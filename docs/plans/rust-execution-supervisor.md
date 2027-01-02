@@ -2225,11 +2225,18 @@ Four corrections in the harness itself, none of which relaxes a comparison:
 | RUN-3 | Go publishes an `error` `agent_event` on a failed turn; the supervisor reports the failure only through the errored `run_complete` and the finish part | as above |
 | RUN-4 | The retry notification's created/updated pair is published in the opposite order, with the payload split differently between the two frames | `internal/agent/retry.go` vs the supervisor's retry notice |
 | RUN-5 | Go publishes a tool-call part with an empty `input` as soon as the call streams in, then updates it; the supervisor publishes the part once complete | Rust maps the part at step end |
+| RUN-7 | Go coalesces a streaming assistant message's updates on a timer and publishes one settled update (text and finish part together); the supervisor publishes every delta, so its in-progress updates carry no finish part | the supervisor's publish path has no timer; Go's `message.Service` buffers updates |
 | RUN-6 | **Auto-continue.** Go re-drives a top-level turn that ends on a short narration after tool work (`shouldAutoContinue`; `AutoContinue: !isSubAgent` in `internal/agent/coordinator.go`) even when the workspace was initialized `interactive: false`. The supervisor gates the same nudge on its interactive flag. Go re-drives *inside* the run; the supervisor queues a follow-up run | `should_auto_continue` and the requeue path in `supervisor/src/supervisor.rs` |
 
-RUN-1…RUN-5 are stripped from both sides by `KNOWN_DIVERGENCES`, with usage
+RUN-1…RUN-5 and RUN-7 are stripped from both sides by `KNOWN_DIVERGENCES`, with usage
 counted and reported; an entry that matches nothing fails the run, so a fixed
-divergence cannot linger as a standing permission. RUN-6 has no entry because
+divergence cannot linger as a standing permission. RUN-7 costs the comparison
+something and the ledger says what: the *settled* update of every assistant
+message is still compared verbatim (text, parts, finish reason), as are
+`run_complete.text` and the persisted transcript, but the streaming
+*granularity* — one update per delta versus one coalesced update — is no longer
+compared, because it is a timer on Go's side and there is nothing deterministic
+to compare it against. RUN-6 has no entry because
 it is not a frame: the scenarios report a completion-token count neither side
 calls short, so the nudge does not fire and nothing is compared away. It is a
 **real behavioural difference**, recorded here rather than hidden behind a
