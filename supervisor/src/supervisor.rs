@@ -20557,7 +20557,10 @@ mod tests {
             .expect("run task joins")
             .expect("terminal payload");
         assert!(rc.cancelled, "cancelled terminal: {rc:?}");
-        assert!(rc.error.is_empty(), "no compaction error surfaces: {rc:?}");
+        // The cancel itself is the only error reported (Go publishes
+        // `retErr.Error()`, which is `context canceled`): no compaction
+        // failure leaks into the terminal.
+        assert_eq!(rc.error, "context canceled", "no compaction error: {rc:?}");
         assert_eq!(provider.summary_call_count(), 1, "one gated summary call");
         assert!(
             summary_messages(&h, "s1").is_empty(),
@@ -21704,7 +21707,10 @@ mod tests {
             .expect("run task joins")
             .expect("terminal payload");
         assert!(rc.cancelled, "cancelled terminal: {rc:?}");
-        assert!(rc.error.is_empty(), "no overflow error surfaces: {rc:?}");
+        // The cancel itself is the only error reported (Go publishes
+        // `retErr.Error()`, which is `context canceled`): no overflow
+        // failure leaks into the terminal.
+        assert_eq!(rc.error, "context canceled", "no overflow error: {rc:?}");
         assert!(
             summary_messages(&h, "s1").is_empty(),
             "aborted compaction persisted no summary"

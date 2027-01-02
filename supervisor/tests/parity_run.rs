@@ -1164,6 +1164,24 @@ impl Normalizer {
     }
 }
 
+/// Collects one run's window: everything up to `run_complete` for `run_id`,
+/// then whatever the turn still emits while it settles.
+///
+/// The terminal's *position* relative to the turn's last message update is not
+/// synchronized on either side — Go coalesces streamed message updates on a
+/// timer, so its final update can land before or after `run_complete`. The
+/// window is therefore stably reordered so `run_complete` sorts last; every
+/// other frame keeps its relative order, and the frames themselves are
+/// compared verbatim.
+fn run_window(client: &mut SseClient, run_id: &str) -> Vec<Frame> {
+    let mut frames = client.frames_until(Duration::from_secs(60), |frames| {
+        run_complete_for(frames, run_id)
+    });
+    frames.extend(client.frames(Duration::from_millis(400)));
+    frames.sort_by_key(|frame| run_complete_for(std::slice::from_ref(frame), run_id));
+    frames
+}
+
 // --- the script ----------------------------------------------------------
 
 /// Everything one run of the script observed.
@@ -1189,8 +1207,14 @@ struct Record {
     cancel_a: Vec<Frame>,
     /// The session's persisted messages after the runs.
     messages: Value,
-    /// What the mock was asked for: method, path and the mode it served.
-    mock_calls: Vec<MockCall>,
+    /// The distinct behaviours the mock was asked for, sorted. Title
+    /// generation runs concurrently on both sides and is not ordered against
+    /// the turn's own request, so the comparison is over the set, not the
+    /// sequence.
+    mock_modes: Vec<String>,
+    /// Requests the mock could not serve because they did not target
+    /// `/chat/completions`. Must be empty on both sides.
+    mock_unexpected: Vec<String>,
 }
 
 fn id_of(value: &HttpResponse) -> String {
@@ -1330,12 +1354,8 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         dispatch.status,
         dispatch.text()
     );
-    record.hello_a = client_a.frames_until(Duration::from_secs(60), |frames| {
-        run_complete_for(frames, "run-hello")
-    });
-    record.hello_b = client_b.frames_until(Duration::from_secs(30), |frames| {
-        run_complete_for(frames, "run-hello")
-    });
+    record.hello_a = run_window(&mut client_a, "run-hello");
+    record.hello_b = run_window(&mut client_b, "run-hello");
 
     // --- a provider that fails -------------------------------------------
     let boom = server
@@ -1356,9 +1376,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         implementation.label(),
         boom.text()
     );
-    record.boom_a = client_a.frames_until(Duration::from_secs(60), |frames| {
-        run_complete_for(frames, "run-boom")
-    });
+    record.boom_a = run_window(&mut client_a, "run-boom");
     let _ = client_b.frames(Duration::from_millis(250));
 
     // --- a run whose first attempt is rate limited ------------------------
@@ -1380,9 +1398,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         implementation.label(),
         retry.text()
     );
-    record.retry_a = client_a.frames_until(Duration::from_secs(60), |frames| {
-        run_complete_for(frames, "run-retry")
-    });
+    record.retry_a = run_window(&mut client_a, "run-retry");
     let _ = client_b.frames(Duration::from_millis(250));
 
     // --- a run that calls a tool ------------------------------------------
@@ -1404,9 +1420,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         implementation.label(),
         tool.text()
     );
-    record.tool_a = client_a.frames_until(Duration::from_secs(60), |frames| {
-        run_complete_for(frames, "run-tool")
-    });
+    record.tool_a = run_window(&mut client_a, "run-tool");
     let _ = client_b.frames(Duration::from_millis(250));
 
     // --- a cancelled run --------------------------------------------------
@@ -1444,9 +1458,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         cancel.status,
         cancel.text()
     );
-    record.cancel_a = client_a.frames_until(Duration::from_secs(60), |frames| {
-        run_complete_for(frames, "run-cancel")
-    });
+    record.cancel_a = run_window(&mut client_a, "run-cancel");
     let _ = client_b.frames(Duration::from_millis(250));
 
     // --- the durable record ----------------------------------------------
@@ -1459,7 +1471,22 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
         .expect("list messages");
     record.messages = messages.json().unwrap_or(Value::Null);
 
-    record.mock_calls = mock.calls();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut modes: Vec<String> = mock
+        .calls()
+        .into_iter()
+        .filter(|call| call.mode != "unexpected")
+        .map(|call| call.mode)
+        .collect();
+    modes.sort();
+    modes.dedup();
+    record.mock_modes = modes;
+    record.mock_unexpected = mock
+        .calls()
+        .into_iter()
+        .filter(|call| call.mode == "unexpected")
+        .map(|call| format!("{} {}", call.method, call.path))
+        .collect();
 
     drop(client_a);
     drop(client_b);
@@ -1661,10 +1688,16 @@ fn compare(go: &Record, rust: &Record) -> Result<(), String> {
             go.messages, rust.messages
         ));
     }
-    if go.mock_calls != rust.mock_calls {
+    if go.mock_modes != rust.mock_modes {
         problems.push(format!(
-            "mock_calls: go = {:?} | rust = {:?}",
-            go.mock_calls, rust.mock_calls
+            "mock_modes: go = {:?} | rust = {:?}",
+            go.mock_modes, rust.mock_modes
+        ));
+    }
+    if go.mock_unexpected != rust.mock_unexpected {
+        problems.push(format!(
+            "mock_unexpected: go = {:?} | rust = {:?}",
+            go.mock_unexpected, rust.mock_unexpected
         ));
     }
     for divergence in KNOWN_DIVERGENCES {
