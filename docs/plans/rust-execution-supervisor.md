@@ -4336,7 +4336,9 @@ Remaining for this sequence, corrected against what the suites already execute:
    (scaffold, tools), which is P-D1 and therefore Sequence 4 work. A test here
    would either prove nothing or pin the supervisor's folded scaffold as if it
    were parity. Deferred with that reason rather than silently dropped.
-3. **error cases — traced, not yet differentialled.** Both sides fail a
+3. **error cases — traced, not yet differentialled.** *Superseded by Q3.7, which
+   keeps this analysis as the pre-implementation trace and records what the
+   first implementation got wrong.* Both sides fail a
    configured-but-unreadable override instead of falling back to the built-in:
    `workspace::initialize_prompt` (`workspace.rs:3645-3649`) reads it with
    `std::fs::read_to_string` and maps the failure to `RegistryError::Io`
@@ -4401,3 +4403,108 @@ relative path, whether Go's `SmartJoin` resolution and the supervisor agree).
 Then close the sequence with its report. Sequence 4 starts with the
 title/summary system channel that closes `P-D2`, followed by the scaffold that
 closes `P-D1`.
+
+### Q3.7 The error-path differentials, and the two behaviours they corrected
+
+Q3.3 item 3 assumed the initialize prompt is read lazily on both implementations
+and that `options.prompts.initialize` and a workspace `prompts` override resolve
+identically. Both assumptions were wrong, and the first differential attempt
+(`09a16ef`) proved it on CI run `53355038574`, step 15, in the *test fixtures*
+rather than in the code:
+
+| failing test | Go's answer |
+| --- | --- |
+| `initialize_prompt_pointing_at_a_directory_matches` | `workspace create: {"message":"failed to create app workspace: failed to initialize coder agent: reading initialize prompt: read /tmp/…/project: is a directory"}` — the **create** failed, not the GET |
+| `initialize_prompt_resolves_a_relative_path_against_the_workspace` | `open relative-init.md: no such file or directory` — the message named the **raw configured value**, not a workspace-joined path |
+| `initialize_prompt_recovers_after_a_failed_read` | `open recovered-init.md: no such file or directory` — same, and the create that was supposed to succeed had already failed |
+
+Two facts explain all four:
+
+1. **Go reads every configured prompt inside the workspace create.**
+   `backend.CreateWorkspace` → `app.New` → `InitCoderAgent`
+   (`internal/app/app.go:297`, guarded by `!cfg.IsConfigured()` at `:292`) →
+   `agent.NewCoordinator` → `loadPromptTexts` (`internal/agent/coordinator.go:265`)
+   → `promptText` for all six `config.PromptNames` (`internal/agent/prompts.go:79-94`).
+   A prompt file that cannot be read therefore fails `POST /v1/workspaces` with
+   `failed to create app workspace: failed to initialize coder agent: reading
+   <name> prompt: <err>` (`internal/backend/backend.go:561`), before any client
+   can ask for the prompt. `GET /project/init-prompt` still re-reads the file
+   (`agent.InitializePrompt` → `loadPrompt` → `promptText`), so a file deleted
+   *after* a successful create fails the request with the bare
+   `reading <name> prompt: <err>`.
+2. **The two prompt sources resolve differently.** `promptPath`
+   (`internal/agent/prompts.go:65-74`) returns a workspace/`--prompt` override
+   **verbatim** and only maps the config's `options.prompts` entry through
+   `SmartJoin(WorkingDir, ExpandPath(path))`. `09a16ef` applied the config rule
+   to overrides as well — a genuine migration defect against the reference, and
+   the reason the relative-path message above named the raw value.
+
+What changed in the supervisor (`supervisor/src/workspace.rs`):
+
+- `prompt_file_path` replaces the single-source resolver: an override is used
+  as given (a relative one stays relative, relative to the server's process
+  directory, which is where Go reads it too), a config entry goes through
+  `resolve_prompt_file` (`ExpandPath` → `SmartJoin` → `clean_lexically`).
+- `validate_prompt_files` runs in `Registry::create_slow` for every configured
+  prompt name of a *configured* config, before the data directory is taken, and
+  answers the same 500 envelope and wrapper chain Go does. A failed create
+  registers nothing, so a corrected config creates the workspace.
+- `Registry::initialize_prompt` uses the same per-source resolution and still
+  reads lazily, so a file that disappears after the create fails the request
+  exactly as it does in Go.
+- Unit tests: `prompt_file_paths_mirror_go_expand_and_smart_join` (12 cases:
+  verbatim override, `~`, `~/`, `~user`, `$HOME` mid-string literal, absolute,
+  relative, no home, nothing configured) and
+  `create_validation_reads_every_configured_prompt_file` (Go's wrapper chain and
+  resolved path, an override read verbatim, and an unconfigured config reading
+  nothing).
+
+Differentials in `supervisor/tests/parity_run.rs`, each booting both real
+servers on isolated fixture roots (`Fixture` + loopback `MockModel`), so every
+claim below is a captured HTTP answer, not an inspection:
+
+| test | scenario | pinned assertions |
+| --- | --- | --- |
+| `initialize_prompt_with_a_missing_absolute_path_fails_the_create_on_both_sides` | A: nonexistent absolute path | both `POST /v1/workspaces` 500; JSON content type; one-field `{"message"}` body; Go's wrapper chain; the configured path named; **no workspace registered**; zero provider calls; the exact per-side tail (P-E1) |
+| `initialize_prompt_uses_an_override_path_verbatim` | B: relative override | both create 500; the message names `relative-init.md` and **not** the project path, proving no join on either side; exact per-side tail |
+| `initialize_prompt_resolves_config_paths_like_go` | C: config source, two cases | `$HOME/home-init.md` (expanded at read time) and `anchored-init.md` (anchored to the config file's directory by both loaders): both create 200, both GET 200, **byte-identical** rendered prompt `Config override: write AGENTS.md.`, zero provider calls |
+| `initialize_prompt_pointing_at_a_directory_fails_the_create_on_both_sides` | C: directory where a file is expected | both create 500 with the wrapper chain, Go's `read <dir>: is a directory` vs the supervisor's `<dir> (<io>)` |
+| `initialize_prompt_with_an_unreadable_file_agrees_on_both_sides` | C: unreadable file | chmod 000 is *not* asserted as a fixed outcome (CI may run as root): the assertion is that both sides agree, byte-identical prompts when both read it, the wrapper chain when neither does |
+| `initialize_prompt_fails_the_request_when_the_file_disappears_after_create` | repeated read after the create | create 200, GET 200, file removed → both GET 500 with `reading initialize prompt: …` and **without** the create chain, workspace still uninitialized, zero provider calls; file restored → same workspace serves the same byte-identical prompt again |
+| `initialize_prompt_recovers_after_a_failed_create` | D: recovery | create 500 with the file missing and no workspace registered; file written → create 200, `needs-init` true → prompt byte-identical → session → `agent/init` → dispatch `202` → `POST /project/init` `200` → `needs-init` false, on both sides |
+| `workspace_create_with_an_unknown_prompt_name_is_registered_as_a_divergence` | C: invalid configuration | `F-Q2` pinned: Go 500 `unknown prompt "bogus", expected one of coder, task, plan, summary, title, initialize`, supervisor 200; the pin fails if either side moves |
+
+Registers, updated with this evidence:
+
+- **`P-E1` (extended).** The 500 envelope, the wrapper chain and the path agree;
+  the wording after the path does not — Go renders the `os.ReadFile` error
+  (`open <path>: no such file or directory`, `read <path>: is a directory`), the
+  supervisor its own `io::Error` (`<path> (No such file or directory (os error
+  2))`). It now appears at **two** surfaces: the create (both sides) and the
+  request-time read (both sides).
+- **`F-Q2` (unchanged).** An unknown create-time prompt name is rejected by Go
+  and ignored by the supervisor.
+- **`F-Q5` (new, not fixed here).** Go's create-time agent build is wider than
+  the prompt files: it also constructs the templated prompts
+  (`prompt.NewPrompt`, so a malformed `initialize`/`coder`/… template fails the
+  create) and fails a create for a *configured* workspace whose coder agent
+  cannot be constructed at all (`app.InitCoderAgent`). The supervisor mirrors
+  only the reads. Closing it means moving agent construction into the create
+  path, which is a sequencing change, not an initialize defect.
+- **`F-Q3` (unchanged, reminder).** Run-time prompt reads for coder/title/
+  summary (`prompt_template`) still resolve relative paths against the
+  workspace without `~`/`$` expansion and fall back to the built-in on a read
+  failure. The initialize route and the create-time validation use the
+  Go-faithful resolution; the other names do not yet.
+
+Remaining initialize limitations after this sequence:
+
+1. A prompt file that disappears after a *successful* create fails
+   `GET /project/init-prompt` on both sides, but Go has already read the text
+   for its agent, so a Go run started before the deletion still carries it. The
+   supervisor re-reads. Not compared: the run-stream initialize scenarios always
+   read the prompt from the same workspace they dispatch it in.
+2. Template parse failures at create (`F-Q5`) and the rest of the eager agent
+   build are not reproduced.
+3. The error text after the path is a registered divergence (`P-E1`); no
+   normalization hides it.

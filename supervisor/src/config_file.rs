@@ -1650,7 +1650,7 @@ const HOOK_EVENTS: &[(&str, bool)] = &[
     ("PostCompact", false),
 ];
 
-const PROMPT_NAMES: &[&str] = &["coder", "task", "plan", "summary", "title", "initialize"];
+pub(crate) const PROMPT_NAMES: &[&str] = &["coder", "task", "plan", "summary", "title", "initialize"];
 
 const KEYBINDING_ACTIONS: &[&str] = &[
     "quit",

@@ -1276,6 +1276,17 @@ impl Registry {
             }
             config
         };
+        // An unreadable configured prompt file fails the create, exactly as
+        // Go's eager coordinator build inside `CreateWorkspace` does; nothing
+        // is registered, so a corrected config can create the workspace.
+        if let Err(e) = validate_prompt_files(
+            &effective_args,
+            config.as_value(),
+            Path::new(key),
+            process_home().as_deref(),
+        ) {
+            return (Err(e), Vec::new());
+        }
         // Skill discovery (Go `skills.DiscoverFromConfig` in
         // `backend.CreateWorkspace`): the supervisor owns discovery
         // because the client sends no skill snapshot in the default
@@ -3619,7 +3630,7 @@ impl Registry {
     /// set, else the built-in `initialize` prompt with `initialize_as`
     /// substituted.
     pub fn initialize_prompt(&self, workspace_id: &str) -> Result<String, RegistryError> {
-        let (override_path, initialize_as) = {
+        let (override_path, prompts, initialize_as) = {
             let inner = self.lock();
             let ws = inner
                 .workspaces
@@ -3630,61 +3641,33 @@ impl Registry {
                 .prompts
                 .get("initialize")
                 .filter(|path| !path.trim().is_empty())
-                .cloned()
-                .or_else(|| {
-                    ws.config
-                        .as_value()
-                        .get("options")
-                        .and_then(|options| options.get("prompts"))
-                        .and_then(|prompts| prompts.get("initialize"))
-                        .and_then(Value::as_str)
-                        .filter(|path| !path.trim().is_empty())
-                        .map(str::to_string)
-                });
-            (override_path, initialize_as(ws.config.as_value()))
+                .cloned();
+            let prompts = ws
+                .config
+                .as_value()
+                .get("options")
+                .and_then(|options| options.get("prompts"))
+                .cloned();
+            (override_path, prompts, initialize_as(ws.config.as_value()))
         };
-        let template = match override_path {
-            Some(path) => {
-                // Go reads the prompt file through `prompt.ExpandPath` and
-                // `SmartJoin(store.WorkingDir(), …)` (`internal/agent/prompts.go:65-74`),
-                // so a relative or `~`-rooted `options.prompts.initialize`
-                // resolves against the workspace, not against the server's
-                // process directory.
-                let resolved = self.resolve_prompt_file(workspace_id, &path)?;
-                std::fs::read_to_string(&resolved).map_err(|e| {
-                    RegistryError::Io(format!(
-                        "reading initialize prompt: {} ({e})",
-                        resolved.display()
-                    ))
-                })?
-            }
+        let working_dir = self.workspace_path(workspace_id)?;
+        let path = prompt_file_path(
+            override_path.as_deref(),
+            prompts.as_ref(),
+            "initialize",
+            &working_dir,
+            process_home().as_deref(),
+        );
+        let template = match path {
+            Some(path) => std::fs::read_to_string(&path).map_err(|e| {
+                RegistryError::Io(format!(
+                    "reading initialize prompt: {} ({e})",
+                    path.display()
+                ))
+            })?,
             None => INITIALIZE_PROMPT.to_string(),
         };
         Ok(crate::prompt::render_initialize_prompt(&template, &initialize_as))
-    }
-
-    /// Resolves a configured prompt-file path the way Go does when it
-    /// opens the file: `SmartJoin(store.WorkingDir(), ExpandPath(path))`
-    /// (`internal/agent/prompts.go:73`). `ExpandPath`
-    /// (`internal/agent/prompt/prompt.go:235`) expands a leading `~` through
-    /// `home.Long` — `~` alone or `~/…`, never `~user` — and then resolves a
-    /// leading `$` from the environment; `SmartJoin` leaves an absolute
-    /// result alone and joins everything else onto the workspace directory.
-    ///
-    /// Only the read is affected: an anchored `options.prompts` path arrives
-    /// here already absolute (Go `anchorPromptPaths`, mirrored by
-    /// `config_file::anchor_prompt_paths`), so this changes nothing for it.
-    fn resolve_prompt_file(
-        &self,
-        workspace_id: &str,
-        configured: &str,
-    ) -> Result<PathBuf, RegistryError> {
-        let working_dir = self.workspace_path(workspace_id)?;
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        Ok(resolve_prompt_file(configured, &working_dir, home.as_deref()))
     }
 
     /// The workspace's data and working directories.
@@ -3912,12 +3895,91 @@ fn resolve_prompt_file(configured: &str, working_dir: &Path, home: Option<&Path>
     } else {
         expanded
     };
+    // Go's `SmartJoin` returns an absolute path untouched and cleans a joined
+    // one (`filepath.Join` collapses `.`/`..`), which also decides the path an
+    // error message names.
     let path = Path::new(&expanded);
     if path.is_absolute() {
         path.to_path_buf()
     } else {
-        working_dir.join(path)
+        clean_lexically(&working_dir.join(path))
     }
+}
+
+/// The file a configured prompt is read from, or `None` for the built-in.
+///
+/// Go's `promptPath` (`internal/agent/prompts.go:65-74`) treats the two sources
+/// differently, and the difference is observable: a `--prompt`/workspace
+/// override is returned **verbatim** (the flag is documented to carry absolute
+/// paths, so nothing is expanded or joined), while a config `options.prompts`
+/// entry goes through `SmartJoin(store.WorkingDir(), ExpandPath(path))`.
+fn prompt_file_path(
+    override_path: Option<&str>,
+    // The config's `options.prompts` object.
+    prompts: Option<&Value>,
+    name: &str,
+    working_dir: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|path| !path.trim().is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let configured = prompts
+        .and_then(|prompts| prompts.get(name))
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())?;
+    Some(resolve_prompt_file(configured, working_dir, home))
+}
+
+/// The process home directory Go's `home.Long` expands `~` with, when set.
+fn process_home() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Go reads every configured prompt file while it builds the coordinator
+/// *inside the workspace create* (`internal/backend/backend.go:560` →
+/// `internal/app/app.go:297` `InitCoderAgent` → `internal/agent/coordinator.go:265`
+/// `loadPromptTexts` → `internal/agent/prompts.go:79-94`), so an unreadable
+/// prompt file fails the create rather than the request that later needs it.
+/// `InitCoderAgent` only runs for a configured config (`app.go:292`), so an
+/// unconfigured snapshot reads nothing.
+///
+/// Reads only: Go also constructs each templated prompt here, whose parse
+/// failures are not reproduced (registered in the ledger).
+fn validate_prompt_files(
+    args: &proto::Workspace,
+    config: &Value,
+    working_dir: &Path,
+    home: Option<&Path>,
+) -> Result<(), RegistryError> {
+    if !crate::config_enrich::is_configured(config) {
+        return Ok(());
+    }
+    let prompts = config
+        .get("options")
+        .and_then(|options| options.get("prompts"));
+    for &name in crate::config_file::PROMPT_NAMES {
+        let Some(path) = prompt_file_path(
+            args.prompts.get(name).map(String::as_str),
+            prompts,
+            name,
+            working_dir,
+            home,
+        ) else {
+            continue;
+        };
+        if let Err(e) = std::fs::read(&path) {
+            return Err(RegistryError::Io(format!(
+                "failed to create app workspace: failed to initialize coder agent: \
+                 reading {name} prompt: {} ({e})",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Go `home.Long` (`internal/home/home.go:71`): `~` alone is the home
@@ -5596,53 +5658,164 @@ mod tests {
         );
     }
 
-    /// Go `prompt.ExpandPath` + `SmartJoin(workingDir, …)` for a prompt
-    /// file, transcribed case by case from `internal/agent/prompt/prompt.go:235`
-    /// and `internal/home/home.go:71`.
+    /// Go `promptPath` for a prompt file, transcribed case by case from
+    /// `internal/agent/prompts.go:65-74`, `internal/agent/prompt/prompt.go:235`
+    /// and `internal/home/home.go:71`. The two sources differ on purpose: an
+    /// override verbatim, a config entry expanded and joined.
     #[test]
-    fn prompt_file_resolution_mirrors_go_expand_and_smart_join() {
+    fn prompt_file_paths_mirror_go_expand_and_smart_join() {
         let working = Path::new("/workspace/project");
         let home = Path::new("/home/tester");
 
-        // An absolute path is used as given (the anchored `options.prompts`
-        // case: the loader already made it absolute).
+        // An override is used verbatim: Go returns it untouched, so a relative
+        // one stays relative (the client is documented to send absolute paths).
         assert_eq!(
-            resolve_prompt_file("/abs/init.md", working, Some(home)),
-            PathBuf::from("/abs/init.md")
+            prompt_file_path(Some("relative-init.md"), None, "initialize", working, Some(home)),
+            Some(PathBuf::from("relative-init.md"))
         );
-        // A relative path joins onto the workspace, not onto the process
-        // directory: Go's `SmartJoin(store.WorkingDir(), …)`.
         assert_eq!(
-            resolve_prompt_file("data/init.md", working, Some(home)),
-            PathBuf::from("/workspace/project/data/init.md")
+            prompt_file_path(Some("~/o.md"), None, "initialize", working, Some(home)),
+            Some(PathBuf::from("~/o.md")),
+            "an override is never expanded"
         );
-        // `~/…` expands to the home directory.
+        // An override wins over the config entry.
+        let from_config = json!({ "initialize": "/abs/config.md" });
         assert_eq!(
-            resolve_prompt_file("~/init.md", working, Some(home)),
-            PathBuf::from("/home/tester/init.md")
+            prompt_file_path(
+                Some("/abs/override.md"),
+                Some(&from_config),
+                "initialize",
+                working,
+                Some(home)
+            ),
+            Some(PathBuf::from("/abs/override.md"))
         );
-        // `~` alone is the home directory.
+
+        // A config entry is `SmartJoin(WorkingDir, ExpandPath(path))`.
+        let prompts = json!({
+            "initialize": "/abs/init.md",
+            "coder": "data/coder.md",
+            "title": "~/title.md",
+            "plan": "~",
+            "task": "~tester/task.md",
+            "summary": "data/$HOME/summary.md",
+        });
+        let config_path = |name: &str, home: Option<&Path>| {
+            prompt_file_path(None, Some(&prompts), name, working, home)
+        };
         assert_eq!(
-            resolve_prompt_file("~", working, Some(home)),
-            PathBuf::from("/home/tester")
+            config_path("initialize", Some(home)),
+            Some(PathBuf::from("/abs/init.md")),
+            "an anchored absolute config path is used as given"
         );
-        // `~user/…` is NOT expanded (`home.Long` only rewrites a leading `~`
-        // followed by a separator), so it stays relative and joins.
         assert_eq!(
-            resolve_prompt_file("~tester/init.md", working, Some(home)),
-            PathBuf::from("/workspace/project/~tester/init.md")
+            config_path("coder", Some(home)),
+            Some(PathBuf::from("/workspace/project/data/coder.md")),
+            "a relative config path joins onto the workspace"
         );
-        // No home directory: `~` stays literal, exactly as Go's
-        // `homedir == ""` short-circuit leaves it.
         assert_eq!(
-            resolve_prompt_file("~/init.md", working, None),
-            PathBuf::from("/workspace/project/~/init.md")
+            config_path("title", Some(home)),
+            Some(PathBuf::from("/home/tester/title.md")),
+            "`~/…` expands to the home directory"
         );
-        // A `$` that is not leading is literal: Go only resolves a leading one.
         assert_eq!(
-            resolve_prompt_file("data/$HOME/init.md", working, Some(home)),
-            PathBuf::from("/workspace/project/data/$HOME/init.md")
+            config_path("plan", Some(home)),
+            Some(PathBuf::from("/home/tester")),
+            "`~` alone is the home directory"
         );
+        assert_eq!(
+            config_path("task", Some(home)),
+            Some(PathBuf::from("/workspace/project/~tester/task.md")),
+            "`~user/…` is not expanded, so it stays relative and joins"
+        );
+        assert_eq!(
+            config_path("title", None),
+            Some(PathBuf::from("/workspace/project/~/title.md")),
+            "without a home directory `~` stays literal, as Go's `homedir == \"\"` does"
+        );
+        assert_eq!(
+            config_path("summary", Some(home)),
+            Some(PathBuf::from("/workspace/project/data/$HOME/summary.md")),
+            "a `$` that is not leading is literal: Go only resolves a leading one"
+        );
+        // Nothing configured: the built-in prompt.
+        assert_eq!(
+            prompt_file_path(None, None, "initialize", working, Some(home)),
+            None
+        );
+        assert_eq!(
+            prompt_file_path(None, Some(&json!({})), "initialize", working, Some(home)),
+            None
+        );
+    }
+
+    /// The create-time read: an unreadable configured prompt fails the create
+    /// with Go's wrapper chain, and an unconfigured snapshot reads nothing
+    /// (Go `app.InitCoderAgent` only runs for a configured config).
+    #[test]
+    fn create_validation_reads_every_configured_prompt_file() {
+        let root = std::env::temp_dir().join(format!(
+            "crush-sup-prompt-validate-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        let working = root.join("project");
+        std::fs::create_dir_all(&working).expect("project dir");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+
+        let configured = json!({
+            "providers": { "diff": { "name": "Diff", "type": "completions" } },
+            "options": { "prompts": { "initialize": "missing-init.md" } }
+        });
+        let args = proto::Workspace::default();
+        let err = validate_prompt_files(&args, &configured, &working, Some(&home))
+            .expect_err("the configured prompt file does not exist");
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "failed to create app workspace: failed to initialize coder agent: \
+                 reading initialize prompt: "
+            ),
+            "go's wrapper chain: {message}"
+        );
+        assert!(
+            message.contains(&working.join("missing-init.md").display().to_string()),
+            "the message names the resolved path: {message}"
+        );
+
+        // The same config with the file in place validates.
+        std::fs::write(
+            working.join("missing-init.md"),
+            "custom {{.Config.Options.InitializeAs}}\n",
+        )
+        .expect("write the prompt");
+        validate_prompt_files(&args, &configured, &working, Some(&home))
+            .expect("a readable prompt validates");
+
+        // An override is validated too, verbatim.
+        let mut with_override = proto::Workspace::default();
+        with_override
+            .prompts
+            .insert("title".to_string(), "relative-title.md".to_string());
+        let err = validate_prompt_files(&with_override, &configured, &working, Some(&home))
+            .expect_err("the override does not exist");
+        assert!(
+            err.to_string()
+                .contains("reading title prompt: relative-title.md"),
+            "an override is read verbatim: {err}"
+        );
+
+        // An unconfigured snapshot reads nothing at all (Go skips the agent).
+        let unconfigured = json!({ "options": { "prompts": { "initialize": "missing-init.md" } } });
+        validate_prompt_files(
+            &proto::Workspace::default(),
+            &unconfigured,
+            &working,
+            Some(&home),
+        )
+        .expect("an unconfigured config initializes no agent");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

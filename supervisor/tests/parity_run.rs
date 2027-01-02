@@ -1931,11 +1931,14 @@ const KNOWN_PROMPT_DIVERGENCES: &[(&str, &str)] = &[
     ),
     (
         "P-E1",
-        "When the configured initialize prompt file cannot be read both sides answer \
-         the same 500 envelope naming the same path, but the wording differs: Go \
-         renders the os.ReadFile path error (`open <path>: no such file or \
-         directory`), the supervisor its own io::Error (`<path> (No such file or \
-         directory (os error 2))`).",
+        "When the configured initialize prompt file cannot be read both sides fail \
+         the same operation with the same 500 envelope and the same wrapper chain \
+         naming the same path, but the wording after the path differs: Go renders \
+         the os.ReadFile error (`open <path>: no such file or directory`, `read \
+         <path>: is a directory`), the supervisor its own io::Error (`<path> (No \
+         such file or directory (os error 2))`). The divergence shows up both on \
+         the workspace create, where Go reads every prompt while building the \
+         agent, and on `GET /project/init-prompt`, which both sides read lazily.",
     ),
     (
         "F-Q2",
@@ -2502,33 +2505,65 @@ fn go_and_rust_title_requests_send_the_same_text_in_different_shapes() {
 
 // --- initialize error cases ----------------------------------------------
 //
-// The initialize prompt is *data*, but its resolution is behaviour: both
-// implementations read the configured file at request time, so what a client
-// gets for a missing, relative, unreadable or directory path has to match.
-// Every scenario below boots both real servers, creates a workspace whose
-// `prompts.initialize` override is the case under test, and compares the HTTP
-// answer, the persisted state and whether the provider was touched at all.
+// The initialize prompt is *data*, but resolving and reading it is behaviour:
+// both implementations read the configured file, and Go reads it **inside the
+// workspace create** (its eager `app.InitCoderAgent` builds the coordinator,
+// `internal/backend/backend.go:560` -> `internal/app/app.go:297` ->
+// `internal/agent/coordinator.go:265`), so an unreadable file fails the create
+// before a client can even ask for the prompt. Every scenario below boots both
+// real servers on isolated fixture roots and compares the actual HTTP answers,
+// the persisted state, and whether the provider was touched at all.
 
-/// One workspace created with an explicit `prompts` override, plus the loopback
-/// mock that proves nothing reached a provider.
+/// Go's wrapper chain around a prompt-file read failure at create time
+/// (`backend.go:561`, `app.go:298`, `prompts.go:56`).
+const INIT_CREATE_PREFIX: &str = "failed to create app workspace: failed to initialize coder \
+                                 agent: reading initialize prompt: ";
+
+/// One workspace created with an explicit `prompts` override (or none, when a
+/// scenario configures the prompt through the config file instead), plus the
+/// loopback mock that proves nothing reached a provider.
 struct PromptPathProbe {
     implementation: Implementation,
     workspace: String,
     project: PathBuf,
+    /// The fixture's `HOME`, which `isolate` hands both servers.
+    home: PathBuf,
+    /// The fixture's global config file, which `options.prompts` scenarios edit.
+    global_config: PathBuf,
     server: Server,
     mock: MockModel,
 }
 
 impl PromptPathProbe {
-    fn start(implementation: Implementation, root: &Path) -> PromptPathProbe {
+    /// Boots the fixture and the server. `config_prompts` is applied to the
+    /// global config **before** the server starts, so it goes through the same
+    /// load-time anchoring (`anchorPromptPaths`) a real config does.
+    fn start(
+        implementation: Implementation,
+        root: &Path,
+        config_prompts: Option<(&str, &str)>,
+    ) -> PromptPathProbe {
         let mock = MockModel::start();
         let fixture = Fixture::build_with_prefix(root, &mock.base_url(), "");
         let project = fixture.project();
+        let global_config = root.join("global-cfg").join("crush.json");
+        if let Some((name, value)) = config_prompts {
+            let text = std::fs::read_to_string(&global_config).expect("read the fixture config");
+            let mut parsed: Value = serde_json::from_str(&text).expect("parse the fixture config");
+            parsed["options"]["prompts"][name] = Value::String(value.to_string());
+            std::fs::write(
+                &global_config,
+                serde_json::to_string_pretty(&parsed).expect("encode the fixture config"),
+            )
+            .expect("write the fixture config");
+        }
         let server = Server::start(implementation, &fixture, &[]);
         PromptPathProbe {
             implementation,
             workspace: String::new(),
             project,
+            home: root.join("home"),
+            global_config,
             server,
             mock,
         }
@@ -2538,21 +2573,19 @@ impl PromptPathProbe {
         self.implementation.label()
     }
 
-    /// `POST /v1/workspaces` with `prompts` — Go's `proto.Workspace.Prompts`,
-    /// which lands in the runtime overrides and is resolved at read time (not
-    /// anchored at config-load time like `options.prompts`).
-    fn create(&mut self, prompts: Value) -> HttpResponse {
+    /// `POST /v1/workspaces`, optionally with Go's `proto.Workspace.Prompts`
+    /// override map. Records the workspace id when the create succeeded.
+    fn create(&mut self, prompts: Option<Value>) -> HttpResponse {
+        let mut body = json!({
+            "path": self.project.display().to_string(),
+            "client_id": CLIENT_A,
+        });
+        if let Some(prompts) = prompts {
+            body["prompts"] = prompts;
+        }
         let created = self
             .server
-            .call(
-                "POST",
-                "/v1/workspaces",
-                Some(json!({
-                    "path": self.project.display().to_string(),
-                    "client_id": CLIENT_A,
-                    "prompts": prompts,
-                })),
-            )
+            .call("POST", "/v1/workspaces", Some(body))
             .unwrap_or_else(|e| {
                 panic!(
                     "[{}] create workspace: {e}\n{}",
@@ -2590,7 +2623,10 @@ impl PromptPathProbe {
     }
 
     fn needs_init(&self) -> bool {
-        let response = self.get(&format!("/v1/workspaces/{}/project/needs-init", self.workspace));
+        let response = self.get(&format!(
+            "/v1/workspaces/{}/project/needs-init",
+            self.workspace
+        ));
         assert_eq!(
             response.status,
             200,
@@ -2615,83 +2651,28 @@ impl PromptPathProbe {
     }
 }
 
-/// What one implementation answered for one configured prompt path.
-struct InitPathRun {
-    label: &'static str,
-    /// The path string both sides were configured with.
-    configured: String,
-    status: u16,
-    content_type: String,
-    /// The rendered prompt, for the cases that resolve.
-    prompt: Option<String>,
-    /// The error envelope's `message`, for the cases that do not.
-    message: String,
-    needs_init_before: bool,
-    needs_init_after: bool,
-    provider_requests: usize,
-}
-
-/// Runs one configured prompt path against one implementation.
-fn run_init_path(
-    implementation: Implementation,
-    tag: &str,
-    configure: impl FnOnce(&Path) -> String,
-) -> InitPathRun {
-    let root = scratch_root(tag);
-    let mut probe = PromptPathProbe::start(implementation, &root);
-    let configured = configure(&probe.project);
-    let created = probe.create(json!({ "initialize": configured }));
+/// The prompt text out of a `200` init-prompt answer.
+fn init_prompt_text(case: &str, label: &str, response: &HttpResponse) -> String {
     assert_eq!(
-        created.status,
+        response.status,
         200,
-        "[{}] workspace create: {}",
-        probe.label(),
-        created.text()
+        "[{case}/{label}] init prompt: {}",
+        response.text()
     );
-
-    let needs_init_before = probe.needs_init();
-    let response = probe.init_prompt();
-    let needs_init_after = probe.needs_init();
-    let content_type = response.header("content-type").unwrap_or("").to_string();
-
-    let (prompt, message) = match response.status {
-        200 => (
-            Some(
-                response
-                    .json()
-                    .and_then(|body| body.get("prompt").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "[{}] init prompt carried no `prompt`: {}",
-                            probe.label(),
-                            response.text()
-                        )
-                    }),
-            ),
-            String::new(),
-        ),
-        _ => (
-            None,
-            prompt_file_error(tag, probe.label(), &response, response.status),
-        ),
-    };
-
-    InitPathRun {
-        label: probe.label(),
-        configured,
-        status: response.status,
-        content_type,
-        prompt,
-        message,
-        needs_init_before,
-        needs_init_after,
-        provider_requests: probe.provider_requests(),
-    }
+    response
+        .json()
+        .and_then(|body| body.get("prompt").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| {
+            panic!(
+                "[{case}/{label}] the answer carried no `prompt`: {}",
+                response.text()
+            )
+        })
 }
 
 /// The error envelope both implementations use for a prompt file they cannot
-/// read: the JSON content type and a body that is exactly `{"message": "…"}`.
-/// Returns the message so the caller can pin its wording against the register.
+/// read (a Go `proto.Error`, `{"message": …}`, with the JSON content type).
+/// Returns the message so a scenario can pin its wording against the register.
 fn prompt_file_error(case: &str, label: &str, response: &HttpResponse, status: u16) -> String {
     assert_eq!(
         response.status,
@@ -2728,238 +2709,270 @@ fn prompt_file_error(case: &str, label: &str, response: &HttpResponse, status: u
         .to_string()
 }
 
-/// The supervisor's read error, composed the way `workspace::initialize_prompt`
-/// formats it: `reading initialize prompt: <path> (<io error>)`.
-fn rust_read_error(path: &Path) -> String {
-    let detail = std::fs::read_to_string(path)
+/// The `io::Error` text a read of `path` produces on this machine, as the
+/// supervisor's messages embed it. Deriving it here keeps the per-side pins
+/// exact without hard-coding a platform's `strerror` wording.
+fn io_detail(path: &Path) -> String {
+    std::fs::read(path)
         .expect_err("the fixture path is unreadable")
-        .to_string();
-    format!("reading initialize prompt: {} ({detail})", path.display())
+        .to_string()
 }
 
-/// Scenario A, missing absolute path: both sides answer the same status with the
-/// same envelope at the same point, contact no provider, and persist nothing.
+/// Scenario A: a configured override that does not exist fails the workspace
+/// create on both sides, with the same status, shape, prefix and path — and no
+/// workspace, run or provider call behind it.
 #[test]
-fn initialize_prompt_with_a_missing_absolute_path_matches() {
+fn initialize_prompt_with_a_missing_absolute_path_fails_the_create_on_both_sides() {
     if !differential_enabled() {
         return;
     }
-    let go = run_init_path(Implementation::Go, "go-init-missing-abs", |project| {
-        project.join("no-such-init.md").display().to_string()
-    });
-    let rust = run_init_path(Implementation::Rust, "rust-init-missing-abs", |project| {
-        project.join("no-such-init.md").display().to_string()
-    });
-
-    for run in [&go, &rust] {
-        assert_eq!(
-            run.status, 500,
-            "[{}] a missing prompt file is a server error, not a silent built-in fallback \
-             (message: {})",
-            run.label, run.message
+    let mut messages = Vec::new();
+    for (implementation, tag) in [
+        (Implementation::Go, "go-init-missing-abs"),
+        (Implementation::Rust, "rust-init-missing-abs"),
+    ] {
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let missing = probe.project.join("no-such-init.md");
+        let created = probe.create(Some(json!({ "initialize": missing.display().to_string() })));
+        let message = prompt_file_error(tag, probe.label(), &created, 500);
+        assert!(
+            message.starts_with(INIT_CREATE_PREFIX),
+            "[{}] go's wrapper chain leads the message: {message:?}",
+            probe.label()
         );
         assert!(
-            run.prompt.is_none(),
-            "[{}] the error answer carries no prompt: {:?}",
-            run.label,
-            run.prompt
+            message.contains(&missing.display().to_string()),
+            "[{}] the message names the configured path: {message:?}",
+            probe.label()
         );
+        // A failed create registers nothing: no workspace, no provider call.
         assert!(
-            run.content_type.starts_with("application/json"),
-            "[{}] content type {:?}",
-            run.label,
-            run.content_type
-        );
-        // The route persists nothing and reaches no provider.
-        assert!(
-            run.needs_init_before,
-            "[{}] the fixture workspace starts uninitialized",
-            run.label
+            probe.workspace.is_empty(),
+            "[{}] a failed create must not register a workspace",
+            probe.label()
         );
         assert_eq!(
-            run.needs_init_after, run.needs_init_before,
-            "[{}] a failed prompt read must not change the initialization state",
-            run.label
-        );
-        assert_eq!(
-            run.provider_requests, 0,
+            probe.provider_requests(),
+            0,
             "[{}] resolving the prompt must not call a provider",
-            run.label
+            probe.label()
         );
+        messages.push((probe.label().to_string(), missing, message));
     }
 
-    // Every stable part of the message agrees: the prefix and the path. The two
-    // sides run in their own fixture roots, so each is pinned against the path
-    // it was actually configured with.
-    for run in [&go, &rust] {
-        assert!(
-            run.message.starts_with("reading initialize prompt: "),
-            "[{}] message prefix: {:?}",
-            run.label,
-            run.message
-        );
-        assert!(
-            run.message.contains(&run.configured),
-            "[{}] message names the resolved path: {:?}",
-            run.label,
-            run.message
-        );
-    }
-
-    // P-E1, pinned exactly: Go renders the `os.ReadFile` path error, the
-    // supervisor its own `io::Error`. Both are deterministic, so both are
-    // asserted instead of being normalized away.
+    let (go_label, go_path, go_message) = &messages[0];
+    let (rust_label, rust_path, rust_message) = &messages[1];
+    // P-E1, pinned exactly on both sides: the tails differ, everything before
+    // them agrees.
     assert_eq!(
-        go.message,
-        format!(
-            "reading initialize prompt: open {}: no such file or directory",
-            Path::new(&go.configured).display()
+        go_message,
+        &format!(
+            "{INIT_CREATE_PREFIX}open {}: no such file or directory",
+            go_path.display()
         ),
-        "P-E1: go's message for a missing file"
+        "[{go_label}] P-E1: go renders its os.ReadFile path error"
     );
     assert_eq!(
-        rust.message,
-        rust_read_error(Path::new(&rust.configured)),
-        "P-E1: the supervisor's message for a missing file"
+        rust_message,
+        &format!(
+            "{INIT_CREATE_PREFIX}{} ({})",
+            rust_path.display(),
+            io_detail(rust_path)
+        ),
+        "[{rust_label}] P-E1: the supervisor renders its io::Error"
     );
     assert_ne!(
-        go.message, rust.message,
+        go_message, rust_message,
         "P-E1 no longer describes reality: the two sides agree on the wording now, so the \
          register entry and this pin must be removed"
     );
 }
 
-/// Scenario B, relative path: Go joins it onto the workspace working directory
-/// (`SmartJoin(store.WorkingDir(), …)`), not onto the server's process
-/// directory, and the supervisor must resolve it the same way.
+/// Scenario B: an override path is used **verbatim** (Go's `promptPath` returns
+/// `store.Overrides().Prompts[name]` untouched), so a relative one is not
+/// joined onto the workspace on either side.
 #[test]
-fn initialize_prompt_resolves_a_relative_path_against_the_workspace() {
+fn initialize_prompt_uses_an_override_path_verbatim() {
     if !differential_enabled() {
         return;
     }
     const RELATIVE: &str = "relative-init.md";
-    const CONTENT: &str = "Relative override: write {{.Config.Options.InitializeAs}} now.\n";
-
-    // The same relative string on both sides, with the file written into each
-    // fixture's own project directory *after* the workspace exists, so only
-    // resolution (not creation order) can make it visible.
-    let mut runs = Vec::new();
+    let mut messages = Vec::new();
     for (implementation, tag) in [
-        (Implementation::Go, "go-init-relative"),
-        (Implementation::Rust, "rust-init-relative"),
+        (Implementation::Go, "go-init-verbatim"),
+        (Implementation::Rust, "rust-init-verbatim"),
     ] {
-        let root = scratch_root(tag);
-        let mut probe = PromptPathProbe::start(implementation, &root);
-        let created = probe.create(json!({ "initialize": RELATIVE }));
-        assert_eq!(
-            created.status,
-            200,
-            "[{}] workspace create: {}",
-            probe.label(),
-            created.text()
-        );
-
-        // Before the file exists the read must fail on both sides (this is the
-        // same resolution, so the failure names the joined path).
-        let missing = probe.init_prompt();
-        let missing_message = prompt_file_error(tag, probe.label(), &missing, 500);
-        let joined = probe.project.join(RELATIVE);
-        let expected_missing = match implementation {
-            Implementation::Go => format!(
-                "reading initialize prompt: open {}: no such file or directory",
-                joined.display()
-            ),
-            Implementation::Rust => rust_read_error(&joined),
-        };
-        assert_eq!(
-            missing_message,
-            expected_missing,
-            "[{}] the failure names the workspace-joined path ({joined:?}); P-E1 wording, \
-             asserted exactly per side",
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let created = probe.create(Some(json!({ "initialize": RELATIVE })));
+        let message = prompt_file_error(tag, probe.label(), &created, 500);
+        assert!(
+            message.contains(&format!("reading initialize prompt: {RELATIVE}")),
+            "[{}] the override is named verbatim: {message:?}",
             probe.label()
         );
-        // Nothing ran, nothing persisted.
+        assert!(
+            !message.contains(&probe.project.display().to_string()),
+            "[{}] an override is not joined onto the workspace: {message:?}",
+            probe.label()
+        );
         assert_eq!(
             probe.provider_requests(),
             0,
             "[{}] no provider call",
             probe.label()
         );
-
-        std::fs::write(&joined, CONTENT).expect("write the relative initialize prompt");
-        let response = probe.init_prompt();
-        assert_eq!(
-            response.status,
-            200,
-            "[{}] a relative path resolves against the workspace: {}",
-            probe.label(),
-            response.text()
-        );
-        let prompt = response
-            .json()
-            .and_then(|body| body.get("prompt").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_default();
-        runs.push((probe.label(), prompt));
+        messages.push((probe.label().to_string(), message));
     }
-
+    let (go_label, go_message) = &messages[0];
+    let (rust_label, rust_message) = &messages[1];
     assert_eq!(
-        runs[0].1, runs[1].1,
-        "the rendered relative-override prompt is byte-identical"
+        go_message,
+        &format!("{INIT_CREATE_PREFIX}open {RELATIVE}: no such file or directory"),
+        "[{go_label}] P-E1: go's verbatim override failure"
     );
     assert_eq!(
-        runs[0].1.trim_end(),
-        "Relative override: write AGENTS.md now.",
-        "the relative override was rendered, not the built-in prompt"
+        rust_message,
+        &format!(
+            "{INIT_CREATE_PREFIX}{RELATIVE} ({})",
+            io_detail(Path::new(RELATIVE))
+        ),
+        "[{rust_label}] P-E1: the supervisor's verbatim override failure"
     );
 }
 
-/// Scenario C, a directory where a file is expected: a deterministic
-/// unreadable path (no permission games, no uid assumptions).
+/// Scenario C: a config `options.prompts.initialize` entry is the *other*
+/// source, and Go resolves it as `SmartJoin(WorkingDir, ExpandPath(path))`
+/// (`internal/agent/prompts.go:65-74`). Two cases, both of which must end in
+/// the same rendered prompt on both sides:
+///
+/// - `$HOME/…`, left un-anchored by the loader and expanded at read time;
+/// - a relative path, anchored to the config file's own directory by the
+///   loader (`anchorPromptPaths`) before either side reads it.
 #[test]
-fn initialize_prompt_pointing_at_a_directory_matches() {
+fn initialize_prompt_resolves_config_paths_like_go() {
     if !differential_enabled() {
         return;
     }
-    let go = run_init_path(Implementation::Go, "go-init-directory", |project| {
-        project.display().to_string()
-    });
-    let rust = run_init_path(Implementation::Rust, "rust-init-directory", |project| {
-        project.display().to_string()
-    });
+    const CONTENT: &str = "Config override: write {{.Config.Options.InitializeAs}}.\n";
 
-    for run in [&go, &rust] {
+    // Case 1: `$HOME/home-init.md`, expanded at read time.
+    let mut home_prompts = Vec::new();
+    for (implementation, tag) in [
+        (Implementation::Go, "go-init-home"),
+        (Implementation::Rust, "rust-init-home"),
+    ] {
+        let root = scratch_root(tag);
+        let mut probe =
+            PromptPathProbe::start(implementation, &root, Some(("initialize", "$HOME/home-init.md")));
+        std::fs::write(probe.home.join("home-init.md"), CONTENT).expect("write the $HOME prompt");
+        let created = probe.create(None);
         assert_eq!(
-            run.status, 500,
-            "[{}] a directory is not a prompt file (message: {})",
-            run.label, run.message
+            created.status,
+            200,
+            "[{}] create with a `$HOME` prompt: {}",
+            probe.label(),
+            created.text()
         );
-        assert_eq!(
-            run.provider_requests, 0,
-            "[{}] no provider call",
-            run.label
-        );
-        assert_eq!(
-            run.needs_init_after, run.needs_init_before,
-            "[{}] the state is unchanged",
-            run.label
-        );
+        let prompt = init_prompt_text(tag, probe.label(), &probe.init_prompt());
+        home_prompts.push((probe.label(), prompt, probe.provider_requests()));
     }
-
-    // P-E1 again, with the second reason Go can produce for this route: Go's
-    // `os.ReadFile` opens the directory and fails on the read, so its op is
-    // `read`, not `open`.
     assert_eq!(
-        go.message,
-        format!(
-            "reading initialize prompt: read {}: is a directory",
-            Path::new(&go.configured).display()
-        ),
-        "P-E1: go's message for a directory"
+        home_prompts[0].1, home_prompts[1].1,
+        "the `$HOME` override renders byte-identically"
     );
     assert_eq!(
-        rust.message,
-        rust_read_error(Path::new(&rust.configured)),
-        "P-E1: the supervisor's message for a directory"
+        home_prompts[0].1.trim_end(),
+        "Config override: write AGENTS.md.",
+        "the `$HOME` override was rendered, not the built-in prompt"
+    );
+    for (label, _, requests) in &home_prompts {
+        assert_eq!(*requests, 0, "[{label}] resolving the prompt calls no provider");
+    }
+
+    // Case 2: a relative config path, anchored to the config file's directory
+    // by both loaders (`anchorPromptPaths`) and read from there.
+    let mut anchored = Vec::new();
+    for (implementation, tag) in [
+        (Implementation::Go, "go-init-anchored"),
+        (Implementation::Rust, "rust-init-anchored"),
+    ] {
+        let root = scratch_root(tag);
+        let mut probe = PromptPathProbe::start(
+            implementation,
+            &root,
+            Some(("initialize", "anchored-init.md")),
+        );
+        let written = probe
+            .global_config
+            .parent()
+            .expect("global config dir")
+            .join("anchored-init.md");
+        std::fs::write(&written, CONTENT).expect("write the anchored prompt");
+        let created = probe.create(None);
+        assert_eq!(
+            created.status,
+            200,
+            "[{}] create with a relative config prompt: {}",
+            probe.label(),
+            created.text()
+        );
+        let prompt = init_prompt_text(tag, probe.label(), &probe.init_prompt());
+        anchored.push((probe.label(), prompt));
+    }
+    assert_eq!(
+        anchored[0].1, anchored[1].1,
+        "the anchored relative config path renders byte-identically"
+    );
+    assert_eq!(
+        anchored[0].1.trim_end(),
+        "Config override: write AGENTS.md.",
+        "the anchored relative config path was read, not the built-in prompt"
+    );
+}
+
+/// Scenario C, a directory where a file is expected: a deterministic unreadable
+/// path, and the second shape Go's `os.ReadFile` reports (`read`, not `open`).
+#[test]
+fn initialize_prompt_pointing_at_a_directory_fails_the_create_on_both_sides() {
+    if !differential_enabled() {
+        return;
+    }
+    let mut messages = Vec::new();
+    for (implementation, tag) in [
+        (Implementation::Go, "go-init-directory"),
+        (Implementation::Rust, "rust-init-directory"),
+    ] {
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let directory = probe.project.display().to_string();
+        let created = probe.create(Some(json!({ "initialize": directory })));
+        let message = prompt_file_error(tag, probe.label(), &created, 500);
+        assert!(
+            message.starts_with(INIT_CREATE_PREFIX),
+            "[{}] wrapper chain: {message:?}",
+            probe.label()
+        );
+        assert_eq!(
+            probe.provider_requests(),
+            0,
+            "[{}] no provider call",
+            probe.label()
+        );
+        messages.push((probe.label().to_string(), directory, message));
+    }
+    let (go_label, go_dir, go_message) = &messages[0];
+    let (rust_label, rust_dir, rust_message) = &messages[1];
+    assert_eq!(
+        go_message,
+        &format!("{INIT_CREATE_PREFIX}read {go_dir}: is a directory"),
+        "[{go_label}] P-E1: go reports a directory read"
+    );
+    assert_eq!(
+        rust_message,
+        &format!(
+            "{INIT_CREATE_PREFIX}{rust_dir} ({})",
+            io_detail(Path::new(rust_dir))
+        ),
+        "[{rust_label}] P-E1: the supervisor reports a directory read"
     );
 }
 
@@ -2975,7 +2988,6 @@ fn initialize_prompt_with_an_unreadable_file_agrees_on_both_sides() {
     if !differential_enabled() {
         return;
     }
-    const FIXTURE: &str = "restricted-init.md";
     const CONTENT: &str = "Restricted override: write {{.Config.Options.InitializeAs}}.\n";
 
     let mut runs = Vec::new();
@@ -2983,46 +2995,42 @@ fn initialize_prompt_with_an_unreadable_file_agrees_on_both_sides() {
         (Implementation::Go, "go-init-unreadable"),
         (Implementation::Rust, "rust-init-unreadable"),
     ] {
-        let root = scratch_root(tag);
-        let mut probe = PromptPathProbe::start(implementation, &root);
-        let path = probe.project.join(FIXTURE);
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let path = probe.project.join("restricted-init.md");
         std::fs::write(&path, CONTENT).expect("write the restricted prompt");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
             .expect("restrict the prompt file");
 
-        let created = probe.create(json!({ "initialize": FIXTURE }));
-        assert_eq!(
-            created.status,
-            200,
-            "[{}] workspace create: {}",
-            probe.label(),
-            created.text()
-        );
-        let response = probe.init_prompt();
+        let created = probe.create(Some(json!({ "initialize": path.display().to_string() })));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("restore the prompt file permissions");
-
-        let (status, prompt, message) = match response.status {
-            200 => (
-                200,
-                response
-                    .json()
-                    .and_then(|body| body.get("prompt").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default(),
-                String::new(),
-            ),
-            _ => (
-                response.status,
-                String::new(),
-                prompt_file_error(tag, probe.label(), &response, response.status),
-            ),
-        };
         assert_eq!(
             probe.provider_requests(),
             0,
             "[{}] no provider call",
             probe.label()
         );
+
+        let (status, prompt, message) = match created.status {
+            200 => (
+                200,
+                init_prompt_text(tag, probe.label(), &probe.init_prompt()),
+                String::new(),
+            ),
+            status => {
+                assert!(
+                    status >= 500,
+                    "[{}] an unreadable prompt must fail loudly, got {status}: {}",
+                    probe.label(),
+                    created.text()
+                );
+                (
+                    status,
+                    String::new(),
+                    prompt_file_error(tag, probe.label(), &created, status),
+                )
+            }
+        };
         runs.push((probe.label().to_string(), status, prompt, message));
     }
 
@@ -3030,12 +3038,11 @@ fn initialize_prompt_with_an_unreadable_file_agrees_on_both_sides() {
     let (rust_label, rust_status, rust_prompt, rust_message) = &runs[1];
     assert_eq!(
         go_status, rust_status,
-        "[{go_label} vs {rust_label}] an unreadable prompt file must fail the same way on both \
-         sides (go: {go_message:?}, rust: {rust_message:?})"
+        "[{go_label} vs {rust_label}] an unreadable prompt file must agree on both sides \
+         (go: {go_message:?}, rust: {rust_message:?})"
     );
     if *go_status == 200 {
-        // Running with enough privilege to read the file: both must hand back
-        // the same rendered text.
+        // Enough privilege to read the file: both hand back the same text.
         assert_eq!(
             go_prompt, rust_prompt,
             "when both sides can read the file the prompt is byte-identical"
@@ -3046,25 +3053,23 @@ fn initialize_prompt_with_an_unreadable_file_agrees_on_both_sides() {
             "the restricted override was rendered"
         );
     } else {
-        // Running without: both must answer the registered error envelope.
         assert!(
-            go_message.starts_with("reading initialize prompt: ")
-                && rust_message.starts_with("reading initialize prompt: "),
-            "both sides answer the prompt-file error prefix (go: {go_message:?}, \
+            go_message.starts_with(INIT_CREATE_PREFIX)
+                && rust_message.starts_with(INIT_CREATE_PREFIX),
+            "both sides answer the prompt-file wrapper chain (go: {go_message:?}, \
              rust: {rust_message:?})"
         );
     }
 }
 
-/// Scenario D, recovery: after a failed read, creating the file it pointed at
-/// makes the same workspace answer with the prompt, and the initialization then
-/// completes end to end (dispatch accepted, flag written, needs-init false).
+/// Scenario D, recovery: a failed create leaves nothing behind, the corrected
+/// create succeeds, and the initialization then completes end to end — prompt,
+/// dispatch, flag, needs-init.
 #[test]
-fn initialize_prompt_recovers_after_a_failed_read() {
+fn initialize_prompt_recovers_after_a_failed_create() {
     if !differential_enabled() {
         return;
     }
-    const RELATIVE: &str = "recovered-init.md";
     const CONTENT: &str = "Recovered override: write {{.Config.Options.InitializeAs}}.\n";
 
     let mut prompts = Vec::new();
@@ -3073,49 +3078,39 @@ fn initialize_prompt_recovers_after_a_failed_read() {
         (Implementation::Go, "go-init-recovery"),
         (Implementation::Rust, "rust-init-recovery"),
     ] {
-        let root = scratch_root(tag);
-        let mut probe = PromptPathProbe::start(implementation, &root);
-        let created = probe.create(json!({ "initialize": RELATIVE }));
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let path = probe.project.join("recovered-init.md");
+        let configured = path.display().to_string();
+
+        // 1. The create fails while the file is missing, and registers nothing.
+        let failed = probe.create(Some(json!({ "initialize": configured })));
+        prompt_file_error(tag, probe.label(), &failed, 500);
+        assert!(
+            probe.workspace.is_empty(),
+            "[{}] a failed create registers no workspace",
+            probe.label()
+        );
+
+        // 2. The file appears; the same create now succeeds.
+        std::fs::write(&path, CONTENT).expect("write the recovered prompt");
+        let created = probe.create(Some(json!({ "initialize": configured })));
         assert_eq!(
             created.status,
             200,
-            "[{}] workspace create: {}",
+            "[{}] the corrected create succeeds: {}",
             probe.label(),
             created.text()
         );
         assert!(
             probe.needs_init(),
-            "[{}] the workspace starts uninitialized",
+            "[{}] the new workspace starts uninitialized",
             probe.label()
         );
 
-        // 1. The read fails, and nothing is left behind.
-        let failed = probe.init_prompt();
-        prompt_file_error(tag, probe.label(), &failed, 500);
-        assert!(
-            probe.needs_init(),
-            "[{}] a failed read must not mark the project initialized",
-            probe.label()
-        );
-
-        // 2. The file appears; the same workspace now answers with it.
-        let path = probe.project.join(RELATIVE);
-        std::fs::write(&path, CONTENT).expect("write the recovered prompt");
-        let recovered = probe.init_prompt();
-        assert_eq!(
-            recovered.status,
-            200,
-            "[{}] the same workspace recovers once the file exists: {}",
-            probe.label(),
-            recovered.text()
-        );
-        let prompt = recovered
-            .json()
-            .and_then(|body| body.get("prompt").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_default();
+        // 3. The prompt is served, and it is a real run.
+        let prompt = init_prompt_text(tag, probe.label(), &probe.init_prompt());
         prompts.push((probe.label(), prompt.clone()));
 
-        // 3. The recovered prompt is a real run: the client dispatches it.
         let session = probe
             .server
             .call(
@@ -3208,9 +3203,8 @@ fn initialize_prompt_recovers_after_a_failed_read() {
             probe.label(),
             marked.text()
         );
-        let after = probe.needs_init();
         assert!(
-            !after,
+            !probe.needs_init(),
             "[{}] the flag file the route writes is what needs-init reads",
             probe.label()
         );
@@ -3229,6 +3223,106 @@ fn initialize_prompt_recovers_after_a_failed_read() {
     assert_eq!(states, ["go", "rust"], "both sides completed the transition");
 }
 
+/// The prompt is read *lazily* on both sides: Go's create-time read only builds
+/// the agent, while `GET /project/init-prompt` re-reads the file
+/// (`initializePrompt` -> `agent.InitializePrompt` -> `loadPrompt` ->
+/// `promptText`). A file deleted after the create therefore fails the request
+/// with the same envelope and wrapper chain on both sides, and writing it back
+/// recovers the same workspace without another create.
+#[test]
+fn initialize_prompt_fails_the_request_when_the_file_disappears_after_create() {
+    if !differential_enabled() {
+        return;
+    }
+    const CONTENT: &str = "Late override: write {{.Config.Options.InitializeAs}}.\n";
+
+    let mut messages = Vec::new();
+    let mut recovered = Vec::new();
+    for (implementation, tag) in [
+        (Implementation::Go, "go-init-vanished"),
+        (Implementation::Rust, "rust-init-vanished"),
+    ] {
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let path = probe.project.join("vanishing-init.md");
+        std::fs::write(&path, CONTENT).expect("write the prompt");
+        let configured = path.display().to_string();
+        let created = probe.create(Some(json!({ "initialize": configured })));
+        assert_eq!(
+            created.status,
+            200,
+            "[{}] create with a readable prompt: {}",
+            probe.label(),
+            created.text()
+        );
+        assert_eq!(
+            init_prompt_text(tag, probe.label(), &probe.init_prompt()).trim_end(),
+            "Late override: write AGENTS.md.",
+            "[{}] the override is served while it exists",
+            probe.label()
+        );
+
+        // The file goes away: the request now fails, and says so the way each
+        // side words a read error (P-E1).
+        std::fs::remove_file(&path).expect("remove the prompt");
+        let missing = probe.init_prompt();
+        let message = prompt_file_error(tag, probe.label(), &missing, 500);
+        assert!(
+            message.starts_with("reading initialize prompt: "),
+            "[{}] the request-time read is not wrapped in the create chain: {message:?}",
+            probe.label()
+        );
+        assert!(
+            !message.contains("failed to create app workspace"),
+            "[{}] the create already succeeded: {message:?}",
+            probe.label()
+        );
+        assert_eq!(
+            probe.provider_requests(),
+            0,
+            "[{}] a failed prompt read calls no provider",
+            probe.label()
+        );
+        assert!(
+            probe.needs_init(),
+            "[{}] a failed prompt read leaves the workspace uninitialized",
+            probe.label()
+        );
+        messages.push((probe.label().to_string(), configured, message));
+
+        // Writing it back recovers the same workspace, no new create.
+        std::fs::write(&path, CONTENT).expect("restore the prompt");
+        recovered.push((
+            probe.label(),
+            init_prompt_text(tag, probe.label(), &probe.init_prompt()),
+        ));
+    }
+
+    let (go_label, go_path, go_message) = &messages[0];
+    let (rust_label, rust_path, rust_message) = &messages[1];
+    assert_eq!(
+        go_message,
+        &format!("reading initialize prompt: open {go_path}: no such file or directory"),
+        "[{go_label}] P-E1 at request time: go's os.ReadFile error"
+    );
+    assert_eq!(
+        rust_message,
+        &format!(
+            "reading initialize prompt: {rust_path} ({})",
+            io_detail(Path::new(rust_path))
+        ),
+        "[{rust_label}] P-E1 at request time: the supervisor's io::Error"
+    );
+    assert_eq!(
+        recovered[0].1, recovered[1].1,
+        "the recovered prompt is byte-identical on both sides"
+    );
+    assert_eq!(
+        recovered[0].1.trim_end(),
+        "Late override: write AGENTS.md.",
+        "the same workspace recovered without a new create"
+    );
+}
+
 /// Scenario C, invalid configuration: an unknown name in the create-time
 /// `prompts` map. Registered as `F-Q2` — Go rejects the create, the supervisor
 /// accepts it and ignores the unknown key — so the pin fails if either side
@@ -3243,9 +3337,8 @@ fn workspace_create_with_an_unknown_prompt_name_is_registered_as_a_divergence() 
         (Implementation::Go, "go-init-unknown-name"),
         (Implementation::Rust, "rust-init-unknown-name"),
     ] {
-        let root = scratch_root(tag);
-        let mut probe = PromptPathProbe::start(implementation, &root);
-        let created = probe.create(json!({ "bogus": "/nowhere.md" }));
+        let mut probe = PromptPathProbe::start(implementation, &scratch_root(tag), None);
+        let created = probe.create(Some(json!({ "bogus": "/nowhere.md" })));
         responses.push((probe.label().to_string(), created));
     }
     let (go_label, go) = &responses[0];

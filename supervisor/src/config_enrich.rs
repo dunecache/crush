@@ -295,7 +295,7 @@ fn providers_obj(value: &Value) -> Option<&Map<String, Value>> {
     value.get("providers").and_then(Value::as_object)
 }
 
-fn is_configured(value: &Value) -> bool {
+pub(crate) fn is_configured(value: &Value) -> bool {
     // Go `IsConfigured` = any enabled (non-disabled) provider.
     providers_obj(value).is_some_and(|providers| {
         providers.values().any(|entry| {
