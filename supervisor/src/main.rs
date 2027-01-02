@@ -1,5 +1,11 @@
 mod cli;
 mod server;
+// `server` is compiled into both crate roots (the library and this binary),
+// so the test-only environment lock has to exist in both for
+// `crate::test_env` to resolve in each. The two are separate processes, so
+// they are separate locks by construction.
+#[cfg(test)]
+mod test_env;
 
 use std::process::ExitCode;
 

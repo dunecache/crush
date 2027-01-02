@@ -33,6 +33,10 @@ pub(crate) async fn lock_path_env() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// Takes the path-environment lock from a plain `#[test]` function, which has
 /// no runtime to await on.
+///
+/// `dead_code`: this module is compiled into both crate roots (`server` is
+/// part of the binary too), and only the library's tests need this form.
+#[allow(dead_code)]
 pub(crate) fn blocking_lock_path_env() -> tokio::sync::MutexGuard<'static, ()> {
     PATH_ENV.blocking_lock()
 }
