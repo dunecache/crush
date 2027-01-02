@@ -4423,7 +4423,18 @@ mod tests {
                 &serde_json::json!({"provider": "pinned", "model": "choice"}),
             )
             .expect("pin model");
-        std::fs::write(&cfg, r#"{"marker":"v2"}"#).expect("edit v2");
+        // Write atomically (stage + rename). `fs::write` truncates first, and a
+        // watcher tick that samples the resulting 0-byte window legitimately
+        // reloads an *empty* config: the loader skips empty files
+        // (`config_file.rs`, matching Go `config/load.go`), so the reload
+        // succeeds and installs `{}`. That is a real transient state, not a
+        // last-good violation, and only an atomic write keeps it unobservable.
+        fn write_atomic(path: &std::path::Path, body: &str) {
+            let staged = path.with_extension("json.staged");
+            std::fs::write(&staged, body).expect("stage config");
+            std::fs::rename(&staged, path).expect("commit config");
+        }
+        write_atomic(&cfg, r#"{"marker":"v2"}"#);
         assert_eq!(
             wait_marker(&registry, &ws_id, "v2").await.as_deref(),
             Some("v2"),
@@ -4448,7 +4459,7 @@ mod tests {
             .config_watch_attempts(&ws_id)
             .expect("watch attempts");
         let before = attempts.load(std::sync::atomic::Ordering::SeqCst);
-        std::fs::write(&cfg, "{broken").expect("break config");
+        write_atomic(&cfg, "{broken");
         let mut observed = before;
         for _ in 0..2000 {
             observed = attempts.load(std::sync::atomic::Ordering::SeqCst);
