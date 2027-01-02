@@ -14383,7 +14383,7 @@ mod tests {
     /// which meant the same request produced one run on Rust and a re-driven
     /// one on Go (ledger RUN-6).
     #[tokio::test]
-    async fn auto_continue_re_drives_a_non_interactive_run_like_go() {
+    async fn auto_continue_headless_tool_narration_nudges_like_go() {
         let provider = StepProvider::new(
             vec![
                 vec![shell_tool_call("c1"), ProviderPart::finish("tool_use")],
@@ -14404,7 +14404,7 @@ mod tests {
             ],
             false,
         );
-        let h = harness("autocontinue-noninteractive", provider.clone());
+        let h = harness("autocontinue-headless", provider.clone());
         h.supervisor.set_interactive(false);
         let supervisor = h
             .supervisor
@@ -14543,36 +14543,28 @@ mod tests {
         assert_eq!(order, ["run-b", "run-a"]);
     }
 
+    /// A one-step reply to a fresh question is a genuine answer, so neither
+    /// implementation re-drives it (Go's `turnHadToolCalls` is false and the
+    /// prompt is not a continuation).
     #[tokio::test]
-    async fn auto_continue_headless_and_fresh_answers_do_not_nudge() {
-        for (tag, interactive, prompt, with_tool) in [
-            ("headless", false, "fix it", true),
-            ("fresh", true, "what is 2+2", false),
-        ] {
-            let mut script = Vec::new();
-            if with_tool {
-                script.push(vec![
-                    shell_tool_call("c1"),
-                    ProviderPart::finish("tool_use"),
-                ]);
-            }
-            script.push(vec![text("4"), ProviderPart::finish("end_turn")]);
-            let provider = StepProvider::new(script, false);
-            let h = harness(tag, provider.clone());
-            let supervisor = h
-                .supervisor
-                .clone()
-                .with_auto_continue(true)
-                .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
-            supervisor.set_interactive(interactive);
-            seed_session(&h, "s1");
-            let rc = supervisor
-                .run(&supervisor.workspace_token(), "s1", prompt, "run-no-nudge")
-                .await
-                .expect("terminal");
-            assert_eq!(rc.text, "4", "{rc:?}");
-            assert_eq!(provider.call_count(), if with_tool { 2 } else { 1 });
-        }
+    async fn auto_continue_fresh_answers_do_not_nudge() {
+        let provider = StepProvider::new(
+            vec![vec![text("4"), ProviderPart::finish("end_turn")]],
+            false,
+        );
+        let h = harness("fresh-no-nudge", provider.clone());
+        let supervisor = h
+            .supervisor
+            .clone()
+            .with_auto_continue(true)
+            .with_tool_dispatcher(Arc::new(RecordingDispatcher::default()));
+        seed_session(&h, "s1");
+        let rc = supervisor
+            .run(&supervisor.workspace_token(), "s1", "what is 2+2", "run-no-nudge")
+            .await
+            .expect("terminal");
+        assert_eq!(rc.text, "4", "{rc:?}");
+        assert_eq!(provider.call_count(), 1, "a fresh answer is not re-driven");
     }
 
     #[tokio::test]
