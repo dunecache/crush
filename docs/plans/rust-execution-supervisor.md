@@ -4313,19 +4313,44 @@ Covered by CI (`53348221188`, step 15):
 | configured context file (`docs/LLMs.md`) | same, with the configured name in place of the default |
 | custom override prompt (`options.prompts.initialize`) | same; the marker is derived from the captured prompt, so a custom template is compared on its own text |
 
-Remaining for this sequence:
+The title pins added in `2f9eb43` are green on CI too: run `53349806201`
+(supervisor, head `c1b7879`) is 16/16 steps green — `Cargo test` (step 5),
+`Cargo clippy` (step 6) and the run-stream differential (step 15) included, and
+`build` `53349806017`, `lint` `53349806074`, `security` `53349806021` agree.
+So `P-D2` is now pinned by a *real* capture of both title requests, not by
+inspection: the supervisor's folded text matches Go's captured title prompt
+byte for byte, while the shape differs exactly as registered.
 
-1. persistence: the `init` flag file exists after `POST /project/init` on both
-   sides, and `ProjectNeedsInitialization` answers identically before and after;
-2. a workspace whose config is empty versus populated (the prompt itself cannot
-   change — the *run* must still agree);
-3. a working directory different from the workspace root (again: the prompt
-   cannot change; the run must agree);
-4. error cases: a `prompts.initialize` path that does not exist, a directory
-   that is empty, and an unreadable/oversized override file;
-5. skills/MCP present — these cannot reach the initialize prompt (Q3.1), so the
-   scenario exists to prove the *absence* of an effect on the run, not to
-   invent one.
+Remaining for this sequence, corrected against what the suites already execute:
+
+1. **persistence — already differentially covered, no new test needed.** The
+   HTTP differential (`supervisor/tests/parity_http.rs:1044-1047`,
+   `differential_http_parity`, CI step 13) runs
+   `GET /project/needs-init` → `GET /project/init-prompt` →
+   `POST /project/init` → `GET /project/needs-init` again and compares every
+   body field by field, so the flag file both sides create there is what turns
+   `needs-init` false. Green at `c1b7879`.
+2. **empty/populated config, skills/MCP present, a different working
+   directory — cannot differentiate the initialize *prompt*.** Q3.1 traced that
+   the template has exactly one dynamic field; these inputs reach the *run*
+   (scaffold, tools), which is P-D1 and therefore Sequence 4 work. A test here
+   would either prove nothing or pin the supervisor's folded scaffold as if it
+   were parity. Deferred with that reason rather than silently dropped.
+3. **error cases — traced, not yet differentialled.** Both sides fail a
+   configured-but-unreadable override instead of falling back to the built-in:
+   `workspace::initialize_prompt` (`workspace.rs:3645-3649`) reads it with
+   `std::fs::read_to_string` and maps the failure to `RegistryError::Io`
+   ("reading initialize prompt: …"), and Go's `promptText`
+   (`internal/agent/prompts.go:45-59`) reads with `os.ReadFile` and returns
+   `reading <name> prompt: <err>` up through
+   `handleGetWorkspaceProjectInitPrompt` (`internal/server/config.go:157`).
+   What is *not* verified is the status and error-body shape each answers, and
+   the path resolution Go applies before reading (`promptPath` →
+   `prompt.ExpandPath` + `SmartJoin` with the working directory,
+   `prompts.go:65-74`), which the supervisor's override path does not visibly
+   reproduce. Those are the next differential assertions. (No size cap is
+   involved: `read_bounded_prompt`, `supervisor.rs:9951`, belongs to
+   `prompt_template`, not to this path.)
 
 ### Q3.4 Divergence register: `F-Q1` (title), `P-D2` (title shape)
 
@@ -4369,7 +4394,10 @@ registered divergence (P-D2).
 
 ### Q3.6 Exact next task
 
-Finish the Sequence 3 scenario matrix above (persistence, empty/populated
-config, differing working directory, error cases, skills/MCP absence), then
-close the sequence with its report; Sequence 4 starts with the title/summary
-system channel that closes P-D2.
+Add the initialize error-case scenario: configure `options.prompts.initialize`
+to a path that does not exist, call `GET .../project/init-prompt` on both
+implementations, and compare the status and the error body (and, with a
+relative path, whether Go's `SmartJoin` resolution and the supervisor agree).
+Then close the sequence with its report. Sequence 4 starts with the
+title/summary system channel that closes `P-D2`, followed by the scaffold that
+closes `P-D1`.
