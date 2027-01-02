@@ -1,4 +1,5 @@
-//! Process-wide locking for tests that mutate environment variables.
+//! A process-wide, thread-reentrant lock for tests that mutate environment
+//! variables.
 //!
 //! The environment is process state, and `cargo test` runs a binary's tests
 //! concurrently. Several tests here need a temporary `HOME`/`XDG_*`/
@@ -22,23 +23,83 @@
 //! feature flag are read back only by the test that set them, and tests that
 //! do need determinism there pass their values through the workspace `env`
 //! list or the config file instead of the process environment.
+//!
+//! # Why it is not a plain mutex
+//!
+//! Unifying the module-local mutexes means one test can reach the lock twice:
+//! `resolve_provider_kind_matrix_covers_every_kind` isolates the Azure, Vertex
+//! and Bedrock environments through three helpers, which used to be three
+//! different mutexes. A plain mutex would deadlock there, so the lock is
+//! re-entrant *per thread*: a second acquisition on the holding thread bumps a
+//! depth counter instead of waiting. Tests are expected to take it once at the
+//! top; the re-entrancy exists so the helpers can stay composable.
 
-/// Held by any test that rewrites a path-resolving environment key.
-pub(crate) static PATH_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
-/// Takes the path-environment lock from an async test.
-pub(crate) async fn lock_path_env() -> tokio::sync::MutexGuard<'static, ()> {
-    PATH_ENV.lock().await
+/// Owner thread token; 0 means free.
+static OWNER: AtomicU64 = AtomicU64::new(0);
+static DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Guards the path-resolving environment keys until dropped.
+#[allow(dead_code)]
+pub(crate) struct PathEnvGuard(());
+
+impl Drop for PathEnvGuard {
+    fn drop(&mut self) {
+        if DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
+            OWNER.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
-/// Takes the path-environment lock from a plain `#[test]` function, which has
-/// no runtime to await on.
+/// A token that identifies the calling thread, and is never 0.
+fn thread_token() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    // `ThreadId` is opaque and not stable across a conversion to an integer,
+    // but it is `Hash`; a per-thread random map keyed by it is overkill, so
+    // hash the id with a per-process random state and force it nonzero.
+    let mut hasher = RandomState::new().build_hasher();
+    std::hash::Hash::hash(&std::thread::current().id(), &mut hasher);
+    std::hash::Hasher::finish(&hasher) | 1
+}
+
+fn try_acquire() -> bool {
+    let me = thread_token();
+    if OWNER.load(Ordering::SeqCst) == me {
+        DEPTH.fetch_add(1, Ordering::SeqCst);
+        return true;
+    }
+    if OWNER
+        .compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        DEPTH.store(1, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// Takes the lock from an async test without blocking a runtime worker.
+#[allow(dead_code)]
+pub(crate) async fn lock_path_env() -> PathEnvGuard {
+    while !try_acquire() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    PathEnvGuard(())
+}
+
+/// Takes the lock from a plain `#[test]` function, which has no runtime to
+/// await on.
 ///
 /// `dead_code`: this module is compiled into both crate roots (`server` is
 /// part of the binary too), and only the library's tests need this form.
 #[allow(dead_code)]
-pub(crate) fn blocking_lock_path_env() -> tokio::sync::MutexGuard<'static, ()> {
-    PATH_ENV.blocking_lock()
+pub(crate) fn blocking_lock_path_env() -> PathEnvGuard {
+    while !try_acquire() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    PathEnvGuard(())
 }
 
 /// The keys this lock guards. Named here so the invariant is one list rather

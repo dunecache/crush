@@ -1821,7 +1821,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// excluded this module's tests left the workspace-config tests
 /// free to move it underneath them.
 #[cfg(test)]
-pub(crate) fn lock_aws_env_for_tests() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock_aws_env_for_tests() -> crate::test_env::PathEnvGuard {
     crate::test_env::blocking_lock_path_env()
 }
 
