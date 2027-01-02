@@ -1901,12 +1901,21 @@ const PROMPT_PREFIX: &str = "DIFF-PREFIX-🚀\nprefixed instructions, line two";
 /// exact shape each side produces, so when an implementation changes the test
 /// fails and the register has to be updated deliberately instead of the
 /// comparison quietly following along.
-const KNOWN_PROMPT_DIVERGENCES: &[(&str, &str)] = &[(
-    "P-D1",
-    "Rust composes only the provider prefix as a system message and folds the \
-     scaffold (environment, MCP instructions, agent instructions) into the user \
-     prompt; Go sends the scaffold as a second system message.",
-)];
+const KNOWN_PROMPT_DIVERGENCES: &[(&str, &str)] = &[
+    (
+        "P-D1",
+        "Rust composes only the provider prefix as a system message and folds the \
+         scaffold (environment, MCP instructions, agent instructions) into the user \
+         prompt; Go sends the scaffold as a second system message.",
+    ),
+    (
+        "P-D2",
+        "On the title call Go sends the prefix and the title prompt as two separate \
+         system messages and the title instruction as the user turn; the supervisor \
+         folds prefix, title prompt and instruction into one prompt, because its \
+         collection path carries no system channel.",
+    ),
+];
 
 /// One message's text: a string body, or its text parts joined.
 fn message_text(message: &Value) -> String {
@@ -2018,13 +2027,43 @@ fn wait_for_step_request(mock: &MockModel, label: &str, server: &Server) -> Valu
     }
 }
 
-/// Runs one real server, dispatches one prompt, and returns the body of the
-/// first provider request the loopback endpoint received.
-fn capture_prompt_request(
+/// One live prompt run: the mock (with every request it received) and the
+/// server that dispatched the prompt. Both stay alive on return so a test can
+/// look for requests that arrive after the first one.
+struct PromptRun {
+    implementation: Implementation,
+    mock: MockModel,
+    server: Server,
+}
+
+impl PromptRun {
+    fn label(&self) -> &'static str {
+        self.implementation.label()
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.mock.calls().into_iter().map(|call| call.body).collect()
+    }
+
+    /// Waits for the provider request that carries tools (the agent step) and
+    /// returns that request body.
+    fn step_request(&self) -> Value {
+        wait_for_step_request(&self.mock, self.label(), &self.server)
+    }
+}
+
+/// Starts a real server, creates a workspace and a session, and dispatches one
+/// prompt against the loopback mock provider.
+///
+/// `session_title` is what the session is created with: `""` leaves the title
+/// unset, which is the only state in which the supervisor generates one (Go
+/// generates for any first prompt — see `F-Q1` in the migration ledger).
+fn start_prompt_run(
     implementation: Implementation,
     root: &Path,
     system_prompt_prefix: &str,
-) -> Value {
+    session_title: &str,
+) -> PromptRun {
     let mock = MockModel::start();
     let fixture = Fixture::build_with_prefix(root, &mock.base_url(), system_prompt_prefix);
     let project = fixture.project().display().to_string();
@@ -2055,7 +2094,7 @@ fn capture_prompt_request(
         .call(
             "POST",
             &format!("/v1/workspaces/{workspace}/sessions"),
-            Some(json!({ "title": "prompt capture" })),
+            Some(json!({ "title": session_title })),
         )
         .unwrap_or_else(|e| {
             panic!(
@@ -2119,10 +2158,30 @@ fn capture_prompt_request(
         dispatch.text()
     );
 
-    // The provider request is the evidence: wait for the step request rather
-    // than for the run to finish, so a provider refusal still leaves the request
-    // under comparison.
-    wait_for_step_request(&mock, implementation.label(), &server)
+    PromptRun {
+        implementation,
+        mock,
+        server,
+    }
+}
+
+/// Runs one real server, dispatches one prompt, and returns the body of the
+/// step provider request the loopback endpoint received.
+///
+/// The request is the evidence: it is waited for rather than for the run to
+/// finish, so a provider refusal still leaves the request under comparison.
+fn capture_prompt_request(
+    implementation: Implementation,
+    root: &Path,
+    system_prompt_prefix: &str,
+) -> Value {
+    start_prompt_run(
+        implementation,
+        root,
+        system_prompt_prefix,
+        "prompt capture",
+    )
+    .step_request()
 }
 
 #[test]
@@ -2259,6 +2318,157 @@ fn go_and_rust_prompt_requests_without_a_prefix_keep_the_transcript_intact() {
         Some("user"),
         "without a prefix rust's transcript starts on the user turn: {:?}",
         request_roles(&rust)
+    );
+}
+
+// --- title capture -------------------------------------------------------
+
+/// The lead of the instruction both implementations send as the title *turn*
+/// (`internal/agent/agent.go:2201`): the title request is recognisable by it,
+/// and it is the only text the two shapes share.
+const TITLE_INSTRUCTION_LEAD: &str = "Generate a concise title for the following content:";
+
+/// Waits for the provider request that carries the title instruction.
+///
+/// The title call is dispatched in the background from the first run and races
+/// the step call, so neither "first request" nor "no tools" selects it
+/// reliably. The instruction text does, on both implementations, whichever of
+/// the two requests happens to arrive first.
+fn wait_for_title_request(run: &PromptRun) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let bodies = run.bodies();
+        if let Some(body) = bodies.iter().find(|body| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .is_none_or(|tools| tools.is_empty())
+                && last_user_text(body).contains(TITLE_INSTRUCTION_LEAD)
+        }) {
+            // `body` is `&&Value` here: clone the value, not the reference.
+            return (*body).clone();
+        }
+        if Instant::now() >= deadline {
+            let observed: Vec<String> = bodies
+                .iter()
+                .map(|body| {
+                    format!(
+                        "roles={:?} tools={} last_user={:?}",
+                        request_roles(body),
+                        body.get("tools")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0),
+                        head(&last_user_text(body), 60)
+                    )
+                })
+                .collect();
+            panic!(
+                "[{}] no provider request carried the title instruction within 30s; \
+                 observed requests: {observed:?}\nserver log:\n{}",
+                run.label(),
+                run.server.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The title call, compared on both sides.
+///
+/// This is `P-D2` pinned exactly: the text the two implementations send is the
+/// same, the shape is not. Go puts the prefix and the title prompt in two
+/// system messages and the instruction in a user turn; the supervisor folds all
+/// three into one prompt. The scenario creates the session with an **empty**
+/// title, which is the only state where the supervisor generates a title at all
+/// (Go generates one for any session without a user text message yet — `F-Q1`
+/// in the ledger); pinning here is what keeps that difference from silently
+/// becoming "the supervisor titles sessions too".
+#[test]
+fn go_and_rust_title_requests_send_the_same_text_in_different_shapes() {
+    if !differential_enabled() {
+        return;
+    }
+    let go_run = start_prompt_run(
+        Implementation::Go,
+        &scratch_root("go-title"),
+        PROMPT_PREFIX,
+        "",
+    );
+    let rust_run = start_prompt_run(
+        Implementation::Rust,
+        &scratch_root("rust-title"),
+        PROMPT_PREFIX,
+        "",
+    );
+    let go = wait_for_title_request(&go_run);
+    let rust = wait_for_title_request(&rust_run);
+
+    // The turn itself is byte-identical on both sides (Go formats it in
+    // `generateTitle`, the supervisor in `generate_title`).
+    let instruction = format!(
+        "{TITLE_INSTRUCTION_LEAD}\n\n{PROMPT_TEXT}\n <think>\n\n</think>"
+    );
+    assert_eq!(
+        last_user_text(&go),
+        instruction,
+        "go's title turn is the instruction verbatim: {:?}",
+        head(&last_user_text(&go), 120)
+    );
+
+    // P-D2: Go's shape, exactly.
+    let go_systems = system_texts(&go);
+    assert_eq!(
+        go_systems.len(),
+        2,
+        "P-D2: go sends the prefix and the title prompt as two system messages: {go_systems:#?}"
+    );
+    assert_eq!(
+        go_systems[0], PROMPT_PREFIX,
+        "P-D2: go's first system message is the configured prefix verbatim: {:?}",
+        head(&go_systems[0], 120)
+    );
+    let title_prompt = go_systems[1]
+        .strip_suffix("\n /no_think")
+        .unwrap_or_else(|| {
+            panic!(
+                "P-D2: go's second system message is the title prompt with `\\n /no_think` \
+                 appended: {:?}",
+                head(&go_systems[1], 120)
+            )
+        })
+        .to_string();
+    assert!(
+        title_prompt.starts_with("You will generate a short title"),
+        "P-D2: go's second system message is the built-in title prompt: {:?}",
+        head(&title_prompt, 120)
+    );
+
+    // P-D2: the supervisor's shape, exactly — no system channel, everything in
+    // the prompt, in Go's order.
+    let rust_systems = system_texts(&rust);
+    assert!(
+        rust_systems.is_empty(),
+        "P-D2: the supervisor's collection path carries no system channel: {rust_systems:#?}"
+    );
+    let rust_text = last_user_text(&rust);
+    let expected = format!("{PROMPT_PREFIX}\n\n{title_prompt}\n /no_think\n\n{instruction}");
+    assert_eq!(
+        rust_text,
+        expected,
+        "P-D2: the supervisor folds prefix, title prompt and instruction into one prompt. \
+         If the two sides now agree on shape, remove P-D2 from KNOWN_PROMPT_DIVERGENCES. \
+         got: {:?}",
+        head(&rust_text, 200)
+    );
+    assert_eq!(
+        count_occurrences(&rust_text, TITLE_INSTRUCTION_LEAD),
+        1,
+        "P-D2: the instruction appears once, not once per section: {:?}",
+        head(&rust_text, 200)
+    );
+    assert!(
+        !KNOWN_PROMPT_DIVERGENCES.is_empty(),
+        "the register describes the divergence the assertions above pin"
     );
 }
 

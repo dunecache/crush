@@ -21284,6 +21284,35 @@ mod tests {
         );
     }
 
+    /// F-Q1 (the trigger half): a session that already carries a title is never
+    /// re-titled. Go's only condition is "the loaded history has no user text
+    /// message yet" (`internal/agent/agent.go:1041-1048`), so Go generates a
+    /// title for a first prompt even when the session was created with one, and
+    /// the supervisor does not. Pinned here so that closing the divergence has
+    /// to change this test deliberately rather than the test quietly following
+    /// the code.
+    #[tokio::test]
+    async fn compact_title_skips_a_session_that_already_has_a_title() {
+        let provider = CompactTitleProvider::new(Duration::ZERO);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let h = harness("compacttitleset", provider_dyn);
+        seed_session_with(&h, CreateSessionParams::new("s1", "Already Named"));
+
+        h.supervisor.generate_title("s1", "a fresh prompt").await;
+
+        assert_eq!(
+            provider.title_calls(),
+            0,
+            "F-Q1: the supervisor skips title generation for a titled session; Go would \
+             have generated one. If this changed, update the divergence register."
+        );
+        assert_eq!(
+            session_row(&h, "s1").title,
+            "Already Named",
+            "the stored title is untouched"
+        );
+    }
+
     #[test]
     fn compact_build_summary_prompt_keeps_recent_context() {
         let mk = |role: &str, text: &str| proto::Message {
