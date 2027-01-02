@@ -2318,3 +2318,90 @@ the earlier review recorded. This is **not** a claim of full parity. It is a
 claim that the run path — which had no cross-implementation evidence at all —
 now has some, and that everything the evidence turned up was either fixed or
 written down in this ledger.
+
+## Closure campaign (2027-01-01, PR #133): the two gaps that were real defects
+
+This round closed two of the open items by finding their causes rather than
+restating them: the configuration-watcher flake, and RUN-6.
+
+### The watcher flake had a cause: five environment locks that locked nothing
+
+`workspace::tests::config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops`
+failed in CI three times and passed on rerun each time. It is not a timing
+flake. `cargo test` runs a binary's tests concurrently; some forty tests in
+this crate mutate **process environment variables**, and the locks that were
+supposed to serialize them were `static ENV_LOCK` values (and `AWS_ENV_LOCK`,
+`AZURE_ENV_LOCK`, `VERTEX_ENV_LOCK`, `COPILOT_TOKEN_ENV_LOCK`,
+`LOGIN_ENV_LOCK`, `LOGIN_DROP_ENV_LOCK`) declared *inside individual test
+functions and modules*. Two such statics are two different mutexes: a
+module-local lock serializes a test against itself.
+
+So the test that pins `HOME`/`XDG_CONFIG_HOME`/`CRUSH_GLOBAL_*` to a fixture —
+and pins a model choice that must survive a config reload — could run while a
+provider test moved `HOME` to its own temporary directory. The reload then
+resolves a different config file, the pin disappears, and the assertion that
+failed is exactly "pinned model survives reload".
+
+The fix is one lock, in `crate::test_env`:
+
+* async tests take `lock_path_env().await`; plain `#[test]` functions take
+  `blocking_lock_path_env()` (a tokio mutex, so both forms are the same mutex);
+* every module-local env mutex now delegates to it — AWS, Azure, Vertex,
+  Copilot token, login, workspace — so the modules cannot run their env
+  windows concurrently either;
+* the guarded key list is named in the module (`PATH_KEYS`: `HOME`, the three
+  `XDG_*`, `CRUSH_GLOBAL_CONFIG`, `CRUSH_GLOBAL_DATA`, `CRUSH_DATA_DIR`,
+  `CRUSH_SUPERVISOR_CONFIG_FILE`), because those are the keys that decide
+  *where configuration is read from* — the only ones whose stomping changes
+  another test's outcome. Keys naming a credential or a feature flag are read
+  back only by the test that set them, and tests that need determinism there
+  pass the value through the workspace `env` list or the config file;
+* `server` is compiled into both crate roots, so the module is declared in
+  both (`src/lib.rs`, `src/main.rs`); they are separate processes and
+  therefore properly separate locks.
+
+The same test also stopped guessing at the *other* end. Its "an invalid edit
+keeps last-good" step used to sleep 300 ms and hope the watcher had looked.
+The register now counts the ticks that observed a changed file
+(`ConfigWatchHandle::attempts`, test-only accessor), and the test waits for
+that count to move before asserting. Same assertion, observed event instead
+of wall clock. No assertion was weakened and no sleep was lengthened.
+
+### RUN-6 was a supervisor bug, not a divergence to approve
+
+Go's gate is `shouldAutoContinue` (`internal/agent/agent.go`): `AutoContinue`
+— set to `!isSubAgent` in `internal/agent/coordinator.go` — plus the *call*'s
+`NonInteractive` flag, which only the internal title/summarize agent sets.
+The coordinator's `interactive` flag is a different thing: it decides whether
+the question tool is advertised, whether the MCP init wait blocks, and whether
+long subagent calls detach. A workspace created `interactive: false` — which
+is what `agent/init` with that body does, in the differential and in Go — is
+still re-driven when a turn ends on a short narration after tool work.
+
+The supervisor required interactivity for the same nudge, so the same request
+produced one model call on Rust and up to three on Go. The gate now matches
+Go, and `auto_continue_re_drives_a_non_interactive_run_like_go` pins it: three
+provider calls, the hidden nudge in the second request and in the persisted
+transcript.
+
+The *re-drive* itself already had Go's shape and needed no change: the
+supervisor continues the same run (same step loop, same run id) and publishes
+the hidden user message, exactly as Go's recursive `run()`. Only a run with
+work already queued defers its continuation to the queue, which is Go's FIFO
+handoff.
+
+What remains uncovered: the run-stream differential still reports a
+completion-token count that neither implementation calls short, so no scenario
+exercises the nudge across the two servers. Lifting that restriction is now
+worth doing — the gate agrees — and is listed in the remaining work below
+rather than claimed here.
+
+### Reconciliation with the campaign brief
+
+The brief asks for `docs/plans/go-to-rust-full-port.md`. **That file does not
+exist in this repository**, and `git log --all` finds no commit that ever
+added it: the migration plan is `docs/plans/rust-execution-supervisor.md`
+(this document), which carries the parity gates, the decisions, the
+divergence register and the evidence. A second migration document is not
+created here; the brief's remaining requirements are being recorded in this
+one, so the single-source-of-truth rule survives the campaign.
