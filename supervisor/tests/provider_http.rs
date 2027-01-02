@@ -503,7 +503,9 @@ async fn openai_http_500_non_json_body_is_the_message() {
     };
     assert_eq!(err.status, 500);
     assert_eq!(err.message, "oops");
-    assert_eq!(err.title, "Provider error");
+    // Go titles the banner with `http.StatusText`, so a 500 is
+    // "Internal Server Error" rather than the generic fallback.
+    assert_eq!(err.title, "Internal Server Error");
 }
 
 #[tokio::test]
