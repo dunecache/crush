@@ -3952,3 +3952,111 @@ product decision (A2 → O-3) remain open and are carried forward.
 - No runtime or parity verification was performed. There is no Go or Rust toolchain
   in this sandbox; every executed-evidence claim above is a CI run id, and every
   behavioural claim is source reading.
+
+---
+
+## Stage P — Complete Go-to-Rust replacement: first implementation slice (2027-01-01)
+
+Stage O ended with a documentation-only milestone. Stage P changes the mode:
+this section records implementation, and the ledger's open questions are carried
+as work items with owners and gates rather than prose.
+
+### P.1 Verified starting state
+
+- Branch `arena/2621d6fa-crush`, PR #133 OPEN. Stage O head `aee4899` verified
+  present and its CI is green (supervisor `53329765363`, build, lint, security).
+- On arrival the worktree reported **25 modified files and 14 untracked entries**
+  while HEAD sat on `6cc5096`. That is the same stale-ref snapshot artefact as
+  Stage M/O, not stray work: every one of the 2,036 tracked files was verified
+  byte-identical to `origin/arena/2621d6fa-crush` (`aee4899`), and every
+  untracked entry was a path present in that tree. Repaired with
+  `git reset --mixed`; the tree came back clean with nothing lost.
+- No local Go or Rust toolchain exists in this environment (`go`, `cargo`,
+  `rustc` all absent; only node/npm are installed). CI is therefore the only
+  compiler and the only test runner available, and every behavioural claim below
+  cites a run id.
+
+### P.2 Readiness decisions
+
+| id | decision | evidence |
+| --- | --- | --- |
+| O-1 | **Open, not blocking Phase A's first slice.** Whether the Go capture can be built on `agenttest` is still unknown; it blocks the *differential*, not the provider-neutral representation. | Stage O O.4 |
+| O-2 | **Resolved as a rule, open as a test.** The dispatch body is composed of `session_id`, `prompt`, `run_id`, `attachments`, host context (`server.rs:2618-2643`); the executable assertion is still owed. | Stage O O.3 |
+| O-3 | **Not in supervisor scope yet.** There is no plan-agent execution path (`supervisor.rs:319` `main_agent: "coder"`), so a plan-mode prompt would have no caller. | Stage O O.5 row S15 |
+| O-4 | **Preserved, not dropped.** Cache markers ride the new section model and are already emitted for Anthropic/Bedrock (`cache_control` on marked sections). | `tests/provider_http.rs` `anthropic_sends_structured_system_blocks_with_cache_control` |
+| O-5 | **Yes, initialize is the first vertical slice** — it is the only prompt that already exists on both sides (`workspace.rs:3621` `initialize_prompt`, Go `initialize.md.tpl`). | Stage O O.4 |
+| O-6 | **Still open.** The Responses adapter now has a single place to set it (`prompt::responses_instructions`), and the adapter test pins the current `instructions` placement so a change is visible rather than silent. | `responses_sends_structured_system_as_instructions` |
+| watcher race | **Closed with a root cause.** Not a parity defect: `fs::write` truncates, an empty config file loads successfully (Go skips it too), so a tick that sampled the 0-byte window installed `{}` and the next tick kept it as last-good. The test now stages and renames. | commit `f869e0d` |
+
+### P.3 What landed
+
+**`f869e0d` — watcher test race.** Test-only. Stage-and-rename for the two edits
+in `config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops`; the
+attempts-counted wait and the `Some("v2")` assertion are unchanged. No sleep, no
+relaxed assertion, no `--test-threads` workaround. Production behaviour is
+untouched because it is Go-compatible.
+
+**`993fc9e` — structured system sections on the provider request.** Phase A,
+slice 1:
+
+- new `supervisor/src/prompt.rs`: `InstructionRole` (system only), `PromptSection`
+  (provenance `name`, `role`, verbatim `text`, `cache` flag), `SystemPrompt`
+  (ordered sections, blank-drop, `render`, `cached_sections`) and one mapping per
+  wire shape — `anthropic_system_blocks`, `openai_system_messages`,
+  `google_system_instruction`, `responses_instructions`;
+- `ProviderRequest::system` (`provider.rs:283-300`);
+- adapters emit it natively: Anthropic and Bedrock top-level `system` blocks with
+  cache markers, Google `systemInstruction`, OpenAI chat `role:"system"` messages
+  prepended **after** the copilot initiator scan, Responses `instructions`;
+- both production construction sites (`supervisor.rs:4602`, `:6564`) pass an
+  empty prompt, so **every existing request is byte-identical** — the untouched
+  assertions in `provider_http.rs` still compare full message arrays and pass.
+
+Eight tests added: six unit tests in `prompt.rs` (ordering, blank-drop, cache,
+each mapping, empty-emits-nothing) and four adapter tests that capture the real
+serialized body over loopback HTTP and assert the field each provider receives.
+
+### P.4 Verification
+
+- `993fc9e`: supervisor **53335236884 success**, build **53335236887 success**,
+  lint **53335236943 success**, security **53335236888 success**. CLA Assistant
+  `startup_failure` is infrastructure, identical on every commit including
+  docs-only ones, and is not a code signal.
+- Clippy runs `-D warnings` in that job, so the new module is warning-clean.
+- No differential claim is made: the Go capture seam is still unproven (O-1), so
+  "the sections match Go" remains **unverified**. What is verified is that the
+  channel is wired, provider-correct per adapter, and behaviour-neutral.
+
+### P.5 Gates after this slice
+
+| gate | before | now |
+| --- | --- | --- |
+| 1 ownership | not passed | not passed (rule recorded; assertion owed) |
+| 2 Go capture | not passed | not passed |
+| 3 Rust capture | partially demonstrated | **passed for the channel**: captured bodies assert system content per adapter, and an empty prompt emits no field |
+| 4 differential | not passed | not passed (needs 2) |
+| 5 architecture | not passed | not passed (composer not yet implemented) |
+
+### P.6 Next implementation tasks, in order
+
+1. **Composer + prefix parity (P2).** Build `supervisor/src/prompt/compose.rs`
+   (pure function, no `&self` supervisor coupling) that returns
+   `SystemPrompt { provider_prefix, scaffold }` in Go's order, and populate the
+   run-path request from it for the fragment that is already evidenced: the
+   configured `system_prompt_prefix`. Test with a fixture; keep the scaffold fold
+   until the differential lands.
+2. **Go capture spike (P0a).** The experiment Stage O specified, now as a Go test
+   with a loopback provider — it is the only thing that can close Gate 2, and it
+   also settles O-6.
+3. **`initialize` vertical slice (P0b)** — the first prompt that can be compared
+   byte-for-byte on both sides, and therefore the first honest parity statement.
+4. **Responses target field (O-6)** from that capture, then remove the marker
+   comment in `responses_provider.rs`.
+5. **Plan mode (O-3)** as a scope decision, not a prompt task: either the
+   supervisor gains an agent-mode selection or `plan` stays out of the replacement
+   matrix with an approved retirement.
+
+The complete package-by-package replacement matrix (recounted from the tree, not
+from the 101-directory inventory), the crate/CLI/TUI architecture section, and the
+removal-phase plan are the next ledger work; they are **not** done, and no gate
+above depends on prose about them.
