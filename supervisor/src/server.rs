@@ -5419,7 +5419,6 @@ mod tests {
 
     // --- Task 4 login initiation endpoints (red first) ---------------------
 
-    static LOGIN_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static LOGIN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     const LOGIN_ENV_VARS: &[&str] = &[
@@ -5629,7 +5628,7 @@ mod tests {
         pre_seed_global: Option<&str>,
         explicit: bool,
     ) -> (LoginHarness, LoginMock) {
-        let guard = LOGIN_ENV_LOCK.lock().await;
+        let guard = crate::test_env::lock_path_env().await;
         let saved_env: Vec<(String, Option<String>)> = LOGIN_ENV_VARS
             .iter()
             .map(|k| (k.to_string(), std::env::var(k).ok()))

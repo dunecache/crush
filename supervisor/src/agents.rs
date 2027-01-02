@@ -1346,11 +1346,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -2167,7 +2165,7 @@ You are a reviewer. Be thorough.
 
     #[test]
     fn defaults_env_override_and_home_config_rule() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
+        let _guard = crate::test_env::blocking_lock_path_env();
         let saved: Vec<(&str, Option<String>)> = ["CRUSH_AGENTS_DIR", "XDG_CONFIG_HOME", "HOME"]
             .iter()
             .map(|k| (*k, std::env::var(k).ok()))
@@ -2251,7 +2249,7 @@ You are a reviewer. Be thorough.
 
     #[test]
     fn defaults_order_configured_then_global_then_project() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
+        let _guard = crate::test_env::blocking_lock_path_env();
         let saved_global = std::env::var("CRUSH_AGENTS_DIR").ok();
         let global = temp_dir("def-global");
         unsafe { std::env::set_var("CRUSH_AGENTS_DIR", &global) };

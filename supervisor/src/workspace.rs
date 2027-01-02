@@ -375,6 +375,11 @@ struct ConfigWatchHandle {
     /// Set when the task exits (test observability for leak checks).
     #[cfg_attr(not(test), allow(dead_code))]
     finished: Arc<std::sync::atomic::AtomicBool>,
+    /// Ticks that observed a changed config file (a reload or a
+    /// kept-last-good), so a test can wait for the attempt instead of
+    /// sleeping and hoping (test observability).
+    #[cfg_attr(not(test), allow(dead_code))]
+    attempts: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Handle to one workspace's background catalog refresh task.
@@ -1466,6 +1471,7 @@ impl Registry {
         };
         let token = crate::supervisor::CancellationToken::new();
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         struct FinishGuard(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for FinishGuard {
             fn drop(&mut self) {
@@ -1476,6 +1482,7 @@ impl Registry {
         let ws_id = workspace_id.to_string();
         let token2 = token.clone();
         let finished2 = finished.clone();
+        let attempts2 = attempts.clone();
         let join = handle.spawn(async move {
             let _guard = FinishGuard(finished2);
             let mut paths = ctx.discovered_paths.clone();
@@ -1546,6 +1553,9 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                if !matches!(tick, crate::config_file::ConfigWatchTick::Unchanged) {
+                    attempts2.fetch_add(1, Ordering::SeqCst);
+                }
                 match tick {
                     crate::config_file::ConfigWatchTick::Reloaded(loaded) => {
                         if current_pins == pins_used {
@@ -1569,6 +1579,7 @@ impl Registry {
                 cancel: token,
                 handle: join,
                 finished,
+                attempts,
             });
         }
     }
@@ -1756,6 +1767,19 @@ impl Registry {
             .workspaces
             .get(workspace_id)
             .and_then(|ws| ws.config_watch.as_ref().map(|w| w.finished.clone()))
+    }
+
+    /// Test observability: how many watcher ticks observed a changed
+    /// config file, when a watcher is running for `workspace_id`.
+    #[cfg(test)]
+    fn config_watch_attempts(
+        &self,
+        workspace_id: &str,
+    ) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.lock()
+            .workspaces
+            .get(workspace_id)
+            .and_then(|ws| ws.config_watch.as_ref().map(|w| w.attempts.clone()))
     }
 
     /// The provider catalog the workspace's `/providers` route answers with
@@ -4191,9 +4215,7 @@ mod tests {
         // crush.json from disk and ignores any carried snapshot;
         // with the switch off (the default), the carried snapshot
         // stays the source of truth, unchanged.
-        use std::sync::Mutex;
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::blocking_lock_path_env();
         let unique = format!(
             "crush-sup-cfgfile-decision-{}-{}",
             std::process::id(),
@@ -4307,14 +4329,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The ENV_LOCK guard spans the whole test (including every
-    // await) so the env mutations below stay in effect for the
-    // test's full duration; the async-aware tokio mutex keeps
-    // holding it across await points legal (no blocked worker).
+    // The shared path-environment guard spans the whole test
+    // (including every await) so the env mutations below stay in
+    // effect for the test's full duration; the async-aware tokio
+    // mutex keeps holding it across await points legal (no blocked
+    // worker). It is crate-wide (`crate::test_env`) because `HOME`
+    // and the `CRUSH_*` path keys are process state: a module-local
+    // mutex let other modules' tests move them mid-run, which is how
+    // this test failed intermittently in CI.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops() {
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _guard = ENV_LOCK.lock().await;
+    // The environment is process state: every module's env-mutating
+    // tests share one lock (see `crate::test_env`). A module-local mutex
+    // only excluded the tests printed next to it.
+
+        let _guard = crate::test_env::lock_path_env().await;
         let unique = format!("crush-sup-cfgwatch-{}-{}", std::process::id(), new_uuid());
         let root = std::env::temp_dir().join(&unique);
         let project = root.join("project");
@@ -4411,9 +4440,28 @@ mod tests {
             after.config
         );
 
-        // Invalid edit keeps the last-good config.
+        // Invalid edit keeps the last-good config. The assertion is about
+        // what a *failed* reload attempt does, so wait for the watcher to
+        // observe the edit rather than sleeping and hoping it did: the
+        // registry counts the ticks that saw a change.
+        let attempts = registry
+            .config_watch_attempts(&ws_id)
+            .expect("watch attempts");
+        let before = attempts.load(std::sync::atomic::Ordering::SeqCst);
         std::fs::write(&cfg, "{broken").expect("break config");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut observed = before;
+        for _ in 0..2000 {
+            observed = attempts.load(std::sync::atomic::Ordering::SeqCst);
+            if observed > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            observed > before,
+            "the watcher never observed the broken edit ({} ticks)",
+            observed
+        );
         assert_eq!(
             marker_of(&ws_id).as_deref(),
             Some("v2"),
@@ -4446,14 +4494,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The ENV_LOCK guard spans the whole test (including every
-    // await) so the env mutations below stay in effect for the
-    // test's full duration; the async-aware tokio mutex keeps
-    // holding it across await points legal (no blocked worker).
+    // The shared path-environment guard spans the whole test
+    // (including every await) so the env mutations below stay in
+    // effect for the test's full duration; the async-aware tokio
+    // mutex keeps holding it across await points legal (no blocked
+    // worker). It is crate-wide (`crate::test_env`) because `HOME`
+    // and the `CRUSH_*` path keys are process state: a module-local
+    // mutex let other modules' tests move them mid-run, which is how
+    // this test failed intermittently in CI.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn config_enrich_config_set_pin_survives_reload_ghost_falls_back() {
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _guard = ENV_LOCK.lock().await;
+    // The environment is process state: every module's env-mutating
+    // tests share one lock (see `crate::test_env`). A module-local mutex
+    // only excluded the tests printed next to it.
+
+        let _guard = crate::test_env::lock_path_env().await;
         let unique = format!("crush-sup-cfgpin-{}-{}", std::process::id(), new_uuid());
         let root = std::env::temp_dir().join(&unique);
         let project = root.join("project");

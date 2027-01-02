@@ -31,6 +31,8 @@ pub mod skills;
 pub mod sshaskpass;
 pub mod subagent;
 pub mod supervisor;
+#[cfg(test)]
+pub(crate) mod test_env;
 pub mod theme;
 pub mod theme_data;
 pub mod tools;

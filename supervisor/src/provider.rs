@@ -4247,21 +4247,18 @@ mod tests {
 
     /// Serializes the tests that read/mutate the
     /// `AZURE_OPENAI_API_VERSION` process environment so their
-    /// env windows cannot interleave.
-    static AZURE_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_azure_env() -> std::sync::MutexGuard<'static, ()> {
-        AZURE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// env windows cannot interleave. Process-wide, not module-wide:
+    /// see `crate::test_env`.
+    fn lock_azure_env() -> tokio::sync::MutexGuard<'static, ()> {
+        crate::test_env::blocking_lock_path_env()
     }
 
     /// Serializes the tests that mutate the shared AWS_* process
     /// environment (the kind-matrix bedrock row, the region
     /// precedence test, and the credential-chain tests) so
-    /// their env windows cannot interleave. The lock itself
-    /// lives in `bedrock_provider` so that module's chain
-    /// tests serialize on the same mutex.
+    /// their env windows cannot interleave. The lock itself is
+    /// the crate-wide environment lock (`crate::test_env`), so
+    /// `bedrock_provider`'s chain tests serialize on it too.
     ///
     /// Also points the shared-file env vars at nonexistent
     /// temp paths and clears the profile-selection envs:
@@ -4270,7 +4267,7 @@ mod tests {
     /// these tests (HOME itself is left alone here; the
     /// chain tests additionally point it at a temp dir via
     /// `aws_isolated_home`).
-    fn lock_bedrock_env() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_bedrock_env() -> tokio::sync::MutexGuard<'static, ()> {
         let guard = crate::bedrock_provider::lock_aws_env_for_tests();
         let dir =
             std::env::temp_dir().join(format!("crush-sup-bedrock-none-{}", std::process::id()));
@@ -4303,12 +4300,8 @@ mod tests {
     /// developer ADC file can leak into these tests (and `HOME` is
     /// never mutated). Tests needing credentials overwrite the var
     /// with a fixture path while holding the guard.
-    static VERTEX_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_vertex_env() -> std::sync::MutexGuard<'static, ()> {
-        let guard = VERTEX_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn lock_vertex_env() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = crate::test_env::blocking_lock_path_env();
         let missing = std::env::temp_dir().join(format!(
             "crush-sup-vertex-missing-sa-{}",
             std::process::id()

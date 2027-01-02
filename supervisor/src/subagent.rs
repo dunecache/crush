@@ -4039,7 +4039,7 @@ mod tests {
     async fn copilot_child_dispatch_mints_expired_token_before_first_request() {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _copilot_env_guard = crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK.lock().await;
+        let _copilot_env_guard = crate::test_env::lock_path_env().await;
         // SAFETY: same rationale as the stub-env removal above;
         // restored at the end of the test.
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
@@ -4194,7 +4194,7 @@ mod tests {
     async fn copilot_child_401_remints_and_rebuilds_child_model() {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _copilot_env_guard = crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK.lock().await;
+        let _copilot_env_guard = crate::test_env::lock_path_env().await;
         // SAFETY: same env-test rationale as above; restored below.
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         // Exchange mock: mints minted-{n} per hit.

@@ -17040,12 +17040,11 @@ mod tests {
         );
     }
 
-    /// Serializes the copilot loop-mint tests: they share the
-    /// process-wide `CRUSH_COPILOT_TOKEN_URL` exchange-endpoint
-    /// override seam (`oauth_exchange::copilot_token_url` reads
-    /// the env per call). Shared with the subagent child-mint
-    /// tests via `oauth_exchange::COPILOT_TOKEN_ENV_LOCK`.
-    use crate::oauth_exchange::COPILOT_TOKEN_ENV_LOCK as COPILOT_MINT_ENV_LOCK;
+    // The copilot loop-mint tests share the process-wide
+    // `CRUSH_COPILOT_TOKEN_URL` exchange-endpoint override seam
+    // (`oauth_exchange::copilot_token_url` reads the env per call), so they
+    // hold the crate-wide environment lock (`crate::test_env`) rather than a
+    // module-local one — as the subagent child-mint tests do.
 
     fn test_now_unix() -> i64 {
         std::time::SystemTime::now()
@@ -17188,7 +17187,7 @@ mod tests {
         // request; the minted token mirrors into
         // `providers.copilot.api_key` + `oauth`, and the run
         // serves with the minted bearer.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
@@ -17264,7 +17263,7 @@ mod tests {
         // custom map key (`id: "copilot"`) resolves as copilot
         // and its expired token mints — the exchange dispatches
         // on the literal kind, not the snapshot map key.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
@@ -17319,7 +17318,7 @@ mod tests {
         // Inside Go `IsExpired`'s validity (outside the
         // proactive buffer): no mint, the snapshot credential
         // serves directly.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
             200,
@@ -17367,7 +17366,7 @@ mod tests {
         // Go `retryAfterUnauthorized` parity: a 401 with an
         // oauth refresh token mints (forced), rebuilds the
         // provider, and retries the step exactly once.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let mint_expires_at = test_now_unix() + 1800;
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
@@ -17432,7 +17431,7 @@ mod tests {
         // Mint failure on 403: Go `ErrNotAvailable` text, clean
         // non-retryable provider error, NO chat request, NO
         // credential write-back.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (exchange_base, exchange_cap) = spawn_mock_upstream(403, "{}".to_string()).await;
         unsafe {
@@ -17483,7 +17482,7 @@ mod tests {
         // Api-key-only copilot entry (no oauth at all): the
         // loop never attempts a mint (Go gates refresh on a
         // present OAuthToken); the 401 surfaces once.
-        let _guard = COPILOT_MINT_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         unsafe { std::env::remove_var("CRUSH_SUPERVISOR_STUB") }
         let (exchange_base, exchange_cap) = spawn_mock_upstream(
             200,

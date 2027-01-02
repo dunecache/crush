@@ -2104,7 +2104,6 @@ mod tests {
         );
     }
 
-    static LOGIN_DROP_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Fix round 1 (I3a): dropping the initiate future before the
     /// poll task spawns (client disconnect mid-initiation) must
@@ -2114,7 +2113,7 @@ mod tests {
     async fn login_dropped_initiate_future_frees_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _guard = LOGIN_DROP_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         let env_vars = [
             "HOME",
             "CRUSH_GLOBAL_DATA",
@@ -2252,7 +2251,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _guard = LOGIN_DROP_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         let env_vars = [
             "HOME",
             "CRUSH_GLOBAL_DATA",
@@ -2416,7 +2415,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _guard = LOGIN_DROP_ENV_LOCK.lock().await;
+        let _guard = crate::test_env::lock_path_env().await;
         let env_vars = [
             "HOME",
             "CRUSH_GLOBAL_DATA",
