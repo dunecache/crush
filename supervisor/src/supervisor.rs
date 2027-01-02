@@ -6561,6 +6561,18 @@ impl Supervisor {
                     messages.extend(step_messages.iter().cloned());
                     (messages, String::new())
                 };
+                // Go `PrepareStep` sends the provider's configured
+                // `system_prompt_prefix` as a leading system message, ahead of
+                // the scaffold. The scaffold itself is still folded into
+                // `prompt` (the demotion documented at `system_with_prefix`),
+                // so only the prefix is composed here: with no prefix
+                // configured no section is composed and the request is
+                // unchanged.
+                let system = crate::prompt::compose(crate::prompt::ComposeInput {
+                    provider_prefix: &self.system_prompt_prefix(),
+                    scaffold: None,
+                    ..Default::default()
+                });
                 let request = ProviderRequest {
                     workspace_id: self.inner.workspace_id.clone(),
                     session_id: session_id.to_string(),
@@ -6570,10 +6582,7 @@ impl Supervisor {
                     attachments: run_attachments.clone(),
                     tools: tool_defs.clone(),
                     provider_defined_tools: Vec::new(),
-                    // Inert until P3: the run path still folds its
-                    // instructions into `prompt`; populating this is the
-                    // composer's job and needs the Go differential first.
-                    system: crate::prompt::SystemPrompt::default(),
+                    system,
                 };
 
                 // Race provider setup against the run token so a cancel
@@ -21597,6 +21606,116 @@ mod tests {
             Some(summaries[0].id.as_str()),
             "summary id repaired to the new summary"
         );
+    }
+
+    /// The run path composes Go's leading system message: the selected
+    /// provider's configured `system_prompt_prefix`. Asserted on the request the
+    /// provider actually receives, not on an intermediate string.
+    #[tokio::test]
+    async fn run_path_sends_configured_prefix_as_a_system_section() {
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("done"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {"system_prompt_prefix": "PREFIX-MARKER"}}
+        });
+        let h = harness_with_prompts(
+            "runprefixsection",
+            provider_dyn,
+            Some(config),
+            std::collections::BTreeMap::new(),
+        );
+        seed_session(&h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        let _rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-prefix-section",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one provider step");
+        let names: Vec<&str> = requests[0]
+            .system
+            .sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["provider_prefix"],
+            "the configured prefix is the only composed section in this slice"
+        );
+        assert_eq!(requests[0].system.render(), "PREFIX-MARKER");
+        assert_eq!(
+            requests[0].system.sections[0].role,
+            crate::prompt::InstructionRole::System
+        );
+        assert!(
+            !requests[0].prompt.contains("PREFIX-MARKER"),
+            "the prefix must not also be folded into the prompt (one composer): {:?}",
+            requests[0].prompt
+        );
+    }
+
+    /// With no prefix configured, composition yields nothing and the request is
+    /// byte-identical to what the pre-composer build sent.
+    #[tokio::test]
+    async fn run_path_without_a_prefix_sends_no_system_sections() {
+        let provider = ScriptedStepProvider::new(vec![StepCall::Parts(vec![
+            text("done"),
+            ProviderPart::finish("end_turn"),
+        ])]);
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        let config = serde_json::json!({
+            "models": {"large": {"model": "m1", "provider": "p1"}},
+            "providers": {"p1": {}}
+        });
+        let h = harness_with_prompts(
+            "runprefixempty",
+            provider_dyn,
+            Some(config),
+            std::collections::BTreeMap::new(),
+        );
+        seed_session(&h, "s1");
+        let accepted = h.supervisor.begin_accepted("s1");
+        let _rc = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.supervisor.run_accepted(
+                &h.supervisor.workspace_token(),
+                accepted,
+                "s1",
+                "hello",
+                "run-prefix-empty",
+                false,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("run completes")
+        .expect("terminal payload");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one provider step");
+        assert!(
+            requests[0].system.sections.is_empty(),
+            "no sections without a configured prefix: {:?}",
+            requests[0].system
+        );
+        assert!(requests[0].system.is_empty());
     }
 
     /// Harness variant carrying a workspace `prompts` map (proto

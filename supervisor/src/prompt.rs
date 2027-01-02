@@ -133,6 +133,55 @@ impl SystemPrompt {
     }
 }
 
+/// Explicit inputs to [`compose`]. Every field is supplied by the caller: the
+/// composer reads no filesystem, database, network or global state, so the same
+/// inputs always produce the same sections.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ComposeInput<'a> {
+    /// The selected provider's `system_prompt_prefix`. Go seeds it into every
+    /// agent from the large provider's config (`coordinator.go:711`) and
+    /// `PrepareStep` sends it as the **first** system message. A blank prefix
+    /// contributes no section, because a provider rejects an empty system
+    /// message.
+    pub provider_prefix: &'a str,
+    /// The rendered scaffold (environment, MCP instructions, agent
+    /// instructions). `None` while the supervisor still folds the scaffold into
+    /// the prompt: this module does not invent scaffold content, and the fold
+    /// stays until differential evidence splits it.
+    pub scaffold: Option<&'a str>,
+    /// Whether the scaffold section asks caching providers to mark it. Go marks
+    /// the last system message (`agent.go:1013-1022`); the prefix is left
+    /// unmarked because it is the section before it.
+    pub scaffold_cache: bool,
+}
+
+/// Composes the instruction sections in Go's order: the provider prefix first,
+/// then the scaffold.
+///
+/// Section rules, each of which is tested:
+/// - a blank prefix contributes nothing (no empty system message on the wire);
+/// - `Some(scaffold)` is always kept, even when its text is blank, so provenance
+///   survives composition and only the adapter's blank-drop rule decides what
+///   reaches the wire;
+/// - text is carried verbatim — no trimming, no re-wrapping, no joining, so
+///   newlines, indentation and unicode survive;
+/// - sections are never duplicated, and the input is not consumed or mutated.
+pub fn compose(input: ComposeInput<'_>) -> SystemPrompt {
+    let mut sections: Vec<PromptSection> = Vec::new();
+    if !input.provider_prefix.trim().is_empty() {
+        sections.push(PromptSection::system("provider_prefix", input.provider_prefix));
+    }
+    if let Some(scaffold) = input.scaffold {
+        let section = PromptSection::system("scaffold", scaffold);
+        sections.push(if input.scaffold_cache {
+            section.cached()
+        } else {
+            section
+        });
+    }
+    SystemPrompt::new(sections)
+}
+
 /// Anthropic/Bedrock shape: the top-level `system` field as text blocks, in
 /// order, with `cache_control` on the sections Go would mark
 /// (`liteprovider/anthropic/request.go:235-290`).
@@ -270,6 +319,84 @@ mod tests {
             responses_instructions(&prompt),
             Some("you are crush\n\nenvironment etc".to_string())
         );
+    }
+
+    #[test]
+    fn compose_orders_the_prefix_before_the_scaffold() {
+        let prompt = compose(ComposeInput {
+            provider_prefix: "PREFIX",
+            scaffold: Some("SCAFFOLD"),
+            scaffold_cache: true,
+        });
+        let names: Vec<&str> = prompt.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["provider_prefix", "scaffold"]);
+        assert_eq!(prompt.render(), "PREFIX\n\nSCAFFOLD");
+        assert_eq!(prompt.cached_sections(), 1);
+        assert!(!prompt.sections[0].cache, "the prefix is not the cached section");
+        assert!(prompt.sections[1].cache);
+        assert_eq!(prompt.sections[0].role, InstructionRole::System);
+    }
+
+    #[test]
+    fn compose_omits_a_blank_prefix_but_keeps_its_own_sections() {
+        for blank in ["", "   ", "\n\t"] {
+            let prompt = compose(ComposeInput {
+                provider_prefix: blank,
+                scaffold: Some("SCAFFOLD"),
+                ..Default::default()
+            });
+            let names: Vec<&str> = prompt.sections.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, vec!["scaffold"], "blank prefix {blank:?} adds no section");
+        }
+        let nothing = compose(ComposeInput::default());
+        assert!(nothing.sections.is_empty());
+        assert!(nothing.is_empty());
+    }
+
+    #[test]
+    fn compose_keeps_a_blank_scaffold_section_for_provenance() {
+        // The section survives composition even when blank; the adapter's
+        // blank-drop rule is what keeps it off the wire.
+        let prompt = compose(ComposeInput {
+            provider_prefix: "PREFIX",
+            scaffold: Some(""),
+            scaffold_cache: false,
+        });
+        assert_eq!(prompt.sections.len(), 2);
+        assert_eq!(prompt.sections[1].name, "scaffold");
+        assert!(prompt.sections[1].is_empty());
+        assert_eq!(prompt.render(), "PREFIX");
+    }
+
+    #[test]
+    fn compose_is_deterministic_and_does_not_duplicate_sections() {
+        let input = ComposeInput {
+            provider_prefix: "PREFIX",
+            scaffold: Some("SCAFFOLD"),
+            scaffold_cache: true,
+        };
+        let first = compose(input);
+        let second = compose(input);
+        assert_eq!(first, second, "same inputs, same sections");
+        assert_eq!(first.sections.len(), 2, "no duplicated sections");
+        // The call above re-uses the same borrowed input, so a composer that
+        // consumed or mutated it could not have produced a second equal value.
+        assert_eq!(input.provider_prefix, "PREFIX");
+        assert_eq!(input.scaffold, Some("SCAFFOLD"));
+    }
+
+    #[test]
+    fn compose_preserves_unicode_newlines_and_whitespace_verbatim() {
+        let prefix = "  préfixe 🚀\nsecond line\n";
+        let scaffold = "\n\n<env>\n  dir: /tmp/ü\n</env>\n\t";
+        let prompt = compose(ComposeInput {
+            provider_prefix: prefix,
+            scaffold: Some(scaffold),
+            scaffold_cache: false,
+        });
+        assert_eq!(prompt.sections[0].text, prefix);
+        assert_eq!(prompt.sections[1].text, scaffold);
+        assert_eq!(prompt.render(), format!("{prefix}\n\n{scaffold}"));
     }
 
     #[test]
