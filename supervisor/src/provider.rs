@@ -176,6 +176,19 @@ impl ProviderError {
         }
     }
 
+    /// The text Go's `error` interface renders for this failure (fantasy's
+    /// `ProviderError.Error()`): `<lowercased title>: <message>` when the
+    /// error carries a banner title, else the message alone. The run's
+    /// terminal `run_complete.error` publishes this string, so a client sees
+    /// the same failure text whichever server ran the turn.
+    pub fn go_error_string(&self) -> String {
+        if self.title.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}: {}", self.title.to_lowercase(), self.message)
+        }
+    }
+
     /// Builds an HTTP failure from its status, title, message, and
     /// response headers. Header names are stored lowercased.
     pub fn http(

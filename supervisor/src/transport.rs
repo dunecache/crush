@@ -655,18 +655,34 @@ fn stream_error(err: reqwest::Error, token: &CancellationToken) -> ProviderError
     }
 }
 
-/// Short banner title for an HTTP status (fantasy's
-/// `ErrorTitleForStatusCode` subset the P2 brief pins).
+/// Banner title for an HTTP status: Go's `http.StatusText`, which is what
+/// fantasy's `ErrorTitleForStatusCode` returns. An unknown status falls back
+/// to the generic banner rather than an empty string, so the finish part
+/// always has something to show.
 pub fn title_for_status(status: u16) -> String {
-    match status {
-        401 => "Unauthorized".to_string(),
-        403 => "Forbidden".to_string(),
-        404 => "Not Found".to_string(),
-        408 => "Request Timeout".to_string(),
-        409 => "Conflict".to_string(),
-        429 => "Too Many Requests".to_string(),
-        _ => "Provider error".to_string(),
-    }
+    let text = match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Request Entity Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => return "Provider error".to_string(),
+    };
+    text.to_string()
 }
 
 /// Parses a provider error body into `(message, error_type)`,
@@ -1284,15 +1300,18 @@ mod tests {
 
     #[test]
     fn title_for_status_names_the_pinned_statuses() {
+        // Go `http.StatusText` (fantasy's `ErrorTitleForStatusCode`), not a
+        // short list of special cases: a 400 is "Bad Request".
+        assert_eq!(title_for_status(400), "Bad Request");
         assert_eq!(title_for_status(401), "Unauthorized");
         assert_eq!(title_for_status(403), "Forbidden");
         assert_eq!(title_for_status(404), "Not Found");
         assert_eq!(title_for_status(408), "Request Timeout");
         assert_eq!(title_for_status(409), "Conflict");
         assert_eq!(title_for_status(429), "Too Many Requests");
-        assert_eq!(title_for_status(500), "Provider error");
-        assert_eq!(title_for_status(502), "Provider error");
-        assert_eq!(title_for_status(400), "Provider error");
+        assert_eq!(title_for_status(500), "Internal Server Error");
+        assert_eq!(title_for_status(502), "Bad Gateway");
+        assert_eq!(title_for_status(0), "Provider error");
     }
 
     #[test]

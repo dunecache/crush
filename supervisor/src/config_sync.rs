@@ -345,6 +345,39 @@ impl ConfigSnapshot {
         }
         0
     }
+
+    /// The display name of catalog model `(provider, model)`, or the
+    /// model id when the entry is missing or unnamed — Go's
+    /// `sessionAgent.modelDisplayName`, which the assistant message
+    /// persists as `model_name` so a client keeps showing a readable
+    /// name after the model is renamed or removed.
+    pub fn model_display_name(&self, provider: &str, model: &str) -> String {
+        if model.is_empty() {
+            return String::new();
+        }
+        let entry = self
+            .get_path("providers")
+            .and_then(Value::as_object)
+            .and_then(|providers| providers.get(provider));
+        if let Some(entry) = entry {
+            for catalog in ["models", "chatgpt_models", "grok_models"] {
+                let Some(list) = entry.get(catalog).and_then(Value::as_array) else {
+                    continue;
+                };
+                for candidate in list {
+                    if candidate.get("id").and_then(Value::as_str) == Some(model) {
+                        if let Some(name) = candidate.get("name").and_then(Value::as_str)
+                            && !name.is_empty()
+                        {
+                            return name.to_string();
+                        }
+                        return model.to_string();
+                    }
+                }
+            }
+        }
+        model.to_string()
+    }
 }
 
 impl Default for ConfigSnapshot {

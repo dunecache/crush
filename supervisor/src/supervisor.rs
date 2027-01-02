@@ -2425,6 +2425,16 @@ impl Supervisor {
 
     /// `provider/model` for the snapshot's selected model (empty
     /// when nothing is selected), for subagent report display.
+    /// Go `sessionAgent.modelDisplayName`: the synced config's name for
+    /// `(provider, model)`, else the model id (empty when the model is
+    /// empty).
+    fn model_display_name(&self, provider: &str, model: &str) -> String {
+        if model.is_empty() {
+            return String::new();
+        }
+        ConfigSnapshot::from_value(self.config_snapshot_value()).model_display_name(provider, model)
+    }
+
     pub(crate) fn selected_model_display(&self) -> String {
         let (model, provider) = self.selected_model();
         if provider.is_empty() && model.is_empty() {
@@ -6822,7 +6832,10 @@ impl Supervisor {
                     run_id: run_id.to_string(),
                     message_id: assistant_msg.id.clone(),
                     text: message_text_content(&assistant_msg),
-                    error: String::new(),
+                    // Go publishes the run's error text for a canceled
+                    // turn (`retErr.Error()` is `context canceled`), so a
+                    // client that only reads `run_complete` still learns why.
+                    error: "context canceled".to_string(),
                     cancelled: true,
                     terminal_error: false,
                 };
@@ -6888,7 +6901,10 @@ impl Supervisor {
                                 run_id: run_id.to_string(),
                                 message_id: assistant_msg.id.clone(),
                                 text: message_text_content(&assistant_msg),
-                                error: String::new(),
+                                // Go publishes the run's error text for a canceled
+                                // turn (`retErr.Error()` is `context canceled`), so a
+                                // client that only reads `run_complete` still learns why.
+                                error: "context canceled".to_string(),
                                 cancelled: true,
                                 terminal_error: false,
                             };
@@ -7014,7 +7030,10 @@ impl Supervisor {
                         run_id: run_id.to_string(),
                         message_id: assistant_msg.id.clone(),
                         text: message_text_content(&assistant_msg),
-                        error: String::new(),
+                        // Go publishes the run's error text for a canceled
+                        // turn (`retErr.Error()` is `context canceled`), so a
+                        // client that only reads `run_complete` still learns why.
+                        error: "context canceled".to_string(),
                         cancelled: true,
                         terminal_error: false,
                     };
@@ -7183,7 +7202,10 @@ impl Supervisor {
                             run_id: run_id.to_string(),
                             message_id: assistant_msg.id.clone(),
                             text: message_text_content(&assistant_msg),
-                            error: String::new(),
+                            // Go publishes the run's error text for a canceled
+                            // turn (`retErr.Error()` is `context canceled`), so a
+                            // client that only reads `run_complete` still learns why.
+                            error: "context canceled".to_string(),
                             cancelled: true,
                             terminal_error: false,
                         };
@@ -7268,7 +7290,10 @@ impl Supervisor {
                         run_id: run_id.to_string(),
                         message_id: assistant_msg.id.clone(),
                         text: message_text_content(&assistant_msg),
-                        error: String::new(),
+                        // Go publishes the run's error text for a canceled
+                        // turn (`retErr.Error()` is `context canceled`), so a
+                        // client that only reads `run_complete` still learns why.
+                        error: "context canceled".to_string(),
                         cancelled: true,
                         terminal_error: false,
                     };
@@ -7514,7 +7539,9 @@ impl Supervisor {
             run_id: run_id.to_string(),
             message_id: msg.id.clone(),
             text: message_text_content(&msg),
-            error: err.message.clone(),
+            // Go publishes `retErr.Error()`, which fantasy renders as
+            // `<lowercased title>: <message>`; see `go_error_string`.
+            error: err.go_error_string(),
             cancelled: false,
             terminal_error: terminal,
         }
@@ -8398,11 +8425,23 @@ impl Supervisor {
         &self,
         session_id: &str,
         role: &str,
-        parts: Vec<proto::ContentPart>,
+        mut parts: Vec<proto::ContentPart>,
         model: &str,
         provider: &str,
         is_summary_message: bool,
     ) -> Result<proto::Message, String> {
+        // Go `message.Service.Create`: every non-assistant message carries a
+        // `finish{reason:"stop"}` part, so a reader (and the UI) sees the
+        // message as complete without inferring it from the role. Assistant
+        // messages get their finish from the turn itself.
+        if role != "assistant" {
+            parts.push(proto::ContentPart::Finish(proto::Finish {
+                reason: "stop".to_string(),
+                time: now_millis(),
+                message: String::new(),
+                details: String::new(),
+            }));
+        }
         let parts_json = serde_json::to_string(&parts).map_err(|e| e.to_string())?;
         let params = db::CreateMessageParams {
             id: new_uuid(),
@@ -8414,7 +8453,16 @@ impl Supervisor {
             } else {
                 Some(model.to_string())
             },
-            model_name: None,
+            // Go `sessionAgent.modelDisplayName`: the catalog's name for the
+            // model, falling back to the model id, persisted so a client keeps
+            // a readable name after the model is renamed or removed.
+            model_name: match self
+                .model_display_name(provider, model)
+                .as_str()
+            {
+                "" => None,
+                name => Some(name.to_string()),
+            },
             provider: if provider.is_empty() {
                 None
             } else {

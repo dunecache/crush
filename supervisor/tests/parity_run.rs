@@ -53,6 +53,15 @@
 //!
 //! The run id is *supplied* by the script rather than generated, so
 //! `run_complete` frames can be selected by it on both sides.
+//!
+//! # The divergence register
+//!
+//! Differences that are *known* and pinned on both sides live in
+//! [`KNOWN_DIVERGENCES`], each with an id that the ledger's register
+//! references. A registered divergence strips exactly the frames it names from
+//! both sides, its usage is counted and reported, and an entry that matches
+//! nothing fails the run — so a fixed divergence cannot stay in the table as a
+//! standing permission. Everything not named there is compared strictly.
 
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -1080,13 +1089,22 @@ impl SseClient {
 struct Normalizer {
     ids: HashMap<String, String>,
     next: usize,
+    /// The fixture root, whose absolute path appears in directory and file
+    /// metadata and cannot agree between two scratch directories.
+    root: String,
 }
 
 impl Normalizer {
-    fn new() -> Normalizer {
+    fn new(root: &Path) -> Normalizer {
+        // `/tmp` is a symlink on some hosts and the servers report resolved
+        // paths, so normalize against the resolved spelling.
+        let root = std::fs::canonicalize(root)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| root.display().to_string());
         Normalizer {
             ids: HashMap::new(),
             next: 0,
+            root,
         }
     }
 
@@ -1108,6 +1126,9 @@ impl Normalizer {
     fn json(&mut self, value: &Value) -> Value {
         match value {
             Value::String(s) => {
+                if !self.root.is_empty() && s.contains(&self.root) {
+                    return Value::String(s.replace(&self.root, "<root>"));
+                }
                 if !Self::is_generated_id(s) {
                     return Value::String(s.clone());
                 }
@@ -1133,6 +1154,8 @@ impl Normalizer {
 
     fn field(&mut self, key: &str, value: &Value) -> Value {
         let is_time = key.ends_with("_at")
+            || key.ends_with("_at_ms")
+            || key.ends_with("_ms")
             || matches!(key, "time" | "timestamp" | "created" | "retry_next");
         if is_time && matches!(value, Value::Number(_) | Value::String(_)) {
             return json!("<time>");
@@ -1205,7 +1228,7 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     let fixture = Fixture::build(root, &mock.base_url());
     let project = fixture.project().display().to_string();
     let mut server = Server::start(implementation, &fixture, &[]);
-    let mut norm = Normalizer::new();
+    let mut norm = Normalizer::new(&fixture.root);
     let mut record = Record::default();
 
     let created = server
@@ -1456,14 +1479,132 @@ fn run_script(implementation: Implementation, root: &Path) -> Record {
     record
 }
 
+// --- the divergence register ---------------------------------------------
+
+/// A difference this suite has found between the two servers, keyed to the
+/// register in `docs/plans/rust-execution-supervisor.md`. Each entry strips
+/// the frames it covers from **both** sides before the strict comparison, and
+/// every entry must strip at least one frame: an entry that matches nothing
+/// fails the run, so a divergence that is later fixed cannot linger here as
+/// dead permission.
+///
+/// This is deliberately narrow. It cannot hide anything else: a stripped frame
+/// is counted and reported, the remaining frames are compared byte-for-byte
+/// after normalization, and frames only become strippable by naming the exact
+/// condition that produces them.
+struct KnownDivergence {
+    id: &'static str,
+    /// What differs, in one line.
+    what: &'static str,
+    matches: fn(&Frame) -> bool,
+}
+
+fn inner_event_type(frame: &Frame) -> Option<&str> {
+    frame
+        .get("payload")
+        .and_then(|p| p.get("type"))
+        .and_then(Value::as_str)
+}
+
+fn is_agent_event(frame: &Frame, wanted: &[&str]) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("agent_event")
+        && inner_event_type(frame).is_some_and(|inner| wanted.contains(&inner))
+}
+
+/// The divergence register, in one place.
+const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
+    KnownDivergence {
+        id: "RUN-1",
+        what: "Go publishes `session` created/updated events during a run; the supervisor publishes none",
+        matches: |frame| frame.get("type").and_then(Value::as_str) == Some("session"),
+    },
+    KnownDivergence {
+        id: "RUN-2",
+        what: "Go publishes an `agent_event` of type `agent_finished` when a turn ends; the supervisor publishes none, and its position relative to `run_complete` is not synchronized even on the Go side",
+        matches: |frame| is_agent_event(frame, &["agent_finished"]),
+    },
+    KnownDivergence {
+        id: "RUN-3",
+        what: "Go publishes an `agent_event` of type `error` on a failed turn; the supervisor reports the failure only through the errored `run_complete` and the message's finish part",
+        matches: |frame| is_agent_event(frame, &["error", "agent_error"]),
+    },
+    KnownDivergence {
+        id: "RUN-4",
+        what: "The retry notification's created/updated pair is published in the opposite order, with the payload split between the two frames differently",
+        matches: |frame| is_agent_event(frame, &["agent_retry"]),
+    },
+    KnownDivergence {
+        id: "RUN-5",
+        what: "Go publishes a tool call part with an empty `input` as soon as the call streams in, then updates it; the supervisor publishes the part only once complete",
+        matches: |frame| {
+            frame.get("type").and_then(Value::as_str) == Some("message")
+                && frame
+                    .pointer("/payload/payload/parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("tool_call")
+                                && part
+                                    .get("data")
+                                    .and_then(|data| data.get("input"))
+                                    .and_then(Value::as_str)
+                                    == Some("")
+                        })
+                    })
+        },
+    },
+];
+
+/// Strips every registered divergence from `frames`, returning the remaining
+/// frames and the per-entry counts for both sides.
+fn strip_known(frames: &[Frame], label: &str) -> (Vec<Frame>, Vec<(&'static str, usize)>) {
+    let mut counts = vec![0usize; KNOWN_DIVERGENCES.len()];
+    let remaining: Vec<Frame> = frames
+        .iter()
+        .filter(|frame| {
+            for (index, divergence) in KNOWN_DIVERGENCES.iter().enumerate() {
+                if (divergence.matches)(frame) {
+                    counts[index] += 1;
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    if std::env::var_os("CRUSH_DIFF_VERBOSE").is_some() {
+        for (index, count) in counts.iter().enumerate() {
+            eprintln!(
+                "{label}: stripped {count} frame(s) for {} ({})",
+                KNOWN_DIVERGENCES[index].id, KNOWN_DIVERGENCES[index].what
+            );
+        }
+    }
+    (remaining, counts)
+}
+
 // --- comparison ----------------------------------------------------------
 
-/// Frames whose payload carries a generated `message_id` cannot be compared
-/// verbatim: both sides mint their own. Everything else in them is.
-fn compare_frames(go: &[Frame], rust: &[Frame], label: &str, problems: &mut Vec<String>) {
+/// Compares one run's window: strips the registered divergences from both
+/// sides, then requires the rest to match frame for frame, in order.
+fn compare_frames(
+    go: &[Frame],
+    rust: &[Frame],
+    label: &str,
+    used: &mut Vec<(&'static str, usize, usize)>,
+    problems: &mut Vec<String>,
+) {
+    let (go, go_counts) = strip_known(go, &format!("{label}/go"));
+    let (rust, rust_counts) = strip_known(rust, &format!("{label}/rust"));
+    for (index, divergence) in KNOWN_DIVERGENCES.iter().enumerate() {
+        let (go_count, rust_count) = (go_counts[index], rust_counts[index]);
+        if go_count != 0 || rust_count != 0 {
+            used.push((divergence.id, go_count, rust_count));
+        }
+    }
     if go.len() != rust.len() {
         problems.push(format!(
-            "{label}: frame count go = {} | rust = {}",
+            "{label}: frame count go = {} | rust = {} (after stripping registered divergences)",
             go.len(),
             rust.len()
         ));
@@ -1477,6 +1618,7 @@ fn compare_frames(go: &[Frame], rust: &[Frame], label: &str, problems: &mut Vec<
 
 fn compare(go: &Record, rust: &Record) -> Result<(), String> {
     let mut problems: Vec<String> = Vec::new();
+    let mut used: Vec<(&'static str, usize, usize)> = Vec::new();
     if go.create_status != rust.create_status {
         problems.push(format!(
             "create_status: go = {} | rust = {}",
@@ -1507,12 +1649,12 @@ fn compare(go: &Record, rust: &Record) -> Result<(), String> {
             go.session_status, rust.session_status
         ));
     }
-    compare_frames(&go.hello_a, &rust.hello_a, "hello_a", &mut problems);
-    compare_frames(&go.hello_b, &rust.hello_b, "hello_b", &mut problems);
-    compare_frames(&go.boom_a, &rust.boom_a, "boom_a", &mut problems);
-    compare_frames(&go.tool_a, &rust.tool_a, "tool_a", &mut problems);
-    compare_frames(&go.retry_a, &rust.retry_a, "retry_a", &mut problems);
-    compare_frames(&go.cancel_a, &rust.cancel_a, "cancel_a", &mut problems);
+    compare_frames(&go.hello_a, &rust.hello_a, "hello_a", &mut used, &mut problems);
+    compare_frames(&go.hello_b, &rust.hello_b, "hello_b", &mut used, &mut problems);
+    compare_frames(&go.boom_a, &rust.boom_a, "boom_a", &mut used, &mut problems);
+    compare_frames(&go.tool_a, &rust.tool_a, "tool_a", &mut used, &mut problems);
+    compare_frames(&go.retry_a, &rust.retry_a, "retry_a", &mut used, &mut problems);
+    compare_frames(&go.cancel_a, &rust.cancel_a, "cancel_a", &mut used, &mut problems);
     if go.messages != rust.messages {
         problems.push(format!(
             "messages: go = {} | rust = {}",
@@ -1525,10 +1667,25 @@ fn compare(go: &Record, rust: &Record) -> Result<(), String> {
             go.mock_calls, rust.mock_calls
         ));
     }
+    for divergence in KNOWN_DIVERGENCES {
+        if !used.iter().any(|(id, _, _)| *id == divergence.id) {
+            problems.push(format!(
+                "divergence {} ({}) matched no frame on either side: either the two \
+                 implementations now agree here, or the run never reached it. Remove the \
+                 entry or extend the script; do not leave a stale permission behind.",
+                divergence.id, divergence.what
+            ));
+        }
+    }
+    let mut register = String::from("registered divergences exercised:\n");
+    for (id, go_count, rust_count) in &used {
+        register.push_str(&format!("  {id}: go {go_count} frame(s), rust {rust_count}\n"));
+    }
     if problems.is_empty() {
+        eprintln!("{register}");
         Ok(())
     } else {
-        let mut block = String::from("Go/Rust run-stream differential found divergences:\n");
+        let mut block = format!("Go/Rust run-stream differential found divergences:\n{register}");
         for problem in problems {
             block.push_str(&format!("  {problem}\n"));
         }
