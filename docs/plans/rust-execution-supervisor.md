@@ -2698,3 +2698,354 @@ category it belongs to is incomplete.
 - Every test path named above exists (checked by script).
 - No production source, test or CI file was modified for this appendix; the only
   change in this commit is this document.
+
+---
+
+## Stage M — Migration gap validation (2027-01-01, PR #133)
+
+Investigation of the five highest-priority findings from the package matrix. No
+production code, test, assertion, harness or CI file was touched; this section is
+the only change. The matrix above stands as written, including its errors —
+corrections are recorded in §M.7 as a follow-up rather than edited into it.
+
+### M.1 Executive summary
+
+| area | classification | matrix said | verdict |
+| --- | --- | --- | --- |
+| A. `internal/agent/prompt` | **genuine migration gap** | 3 partial | the system prompt Go sends is absent in Rust, not simplified — recommend 4 |
+| B. `internal/history` | **partial implementation** | 4 not ported | read side, schema, proto and route exist; nothing ever writes a version — correct to 3 |
+| C. `internal/dirid` | **implemented elsewhere (narrower)** | 4 not ported | `std::fs::canonicalize` covers the realistic spellings; the directory-identity guarantee is weaker — correct to 3 |
+| D. `internal/projects` | **genuine migration gap** | 4 not ported | confirmed; project registry has no Rust owner |
+| E. `internal/update` | **genuine migration gap** | 4 not ported | confirmed; and it is the only reason a registered SSE divergence exists |
+| E. `internal/logout` | **partial implementation** | 4 not ported | `/config/remove` exists; the per-provider policy does not — correct to 3 |
+| E. `internal/event` | **genuine migration gap** | 4 not ported | confirmed, with no recorded product decision to omit telemetry |
+
+The most consequential finding is A. The other four are missing features; A means
+the model is being given materially different instructions, which quietly
+undermines every claim about provider behaviour that is drawn from request-shape
+or stream-frame comparisons.
+
+### M.2 Starting state
+
+- Branch `arena/2621d6fa-crush`. HEAD at start: `6cc5096` **in the local branch
+  ref only** — see the repair note below. Remote tip and the commit under audit:
+  `aaa08f6b0b1bf00b64db5e81f746056cbb84c81e`.
+- PR #133: OPEN, MERGEABLE, head `aaa08f6`.
+- CI for `aaa08f6`: supervisor `53311782330` ✅, build `53311782318` ✅, lint
+  `53311782419` ✅, security `53311782369` ✅.
+- `docs/plans/rust-execution-supervisor.md` is 2700 lines; the matrix appendix
+  begins at line 2450 and was read in full before investigating.
+
+**State repair, recorded because it was unexpected.** On arrival the worktree
+held the tip's content but the local branch ref pointed at `6cc5096` (the merge
+base), so 34 files showed as modified and 14 as untracked. I compared every one
+of the 2036 files in `origin/arena/2621d6fa-crush` against its worktree copy
+before doing anything: **all 2036 were byte-identical**, and no untracked file
+was absent from the tip. So nothing was at risk and nothing was authored. I
+repaired the ref with `git reset --mixed origin/arena/2621d6fa-crush`, which
+moved HEAD to `aaa08f6` and left the tree untouched; `git status` is clean.
+No content was created, deleted or rewritten by the repair.
+
+### M.3 Finding A — `internal/agent/prompt`
+
+**What Go builds.** `internal/agent/prompt/prompt.go` renders a Go template
+with `PromptDat` (provider, model, config, working dir, `IsGitRepo`, platform,
+date, `GitStatus`, context files, global context files, `AvailSkillXML`,
+`CanWrite`, `ToolNames`, `AgentInstructions`). The main template is
+`internal/agent/templates/coder.md.tpl` (20,810 bytes): `<critical_rules>`,
+`<communication_style>`, `<workflow>`, `<editing_files>`, `<tool_usage>`,
+`<env>` (working directory, git-repo yes/no, platform, today's date, git status
+snapshot), `<skills_usage>` around the skills XML, `# Project-Specific Context`
+from `Options.ContextPaths`, and `# User context` from
+`Options.GlobalContextPaths`. Siblings: `task.md.tpl`, `plan.md.tpl`,
+`initialize.md.tpl`, `title.md`, `summary.md`, all embedded in
+`internal/agent/prompts.go:14-31`.
+
+Assembly details that are themselves behaviour: context files are read from
+files or walked when the path is a directory (`processContextPath`), deduplicated
+by lowercased expanded path (`loadContextFiles`), and skipped entirely when the
+template never references them (`needsContextFiles`/`needsSkills`/
+`needsGitStatus` at `prompt.go:167-171`). Git status is computed only inside a
+git repo: branch from `gitutil.CurrentBranch`, `git status --short` capped at 20
+lines, then `git log --oneline -n 3`. Skills come from builtins plus configured
+paths, deduplicated, filtered by `Options.DisabledSkills`, then by repo-scoped
+toggles (`availableSkills`, `prompt.go:261-320`).
+
+**Call chain (Go).** client → `POST /v1/workspaces/{id}/agent`
+(`internal/server/endpoints.go`) → `backend` → workspace → `agent.Coordinator.Run`
+→ `coordinator.newPrompt`/`newAgentPrompt` (`internal/agent/prompts.go:104-118`)
+→ `Prompt.Build` → provider `PrepareStep` → model request with a **section
+channel** for the system message. Options are supplied at
+`internal/agent/coordinator.go:289` (`WithToolNames`),
+`coordinator.go:621-622` (`WithWorkingDir`, `WithSkillOverrides`),
+`agent_tool.go:130-135` and `:286` (`WithCanWrite`, `WithWorkingDir`) — so the
+prompt is built per dispatch with runtime context, not once at startup.
+
+**What Rust builds.** `supervisor.rs:6196` composes `model_context` from
+`host_context_prompt` (editor open files / cursor, `supervisor.rs:9959`) and
+`notes_prompt` (`supervisor.rs:9948`). `supervisor.rs:6244-6252` appends the
+`<agent_instructions>` block and then the user prompt:
+`effective_prompt = model_context + agent_instructions_block + prompt`. That
+string is the `ProviderRequest`'s prompt; the trait has **no system channel**
+(see the demotion note at `supervisor.rs:6238-6242` and `system_with_prefix`,
+`supervisor.rs:8188-8196`). `prompt_template` (`supervisor.rs:8155`) honours
+`options.prompts` and workspace `prompts`, but is called for exactly two
+templates: `summary` (`supervisor.rs:4853`) and `title` (`supervisor.rs:4988`).
+
+**Absence, verified rather than assumed.** In `supervisor/src` and
+`supervisor/tests`: `"You are Crush"` 0 hits, `critical_rules` 0, `<env>` 0,
+`project_context` 0, `available_skills` 0, `skills_usage` 0, `Git status` 0,
+`Platform:` 0, `ContextFiles` 0. There is no coder/task/plan/initialize scaffold
+of any size, no context-file injection, no skills XML, no platform, date or git
+status. The source says so itself in prose: *"the supervisor's `ProviderRequest`
+carries no system channel and renders no coder/task/plan scaffold or skill XML
+today"* (`supervisor.rs:6238-6242`).
+
+**Answer to the critical question: no.** For an equivalent user request and
+runtime context, Go sends ~20 KB of behavioural instructions plus environment,
+context files and skills; Rust sends editor host-context, notes, the custom-agent
+body when there is one, and the task prompt. This is not an ordering difference
+or a conditional omission — the instructions are absent.
+
+**Why the differential suites do not catch it.** `tests/parity_run.rs` compares
+the frames of a run and what both servers persist (roles, finish reasons, text);
+its mock provider uses the request body only to route (`last_user_text`,
+`parity_run.rs:254`). The header claims prompt text is compared — that means the
+*user* prompt in the transcript, not the system instructions. `tests/parity_http.rs`
+replays routes. No test asserts on the system prompt on either side, and none
+compares the request bodies' instruction content between Go and Rust. A prompt
+this different passes every existing differential because both sides feed the
+mock the same user turns.
+
+**Dependency note (recorded, not fixed):** the RUN-6 doc block in
+`parity_run.rs:7-17` still says the auto-continue nudge "stays untested here",
+describing the gate that `31b384a` removed. It is a stale comment in a harness
+file this stage may not edit.
+
+### M.4 Finding B — `internal/history`
+
+**Go.** `internal/history/file.go`: `File{ID, SessionID, Path, Content, Version,
+CreatedAt, UpdatedAt}`, `InitialVersion = 0`, and a `Service` with
+`Create`, `CreateVersion` (reads `ListFilesByPath`, latest first, `version+1`),
+`Get`, `GetByPathAndSession`, `ListBySession`, `ListLatestSessionFiles`,
+`Delete`, `DeleteSessionFiles`, wrapped in a `pubsub.Broker[File]`.
+`createWithVersion` runs a transaction with up to three retries, bumping the
+version on SQLite `UNIQUE constraint failed`.
+
+Writers: `internal/agent/tools/write.go:147` stores the **old** content before
+overwriting and `:153` the new content; `internal/agent/tools/edit.go:162`,
+`:246`, `:250` do the same for edit. Wiring: `internal/app/app.go:145`
+(`history.NewService(q, conn)`), `app.go:64` (`History` on the workspace
+services). Reader: `internal/backend/session.go:127` (`ListSessionHistory` →
+`ws.History.ListBySession`), exposed at
+`internal/server/endpoints.go:229` (`GET /v1/workspaces/{id}/sessions/{sid}/history`).
+
+**Rust.** Present: the table (`migrations/20250424200609_initial.sql:24`,
+`CREATE TABLE IF NOT EXISTS files`), the row type and query (`db.rs:755-790`,
+`SessionFile`, `list_session_files` ordering by version then `created_at`), the
+wire type (`proto.rs:1417`, `proto::File`), the route (`server.rs:843`) and the
+handler (`server.rs:2548` → `registry.with_db` → `db.list_session_files` →
+`db_file_to_proto`).
+
+Absent: the writer. There is no `INSERT INTO files` anywhere in `supervisor/src`,
+`list_session_files` has exactly one caller (that HTTP handler,
+`server.rs:2556`), and the write/edit tools record nothing. So the endpoint
+returns an always-empty list: the shape is ported, the content is not.
+
+**Restore.** Neither side has a restore RPC: grepping `restore` across
+`internal/backend`, `internal/server`, `internal/history` and `internal/proto`
+finds nothing relevant (the hits are idle-shutdown knobs and TUI theme reset). In
+Go, restore is a TUI affordance over the version list. So it would be wrong to
+file "missing restore API" as a Rust gap: what is missing is durable capture and
+therefore any list worth restoring from.
+
+### M.5 Finding C — `internal/dirid`
+
+**Go.** `internal/dirid/dirid.go`: `ID` wraps a platform identity plus an `ok`
+flag (zero value never compares equal); `Of` follows symlinks and junctions;
+`Same` does no IO. Non-Windows (`dirid_other.go`): `os.Stat` and `os.SameFile`,
+i.e. **device + inode**. Windows (`dirid_windows.go`): 128-bit file IDs with
+reserved-value rejection (`validFileID`, `validFileIndex`). Callers:
+`internal/db/connect.go:227-238` (`lookupLocked` re-reads both identities and
+compares the identity of the *parent directory* of the DB path; its comment
+explains the failure it prevents — a second pool entry would take the data-dir
+lock again and fail against the same process) and `internal/backend/backend.go:461`
+(`dirID` on the workspace record, used to recognise a workspace for a
+differently-spelled path).
+
+**Rust.** `workspace.rs:3805 resolve_key` absolutises, then
+`std::fs::canonicalize`, falling back to `clean_lexically` (dot-segment removal
+only). The registry keys workspaces on it (`workspace.rs:1124`). The DB pool is
+keyed by resolved data directory (`db.rs:410-415`) and holds a per-data-directory
+flock (`db.rs:334`). `agents.rs:800` canonicalises for the worktree root.
+
+**Semantics, case by case (Linux is the gate):**
+
+| path relationship | Go (`dev`+`ino`) | Rust (`canonicalize`) | same? |
+| --- | --- | --- | --- |
+| same dir, symlinked parent | identical identity | identical real path | yes |
+| same dir, `.`/`..`/duplicate slashes | identical | `clean_lexically` + realpath | yes |
+| case variants on case-sensitive ext4 | different inodes or ENOENT | different paths | yes (both distinct) |
+| case variants on APFS/NTFS | same inode | realpath returns stored case | yes |
+| path that does not exist yet | identity unknown → treat as distinct | lexical key, may later collide with the real dir | **no** |
+| bind mount of the same directory | same dev/ino | different path strings | **no** |
+| dir removed, inode reused by another dir | identities differ (re-read) | path differs | yes |
+
+So canonicalisation is not a proof of equivalence, but it *is* a working
+implementation for every realistic spelling. The guarantee that is genuinely lost
+is the inode-based one: Rust can be wrong about bind mounts and about
+as-yet-nonexistent directories, where Go refuses to claim identity at all.
+
+### M.6 Findings D and E
+
+**D. `internal/projects` — genuine gap.** `internal/projects/projects.go` keeps
+`projects.json` next to the global config data dir: `Project{Path, DataDir,
+LastAccessed}`, `ProjectList`, `Load`/`Save`/`Register`/`List`, guarded by a
+process mutex plus a cross-process `lock.File` with a 5s deadline. Registration
+happens during workspace creation (`internal/backend/backend.go:538`,
+`projects.Register(args.Path, cfg.Config().Options.DataDirectory)`) and is
+best-effort: the comment at `backend.go:534-537` says the list is bookkeeping,
+so a failed write logs a warning and the workspace still opens — a detail a
+Rust port has to keep. Surfaces:
+`internal/cmd/projects.go:15` (`Use: "projects"`), `internal/cmd/stats.go`, and
+the TUI project picker. Rust has nothing: no `projects.json` read or write, no
+route (the 64 `projects` hits in `supervisor/src` are GCP
+`projects/{p}/locations/{l}` URL paths in `anthropic_provider.rs`), no CLI.
+Consequence: no cross-process record of which projects exist or when they were
+last opened; `crush projects` would have nothing to read once the app shell
+moves. This is user-visible non-TUI CLI state, not TUI chrome.
+
+**E1. `internal/update` — genuine gap, and the cause of a registered
+divergence.** `internal/update/update.go` defines `Info{Current, Latest, URL}`,
+`IsDevelopment` (devel/unknown/dirty/`go-install` pseudo-version regex) and
+`Available` (pre-release rules), and `Check` fetches
+`https://api.github.com/repos/charmbracelet/crush/releases/latest`.
+`internal/app/app.go:240` starts it in the background at startup
+(`go app.checkForUpdates(ctx)`, 30s budget) and `app.go:1177` publishes
+`pubsub.UpdatedEvent` with `UpdateAvailableMsg`; `internal/client/proto.go:269-270`
+maps that payload to `proto.UpdateAvailable`
+(`internal/proto/proto.go:70-74`) and the SSE frame is `update_available`.
+
+Rust has none of it — no release check, no event type, no frame. That is exactly
+why `tests/parity_sse.rs:853` declares `UPDATE_AVAILABLE` and sets those frames
+aside from every window (`:907`, `:1100`): the harness pins an absence.
+
+Correcting one cell of the matrix while I am here: `internal/cmd` has no `update`
+subcommand. Its commands are `dirs`, `login`, `logout`, `logs`, `models`,
+`projects`, `run`, `schema`, `server`, `session` and `update-providers`
+(`internal/cmd/*.go`, `Use:` fields). So closing the frame needs an availability
+check plus an event — **not** a self-updater.
+
+**E2. `internal/logout` — partial.** `internal/logout` is prompt UI only: a
+Bubble Tea choose/confirm pair with plain-text fallbacks (`logout.go:16-24`
+`interactive()`). The semantics live in `internal/cmd/logout.go`:
+`logoutHyper` (`:126`) removes `providers.hyper.api_key` and `.oauth`;
+`logoutCopilot` (`:138`) the copilot pair; `logoutOpenAI` (`:150`) removes
+`providers.openai.oauth`, `.chatgpt_models` and `.api_key` together;
+`logoutXAI` (`:167`) removes `providers.xai.oauth`, `.grok_models` and
+`.api_key`; `pickLoggedInProvider` (`:185`) decides which one applies; the cobra
+command is `Use: "logout [platform]"` (`internal/cmd/logout.go:26`).
+
+Rust has the mechanism — `POST /v1/workspaces/{id}/config/remove`
+(`server.rs:709` → `post_config_remove`, `server.rs:1792` →
+`registry.config_apply_remove_at` → `publish_config_changed`) — but no
+provider-aware logout policy and no CLI. So credential removal is reachable
+through the API and nothing groups the right keys per provider. The *prompt UI*
+is TUI-adjacent and deferred; the *policy* is not.
+
+**E3. `internal/event` — genuine gap, no recorded decision.** A PostHog client
+(`internal/event/event.go:21`: endpoint `https://data.charm.land`), base
+properties (GOOS, GOARCH, TERM, SHELL, Version, GoVersion, non-interactive
+flags), `send`, `Error` (exception capture), an asynchronous single-goroutine
+uploader, `Flush` with a 500 ms budget, and a build-tag stub
+(`event_disabled.go`, `notelemetry`). Callers span the agent, the app and the CLI
+(`internal/agent/coordinator_build.go`, `internal/app/app.go`,
+`internal/cmd/root.go`, `cmd/run.go`, `cmd/session.go`). Rust has no analytics and
+no error reporting, and no document in this repository records that it should
+not. That may well be the intended product decision — but an unrecorded
+intention is not a decision, so this is filed as a gap with a question attached
+rather than as an intentional exclusion.
+
+### M.7 Responsibility mappings and corrected classifications
+
+Corrections to the matrix, listed rather than applied to it:
+
+| package | matrix | corrected | why |
+| --- | --- | --- | --- |
+| `internal/agent/prompt` | 3 | **4** | the only ported fragment is the `<agent_instructions>` suffix; the scaffold, env, context files, skills XML and git status are all absent (M.3) |
+| `internal/history` | 4 | **3** | schema, `SessionFile`, `list_session_files`, `proto::File` and the route exist; no writer (M.4) |
+| `internal/dirid` | 4 | **3** | `canonicalize`-based identity exists and covers realistic spellings; inode-based guarantee lost (M.5) |
+| `internal/logout` | 4 | **3** | `/config/remove` ported; per-provider policy not (M.6 E2) |
+| `internal/update` | 4 | 4 (confirmed) | nothing in Rust, and it explains `parity_sse.rs:853` |
+| `internal/projects` | 4 | 4 (confirmed) | no registry, no route, no CLI |
+| `internal/event` | 4 | 4 (confirmed) | no telemetry, no recorded decision |
+| `internal/cmd` | 3 | 3, but its row says "update" | there is no `update` subcommand; it is `update-providers` |
+
+Corrected totals if these are accepted: class 1 = 45, class 3 = 12
+(`history`, `dirid`, `logout` join the ten), class 4 = 7, class 6 = 23, class 5 =
+2, class 7 = 10, class 8 = 1 — still 101. The totals move because the evidence
+moved, not to make the table read better.
+
+### M.8 Cross-cutting dependency map
+
+- **Prompt → everything model-facing.** `supervisor.rs:6196-6252` is the single
+  place a run's instructions are composed, so fixing A changes every provider
+  request, subagent child, title and summary call site downstream. It does not
+  interact with the wire format, which is why parity suites are blind to it.
+- **Edit/write → history → listing → (TUI) restore.** `tools.rs` write/edit is
+  the only writer that should create versions, `db.list_session_files` the only
+  reader, `server.rs:2548` the only caller. Adding capture in the tools is
+  self-contained; restore stays a client-side capability.
+- **dirid → workspace identity → DB pool → data-dir lock.** The pool key decides
+  which SQLite file a workspace gets and whether the flock is taken twice
+  (`db.rs:334`, `internal/db/connect.go:227`). A wrong identity is not a cosmetic
+  bug: it creates a second database for one project, or a lock failure.
+- **projects → workspace creation → CLI/picker.** `backend.go:538` registers
+  during creation, so Rust workspace creation is the natural insertion point;
+  nothing else depends on it.
+- **update → event → SSE.** One background check, one event, one frame. The
+  existing harness already has the frame name and the set-aside machinery.
+- **logout → config store → credentials.** `RemoveConfigField` and
+  `/config/remove` are the same mechanism; only the per-provider key lists and
+  the CLI entry are missing, so this is the cheapest of the five to close.
+
+### M.9 Recommended implementation order
+
+1. **Prompt scaffold (A).** Highest risk: every other provider result is being
+   measured against a differently-instructed model. Port `coder`/`task`/`plan`/
+   `initialize` templates and `promptData` (env, git status, context files,
+   skills XML, tool names), then give the provider trait a system channel or
+   document the demotion as permanent.
+2. **History writer (B).** Version capture on write/edit is small, and its
+   absence is silent data loss rather than a visible error.
+3. **Update availability + `update_available` (E1).** Small, and it retires a
+   permanent caveat from the SSE record instead of teaching readers to ignore it.
+4. **Logout policy (E2).** Small, and it is the difference between "the Rust
+   process can remove a credential" and "a user can log out".
+5. **Projects registry (D).** Cross-process state; touches workspace creation.
+6. **dirid hardening (C).** Only worth doing for the bind-mount and
+   nonexistent-directory cases; canonicalisation already covers the common ones.
+7. **Telemetry decision (E3).** Cheapest of all if the answer is "Rust does not
+   phone home" — it needs a recorded decision, not code.
+
+### M.10 Unresolved questions and missing evidence
+
+- **Subagent prompts.** I traced the top-level run only. The task/plan scaffolds
+  are absent from `supervisor/src` by grep, but I did not trace the subagent
+  child's request end to end (`subagent.rs` composes its own prompt data), so the
+  full extent of A for subagents is unmeasured.
+- **Whether any Rust-side consumer wants the coder prompt.** If the Go app keeps
+  building prompts client-side after the shell moves, A would become a
+  deliberate split rather than a gap — nothing in the repository says which side
+  owns prompt assembly post-migration.
+- **dirid under bind mounts and overmounts on Linux** is reasoned from inode
+  semantics, not tested; there is no test on either side for these cases.
+- **Telemetry intent.** No issue, comment or ledger entry records whether the
+  Rust supervisor is meant to send analytics.
+- **Version identity.** `internal/version` injects `Version`, `Commit` and a
+  `BuildID` used for stale-server detection; Rust has only
+  `env!("CARGO_PKG_VERSION")`. Whether `update_available` can be correct without
+  `IsDevelopment`'s notion of a development build is unresolved.
+- **No new runtime verification was performed in this stage.** No Go or Rust
+  toolchain exists in this sandbox; every claim here is source evidence plus the
+  CI run ids quoted in M.2.
