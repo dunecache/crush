@@ -506,16 +506,46 @@ fn serve_mock(
 
 /// The fixture both implementations load: one custom OpenAI-compatible
 /// provider pointing at the mock, and the model selection that uses it.
-fn provider_fixture(base_url: &str) -> String {
-    provider_fixture_with_prefix(base_url, "")
-}
-
-/// The same fixture with the provider's `system_prompt_prefix` set. Both
+/// The fixture with the provider's `system_prompt_prefix` set (empty for the
+/// run-stream scenarios, which do not look at the provider request). Both
 /// implementations read that field, so a run's request shows what each one does
 /// with it: Go prepends it as a system message (`agent.go:1168`), the supervisor
 /// composes it through `prompt::compose`.
 fn provider_fixture_with_prefix(base_url: &str, system_prompt_prefix: &str) -> String {
+    provider_fixture_full(base_url, system_prompt_prefix, None, None)
+}
+
+/// The fixture with optional initialize settings: `options.initialize_as` and an
+/// `options.prompts.initialize` override file (already written by the caller,
+/// which is the only way to know its absolute path).
+fn provider_fixture_full(
+    base_url: &str,
+    system_prompt_prefix: &str,
+    initialize_as: Option<&str>,
+    initialize_prompt_path: Option<&Path>,
+) -> String {
     let prefix = serde_json::to_string(system_prompt_prefix).expect("encode the fixture prefix");
+    let initialize = match (initialize_as, initialize_prompt_path) {
+        (None, None) => String::new(),
+        (as_name, override_path) => {
+            let mut fields: Vec<String> = Vec::new();
+            if let Some(name) = as_name {
+                fields.push(format!(
+                    "\"initialize_as\": {}",
+                    serde_json::to_string(name).expect("encode initialize_as")
+                ));
+            }
+            if let Some(path) = override_path {
+                fields.push(format!(
+                    "\"prompts\": {{\"initialize\": {}}}",
+                    serde_json::to_string(&path.display().to_string()).expect("encode prompt path")
+                ));
+            }
+            // A leading newline and a trailing comma so the inserted fields sit
+            // between `{` and the first fixed option as valid JSON.
+            format!("\n    {},\n", fields.join(",\n    "))
+        }
+    };
     format!(
         r#"{{
   "providers": {{
@@ -544,7 +574,7 @@ fn provider_fixture_with_prefix(base_url: &str, system_prompt_prefix: &str) -> S
   "permissions": {{
     "allowed_tools": ["read"]
   }},
-  "options": {{
+  "options": {{{initialize}
     "disable_default_providers": true,
     "disable_provider_auto_update": true,
     "disable_metrics": true
@@ -566,6 +596,20 @@ impl Fixture {
     }
 
     fn build_with_prefix(root: &Path, base_url: &str, system_prompt_prefix: &str) -> Fixture {
+        Fixture::build_initialize(root, base_url, system_prompt_prefix, None, None)
+    }
+
+    /// Builds the fixture with initialize settings. `initialize_prompt` is file
+    /// *content*: it is written into the data dir and referenced from
+    /// `options.prompts.initialize`, which is how both implementations find a
+    /// custom initialize prompt.
+    fn build_initialize(
+        root: &Path,
+        base_url: &str,
+        system_prompt_prefix: &str,
+        initialize_as: Option<&str>,
+        initialize_prompt: Option<&str>,
+    ) -> Fixture {
         let _ = std::fs::remove_dir_all(root);
         let fixture = Fixture {
             root: root.to_path_buf(),
@@ -581,9 +625,19 @@ impl Fixture {
         ] {
             std::fs::create_dir_all(fixture.root.join(sub)).expect("create isolation dir");
         }
+        let override_path = initialize_prompt.map(|content| {
+            let path = fixture.root.join("data").join("initialize-override.md");
+            std::fs::write(&path, content).expect("write the initialize override prompt");
+            path
+        });
         std::fs::write(
             fixture.root.join("global-cfg").join("crush.json"),
-            provider_fixture_with_prefix(&fixture.base_url, system_prompt_prefix),
+            provider_fixture_full(
+                &fixture.base_url,
+                system_prompt_prefix,
+                initialize_as,
+                override_path.as_deref(),
+            ),
         )
         .expect("write the shared provider fixture");
         let project = fixture.project();
@@ -1895,16 +1949,25 @@ fn system_texts(body: &Value) -> Vec<String> {
     request_messages(body)
         .iter()
         .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
-        .map(|message| message_text(*message))
+        .map(|message| message_text(message))
         .collect()
 }
 
 fn all_text(body: &Value) -> String {
     request_messages(body)
         .iter()
-        .map(|message| message_text(*message))
+        .map(|message| message_text(message))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The first `limit` characters of `text` (never a partial char boundary), for
+/// failure messages that would otherwise dump a whole prompt.
+fn head(text: &str, limit: usize) -> &str {
+    match text.char_indices().nth(limit) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
 }
 
 fn count_occurrences(haystack: &str, needle: &str) -> usize {
@@ -2173,4 +2236,274 @@ fn go_and_rust_prompt_requests_without_a_prefix_keep_the_transcript_intact() {
         "without a prefix rust's transcript starts on the user turn: {:?}",
         request_roles(&rust)
     );
+}
+
+// --- initialize capture --------------------------------------------------
+//
+// Initialize is its own behaviour: the prompt is *data* the client fetches
+// (`GET .../project/init-prompt`) and then dispatches as an ordinary run. So the
+// contract has two halves, and both are compared here: the rendered prompt text
+// (byte for byte) and the provider request the dispatched run produces.
+
+/// The result of one initialize capture: the rendered prompt both servers hand a
+/// client, and the first provider request of the run that prompt started.
+struct InitCapture {
+    prompt: String,
+    request: Value,
+}
+
+fn capture_initialize_run(
+    implementation: Implementation,
+    root: &Path,
+    initialize_as: Option<&str>,
+    override_prompt: Option<&str>,
+) -> InitCapture {
+    let mock = MockModel::start();
+    let fixture =
+        Fixture::build_initialize(root, &mock.base_url(), "", initialize_as, override_prompt);
+    let project = fixture.project().display().to_string();
+    let server = Server::start(implementation, &fixture, &[]);
+
+    let created = server
+        .call(
+            "POST",
+            "/v1/workspaces",
+            Some(json!({ "path": project, "client_id": CLIENT_A })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] create workspace: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    let workspace = id_of(&created);
+    assert!(
+        !workspace.is_empty(),
+        "[{}] workspace create returned no id: {}",
+        implementation.label(),
+        created.text()
+    );
+
+    let prompt_response = server
+        .call(
+            "GET",
+            &format!("/v1/workspaces/{workspace}/project/init-prompt"),
+            None,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] project init prompt: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    assert_eq!(
+        prompt_response.status,
+        200,
+        "[{}] init prompt status {}: {}",
+        implementation.label(),
+        prompt_response.status,
+        prompt_response.text()
+    );
+    let prompt = prompt_response
+        .json()
+        .and_then(|body| body.get("prompt").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| {
+            panic!(
+                "[{}] init prompt response carried no `prompt` field: {}",
+                implementation.label(),
+                prompt_response.text()
+            )
+        });
+
+    let session = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/sessions"),
+            Some(json!({ "title": "initialize capture" })),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "[{}] create session: {e}\n{}",
+                implementation.label(),
+                server.logs()
+            )
+        });
+    let session_id = id_of(&session);
+    assert!(
+        !session_id.is_empty(),
+        "[{}] session create returned no id: {}",
+        implementation.label(),
+        session.text()
+    );
+
+    let init = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent/init"),
+            Some(json!({ "interactive": false })),
+        )
+        .unwrap_or_else(|e| {
+            panic!("[{}] init agent: {e}\n{}", implementation.label(), server.logs())
+        });
+    assert!(
+        init.status == 200 || init.status == 204,
+        "[{}] init agent status {}: {}",
+        implementation.label(),
+        init.status,
+        init.text()
+    );
+
+    // Initialize is an ordinary run once the client has the prompt.
+    let dispatch = server
+        .call(
+            "POST",
+            &format!("/v1/workspaces/{workspace}/agent"),
+            Some(json!({
+                "session_id": session_id,
+                "run_id": "run-initialize-capture",
+                "prompt": prompt,
+            })),
+        )
+        .unwrap_or_else(|e| {
+            panic!("[{}] dispatch initialize: {e}\n{}", implementation.label(), server.logs())
+        });
+    assert_eq!(
+        dispatch.status,
+        202,
+        "[{}] initialize dispatch accepted: {} {}",
+        implementation.label(),
+        dispatch.status,
+        dispatch.text()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(call) = mock
+            .calls()
+            .into_iter()
+            .find(|call| call.body.get("messages").is_some())
+        {
+            return InitCapture {
+                prompt,
+                request: call.body,
+            };
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "[{}] the mock provider received no request within 30s; server log:\n{}",
+                implementation.label(),
+                server.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The shared assertions for an initialize scenario: the prompts agree byte for
+/// byte, the prompt is a rendered template (no action left over) and the run the
+/// prompt starts keeps the P-D1 shape.
+fn assert_initialize_parity(
+    case: &str,
+    go: &InitCapture,
+    rust: &InitCapture,
+    expected_name: &str,
+) {
+    assert!(!go.prompt.is_empty(), "[{case}] go rendered an empty init prompt");
+    assert_eq!(
+        go.prompt, rust.prompt,
+        "[{case}] the rendered initialize prompt must be identical byte for byte"
+    );
+    assert!(
+        go.prompt.contains(expected_name),
+        "[{case}] the prompt names the configured context file {expected_name}: {}",
+        head(&go.prompt, 240)
+    );
+    assert!(
+        !rust.prompt.contains("{{.Config.Options.InitializeAs}}"),
+        "[{case}] the template action is substituted in rust"
+    );
+
+    for (label, capture) in [("go", go), ("rust", rust)] {
+        assert!(
+            last_user_text(&capture.request).contains("Analyze this codebase"),
+            "[{label}] the initialize prompt is the run's last user turn: {}",
+            head(&last_user_text(&capture.request), 120)
+        );
+    }
+    let go_systems = system_texts(&go.request);
+    let rust_systems = system_texts(&rust.request);
+    assert_eq!(
+        go_systems.len(),
+        1,
+        "[{case}] P-D1: no prefix configured, so go sends only the scaffold: {go_systems:#?}"
+    );
+    assert!(
+        go_systems[0].contains("<env>"),
+        "[{case}] P-D1: go's system message is the scaffold: {go_systems:#?}"
+    );
+    assert!(
+        rust_systems.is_empty(),
+        "[{case}] P-D1: the supervisor composes no section without a prefix: {rust_systems:#?}"
+    );
+}
+
+#[test]
+fn initialize_prompt_and_run_match_with_the_default_settings() {
+    if !differential_enabled() {
+        return;
+    }
+    let go = capture_initialize_run(Implementation::Go, &scratch_root("go-init"), None, None);
+    let rust = capture_initialize_run(Implementation::Rust, &scratch_root("rust-init"), None, None);
+    // The default is Go's `defaultInitializeAs` (`internal/config/config.go:30`).
+    assert_initialize_parity("default", &go, &rust, "AGENTS.md");
+}
+
+#[test]
+fn initialize_prompt_and_run_match_with_a_configured_context_file() {
+    if !differential_enabled() {
+        return;
+    }
+    let go = capture_initialize_run(
+        Implementation::Go,
+        &scratch_root("go-init-as"),
+        Some("docs/LLMs.md"),
+        None,
+    );
+    let rust = capture_initialize_run(
+        Implementation::Rust,
+        &scratch_root("rust-init-as"),
+        Some("docs/LLMs.md"),
+        None,
+    );
+    assert_initialize_parity("initialize_as", &go, &rust, "docs/LLMs.md");
+}
+
+#[test]
+fn initialize_prompt_and_run_match_with_a_custom_override_prompt() {
+    if !differential_enabled() {
+        return;
+    }
+    // Only the documented action is used, so Go's template engine and the
+    // supervisor's substitution must agree on the rendered text.
+    let override_prompt = "Custom initialize: write {{.Config.Options.InitializeAs}} now.\n";
+    let go = capture_initialize_run(
+        Implementation::Go,
+        &scratch_root("go-init-override"),
+        None,
+        Some(override_prompt),
+    );
+    let rust = capture_initialize_run(
+        Implementation::Rust,
+        &scratch_root("rust-init-override"),
+        None,
+        Some(override_prompt),
+    );
+    assert!(
+        go.prompt.starts_with("Custom initialize: write AGENTS.md now."),
+        "the override file replaces the built-in template: {}",
+        head(&go.prompt, 160)
+    );
+    assert_initialize_parity("override", &go, &rust, "AGENTS.md");
 }
