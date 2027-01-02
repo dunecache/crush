@@ -2278,6 +2278,13 @@ environment.
   `-D warnings`, the migration drift check, the release smoke build, the Go
   reference tests, the Windows vet, the HTTP differential (5/5) and the SSE
   differential (2/2) all passed in the same job.
+* `53842a7` (this section of the ledger, no code) — run `53279533313` failed
+  `Cargo test` on `workspace::tests::config_enrich_watch_reloads_valid_edit_keeps_last_good_and_stops`,
+  the timing-sensitive watcher test already named above as a flake: it mutates
+  process environment variables while the suite runs in parallel. Nothing in
+  this PR touches that test or the watcher. `gh run rerun --failed` cleared it
+  and the job is green on the same commit, so the flake now has three recorded
+  occurrences and no fix claimed for it.
 
 ### Unverified by differential evidence, after this PR
 
